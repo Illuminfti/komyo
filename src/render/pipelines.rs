@@ -20,6 +20,8 @@ pub(super) enum Kind {
     ProjectBlend,
     ParticleAlpha,
     ParticleAdditive,
+    Line,
+    Sprite,
     Post,
     Ldr,
     BloomExtract,
@@ -27,9 +29,9 @@ pub(super) enum Kind {
     BloomUp,
 }
 use Kind::{
-    Blend, BloomDown, BloomExtract, BloomUp, Color, Ldr, OpaqueBoth, OpaqueFront, ParticleAdditive,
-    ParticleAlpha, Post, ProjectBlend, ProjectBoth, ProjectFront, ProjectMask, Shadow,
-    ShadowOpaque, Solid, Translucent, Wire,
+    Blend, BloomDown, BloomExtract, BloomUp, Color, Ldr, Line, OpaqueBoth, OpaqueFront,
+    ParticleAdditive, ParticleAlpha, Post, ProjectBlend, ProjectBoth, ProjectFront, ProjectMask,
+    Shadow, ShadowOpaque, Solid, Sprite, Translucent, Wire,
 };
 
 impl Kind {
@@ -43,7 +45,10 @@ impl Kind {
         shared_root: bool,
         has_fog: bool,
     ) -> Self {
-        if !shadow && !camera.wireframe && has_fog {
+        if !shadow
+            && !camera.wireframe
+            && (has_fog || m.transmission > 0.01 || m.stylized_mode != 0)
+        {
             return if m.blend { Blend } else { Solid };
         }
         Self::choose(m, camera, shadow, mesh, front, shared_root)
@@ -103,6 +108,8 @@ impl Kind {
         match (self, skinned) {
             (Post | Ldr | BloomExtract | BloomDown | BloomUp, _) => "vs_post",
             (ParticleAlpha | ParticleAdditive, _) => "vs_particle",
+            (Line, _) => "vs_line",
+            (Sprite, _) => "vs_sprite",
             (ShadowOpaque, true) => "vs_skin_shadow_opaque",
             (ShadowOpaque, false) => "vs_shadow_opaque",
             (Shadow, true) => "vs_skin_shadow",
@@ -120,6 +127,8 @@ impl Kind {
         match self {
             ShadowOpaque => None,
             ParticleAlpha | ParticleAdditive => Some("fs_particle"),
+            Line => Some("fs_line"),
+            Sprite => Some("fs_sprite"),
             Post => Some("fs_post"),
             Ldr => Some("fs_ldr"),
             BloomExtract => Some("fs_bloom_extract"),
@@ -177,6 +186,7 @@ pub(super) struct Pipelines {
     shadow_opaque: gpu::PipelineLayout,
     projected: gpu::PipelineLayout,
     particle: gpu::PipelineLayout,
+    sprite: gpu::PipelineLayout,
     shader: gpu::ShaderModule,
     color: Format,
     skinned: bool,
@@ -200,6 +210,7 @@ impl Pipelines {
             shadow_opaque: layout(d, &[Some(globals)]),
             projected: layout(d, &[Some(globals), Some(&mat.base), Some(shadow)]),
             particle: layout(d, &[Some(globals), Some(empty), Some(shadow)]),
+            sprite: layout(d, &[Some(globals), Some(&mat.sprite), Some(shadow)]),
             shader: shader.clone(),
             color,
             skinned,
@@ -216,6 +227,12 @@ impl Pipelines {
                     self.color,
                     kind == ParticleAdditive,
                 );
+            }
+            if kind == Line {
+                return line_pipeline(d, &self.particle, &self.shader, self.color);
+            }
+            if kind == Sprite {
+                return sprite_pipeline(d, &self.sprite, &self.shader, self.color);
             }
             let group = if kind == ShadowOpaque {
                 &self.shadow_opaque
@@ -353,6 +370,100 @@ fn depth_state(shadow: bool, blend: bool) -> gpu::DepthStencilState {
             gpu::DepthBiasState::default()
         },
     }
+}
+
+fn line_pipeline(
+    d: &gpu::Device,
+    layout: &gpu::PipelineLayout,
+    shader: &gpu::ShaderModule,
+    color: Format,
+) -> gpu::RenderPipeline {
+    let attrs = gpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
+    let buffers = [Some(gpu::VertexBufferLayout {
+        array_stride: size_of::<crate::LineVertex>() as u64,
+        step_mode: gpu::VertexStepMode::Vertex,
+        attributes: &attrs,
+    })];
+    let targets = [Some(gpu::ColorTargetState {
+        format: color,
+        blend: Some(gpu::BlendState::ALPHA_BLENDING),
+        write_mask: gpu::ColorWrites::ALL,
+    })];
+    d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+        label: Some("vs_line"),
+        layout: Some(layout),
+        vertex: gpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_line"),
+            buffers: &buffers,
+            compilation_options: gpu::PipelineCompilationOptions::default(),
+        },
+        primitive: gpu::PrimitiveState {
+            cull_mode: None,
+            topology: gpu::PrimitiveTopology::LineList,
+            ..Default::default()
+        },
+        depth_stencil: Some(depth_state(false, false)),
+        multisample: gpu::MultisampleState {
+            count: 4,
+            ..Default::default()
+        },
+        fragment: Some(gpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_line"),
+            targets: &targets,
+            compilation_options: gpu::PipelineCompilationOptions::default(),
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn sprite_pipeline(
+    d: &gpu::Device,
+    layout: &gpu::PipelineLayout,
+    shader: &gpu::ShaderModule,
+    color: Format,
+) -> gpu::RenderPipeline {
+    let attrs = gpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
+    let buffers = [Some(gpu::VertexBufferLayout {
+        array_stride: size_of::<crate::SpriteInstance>() as u64,
+        step_mode: gpu::VertexStepMode::Instance,
+        attributes: &attrs,
+    })];
+    let targets = [Some(gpu::ColorTargetState {
+        format: color,
+        blend: Some(gpu::BlendState::ALPHA_BLENDING),
+        write_mask: gpu::ColorWrites::ALL,
+    })];
+    d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+        label: Some("vs_sprite"),
+        layout: Some(layout),
+        vertex: gpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_sprite"),
+            buffers: &buffers,
+            compilation_options: gpu::PipelineCompilationOptions::default(),
+        },
+        primitive: gpu::PrimitiveState {
+            cull_mode: None,
+            topology: gpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: Some(depth_state(false, true)),
+        multisample: gpu::MultisampleState {
+            count: 4,
+            ..Default::default()
+        },
+        fragment: Some(gpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_sprite"),
+            targets: &targets,
+            compilation_options: gpu::PipelineCompilationOptions::default(),
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 fn particle_pipeline(

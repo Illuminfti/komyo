@@ -25,18 +25,18 @@ use super::{Camera, Frame, View, check_size};
 use crate::particles::ParticleInstance;
 use crate::world::Actor;
 use crate::{
-    Armillary, Bounds, EnvironmentConfig, FogMode, Geometry, LightKind, MAX_SCENE_LIGHTS, Material,
-    Rig, Scene, Texture, Vertex,
+    Armillary, Bounds, EnvironmentConfig, FogMode, Geometry, LightKind, LineVertex,
+    MAX_CLIP_PLANES, MAX_SCENE_LIGHTS, Material, Rig, SamplerFilter, SamplerWrap, Scene,
+    SpriteInstance, Texture, TextureSampler, Vertex,
 };
 
-const SHADOW_SIZE: i32 = 1024;
 const UNMASKED_RENDERER_WEBGL: u32 = 0x9246;
 const UBO_FRAME: u32 = 0;
 const UBO_MATERIAL: u32 = 1;
 const UBO_JOINTS: u32 = 2;
 const UBO_LIGHTS: u32 = 3;
 
-const TEX_UNITS: usize = 10;
+const TEX_UNITS: usize = 12;
 const UNIT_BASE: u32 = 0;
 const UNIT_NORMAL: u32 = 1;
 const UNIT_MR: u32 = 2;
@@ -47,9 +47,15 @@ const UNIT_OCCLUSION: u32 = 6;
 const UNIT_SCENE: u32 = 7;
 const UNIT_BLOOM: u32 = 8;
 const UNIT_DEPTH: u32 = 9;
+const UNIT_ENV: u32 = 10;
+const UNIT_REFRACTION: u32 = 11;
 
 const MAX_PARTICLE_SLOTS: usize = 256;
 const MAX_PARTICLE_INSTANCES: usize = 1_000_000;
+const MAX_LINE_SLOTS: usize = 256;
+const MAX_LINE_VERTICES: usize = 2_000_000;
+const MAX_SPRITE_SLOTS: usize = 256;
+const MAX_SPRITE_INSTANCES: usize = 1_000_000;
 
 const FLAG_CULL: u8 = 1 << 0;
 const FLAG_DEPTH_TEST: u8 = 1 << 1;
@@ -63,6 +69,7 @@ const DRAW_BASE_TEX: u8 = 1 << 2;
 const DRAW_FULL_MAPS: u8 = 1 << 3;
 const DRAW_SHADOW_MAP: u8 = 1 << 4;
 const DRAW_MAT_UBO: u8 = 1 << 5;
+const DRAW_ENV_REFRACT: u8 = 1 << 6;
 
 fn gl_i32(value: u32) -> i32 {
     i32::try_from(value).expect("GL enum or dimension fits in i32")
@@ -146,6 +153,10 @@ struct MaterialUniform {
     phys1: [f32; 4],
     phys2: [f32; 4],
     occ_uv: [[f32; 4]; 2],
+    phys3: [f32; 4],
+    phys4: [f32; 4],
+    phys5: [f32; 4],
+    stylized: [f32; 4],
 }
 
 impl From<&Material> for MaterialUniform {
@@ -203,6 +214,25 @@ impl From<&Material> for MaterialUniform {
                 f32::from(m.has_physical()),
             ],
             occ_uv,
+            phys3: [
+                m.anisotropy,
+                m.anisotropy_rotation,
+                m.thickness,
+                m.specular_intensity,
+            ],
+            phys4: [
+                m.attenuation_color[0],
+                m.attenuation_color[1],
+                m.attenuation_color[2],
+                m.attenuation_distance,
+            ],
+            phys5: [
+                m.specular_color[0],
+                m.specular_color[1],
+                m.specular_color[2],
+                f32::from(m.stylized_mode),
+            ],
+            stylized: [m.stylized_param, m.time_phase, 0.0, 0.0],
         }
     }
 }
@@ -231,10 +261,25 @@ struct LightsUniform {
     post_extra: [f32; 4],
     ssao_dof: [f32; 4],
     grade_dof: [f32; 4],
+    hdr_env_params: [f32; 4],
+    clip_planes: [[f32; 4]; MAX_CLIP_PLANES],
+    clip_shadow: [f32; 4],
+}
+
+fn pack_clip_planes(src: &[[f32; 4]]) -> ([[f32; 4]; MAX_CLIP_PLANES], f32) {
+    let mut out = [[0.0; 4]; MAX_CLIP_PLANES];
+    let count = src.len().min(MAX_CLIP_PLANES);
+    out[..count].copy_from_slice(&src[..count]);
+    (
+        out,
+        f32::from(u8::try_from(count).expect("validated <= 4 clip planes")),
+    )
 }
 
 impl LightsUniform {
-    fn from_env(env: &EnvironmentConfig, hdr_rt: bool) -> Self {
+    #[allow(clippy::too_many_lines)]
+    fn from_scene(scene: &Scene, hdr_rt: bool) -> Self {
+        let env = &scene.environment;
         let mut lights = [GpuLight::zeroed(); MAX_SCENE_LIGHTS];
         let count = env.lights.len().min(MAX_SCENE_LIGHTS);
         for (dst, src) in lights.iter_mut().zip(env.lights.iter().take(count)) {
@@ -250,6 +295,26 @@ impl LightsUniform {
             env.lights.is_empty() && env.ambient_intensity <= 0.0 && env.ibl_intensity <= 0.0;
         let light_count = f32::from(u8::try_from(count).expect("validated <= 16 lights"));
         let sun = env.normalized_sun_direction();
+        let hdr_mode = match env.hdr_env_texture {
+            Some(idx) if idx < scene.textures.len() => {
+                if scene.texture_sampler(idx).is_hdr_rgbm {
+                    2.0
+                } else {
+                    1.0
+                }
+            }
+            _ => 0.0,
+        };
+        let (clip_planes, clip_count) = pack_clip_planes(&env.clip_planes);
+        let spot_shadow_idx = env
+            .spot_shadow_index
+            .and_then(|idx| {
+                let i = usize::from(idx);
+                (i < count && env.lights[i].kind == LightKind::Spot).then_some(f32::from(idx))
+            })
+            .unwrap_or(-1.0);
+        #[allow(clippy::cast_precision_loss)]
+        let inv_shadow_size = 1.0 / (env.shadow_map_size.max(1) as f32);
         Self {
             lights,
             light_meta: [
@@ -312,6 +377,14 @@ impl LightsUniform {
                 env.saturation,
                 env.contrast,
                 env.temperature,
+            ],
+            hdr_env_params: [hdr_mode, env.hdr_env_intensity, env.hdr_env_rotation, 0.0],
+            clip_planes,
+            clip_shadow: [
+                clip_count,
+                inv_shadow_size,
+                spot_shadow_idx,
+                if spot_shadow_idx >= 0.0 { 1.0 } else { 0.0 },
             ],
         }
     }
@@ -548,6 +621,8 @@ fn link_program(gl: &GL, kind: ProgramKind, state: &mut GlState) -> Result<GlPro
         ("u_scene", gl_i32(UNIT_SCENE)),
         ("u_bloom", gl_i32(UNIT_BLOOM)),
         ("u_depth", gl_i32(UNIT_DEPTH)),
+        ("u_env_map", gl_i32(UNIT_ENV)),
+        ("u_refraction_map", gl_i32(UNIT_REFRACTION)),
     ] {
         if let Some(loc) = gl.get_uniform_location(&program, name) {
             gl.uniform1i(Some(&loc), unit);
@@ -796,10 +871,30 @@ impl GlMesh {
     }
 }
 
+fn gl_wrap(wrap: SamplerWrap) -> i32 {
+    gl_i32(match wrap {
+        SamplerWrap::Repeat => GL::REPEAT,
+        SamplerWrap::ClampToEdge => GL::CLAMP_TO_EDGE,
+        SamplerWrap::MirroredRepeat => GL::MIRRORED_REPEAT,
+    })
+}
+
+fn apply_texture_sampler(gl: &GL, sampler: TextureSampler) {
+    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_WRAP_S, gl_wrap(sampler.wrap_u));
+    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_WRAP_T, gl_wrap(sampler.wrap_v));
+    let (min_f, mag_f) = match sampler.filter {
+        SamplerFilter::Linear => (GL::LINEAR, GL::LINEAR),
+        SamplerFilter::Nearest => (GL::NEAREST, GL::NEAREST),
+    };
+    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MIN_FILTER, gl_i32(min_f));
+    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MAG_FILTER, gl_i32(mag_f));
+}
+
 fn upload_texture_2d(
     gl: &GL,
     tex: &Texture,
     srgb: bool,
+    sampler: TextureSampler,
     state: &mut GlState,
 ) -> Result<WebGlTexture> {
     let handle = gl
@@ -826,10 +921,7 @@ fn upload_texture_2d(
         gl.delete_texture(Some(&handle));
         return Err(anyhow!("texImage2D failed: {err:?}"));
     }
-    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_WRAP_S, gl_i32(GL::REPEAT));
-    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_WRAP_T, gl_i32(GL::REPEAT));
-    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MIN_FILTER, gl_i32(GL::LINEAR));
-    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MAG_FILTER, gl_i32(GL::LINEAR));
+    apply_texture_sampler(gl, sampler);
     gl.bind_texture(GL::TEXTURE_2D, None);
     state.tex_tags[unit] = 0;
     Ok(handle)
@@ -839,6 +931,7 @@ fn upload_texture_2d_bitmap(
     gl: &GL,
     bitmap: &web_sys::ImageBitmap,
     srgb: bool,
+    sampler: TextureSampler,
     state: &mut GlState,
 ) -> Result<WebGlTexture> {
     let handle = gl
@@ -863,10 +956,7 @@ fn upload_texture_2d_bitmap(
         gl.delete_texture(Some(&handle));
         return Err(anyhow!("texImage2D(ImageBitmap) failed: {err:?}"));
     }
-    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_WRAP_S, gl_i32(GL::REPEAT));
-    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_WRAP_T, gl_i32(GL::REPEAT));
-    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MIN_FILTER, gl_i32(GL::LINEAR));
-    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MAG_FILTER, gl_i32(GL::LINEAR));
+    apply_texture_sampler(gl, sampler);
     gl.bind_texture(GL::TEXTURE_2D, None);
     state.tex_tags[unit] = 0;
     Ok(handle)
@@ -876,6 +966,8 @@ fn upload_texture_2d_bitmap(
 struct TextureSlot {
     srgb: Option<(WebGlTexture, u64)>,
     linear: Option<(WebGlTexture, u64)>,
+    width: u32,
+    height: u32,
 }
 
 struct GlMaterial {
@@ -908,18 +1000,22 @@ impl GlSurfaces {
             let mat = surfaces.build_material(gl, scene, material, bitmaps, state)?;
             surfaces.materials.push(mat);
         }
+        surfaces.ensure_env_texture(gl, scene, state)?;
         Ok(surfaces)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_texture(
         &mut self,
         gl: &GL,
         scene_textures: &[Texture],
+        samplers: &[TextureSampler],
         bitmaps: &[Option<web_sys::ImageBitmap>],
         index: usize,
         srgb: bool,
         state: &mut GlState,
     ) -> Result<()> {
+        let sampler = samplers.get(index).copied().unwrap_or_default();
         let slot = &mut self.textures[index];
         let target = if srgb {
             &mut slot.srgb
@@ -927,13 +1023,127 @@ impl GlSurfaces {
             &mut slot.linear
         };
         if target.is_none() {
-            let tex = if let Some(Some(bmp)) = bitmaps.get(index) {
-                upload_texture_2d_bitmap(gl, bmp, srgb, state)?
+            let (tex, w, h) = if let Some(Some(bmp)) = bitmaps.get(index) {
+                let handle = upload_texture_2d_bitmap(gl, bmp, srgb, sampler, state)?;
+                (handle, bmp.width(), bmp.height())
             } else {
-                upload_texture_2d(gl, &scene_textures[index], srgb, state)?
+                let src = &scene_textures[index];
+                let handle = upload_texture_2d(gl, src, srgb, sampler, state)?;
+                (handle, src.width, src.height)
             };
             *target = Some((tex, state.alloc_tag()));
+            slot.width = w;
+            slot.height = h;
         }
+        Ok(())
+    }
+
+    fn ensure_env_texture(&mut self, gl: &GL, scene: &Scene, state: &mut GlState) -> Result<()> {
+        if let Some(idx) = scene.environment.hdr_env_texture
+            && idx < scene.textures.len()
+        {
+            let srgb = !scene.texture_sampler(idx).is_hdr_rgbm;
+            self.ensure_texture(
+                gl,
+                &scene.textures,
+                &scene.texture_samplers,
+                &[],
+                idx,
+                srgb,
+                state,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn env_texture<'a>(
+        &'a self,
+        scene: &Scene,
+        fallback: &'a (WebGlTexture, u64),
+    ) -> (&'a WebGlTexture, u64) {
+        if let Some(idx) = scene.environment.hdr_env_texture
+            && let Some(slot) = self.textures.get(idx)
+        {
+            let srgb = !scene.texture_sampler(idx).is_hdr_rgbm;
+            if let Some((tex, tag)) = if srgb { &slot.srgb } else { &slot.linear } {
+                return (tex, *tag);
+            }
+        }
+        (&fallback.0, fallback.1)
+    }
+
+    fn sprite_texture<'a>(
+        &'a self,
+        tex_idx: Option<usize>,
+        fallback: &'a (WebGlTexture, u64),
+    ) -> (&'a WebGlTexture, u64) {
+        if let Some(idx) = tex_idx
+            && let Some(slot) = self.textures.get(idx)
+            && let Some((tex, tag)) = &slot.srgb
+        {
+            return (tex, *tag);
+        }
+        (&fallback.0, fallback.1)
+    }
+
+    fn update_texture_gpu(
+        &mut self,
+        gl: &GL,
+        index: usize,
+        tex: &Texture,
+        sampler: TextureSampler,
+        state: &mut GlState,
+    ) -> Result<()> {
+        let Some(slot) = self.textures.get_mut(index) else {
+            return Ok(());
+        };
+        let same_size = slot.width == tex.width && slot.height == tex.height;
+        let unit = state.active_unit as usize;
+        for (entry, srgb) in [(&slot.srgb, true), (&slot.linear, false)] {
+            let Some((handle, _tag)) = entry else {
+                continue;
+            };
+            state.tex_tags[unit] = u64::MAX;
+            gl.bind_texture(GL::TEXTURE_2D, Some(handle));
+            let res = if same_size {
+                gl.tex_sub_image_2d_with_i32_and_i32_and_u32_and_type_and_opt_u8_array(
+                    GL::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    gl_i32(tex.width),
+                    gl_i32(tex.height),
+                    GL::RGBA,
+                    GL::UNSIGNED_BYTE,
+                    Some(&tex.rgba),
+                )
+            } else {
+                let internal = if srgb { GL::SRGB8_ALPHA8 } else { GL::RGBA8 };
+                let upload = gl
+                    .tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_u8_array(
+                        GL::TEXTURE_2D,
+                        0,
+                        gl_i32(internal),
+                        gl_i32(tex.width),
+                        gl_i32(tex.height),
+                        0,
+                        GL::RGBA,
+                        GL::UNSIGNED_BYTE,
+                        Some(&tex.rgba),
+                    );
+                if upload.is_ok() {
+                    apply_texture_sampler(gl, sampler);
+                }
+                upload
+            };
+            gl.bind_texture(GL::TEXTURE_2D, None);
+            state.tex_tags[unit] = 0;
+            if let Err(err) = res {
+                return Err(anyhow!("texture update failed: {err:?}"));
+            }
+        }
+        slot.width = tex.width;
+        slot.height = tex.height;
         Ok(())
     }
 
@@ -952,7 +1162,14 @@ impl GlSurfaces {
             bytemuck::bytes_of(&params),
             GL::STATIC_DRAW,
         )?;
-        let maps = self.prepare_maps(gl, &scene.textures, bitmaps, material, state)?;
+        let maps = self.prepare_maps(
+            gl,
+            &scene.textures,
+            &scene.texture_samplers,
+            bitmaps,
+            material,
+            state,
+        )?;
         Ok(GlMaterial {
             ubo,
             ubo_tag: state.alloc_tag(),
@@ -966,6 +1183,7 @@ impl GlSurfaces {
         &mut self,
         gl: &GL,
         scene_textures: &[Texture],
+        samplers: &[TextureSampler],
         bitmaps: &[Option<web_sys::ImageBitmap>],
         material: &Material,
         state: &mut GlState,
@@ -982,7 +1200,15 @@ impl GlSurfaces {
         let mut out = [None; 5];
         for (slot, (tex_ref, srgb)) in refs.into_iter().zip(srgb_flags).enumerate() {
             if let Some(tr) = tex_ref {
-                self.ensure_texture(gl, scene_textures, bitmaps, tr.texture, srgb, state)?;
+                self.ensure_texture(
+                    gl,
+                    scene_textures,
+                    samplers,
+                    bitmaps,
+                    tr.texture,
+                    srgb,
+                    state,
+                )?;
                 out[slot] = Some(tr.texture);
             }
         }
@@ -993,11 +1219,12 @@ impl GlSurfaces {
         &mut self,
         gl: &GL,
         scene_textures: &[Texture],
+        samplers: &[TextureSampler],
         index: usize,
         material: &Material,
         state: &mut GlState,
     ) -> Result<()> {
-        let maps = self.prepare_maps(gl, scene_textures, &[], material, state)?;
+        let maps = self.prepare_maps(gl, scene_textures, samplers, &[], material, state)?;
         let params = MaterialUniform::from(material);
         let target = &mut self.materials[index];
         gl.bind_buffer(GL::UNIFORM_BUFFER, Some(&target.ubo));
@@ -1649,6 +1876,191 @@ impl GlTargets {
     }
 }
 
+struct GlRefractionTarget {
+    fbo: WebGlFramebuffer,
+    tex: (WebGlTexture, u64),
+    size: [u32; 2],
+    hdr: bool,
+}
+
+impl GlRefractionTarget {
+    fn new(gl: &GL, size: [u32; 2], hdr: bool, state: &mut GlState) -> Result<Self> {
+        let width = gl_i32(size[0]);
+        let height = gl_i32(size[1]);
+        let max_dim = size[0].max(size[1]).max(1);
+        let levels = gl_i32(u32::BITS - max_dim.leading_zeros());
+        let internal = if hdr { GL::RGBA16F } else { GL::RGBA8 };
+        let tex = gl
+            .create_texture()
+            .context("failed to allocate refraction texture")?;
+        let unit = state.active_unit as usize;
+        state.tex_tags[unit] = u64::MAX;
+        gl.bind_texture(GL::TEXTURE_2D, Some(&tex));
+        gl.tex_storage_2d(GL::TEXTURE_2D, levels, internal, width, height);
+        gl.tex_parameteri(
+            GL::TEXTURE_2D,
+            GL::TEXTURE_MIN_FILTER,
+            gl_i32(GL::LINEAR_MIPMAP_LINEAR),
+        );
+        gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MAG_FILTER, gl_i32(GL::LINEAR));
+        gl.tex_parameteri(
+            GL::TEXTURE_2D,
+            GL::TEXTURE_WRAP_S,
+            gl_i32(GL::CLAMP_TO_EDGE),
+        );
+        gl.tex_parameteri(
+            GL::TEXTURE_2D,
+            GL::TEXTURE_WRAP_T,
+            gl_i32(GL::CLAMP_TO_EDGE),
+        );
+        gl.bind_texture(GL::TEXTURE_2D, None);
+        state.tex_tags[unit] = 0;
+
+        let fbo = match gl
+            .create_framebuffer()
+            .context("failed to allocate refraction framebuffer")
+        {
+            Ok(fbo) => fbo,
+            Err(err) => {
+                gl.delete_texture(Some(&tex));
+                return Err(err);
+            }
+        };
+        gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&fbo));
+        gl.framebuffer_texture_2d(
+            GL::FRAMEBUFFER,
+            GL::COLOR_ATTACHMENT0,
+            GL::TEXTURE_2D,
+            Some(&tex),
+            0,
+        );
+        let status = gl.check_framebuffer_status(GL::FRAMEBUFFER);
+        gl.bind_framebuffer(GL::FRAMEBUFFER, None);
+        if status != GL::FRAMEBUFFER_COMPLETE {
+            gl.delete_framebuffer(Some(&fbo));
+            gl.delete_texture(Some(&tex));
+            return Err(anyhow!("refraction framebuffer incomplete: {status:#x}"));
+        }
+        Ok(Self {
+            fbo,
+            tex: (tex, state.alloc_tag()),
+            size,
+            hdr,
+        })
+    }
+
+    fn destroy(&self, gl: &GL) {
+        gl.delete_framebuffer(Some(&self.fbo));
+        gl.delete_texture(Some(&self.tex.0));
+    }
+}
+
+struct GlLineBatch {
+    vbo: WebGlBuffer,
+    vao: WebGlVertexArrayObject,
+    vao_tag: u64,
+    capacity: usize,
+    count: i32,
+}
+
+impl GlLineBatch {
+    fn new(gl: &GL, capacity: usize, state: &mut GlState) -> Result<Self> {
+        state.unbind_vao(gl);
+        let cap = capacity.max(2);
+        let byte_len = cap * size_of::<LineVertex>();
+        let vbo = create_buffer_sized(gl, GL::ARRAY_BUFFER, byte_len, GL::STREAM_DRAW)?;
+        let vao = match gl
+            .create_vertex_array()
+            .context("failed to allocate line VAO")
+        {
+            Ok(vao) => vao,
+            Err(err) => {
+                gl.delete_buffer(Some(&vbo));
+                return Err(err);
+            }
+        };
+        let stride = usize_i32(size_of::<LineVertex>());
+        gl.bind_vertex_array(Some(&vao));
+        gl.bind_buffer(GL::ARRAY_BUFFER, Some(&vbo));
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_with_i32(0, 3, GL::FLOAT, false, stride, 0);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_with_i32(1, 4, GL::FLOAT, false, stride, 12);
+        gl.bind_vertex_array(None);
+        Ok(Self {
+            vbo,
+            vao,
+            vao_tag: state.alloc_tag(),
+            capacity: cap,
+            count: 0,
+        })
+    }
+
+    fn destroy(&self, gl: &GL) {
+        gl.delete_vertex_array(Some(&self.vao));
+        gl.delete_buffer(Some(&self.vbo));
+    }
+}
+
+struct GlSpriteBatch {
+    vbo: WebGlBuffer,
+    vao: WebGlVertexArrayObject,
+    vao_tag: u64,
+    capacity: usize,
+    count: i32,
+    texture: Option<usize>,
+}
+
+impl GlSpriteBatch {
+    fn new(gl: &GL, quad: &GlParticleQuad, capacity: usize, state: &mut GlState) -> Result<Self> {
+        state.unbind_vao(gl);
+        let cap = capacity.max(1);
+        let byte_len = cap * size_of::<SpriteInstance>();
+        let vbo = create_buffer_sized(gl, GL::ARRAY_BUFFER, byte_len, GL::STREAM_DRAW)?;
+        let vao = match gl
+            .create_vertex_array()
+            .context("failed to allocate sprite VAO")
+        {
+            Ok(vao) => vao,
+            Err(err) => {
+                gl.delete_buffer(Some(&vbo));
+                return Err(err);
+            }
+        };
+        let stride = usize_i32(size_of::<SpriteInstance>());
+        gl.bind_vertex_array(Some(&vao));
+        gl.bind_buffer(GL::ELEMENT_ARRAY_BUFFER, Some(&quad.ibo));
+        gl.bind_buffer(GL::ARRAY_BUFFER, Some(&quad.vbo));
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_with_i32(0, 2, GL::FLOAT, false, 8, 0);
+        gl.vertex_attrib_divisor(0, 0);
+        gl.bind_buffer(GL::ARRAY_BUFFER, Some(&vbo));
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_with_i32(1, 4, GL::FLOAT, false, stride, 0);
+        gl.vertex_attrib_divisor(1, 1);
+        gl.enable_vertex_attrib_array(2);
+        gl.vertex_attrib_pointer_with_i32(2, 4, GL::FLOAT, false, stride, 16);
+        gl.vertex_attrib_divisor(2, 1);
+        gl.enable_vertex_attrib_array(3);
+        gl.vertex_attrib_pointer_with_i32(3, 4, GL::FLOAT, false, stride, 32);
+        gl.vertex_attrib_divisor(3, 1);
+        gl.bind_vertex_array(None);
+        Ok(Self {
+            vbo,
+            vao,
+            vao_tag: state.alloc_tag(),
+            capacity: cap,
+            count: 0,
+            texture: None,
+        })
+    }
+
+    fn destroy(&self, gl: &GL) {
+        gl.delete_vertex_array(Some(&self.vao));
+        gl.delete_buffer(Some(&self.vbo));
+    }
+}
+
 struct GlParticleQuad {
     vbo: WebGlBuffer,
     ibo: WebGlBuffer,
@@ -2171,7 +2583,7 @@ fn choose_draw(
             } else {
                 ProgramKind::Lit
             },
-            DRAW_MAT_UBO | DRAW_BASE_TEX | DRAW_FULL_MAPS | DRAW_SHADOW_MAP,
+            DRAW_MAT_UBO | DRAW_BASE_TEX | DRAW_FULL_MAPS | DRAW_SHADOW_MAP | DRAW_ENV_REFRACT,
         );
     }
 
@@ -2189,21 +2601,17 @@ fn choose_draw(
 
 fn create_shadow_targets(
     gl: &GL,
+    size: u32,
     state: &mut GlState,
 ) -> Result<(WebGlFramebuffer, WebGlTexture, u64)> {
+    let dim = gl_i32(size);
     let shadow_tex = gl
         .create_texture()
         .context("failed to allocate shadow texture")?;
     let unit = state.active_unit as usize;
     state.tex_tags[unit] = u64::MAX;
     gl.bind_texture(GL::TEXTURE_2D, Some(&shadow_tex));
-    gl.tex_storage_2d(
-        GL::TEXTURE_2D,
-        1,
-        GL::DEPTH_COMPONENT24,
-        SHADOW_SIZE,
-        SHADOW_SIZE,
-    );
+    gl.tex_storage_2d(GL::TEXTURE_2D, 1, GL::DEPTH_COMPONENT24, dim, dim);
     gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MIN_FILTER, gl_i32(GL::LINEAR));
     gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MAG_FILTER, gl_i32(GL::LINEAR));
     gl.tex_parameteri(
@@ -2245,7 +2653,7 @@ fn create_shadow_targets(
         gl.delete_texture(Some(&shadow_tex));
         return Err(anyhow!("shadow framebuffer incomplete: {status:#x}"));
     }
-    gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+    gl.viewport(0, 0, dim, dim);
     gl.clear_depth(1.0);
     gl.clear(GL::DEPTH_BUFFER_BIT);
     gl.bind_framebuffer(GL::FRAMEBUFFER, None);
@@ -2500,12 +2908,17 @@ pub(crate) struct WebGl2Renderer {
     empty_vao: WebGlVertexArrayObject,
     empty_vao_tag: u64,
     white_tex: (WebGlTexture, u64),
+    black_tex: (WebGlTexture, u64),
+    shadow_size: u32,
     shadow_fbo: WebGlFramebuffer,
     shadow_tex: (WebGlTexture, u64),
     targets: GlTargets,
+    refraction: Option<GlRefractionTarget>,
     bloom: Option<GlBloomTargets>,
     particle_quad: Option<GlParticleQuad>,
     particle_batches: Vec<Option<GlParticleBatch>>,
+    line_batches: Vec<Option<GlLineBatch>>,
+    sprite_batches: Vec<Option<GlSpriteBatch>>,
     invalidate_attachments: Array,
     proj_staging: Vec<Mat4>,
     content: Resident,
@@ -2581,19 +2994,34 @@ impl WebGl2Renderer {
                 rgba: vec![255; 4],
             },
             false,
+            TextureSampler::default(),
             &mut state,
         )?;
         let white_tag = state.alloc_tag();
 
+        let black = upload_texture_2d(
+            &gl,
+            &Texture {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+            },
+            false,
+            TextureSampler::default(),
+            &mut state,
+        )?;
+        let black_tag = state.alloc_tag();
+
+        let shadow_size = scene.environment.shadow_map_size;
         let (shadow_fbo, shadow_tex_handle, shadow_tex_tag) =
-            create_shadow_targets(&gl, &mut state)?;
+            create_shadow_targets(&gl, shadow_size, &mut state)?;
         let mut targets = GlTargets::new(&gl, size, samples, want_hdr, need_pro, &mut state)?;
         if scene.environment.needs_depth_resolve() {
             targets.ensure_depth(&gl, size, &mut state)?;
         }
         let effective_float_rt = has_float_rt && (!want_hdr || targets.hdr);
 
-        let initial_lights = LightsUniform::from_env(&scene.environment, targets.hdr);
+        let initial_lights = LightsUniform::from_scene(&scene, targets.hdr);
         let lights_ubo = create_buffer_data(
             &gl,
             GL::UNIFORM_BUFFER,
@@ -2627,12 +3055,17 @@ impl WebGl2Renderer {
             empty_vao,
             empty_vao_tag,
             white_tex: (white, white_tag),
+            black_tex: (black, black_tag),
+            shadow_size,
             shadow_fbo,
             shadow_tex: (shadow_tex_handle, shadow_tex_tag),
             targets,
+            refraction: None,
             bloom: None,
             particle_quad: None,
             particle_batches: Vec::new(),
+            line_batches: Vec::new(),
+            sprite_batches: Vec::new(),
             invalidate_attachments,
             proj_staging: vec![Mat4::IDENTITY; Rig::GPU_MAX_JOINTS],
             content,
@@ -2677,6 +3110,10 @@ impl WebGl2Renderer {
         if self.targets.hdr != want_hdr || self.targets.linear_resolve != need_pro {
             self.state.bind_texture(&self.gl, UNIT_SCENE, 0, None);
             self.state.bind_texture(&self.gl, UNIT_DEPTH, 0, None);
+            self.state.bind_texture(&self.gl, UNIT_REFRACTION, 0, None);
+            if let Some(old_refr) = self.refraction.take() {
+                old_refr.destroy(&self.gl);
+            }
             let replacement = GlTargets::new(
                 &self.gl,
                 self.size,
@@ -2695,7 +3132,24 @@ impl WebGl2Renderer {
             self.targets
                 .ensure_depth(&self.gl, self.size, &mut self.state)?;
         }
-        let uniform = LightsUniform::from_env(&self.content.scene.environment, self.targets.hdr);
+        let target_shadow = self.content.scene.environment.shadow_map_size;
+        if self.shadow_size != target_shadow {
+            self.state.bind_texture(&self.gl, UNIT_SHADOW, 0, None);
+            let (new_fbo, new_tex, new_tag) =
+                create_shadow_targets(&self.gl, target_shadow, &mut self.state)?;
+            self.gl.delete_framebuffer(Some(&self.shadow_fbo));
+            self.gl.delete_texture(Some(&self.shadow_tex.0));
+            self.shadow_fbo = new_fbo;
+            self.shadow_tex = (new_tex, new_tag);
+            self.shadow_size = target_shadow;
+            self.gl
+                .viewport(0, 0, gl_i32(self.size[0]), gl_i32(self.size[1]));
+            self.content.previous = None;
+        }
+        self.content
+            .surfaces
+            .ensure_env_texture(&self.gl, &self.content.scene, &mut self.state)?;
+        let uniform = LightsUniform::from_scene(&self.content.scene, self.targets.hdr);
         if self.last_lights != Some(uniform) {
             self.gl
                 .bind_buffer(GL::UNIFORM_BUFFER, Some(&self.lights_ubo));
@@ -2706,6 +3160,201 @@ impl WebGl2Renderer {
             );
             self.last_lights = Some(uniform);
         }
+        Ok(())
+    }
+
+    /// Upload a native GPU line-list vertex batch directly from a JS `Float32Array`
+    /// (`7` floats per vertex `[x, y, z, r, g, b, a]`, truncating any odd trailing vertex)
+    /// with zero intermediate WASM linear-memory copy.
+    pub fn set_line_batch_f32(
+        &mut self,
+        slot: usize,
+        vertices: &js_sys::Float32Array,
+    ) -> Result<()> {
+        ensure!(slot < MAX_LINE_SLOTS, "line slot out of range");
+        let float_len = vertices.length() as usize;
+        ensure!(
+            float_len.is_multiple_of(7),
+            "expected 7 floats per line vertex [x,y,z,r,g,b,a]"
+        );
+        let vert_count = (float_len / 7) & !1;
+        ensure!(vert_count <= MAX_LINE_VERTICES, "too many line vertices");
+        if vert_count == 0 {
+            if let Some(Some(batch)) = self.line_batches.get_mut(slot) {
+                batch.count = 0;
+            }
+            return Ok(());
+        }
+        if self.line_batches.len() <= slot {
+            self.line_batches.resize_with(slot + 1, || None);
+        }
+        if self.line_batches[slot].is_none() {
+            let cap = vert_count.next_power_of_two().max(256);
+            self.line_batches[slot] = Some(GlLineBatch::new(&self.gl, cap, &mut self.state)?);
+        }
+        let batch = self.line_batches[slot]
+            .as_mut()
+            .expect("line batch initialized");
+        self.gl.bind_buffer(GL::ARRAY_BUFFER, Some(&batch.vbo));
+        if vert_count > batch.capacity {
+            let new_cap = vert_count.next_power_of_two().max(256);
+            self.gl.buffer_data_with_i32(
+                GL::ARRAY_BUFFER,
+                usize_i32(new_cap * size_of::<LineVertex>()),
+                GL::STREAM_DRAW,
+            );
+            batch.capacity = new_cap;
+        }
+        let even_floats = u32::try_from(vert_count * 7).context("line vertex buffer overflow")?;
+        self.gl
+            .buffer_sub_data_with_i32_and_array_buffer_view_and_src_offset_and_length(
+                GL::ARRAY_BUFFER,
+                0,
+                vertices.as_ref(),
+                0,
+                even_floats,
+            );
+        batch.count = usize_i32(vert_count);
+        Ok(())
+    }
+
+    /// Destroy all native GPU line batches and release their buffers.
+    pub fn clear_line_batches(&mut self) {
+        self.state.unbind_vao(&self.gl);
+        for batch in self.line_batches.drain(..).flatten() {
+            batch.destroy(&self.gl);
+        }
+    }
+
+    /// Upload a native GPU instanced textured billboard sprite batch directly from a JS
+    /// `Float32Array` (`12` floats per sprite `[x, y, z, size, r, g, b, a, u0, v0, u1, v1]`)
+    /// with zero intermediate WASM linear-memory copy.
+    pub fn set_sprite_batch_f32(
+        &mut self,
+        slot: usize,
+        sprites: &js_sys::Float32Array,
+        texture: Option<usize>,
+    ) -> Result<()> {
+        ensure!(slot < MAX_SPRITE_SLOTS, "sprite slot out of range");
+        let float_len = sprites.length() as usize;
+        ensure!(
+            float_len.is_multiple_of(12),
+            "expected 12 floats per sprite [x,y,z,size,r,g,b,a,u0,v0,u1,v1]"
+        );
+        let sprite_count = float_len / 12;
+        ensure!(
+            sprite_count <= MAX_SPRITE_INSTANCES,
+            "too many sprite instances"
+        );
+        if let Some(tex_idx) = texture {
+            ensure!(
+                tex_idx < self.content.scene.textures.len(),
+                "sprite texture index out of range"
+            );
+            self.content.surfaces.ensure_texture(
+                &self.gl,
+                &self.content.scene.textures,
+                &self.content.scene.texture_samplers,
+                &[],
+                tex_idx,
+                true,
+                &mut self.state,
+            )?;
+        }
+        if sprite_count == 0 {
+            if let Some(Some(batch)) = self.sprite_batches.get_mut(slot) {
+                batch.count = 0;
+                batch.texture = texture;
+            }
+            return Ok(());
+        }
+        if self.particle_quad.is_none() {
+            self.particle_quad = Some(GlParticleQuad::new(&self.gl, &mut self.state)?);
+        }
+        if self.sprite_batches.len() <= slot {
+            self.sprite_batches.resize_with(slot + 1, || None);
+        }
+        if self.sprite_batches[slot].is_none() {
+            let quad = self
+                .particle_quad
+                .as_ref()
+                .expect("shared billboard quad initialized");
+            let cap = sprite_count.next_power_of_two().max(256);
+            self.sprite_batches[slot] =
+                Some(GlSpriteBatch::new(&self.gl, quad, cap, &mut self.state)?);
+        }
+        let batch = self.sprite_batches[slot]
+            .as_mut()
+            .expect("sprite batch initialized");
+        self.gl.bind_buffer(GL::ARRAY_BUFFER, Some(&batch.vbo));
+        if sprite_count > batch.capacity {
+            let new_cap = sprite_count.next_power_of_two().max(256);
+            self.gl.buffer_data_with_i32(
+                GL::ARRAY_BUFFER,
+                usize_i32(new_cap * size_of::<SpriteInstance>()),
+                GL::STREAM_DRAW,
+            );
+            batch.capacity = new_cap;
+        }
+        self.gl.buffer_sub_data_with_i32_and_array_buffer_view(
+            GL::ARRAY_BUFFER,
+            0,
+            sprites.as_ref(),
+        );
+        batch.count = usize_i32(sprite_count);
+        batch.texture = texture;
+        Ok(())
+    }
+
+    /// Destroy all native GPU billboard sprite batches and release their buffers.
+    pub fn clear_sprite_batches(&mut self) {
+        self.state.unbind_vao(&self.gl);
+        for batch in self.sprite_batches.drain(..).flatten() {
+            batch.destroy(&self.gl);
+        }
+    }
+
+    /// Append a new RGBA8 texture with sampler metadata to the resident scene and return its index.
+    pub fn add_texture(&mut self, texture: Texture, sampler: TextureSampler) -> Result<usize> {
+        ensure!(
+            (1..=4096).contains(&texture.width) && (1..=4096).contains(&texture.height),
+            "invalid texture dimensions"
+        );
+        let expected = usize::try_from(u64::from(texture.width) * u64::from(texture.height) * 4)
+            .map_err(|_| anyhow!("texture size overflow"))?;
+        ensure!(
+            texture.rgba.len() == expected,
+            "invalid RGBA texture length"
+        );
+        let index = self
+            .content
+            .scene
+            .push_texture_with_sampler(texture, sampler);
+        self.content.surfaces.textures.push(TextureSlot::default());
+        Ok(index)
+    }
+
+    /// Update an existing scene texture in place via fast GPU `texSubImage2D` when dimensions
+    /// match (or reallocate when resized), preserving sampler settings and marking the frame dirty.
+    pub fn update_texture(
+        &mut self,
+        index: usize,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> Result<()> {
+        self.content
+            .scene
+            .update_texture(index, width, height, rgba)?;
+        let sampler = self.content.scene.texture_sampler(index);
+        self.content.surfaces.update_texture_gpu(
+            &self.gl,
+            index,
+            &self.content.scene.textures[index],
+            sampler,
+            &mut self.state,
+        )?;
+        self.content.previous = None;
         Ok(())
     }
 
@@ -2778,39 +3427,16 @@ impl WebGl2Renderer {
     /// shader recompilation.
     pub fn set_environment(&mut self, env: EnvironmentConfig) -> Result<()> {
         env.validate()?;
+        if let Some(tex_idx) = env.hdr_env_texture {
+            ensure!(
+                tex_idx < self.content.scene.textures.len(),
+                "invalid hdr_env_texture index"
+            );
+        }
         self.content.scene.environment = env;
         self.sync_environment_gpu()?;
         self.content.previous = None;
         Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn set_material_physical(
-        &mut self,
-        index: usize,
-        clearcoat: f32,
-        clearcoat_roughness: f32,
-        sheen_color: [f32; 3],
-        sheen_roughness: f32,
-        transmission: f32,
-        ior: f32,
-        iridescence: f32,
-    ) -> Result<()> {
-        let mut material = self
-            .content
-            .scene
-            .materials
-            .get(index)
-            .cloned()
-            .context("material out of range")?;
-        material.clearcoat = clearcoat;
-        material.clearcoat_roughness = clearcoat_roughness;
-        material.sheen_color = sheen_color;
-        material.sheen_roughness = sheen_roughness;
-        material.transmission = transmission;
-        material.ior = ior;
-        material.iridescence = iridescence;
-        self.set_material(index, material)
     }
 
     pub fn load(&mut self, scene: Scene) -> Result<()> {
@@ -2917,8 +3543,12 @@ impl WebGl2Renderer {
             self.state.bind_texture(&self.gl, UNIT_SCENE, 0, None);
             self.state.bind_texture(&self.gl, UNIT_BLOOM, 0, None);
             self.state.bind_texture(&self.gl, UNIT_DEPTH, 0, None);
+            self.state.bind_texture(&self.gl, UNIT_REFRACTION, 0, None);
             if let Some(old_bloom) = self.bloom.take() {
                 old_bloom.destroy(&self.gl);
+            }
+            if let Some(old_refr) = self.refraction.take() {
+                old_refr.destroy(&self.gl);
             }
             let need_pro = self.content.scene.environment.needs_finish_pro();
             let want_hdr = self.has_float_rt && need_pro;
@@ -2948,12 +3578,14 @@ impl WebGl2Renderer {
         material.validate(c.scene.textures.len())?;
         let old = &c.scene.materials[index];
         let plan_changed = material.blend != old.blend
+            || (material.transmission > 0.01) != (old.transmission > 0.01)
             || material.unlit != old.unlit
             || material.double_sided != old.double_sided
             || (material.alpha_cutoff > 0.0) != (old.alpha_cutoff > 0.0);
         c.surfaces.update_material(
             &self.gl,
             &c.scene.textures,
+            &c.scene.texture_samplers,
             index,
             &material,
             &mut self.state,
@@ -3175,6 +3807,50 @@ impl WebGl2Renderer {
         Ok(())
     }
 
+    fn compute_light_proj(&self, any_lit: bool) -> (Option<[[f32; 4]; 4]>, bool) {
+        let env = &self.content.scene.environment;
+        let spot_shadow = env
+            .spot_shadow_index
+            .and_then(|idx| env.lights.get(usize::from(idx)))
+            .filter(|l| l.kind == LightKind::Spot)
+            .copied();
+        let proj = if let Some(spot) = spot_shadow
+            && any_lit
+        {
+            let pos = Vec3::from_array(spot.position);
+            let dir = Vec3::from_array(spot.normalized_direction());
+            let up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+            let fov = (spot.outer_cone * 2.0).clamp(0.1, std::f32::consts::PI - 0.05);
+            let far = spot.range.max(0.5);
+            let near = (far * 0.01).clamp(0.05, 0.5).min(far * 0.5);
+            Some(
+                (Mat4::perspective_rh(fov, 1.0, near, far) * Mat4::look_at_rh(pos, pos + dir, up))
+                    .to_cols_array_2d(),
+            )
+        } else if let Some(dir_light) = env.lights.iter().find(|l| l.kind == LightKind::Directional)
+            && any_lit
+        {
+            let b = self.content.extent;
+            let radius = b.half.length().max(0.0001);
+            let sun = -Vec3::from_array(dir_light.normalized_direction());
+            let up = if sun.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+            Some(
+                (Mat4::orthographic_rh(
+                    -radius,
+                    radius,
+                    -radius,
+                    radius,
+                    0.01 * radius,
+                    4.0 * radius,
+                ) * Mat4::look_at_rh(b.center + sun * radius * 2.0, b.center, up))
+                .to_cols_array_2d(),
+            )
+        } else {
+            None
+        };
+        (proj, spot_shadow.is_some())
+    }
+
     pub fn render_from(&mut self, camera: Camera, seconds: f32, view: Option<View>) -> Result<()> {
         if let Some(motion) = &self.content.animation {
             self.content
@@ -3198,28 +3874,12 @@ impl WebGl2Renderer {
             frame.view_proj = v.view_projection().to_cols_array_2d();
             frame.eye[..3].copy_from_slice(&v.eye().to_array());
         }
-        if let Some(dir_light) = self
-            .content
-            .scene
-            .environment
-            .lights
-            .iter()
-            .find(|l| l.kind == LightKind::Directional)
-            && (camera.light == 3 || self.content.plan.has_lit)
-        {
-            let b = self.content.extent;
-            let radius = b.half.length().max(0.0001);
-            let sun = -Vec3::from_array(dir_light.normalized_direction());
-            let up = if sun.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
-            let light_proj = Mat4::orthographic_rh(
-                -radius,
-                radius,
-                -radius,
-                radius,
-                0.01 * radius,
-                4.0 * radius,
-            ) * Mat4::look_at_rh(b.center + sun * radius * 2.0, b.center, up);
-            frame.light_proj = light_proj.to_cols_array_2d();
+        let any_lit = camera.light == 3
+            || self.content.plan.has_lit
+            || self.content.scene.materials.iter().any(|m| !m.unlit);
+        let (override_light_proj, has_spot_shadow) = self.compute_light_proj(any_lit);
+        if let Some(light_proj) = override_light_proj {
+            frame.light_proj = light_proj;
         }
 
         let wgpu_vp = Mat4::from_cols_array_2d(&frame.view_proj);
@@ -3230,6 +3890,7 @@ impl WebGl2Renderer {
         }
 
         let has_shadow_light = self.content.scene.environment.lights.is_empty()
+            || has_spot_shadow
             || self
                 .content
                 .scene
@@ -3287,13 +3948,15 @@ impl WebGl2Renderer {
 
         let eye = Vec3::new(frame.eye[0], frame.eye[1], frame.eye[2]);
         let fog_active = c.scene.environment.fog_mode != FogMode::None;
+        let clip_active = !c.scene.environment.clip_planes.is_empty();
+        let force_full = fog_active || clip_active;
         let projected_geoms: &[bool] =
-            if camera.wireframe || camera.light == 3 || c.skins.independent || fog_active {
+            if camera.wireframe || camera.light == 3 || c.skins.independent || force_full {
                 &[]
             } else {
                 &c.skins.projected_geoms
             };
-        let force_normals = camera.light == 3 || camera.wireframe || fog_active;
+        let force_normals = camera.light == 3 || camera.wireframe || force_full;
         let direct_raw =
             if c.plan
                 .can_collect_single_unlit(&c.scene, projected_geoms, force_normals)
@@ -3319,10 +3982,12 @@ impl WebGl2Renderer {
     }
 
     fn render_shadow_pass(&mut self) -> Result<()> {
+        let shadow_dim = gl_i32(self.shadow_size);
+        let clip_active = !self.content.scene.environment.clip_planes.is_empty();
         self.state.bind_texture(&self.gl, UNIT_SHADOW, 0, None);
         self.gl
             .bind_framebuffer(GL::FRAMEBUFFER, Some(&self.shadow_fbo));
-        self.gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+        self.gl.viewport(0, 0, shadow_dim, shadow_dim);
         self.gl.color_mask(false, false, false, false);
         self.state.set_depth_test(&self.gl, true);
         self.state.set_depth_write(&self.gl, true);
@@ -3338,7 +4003,7 @@ impl WebGl2Renderer {
             if material.blend {
                 continue;
             }
-            let alpha_cutout = material.alpha_cutoff > 0.0;
+            let alpha_cutout = material.alpha_cutoff > 0.0 || clip_active;
             let geom = batch.geometry;
             let mat_idx = batch.material;
             let range_start = batch.range.start;
@@ -3397,6 +4062,51 @@ impl WebGl2Renderer {
         Ok(())
     }
 
+    fn resolve_refraction_target(&mut self) -> Result<()> {
+        let need_alloc = self
+            .refraction
+            .as_ref()
+            .is_none_or(|r| r.size != self.size || r.hdr != self.targets.hdr);
+        if need_alloc {
+            self.state.bind_texture(&self.gl, UNIT_REFRACTION, 0, None);
+            if let Some(old) = self.refraction.take() {
+                old.destroy(&self.gl);
+            }
+            let built =
+                GlRefractionTarget::new(&self.gl, self.size, self.targets.hdr, &mut self.state)?;
+            self.refraction = Some(built);
+        }
+        let width = gl_i32(self.size[0]);
+        let height = gl_i32(self.size[1]);
+        self.state.bind_texture(&self.gl, UNIT_REFRACTION, 0, None);
+        let refr = self
+            .refraction
+            .as_ref()
+            .expect("refraction target initialized");
+        self.gl
+            .bind_framebuffer(GL::READ_FRAMEBUFFER, Some(&self.targets.msaa_fbo));
+        self.gl
+            .bind_framebuffer(GL::DRAW_FRAMEBUFFER, Some(&refr.fbo));
+        self.gl.blit_framebuffer(
+            0,
+            0,
+            width,
+            height,
+            0,
+            0,
+            width,
+            height,
+            GL::COLOR_BUFFER_BIT,
+            GL::NEAREST,
+        );
+        self.state
+            .bind_texture(&self.gl, UNIT_REFRACTION, refr.tex.1, Some(&refr.tex.0));
+        self.gl.generate_mipmap(GL::TEXTURE_2D);
+        self.gl
+            .bind_framebuffer(GL::FRAMEBUFFER, Some(&self.targets.msaa_fbo));
+        Ok(())
+    }
+
     fn render_main_pass(&mut self, camera: Camera, wgpu_vp: Mat4, gl_vp: Mat4) -> Result<()> {
         self.gl
             .bind_framebuffer(GL::FRAMEBUFFER, Some(&self.targets.msaa_fbo));
@@ -3406,19 +4116,114 @@ impl WebGl2Renderer {
         self.gl.clear(GL::COLOR_BUFFER_BIT | GL::DEPTH_BUFFER_BIT);
 
         let batch_count = self.content.plan.batches.len();
-        let mut blended_active = false;
-        for batch_idx in 0..batch_count {
-            let is_blend = !camera.wireframe
-                && self.content.scene.materials[self.content.plan.batches[batch_idx].material]
+        if self.content.plan.has_transmissive && !camera.wireframe {
+            let trans_start = self.content.plan.transmissive_range.start;
+            let trans_end = self.content.plan.transmissive_range.end;
+            for batch_idx in 0..trans_start {
+                self.draw_main_batch(batch_idx, camera, gl_vp, false)?;
+            }
+            self.resolve_refraction_target()?;
+            for batch_idx in trans_start..trans_end {
+                let is_blend = self.content.scene.materials
+                    [self.content.plan.batches[batch_idx].material]
                     .blend;
-            if is_blend && !blended_active {
+                self.state.set_depth_write(&self.gl, !is_blend);
+                self.state.set_blend(&self.gl, is_blend);
+                self.draw_main_batch(batch_idx, camera, gl_vp, true)?;
+            }
+            if trans_end < batch_count {
                 self.state.set_depth_write(&self.gl, false);
                 self.state.set_blend(&self.gl, true);
-                blended_active = true;
+                for batch_idx in trans_end..batch_count {
+                    self.draw_main_batch(batch_idx, camera, gl_vp, false)?;
+                }
             }
-            self.draw_main_batch(batch_idx, camera, gl_vp)?;
+        } else {
+            let mut blended_active = false;
+            for batch_idx in 0..batch_count {
+                let is_blend = !camera.wireframe
+                    && self.content.scene.materials[self.content.plan.batches[batch_idx].material]
+                        .blend;
+                if is_blend && !blended_active {
+                    self.state.set_depth_write(&self.gl, false);
+                    self.state.set_blend(&self.gl, true);
+                    blended_active = true;
+                }
+                self.draw_main_batch(batch_idx, camera, gl_vp, false)?;
+            }
         }
+        self.render_line_batches()?;
+        self.render_sprite_batches(wgpu_vp)?;
         self.render_particle_batches(wgpu_vp)?;
+        Ok(())
+    }
+
+    fn render_line_batches(&mut self) -> Result<()> {
+        if !self.line_batches.iter().flatten().any(|b| b.count > 0) {
+            return Ok(());
+        }
+        use_program(
+            &self.gl,
+            &mut self.programs,
+            &mut self.state,
+            ProgramKind::Line,
+        )?;
+        self.state.set_cull(&self.gl, false);
+        self.state.set_depth_test(&self.gl, true);
+        self.state.set_depth_write(&self.gl, true);
+        self.state.set_blend(&self.gl, true);
+        for batch in self.line_batches.iter().flatten() {
+            if batch.count <= 0 {
+                continue;
+            }
+            self.state.bind_vao(&self.gl, batch.vao_tag, &batch.vao);
+            self.gl.draw_arrays(GL::LINES, 0, batch.count);
+        }
+        Ok(())
+    }
+
+    fn render_sprite_batches(&mut self, wgpu_vp: Mat4) -> Result<()> {
+        if !self.sprite_batches.iter().flatten().any(|b| b.count > 0) {
+            return Ok(());
+        }
+        let (cam_right, cam_up) = camera_basis_from_vp(wgpu_vp);
+        use_program(
+            &self.gl,
+            &mut self.programs,
+            &mut self.state,
+            ProgramKind::Sprite,
+        )?;
+        if let Some(prog) = self.programs[ProgramKind::Sprite as usize].as_ref() {
+            if let Some(loc) = prog.cam_right.as_ref() {
+                self.gl
+                    .uniform3f(Some(loc), cam_right.x, cam_right.y, cam_right.z);
+            }
+            if let Some(loc) = prog.cam_up.as_ref() {
+                self.gl.uniform3f(Some(loc), cam_up.x, cam_up.y, cam_up.z);
+            }
+        }
+        self.state.set_cull(&self.gl, false);
+        self.state.set_depth_test(&self.gl, true);
+        self.state.set_depth_write(&self.gl, false);
+        self.state.set_blend(&self.gl, true);
+        for batch in self.sprite_batches.iter().flatten() {
+            if batch.count <= 0 {
+                continue;
+            }
+            let (tex, tag) = self
+                .content
+                .surfaces
+                .sprite_texture(batch.texture, &self.white_tex);
+            self.state.bind_texture(&self.gl, UNIT_BASE, tag, Some(tex));
+            self.state.bind_vao(&self.gl, batch.vao_tag, &batch.vao);
+            self.gl.draw_elements_instanced_with_i32(
+                GL::TRIANGLES,
+                6,
+                GL::UNSIGNED_SHORT,
+                0,
+                batch.count,
+            );
+        }
         Ok(())
     }
 
@@ -3577,6 +4382,12 @@ impl WebGl2Renderer {
                 Some(&self.white_tex.0),
             );
         }
+        let (env_tex, env_tag) = self
+            .content
+            .surfaces
+            .env_texture(&self.content.scene, &self.black_tex);
+        self.state
+            .bind_texture(&self.gl, UNIT_ENV, env_tag, Some(env_tex));
         self.state
             .bind_vao(&self.gl, self.empty_vao_tag, &self.empty_vao);
         self.gl.draw_arrays(GL::TRIANGLES, 0, 3);
@@ -3655,7 +4466,7 @@ impl WebGl2Renderer {
         Ok(())
     }
 
-    fn bind_draw_resources(&mut self, mat_idx: usize, choice: DrawChoice) {
+    fn bind_draw_resources(&mut self, mat_idx: usize, choice: DrawChoice, refraction_active: bool) {
         if choice.has(DRAW_MAT_UBO) {
             let mat = &self.content.surfaces.materials[mat_idx];
             self.state
@@ -3702,9 +4513,34 @@ impl WebGl2Renderer {
                 Some(&self.shadow_tex.0),
             );
         }
+        if choice.has(DRAW_ENV_REFRACT) {
+            let (env_tex, env_tag) = self
+                .content
+                .surfaces
+                .env_texture(&self.content.scene, &self.black_tex);
+            self.state
+                .bind_texture(&self.gl, UNIT_ENV, env_tag, Some(env_tex));
+            if refraction_active && let Some(refr) = &self.refraction {
+                self.state
+                    .bind_texture(&self.gl, UNIT_REFRACTION, refr.tex.1, Some(&refr.tex.0));
+            } else {
+                self.state.bind_texture(
+                    &self.gl,
+                    UNIT_REFRACTION,
+                    self.black_tex.1,
+                    Some(&self.black_tex.0),
+                );
+            }
+        }
     }
 
-    fn draw_main_batch(&mut self, batch_idx: usize, camera: Camera, gl_vp: Mat4) -> Result<()> {
+    fn draw_main_batch(
+        &mut self,
+        batch_idx: usize,
+        camera: Camera,
+        gl_vp: Mat4,
+        refraction_active: bool,
+    ) -> Result<()> {
         let batch = &self.content.plan.batches[batch_idx];
         let geom = batch.geometry;
         let mat_idx = batch.material;
@@ -3714,11 +4550,17 @@ impl WebGl2Renderer {
 
         let env = &self.content.scene.environment;
         let fog_active = env.fog_mode != FogMode::None;
+        let clip_active = !env.clip_planes.is_empty();
+        let hdr_env_active = env.hdr_env_texture.is_some();
         let env_lit_legacy = env.lights.is_empty()
             && env.ambient_intensity <= 0.0
             && env.ibl_intensity <= 0.0
             && !fog_active
-            && env.shadow_softness <= 0.001;
+            && !clip_active
+            && !hdr_env_active
+            && env.shadow_softness <= 0.001
+            && env.shadow_map_size == 1024
+            && env.spot_shadow_index.is_none();
         let use_compact_vbo =
             !camera.wireframe && self.content.instance_stream != InstanceStream::Poses;
         let use_mvp =
@@ -3737,7 +4579,7 @@ impl WebGl2Renderer {
             self.content.skins.independent,
             use_mvp,
             env_lit_legacy,
-            fog_active,
+            fog_active || clip_active,
         );
 
         use_program(
@@ -3747,7 +4589,7 @@ impl WebGl2Renderer {
             choice.program,
         )?;
         self.state.set_cull(&self.gl, choice.has(DRAW_CULL));
-        self.bind_draw_resources(mat_idx, choice);
+        self.bind_draw_resources(mat_idx, choice, refraction_active);
 
         if let Some(stream) = self
             .content
@@ -4061,10 +4903,19 @@ impl Drop for WebGl2Renderer {
     fn drop(&mut self) {
         self.content.destroy(&self.gl);
         self.targets.destroy(&self.gl);
+        if let Some(refr) = &self.refraction {
+            refr.destroy(&self.gl);
+        }
         if let Some(bloom) = &self.bloom {
             bloom.destroy(&self.gl);
         }
         for batch in self.particle_batches.iter().flatten() {
+            batch.destroy(&self.gl);
+        }
+        for batch in self.line_batches.iter().flatten() {
+            batch.destroy(&self.gl);
+        }
+        for batch in self.sprite_batches.iter().flatten() {
             batch.destroy(&self.gl);
         }
         if let Some(quad) = &self.particle_quad {
@@ -4077,6 +4928,7 @@ impl Drop for WebGl2Renderer {
         self.gl.delete_buffer(Some(&self.lights_ubo));
         self.gl.delete_vertex_array(Some(&self.empty_vao));
         self.gl.delete_texture(Some(&self.white_tex.0));
+        self.gl.delete_texture(Some(&self.black_tex.0));
         self.gl.delete_framebuffer(Some(&self.shadow_fbo));
         self.gl.delete_texture(Some(&self.shadow_tex.0));
     }

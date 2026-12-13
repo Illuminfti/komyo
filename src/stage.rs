@@ -18,6 +18,7 @@ use crate::curves::{
     CatmullRom3, extrude_polygon_mesh, lathe_mesh, rounded_box_mesh, terrain_heightfield_mesh,
     torus_knot_mesh, tube_mesh,
 };
+use crate::hdr::{decode_rgbe_hdr, generate_studio_hdr};
 use crate::mesh_ops::{CsgOp, csg_boolean, simplify_mesh, smooth_mesh, subdivide_mesh};
 use crate::pathtrace::{PathTraceConfig, PathTraceResult, render_pathtraced_scene};
 use crate::physics::{ColliderShape, PhysicsConfig, PhysicsStats, PhysicsWorld, RigidBodyDesc};
@@ -27,8 +28,10 @@ use crate::primitives::{
 };
 use crate::textures::{ProceduralTexture, generate_pbr_textures};
 use crate::{
-    Bounds, EnvironmentConfig, FogMode, Geometry, IBL_NIGHT, Instance, MAX_SCENE_LIGHTS, Material,
-    Scene, SceneLight, SkyMode, TextureRef, TonemapMode, Vertex, World, affine,
+    Bounds, EnvironmentConfig, FogMode, Geometry, IBL_NIGHT, Instance, LineVertex, MAX_CLIP_PLANES,
+    MAX_SCENE_LIGHTS, Material, STYLIZED_DISSOLVE, STYLIZED_HOLOGRAM, STYLIZED_PBR, STYLIZED_TOON,
+    STYLIZED_WATER, Scene, SceneLight, SkyMode, Texture, TextureRef, TextureSampler, TonemapMode,
+    Vertex, World, affine,
 };
 
 const DEFAULT_FOV_DEG: f32 = 38.0;
@@ -175,6 +178,20 @@ const fn default_orbit_distance() -> f32 {
 }
 const fn default_fov_deg() -> f32 {
     DEFAULT_FOV_DEG
+}
+const fn default_true() -> bool {
+    true
+}
+const fn default_one() -> f32 {
+    1.0
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_true(v: &bool) -> bool {
+    *v
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Built-in lighting presets matching the renderer's light indices.
@@ -1621,6 +1638,31 @@ impl From<ColorSpec> for SheenSpec {
     }
 }
 
+/// Parse a stylized shading mode name into its canonical [`Material::stylized_mode`] constant.
+#[must_use]
+pub fn parse_stylized_mode(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pbr" | "0" => Some(STYLIZED_PBR),
+        "toon" | "cel" | "1" => Some(STYLIZED_TOON),
+        "hologram" | "holo" | "2" => Some(STYLIZED_HOLOGRAM),
+        "water" | "3" => Some(STYLIZED_WATER),
+        "dissolve" | "4" => Some(STYLIZED_DISSOLVE),
+        _ => None,
+    }
+}
+
+/// Canonical string name for a [`Material::stylized_mode`] constant.
+#[must_use]
+pub const fn stylized_mode_name(mode: u8) -> &'static str {
+    match mode {
+        STYLIZED_TOON => "toon",
+        STYLIZED_HOLOGRAM => "hologram",
+        STYLIZED_WATER => "water",
+        STYLIZED_DISSOLVE => "dissolve",
+        _ => "pbr",
+    }
+}
+
 /// Custom PBR material overrides, optionally layered over a named preset.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1642,6 +1684,22 @@ pub struct CustomMaterialSpec {
     pub transmission: Option<f32>,
     pub ior: Option<f32>,
     pub iridescence: Option<f32>,
+    pub anisotropy: Option<f32>,
+    pub anisotropy_rotation: Option<f32>,
+    #[serde(alias = "specular")]
+    pub specular_intensity: Option<f32>,
+    pub specular_color: Option<ColorSpec>,
+    pub thickness: Option<f32>,
+    #[serde(alias = "attenuation")]
+    pub attenuation_color: Option<ColorSpec>,
+    #[serde(alias = "attenuation_dist")]
+    pub attenuation_distance: Option<f32>,
+    #[serde(alias = "style")]
+    pub stylized_mode: Option<String>,
+    #[serde(alias = "style_param")]
+    pub stylized_param: Option<f32>,
+    #[serde(alias = "time")]
+    pub time_phase: Option<f32>,
     #[serde(alias = "tex")]
     pub texture: Option<String>,
     #[serde(alias = "tex_scale")]
@@ -1649,6 +1707,7 @@ pub struct CustomMaterialSpec {
 }
 
 /// Either a named preset string or a [`CustomMaterialSpec`] object.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MaterialSpec {
@@ -1892,11 +1951,132 @@ fn apply_physical_material_spec(
         )?;
         mat.iridescence = iridescence;
     }
+    apply_pbr_next_and_stylized_spec(mat, spec, path)
+}
+
+fn apply_pbr_next_and_stylized_spec(
+    mat: &mut Material,
+    spec: &CustomMaterialSpec,
+    path: &str,
+) -> Result<(), StageError> {
+    if let Some(anisotropy) = spec.anisotropy {
+        require_material_range(
+            anisotropy,
+            0.0,
+            1.0,
+            &format!("{path}.anisotropy"),
+            "anisotropy",
+            "set anisotropy between 0.0 and 1.0",
+        )?;
+        mat.anisotropy = anisotropy;
+    }
+    if let Some(aniso_rot) = spec.anisotropy_rotation {
+        if !aniso_rot.is_finite() {
+            return Err(StageError::new(
+                "INVALID_MATERIAL",
+                format!("{path}.anisotropy_rotation"),
+                format!("anisotropy_rotation must be finite radians, got {aniso_rot}"),
+                "pass a finite angle in radians, e.g. 0.0 or 1.57",
+            ));
+        }
+        mat.anisotropy_rotation = aniso_rot;
+    }
+    if let Some(specular_intensity) = spec.specular_intensity {
+        require_material_range(
+            specular_intensity,
+            0.0,
+            2.0,
+            &format!("{path}.specular_intensity"),
+            "specular_intensity",
+            "set specular_intensity between 0.0 and 2.0",
+        )?;
+        mat.specular_intensity = specular_intensity;
+    }
+    if let Some(spec_color) = &spec.specular_color {
+        let rgba = spec_color.to_linear_rgba(&format!("{path}.specular_color"))?;
+        mat.specular_color = [rgba[0], rgba[1], rgba[2]];
+    }
+    if let Some(thickness) = spec.thickness {
+        if !(thickness.is_finite() && thickness >= 0.0) {
+            return Err(StageError::new(
+                "INVALID_MATERIAL",
+                format!("{path}.thickness"),
+                format!("thickness must be finite and >= 0.0, got {thickness}"),
+                "set thickness >= 0.0, e.g. 0.5",
+            ));
+        }
+        mat.thickness = thickness;
+    }
+    apply_volume_and_stylized_spec(mat, spec, path)
+}
+
+fn apply_volume_and_stylized_spec(
+    mat: &mut Material,
+    spec: &CustomMaterialSpec,
+    path: &str,
+) -> Result<(), StageError> {
+    if let Some(att_color) = &spec.attenuation_color {
+        let rgba = att_color.to_linear_rgba(&format!("{path}.attenuation_color"))?;
+        let rgb = [rgba[0], rgba[1], rgba[2]];
+        if !rgb.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)) {
+            return Err(StageError::new(
+                "INVALID_MATERIAL",
+                format!("{path}.attenuation_color"),
+                format!("attenuation_color RGB must be in [0.0, 1.0], got {rgb:?}"),
+                "use a hex color or linear RGB values in 0.0..=1.0",
+            ));
+        }
+        mat.attenuation_color = rgb;
+    }
+    if let Some(att_dist) = spec.attenuation_distance {
+        if !(att_dist.is_finite() && att_dist >= 0.0) {
+            return Err(StageError::new(
+                "INVALID_MATERIAL",
+                format!("{path}.attenuation_distance"),
+                format!("attenuation_distance must be finite and >= 0.0, got {att_dist}"),
+                "set attenuation_distance >= 0.0 (0.0 disables volume attenuation)",
+            ));
+        }
+        mat.attenuation_distance = att_dist;
+    }
+    if let Some(mode_str) = &spec.stylized_mode {
+        let Some(mode) = parse_stylized_mode(mode_str) else {
+            return Err(StageError::new(
+                "INVALID_MATERIAL",
+                format!("{path}.stylized_mode"),
+                format!("unknown stylized_mode '{mode_str}'"),
+                "use one of: \"pbr\", \"toon\", \"hologram\", \"water\", \"dissolve\"",
+            ));
+        };
+        mat.stylized_mode = mode;
+    }
+    if let Some(param) = spec.stylized_param {
+        if !param.is_finite() {
+            return Err(StageError::new(
+                "INVALID_MATERIAL",
+                format!("{path}.stylized_param"),
+                format!("stylized_param must be finite, got {param}"),
+                "pass a finite float such as 0.5",
+            ));
+        }
+        mat.stylized_param = param;
+    }
+    if let Some(phase) = spec.time_phase {
+        if !phase.is_finite() {
+            return Err(StageError::new(
+                "INVALID_MATERIAL",
+                format!("{path}.time_phase"),
+                format!("time_phase must be finite, got {phase}"),
+                "pass a finite float time offset such as 0.0",
+            ));
+        }
+        mat.time_phase = phase;
+    }
     Ok(())
 }
 
 /// Declarative specification for a single stage entity.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EntitySpec {
     pub id: String,
@@ -1909,6 +2089,30 @@ pub struct EntitySpec {
     pub material: MaterialSpec,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modifiers: Vec<MeshModifier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub visible: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lod_distances: Vec<(f32, f32)>,
+}
+
+impl Default for EntitySpec {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            shape: ShapeSpec::default(),
+            at: [0.0; 3],
+            rot_deg: [0.0; 3],
+            scale: ScaleSpec::default(),
+            look_at: None,
+            material: MaterialSpec::default(),
+            modifiers: Vec::new(),
+            parent: None,
+            visible: true,
+            lod_distances: Vec::new(),
+        }
+    }
 }
 
 impl EntitySpec {
@@ -1963,6 +2167,27 @@ impl EntitySpec {
         self.modifiers.push(modifier);
         self
     }
+
+    /// Attach this entity as a child of `parent` for hierarchical world-transform propagation.
+    #[must_use]
+    pub fn parent(mut self, parent: impl Into<String>) -> Self {
+        self.parent = Some(parent.into());
+        self
+    }
+
+    /// Set whether this entity (and its descendants) is visible in compiled scenes.
+    #[must_use]
+    pub const fn visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
+    }
+
+    /// Configure distance-driven `QEM` auto-`LOD` thresholds `[(distance, simplify_ratio)]`.
+    #[must_use]
+    pub fn lod_distances(mut self, levels: Vec<(f32, f32)>) -> Self {
+        self.lod_distances = levels;
+        self
+    }
 }
 
 fn is_default_env(env: &EnvironmentConfig) -> bool {
@@ -1977,6 +2202,8 @@ pub struct SceneSpec {
     pub camera: CameraSpec,
     #[serde(default, skip_serializing_if = "is_default_env")]
     pub environment: EnvironmentConfig,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hdr_studio: bool,
     pub entities: Vec<EntitySpec>,
 }
 
@@ -2030,6 +2257,28 @@ pub enum StageOp {
     Remove {
         id: String,
     },
+    Parent {
+        id: String,
+        #[serde(default)]
+        parent: Option<String>,
+    },
+    #[serde(alias = "set_visible")]
+    Visible {
+        id: String,
+        visible: bool,
+    },
+    ClipPlanes {
+        planes: Vec<[f32; 4]>,
+    },
+    HdrStudio {
+        #[serde(default = "default_one")]
+        intensity: f32,
+        #[serde(default)]
+        rotation: f32,
+    },
+    ShadowSize {
+        size: u32,
+    },
 }
 
 /// World-space ray hit against a named entity in a [`Stage`].
@@ -2047,8 +2296,13 @@ pub struct StageRayHit {
 }
 
 impl StageRayHit {
-    fn from_ray_hit(hit: RayHit, entities: &[EntitySpec]) -> Option<Self> {
-        let entity = entities.get(hit.instance)?.id.clone();
+    fn from_ray_hit(
+        hit: RayHit,
+        entities: &[EntitySpec],
+        instance_to_entity: &[usize],
+    ) -> Option<Self> {
+        let entity_idx = *instance_to_entity.get(hit.instance)?;
+        let entity = entities.get(entity_idx)?.id.clone();
         Some(Self {
             entity,
             instance: hit.instance,
@@ -2185,6 +2439,10 @@ pub struct StageRevision {
 struct StageSnapshot {
     spec: SceneSpec,
     mesh_overrides: HashMap<String, Geometry>,
+    lod_base_meshes: HashMap<String, Geometry>,
+    lod_applied: HashSet<String>,
+    hdr_env_data: Option<(Texture, TextureSampler)>,
+    lines: Vec<LineVertex>,
 }
 
 /// Declarative, transactionally validated 3D stage with built-in spatial oracle
@@ -2193,6 +2451,10 @@ struct StageSnapshot {
 pub struct Stage {
     spec: SceneSpec,
     mesh_overrides: HashMap<String, Geometry>,
+    lod_base_meshes: HashMap<String, Geometry>,
+    lod_applied: HashSet<String>,
+    hdr_env_data: Option<(Texture, TextureSampler)>,
+    pub lines: Vec<LineVertex>,
     revs: Vec<StageRevision>,
     snapshots: HashMap<String, StageSnapshot>,
     head_rev: Option<String>,
@@ -2200,7 +2462,23 @@ pub struct Stage {
 
 impl PartialEq for Stage {
     fn eq(&self, other: &Self) -> bool {
-        self.spec == other.spec && mesh_maps_eq(&self.mesh_overrides, &other.mesh_overrides)
+        self.spec == other.spec
+            && mesh_maps_eq(&self.mesh_overrides, &other.mesh_overrides)
+            && hdr_env_eq(self.hdr_env_data.as_ref(), other.hdr_env_data.as_ref())
+            && self.lines == other.lines
+    }
+}
+
+fn hdr_env_eq(
+    a: Option<&(Texture, TextureSampler)>,
+    b: Option<&(Texture, TextureSampler)>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some((ta, sa)), Some((tb, sb))) => {
+            sa == sb && ta.width == tb.width && ta.height == tb.height && ta.rgba == tb.rgba
+        }
+        _ => false,
     }
 }
 
@@ -2228,10 +2506,17 @@ impl Stage {
     ///
     /// # Errors
     /// Returns a structured [`StageError`] if any entity, transform, material, or camera is invalid.
-    pub fn from_spec(spec: SceneSpec) -> Result<Self, StageError> {
+    pub fn from_spec(mut spec: SceneSpec) -> Result<Self, StageError> {
         validate_spec(&spec)?;
+        let hdr_env_data = if spec.hdr_studio {
+            spec.environment.hdr_env_texture = Some(0);
+            Some(generate_studio_hdr(128, 64).to_rgbm_texture_with_sampler())
+        } else {
+            None
+        };
         Ok(Self {
             spec,
+            hdr_env_data,
             ..Self::default()
         })
     }
@@ -2260,6 +2545,10 @@ impl Stage {
         let parsed = Self::from_json(json)?;
         self.spec = parsed.spec;
         self.mesh_overrides.clear();
+        self.lod_base_meshes.clear();
+        self.lod_applied.clear();
+        self.hdr_env_data = parsed.hdr_env_data;
+        self.lines.clear();
         Ok(())
     }
 
@@ -2430,6 +2719,10 @@ impl Stage {
     /// Returns `INVALID_ENVIRONMENT` if any light, fog, sky, bloom, IBL, or tonemap field is invalid.
     pub fn set_environment(&mut self, env: EnvironmentConfig) -> Result<&mut Self, StageError> {
         validate_environment(&env, "environment")?;
+        if env.hdr_env_texture.is_none() {
+            self.hdr_env_data = None;
+            self.spec.hdr_studio = false;
+        }
         self.spec.environment = env;
         Ok(self)
     }
@@ -2632,6 +2925,343 @@ impl Stage {
         self.set_environment(env)
     }
 
+    /// Attach `child_id` under `parent_id` for hierarchical world-transform propagation.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY` if either entity is missing or `CYCLE_DETECTED` if parenting forms a cycle.
+    pub fn parent(&mut self, child_id: &str, parent_id: &str) -> Result<&mut Self, StageError> {
+        self.apply_ops(&[StageOp::Parent {
+            id: child_id.to_owned(),
+            parent: Some(parent_id.to_owned()),
+        }])?;
+        Ok(self)
+    }
+
+    /// Detach `child_id` from its parent entity, returning it to world root space.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY` if `child_id` does not exist.
+    pub fn unparent(&mut self, child_id: &str) -> Result<&mut Self, StageError> {
+        self.apply_ops(&[StageOp::Parent {
+            id: child_id.to_owned(),
+            parent: None,
+        }])?;
+        Ok(self)
+    }
+
+    /// Toggle visibility of entity `id` (hiding an entity also hides all of its descendants).
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY` if `id` does not exist.
+    pub fn set_visible(&mut self, id: &str, visible: bool) -> Result<&mut Self, StageError> {
+        self.apply_ops(&[StageOp::Visible {
+            id: id.to_owned(),
+            visible,
+        }])?;
+        Ok(self)
+    }
+
+    /// Configure distance-driven `QEM` auto-`LOD` thresholds `[(distance, simplify_ratio)]` for entity `id`.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY` if `id` is missing or `INVALID_ARGUMENT` if any distance or ratio is invalid.
+    pub fn set_lod(
+        &mut self,
+        id: &str,
+        mut levels: Vec<(f32, f32)>,
+    ) -> Result<&mut Self, StageError> {
+        validate_lod_levels(&levels, "set_lod.levels")?;
+        levels.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        let entity = find_entity_mut(&mut self.spec, id, "set_lod")?;
+        entity.lod_distances = levels;
+        Ok(self)
+    }
+
+    /// Evaluate distance-based `QEM` auto-`LOD` for every entity with configured `lod_distances`
+    /// relative to the active stage camera, replacing or restoring entity meshes in place.
+    ///
+    /// # Errors
+    /// Returns `CAMERA_DEGENERATE`, `CYCLE_DETECTED`, or `MESH_OP_FAILED` on invalid state.
+    pub fn select_lod_for_camera(&mut self) -> Result<&mut Self, StageError> {
+        if self.spec.entities.is_empty()
+            || self
+                .spec
+                .entities
+                .iter()
+                .all(|e| e.lod_distances.is_empty())
+        {
+            return Ok(self);
+        }
+        let (_, eye) = self.view_projection(DEFAULT_PICK_ASPECT)?;
+        let hier = resolve_hierarchy(&self.spec.entities)?;
+        let mut updates: Vec<(String, Option<Geometry>, Option<Geometry>)> = Vec::new();
+        for (idx, entity) in self.spec.entities.iter().enumerate() {
+            if entity.lod_distances.is_empty() {
+                continue;
+            }
+            let base_mesh = if let Some(saved) = self.lod_base_meshes.get(&entity.id) {
+                saved.clone()
+            } else if let Some(existing) = self.mesh_overrides.get(&entity.id) {
+                existing.clone()
+            } else {
+                build_entity_geometry(entity, &format!("entities[{idx}]"))?
+            };
+            let (wmin, wmax) = transformed_vertex_aabb(&base_mesh, hier.world_transforms[idx]);
+            let center = (wmin + wmax) * 0.5;
+            let dist = eye.distance(center);
+            let chosen = entity
+                .lod_distances
+                .iter()
+                .copied()
+                .filter(|(threshold, _)| dist >= *threshold)
+                .max_by(|(a, _), (b, _)| a.total_cmp(b));
+            if let Some((_, ratio)) = chosen {
+                let simplified = simplify_mesh(&base_mesh, ratio).map_err(|err| {
+                    StageError::new(
+                        "MESH_OP_FAILED",
+                        format!("select_lod('{}')", entity.id),
+                        err.to_string(),
+                        "ensure entity mesh is valid and LOD ratio is in [0.05, 1.0]",
+                    )
+                })?;
+                let save_base = if !self.lod_base_meshes.contains_key(&entity.id)
+                    && self.mesh_overrides.contains_key(&entity.id)
+                    && !self.lod_applied.contains(&entity.id)
+                {
+                    Some(base_mesh)
+                } else {
+                    None
+                };
+                updates.push((entity.id.clone(), Some(simplified), save_base));
+            } else {
+                updates.push((entity.id.clone(), None, None));
+            }
+        }
+        for (id, lod_mesh, save_base) in updates {
+            if let Some(base) = save_base {
+                self.lod_base_meshes.insert(id.clone(), base);
+            }
+            if let Some(mesh) = lod_mesh {
+                self.mesh_overrides.insert(id.clone(), mesh);
+                self.lod_applied.insert(id);
+            } else if self.lod_applied.remove(&id) {
+                if let Some(base) = self.lod_base_meshes.remove(&id) {
+                    self.mesh_overrides.insert(id, base);
+                } else {
+                    self.mesh_overrides.remove(&id);
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    /// Decode a Radiance `RGBE` (`.hdr`) buffer, pack it as an `RGBM` environment texture,
+    /// and mount it on the stage environment.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` for invalid intensity/rotation or `INVALID_HDR` for malformed `.hdr` data.
+    pub fn load_hdr_bytes(
+        &mut self,
+        bytes: &[u8],
+        intensity: f32,
+        rotation: f32,
+    ) -> Result<&mut Self, StageError> {
+        validate_hdr_params(intensity, rotation, "hdr")?;
+        let img = decode_rgbe_hdr(bytes).map_err(|err| {
+            StageError::new(
+                "INVALID_HDR",
+                "hdr",
+                err.to_string(),
+                "provide a valid Radiance RGBE (.hdr) file with FORMAT=32-bit_rle_rgbe",
+            )
+        })?;
+        self.hdr_env_data = Some(img.to_rgbm_texture_with_sampler());
+        self.spec.hdr_studio = false;
+        self.spec.environment.hdr_env_texture = Some(0);
+        self.spec.environment.hdr_env_intensity = intensity;
+        self.spec.environment.hdr_env_rotation = rotation;
+        Ok(self)
+    }
+
+    /// Generate and mount the built-in procedural studio `HDR` (`128x64`) environment panorama.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if `intensity` is outside `0.0..=10.0` or `rotation` is non-finite.
+    pub fn set_studio_hdr(
+        &mut self,
+        intensity: f32,
+        rotation: f32,
+    ) -> Result<&mut Self, StageError> {
+        validate_hdr_params(intensity, rotation, "hdr_studio")?;
+        self.hdr_env_data = Some(generate_studio_hdr(128, 64).to_rgbm_texture_with_sampler());
+        self.spec.hdr_studio = true;
+        self.spec.environment.hdr_env_texture = Some(0);
+        self.spec.environment.hdr_env_intensity = intensity;
+        self.spec.environment.hdr_env_rotation = rotation;
+        Ok(self)
+    }
+
+    /// Replace world-space clipping planes (up to [`MAX_CLIP_PLANES`] = `4`, each `[nx, ny, nz, d]`).
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if more than 4 planes or any non-finite value is provided.
+    pub fn set_clip_planes(&mut self, planes: Vec<[f32; 4]>) -> Result<&mut Self, StageError> {
+        let mut env = self.spec.environment.clone();
+        env.clip_planes = planes;
+        self.set_environment(env)
+    }
+
+    /// Append one world-space clipping plane `[nx, ny, nz, d]` to the stage environment, returning its index.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if [`MAX_CLIP_PLANES`] is exceeded or plane values are non-finite.
+    pub fn add_clip_plane(&mut self, plane: [f32; 4]) -> Result<usize, StageError> {
+        if self.spec.environment.clip_planes.len() >= MAX_CLIP_PLANES {
+            return Err(StageError::new(
+                "INVALID_ENVIRONMENT",
+                "environment.clip_planes",
+                format!("too many clip planes (max {MAX_CLIP_PLANES})"),
+                "call clear_clip_planes() or keep at most 4 clipping planes",
+            ));
+        }
+        let mut env = self.spec.environment.clone();
+        env.clip_planes.push(plane);
+        let idx = env.clip_planes.len() - 1;
+        self.set_environment(env)?;
+        Ok(idx)
+    }
+
+    /// Remove all active world clipping planes.
+    pub fn clear_clip_planes(&mut self) -> &mut Self {
+        self.spec.environment.clip_planes.clear();
+        self
+    }
+
+    /// Configure directional/spot shadow map resolution (`512`, `1024`, or `2048`).
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if `size` is not `512`, `1024`, or `2048`.
+    pub fn set_shadow_map_size(&mut self, size: u32) -> Result<&mut Self, StageError> {
+        let mut env = self.spec.environment.clone();
+        env.shadow_map_size = size;
+        self.set_environment(env)
+    }
+
+    /// Select an optional [`SceneLight`] index (`0..16`) for perspective spot shadow casting.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if `index` is `>= 16`.
+    pub fn set_spot_shadow(&mut self, index: Option<u8>) -> Result<&mut Self, StageError> {
+        let mut env = self.spec.environment.clone();
+        env.spot_shadow_index = index;
+        self.set_environment(env)
+    }
+
+    /// Append raw [`LineVertex`] pairs to the stage debug line buffer.
+    pub fn add_lines(&mut self, verts: &[LineVertex]) -> &mut Self {
+        self.lines.extend_from_slice(verts);
+        self
+    }
+
+    /// Append world-origin `RGB` `X`/`Y`/`Z` coordinate axes of length `size` to `self.lines`.
+    pub fn add_axes(&mut self, size: f32) -> &mut Self {
+        let len = if size.is_finite() && size > 0.0 {
+            size
+        } else {
+            1.0
+        };
+        let origin = [0.0, 0.0, 0.0];
+        self.lines.extend_from_slice(&[
+            LineVertex {
+                position: origin,
+                color: [1.0, 0.0, 0.0, 1.0],
+            },
+            LineVertex {
+                position: [len, 0.0, 0.0],
+                color: [1.0, 0.0, 0.0, 1.0],
+            },
+            LineVertex {
+                position: origin,
+                color: [0.0, 1.0, 0.0, 1.0],
+            },
+            LineVertex {
+                position: [0.0, len, 0.0],
+                color: [0.0, 1.0, 0.0, 1.0],
+            },
+            LineVertex {
+                position: origin,
+                color: [0.0, 0.0, 1.0, 1.0],
+            },
+            LineVertex {
+                position: [0.0, 0.0, len],
+                color: [0.0, 0.0, 1.0, 1.0],
+            },
+        ]);
+        self
+    }
+
+    /// Append a centered `XZ` ground reference grid of width `size` and `divisions` cells to `self.lines`.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn add_grid_lines(&mut self, size: f32, divisions: u32) -> &mut Self {
+        let extent = if size.is_finite() && size > 0.0 {
+            size
+        } else {
+            10.0
+        };
+        let divs = divisions.clamp(1, 256);
+        let half = extent * 0.5;
+        let step = extent / (divs as f32);
+        self.lines.reserve(((divs as usize) + 1) * 4);
+        for i in 0..=divs {
+            let offset = -half + (i as f32) * step;
+            let color = if i.saturating_mul(2) == divs {
+                [0.55, 0.55, 0.62, 1.0]
+            } else {
+                [0.32, 0.34, 0.38, 1.0]
+            };
+            self.lines.push(LineVertex {
+                position: [-half, 0.0, offset],
+                color,
+            });
+            self.lines.push(LineVertex {
+                position: [half, 0.0, offset],
+                color,
+            });
+            self.lines.push(LineVertex {
+                position: [offset, 0.0, -half],
+                color,
+            });
+            self.lines.push(LineVertex {
+                position: [offset, 0.0, half],
+                color,
+            });
+        }
+        self
+    }
+
+    /// Clear all accumulated debug lines from `self.lines`.
+    pub fn clear_lines(&mut self) -> &mut Self {
+        self.lines.clear();
+        self
+    }
+
+    /// Compute the composed hierarchical world transform matrix for entity `id`.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY`, `CYCLE_DETECTED`, or `SINGULAR_TRANSFORM`.
+    pub fn entity_world_transform(&self, id: &str) -> Result<Mat4, StageError> {
+        let Some(pos) = self.spec.entities.iter().position(|e| e.id == id) else {
+            return Err(StageError::new(
+                "UNKNOWN_ENTITY",
+                "entity_world_transform.id",
+                format!("no entity found with id '{id}'"),
+                available_ids_hint(&self.spec, id),
+            ));
+        };
+        let hier = resolve_hierarchy(&self.spec.entities)?;
+        Ok(hier.world_transforms[pos])
+    }
+
     /// Cast a world-space ray against the stage using [`SceneBvh`] and return the closest entity hit.
     ///
     /// # Errors
@@ -2645,11 +3275,14 @@ impl Stage {
         if self.spec.entities.is_empty() {
             return Ok(None);
         }
-        let scene = self.to_scene()?;
+        let (scene, instance_map) = self.compile_scene_with_map()?;
+        if scene.instances.is_empty() {
+            return Ok(None);
+        }
         let bvh = SceneBvh::build(&scene);
         Ok(bvh
             .raycast(&scene, ray_origin, ray_dir, f32::INFINITY)
-            .and_then(|hit| StageRayHit::from_ray_hit(hit, &self.spec.entities)))
+            .and_then(|hit| StageRayHit::from_ray_hit(hit, &self.spec.entities, &instance_map)))
     }
 
     /// Cast a world-space ray against the stage using [`SceneBvh`] and return all hits sorted nearest-first.
@@ -2665,12 +3298,15 @@ impl Stage {
         if self.spec.entities.is_empty() {
             return Ok(Vec::new());
         }
-        let scene = self.to_scene()?;
+        let (scene, instance_map) = self.compile_scene_with_map()?;
+        if scene.instances.is_empty() {
+            return Ok(Vec::new());
+        }
         let bvh = SceneBvh::build(&scene);
         Ok(bvh
             .raycast_all(&scene, ray_origin, ray_dir, f32::INFINITY)
             .into_iter()
-            .filter_map(|hit| StageRayHit::from_ray_hit(hit, &self.spec.entities))
+            .filter_map(|hit| StageRayHit::from_ray_hit(hit, &self.spec.entities, &instance_map))
             .collect())
     }
 
@@ -2705,11 +3341,14 @@ impl Stage {
             return Ok(None);
         }
         let (vp, _) = self.view_projection(aspect)?;
-        let scene = self.to_scene()?;
+        let (scene, instance_map) = self.compile_scene_with_map()?;
+        if scene.instances.is_empty() {
+            return Ok(None);
+        }
         let bvh = SceneBvh::build(&scene);
         Ok(bvh
             .pick_screen(&scene, vp, ndc_x, ndc_y)
-            .and_then(|hit| StageRayHit::from_ray_hit(hit, &self.spec.entities)))
+            .and_then(|hit| StageRayHit::from_ray_hit(hit, &self.spec.entities, &instance_map)))
     }
 
     /// Return entity IDs whose world bounds overlap the query sphere `(center, radius)` via [`SceneBvh`].
@@ -2729,12 +3368,20 @@ impl Stage {
         if self.spec.entities.is_empty() {
             return Ok(Vec::new());
         }
-        let scene = self.to_scene()?;
+        let (scene, instance_map) = self.compile_scene_with_map()?;
+        if scene.instances.is_empty() {
+            return Ok(Vec::new());
+        }
         let bvh = SceneBvh::build(&scene);
         Ok(bvh
             .sphere_overlap(&scene, c, radius)
             .into_iter()
-            .filter_map(|idx| self.spec.entities.get(idx).map(|e| e.id.clone()))
+            .filter_map(|inst_idx| {
+                instance_map
+                    .get(inst_idx)
+                    .and_then(|&entity_idx| self.spec.entities.get(entity_idx))
+                    .map(|e| e.id.clone())
+            })
             .collect())
     }
 
@@ -2756,12 +3403,20 @@ impl Stage {
         if self.spec.entities.is_empty() {
             return Ok(Vec::new());
         }
-        let scene = self.to_scene()?;
+        let (scene, instance_map) = self.compile_scene_with_map()?;
+        if scene.instances.is_empty() {
+            return Ok(Vec::new());
+        }
         let bvh = SceneBvh::build(&scene);
         Ok(bvh
             .aabb_overlap(&scene, lo.min(hi), lo.max(hi))
             .into_iter()
-            .filter_map(|idx| self.spec.entities.get(idx).map(|e| e.id.clone()))
+            .filter_map(|inst_idx| {
+                instance_map
+                    .get(inst_idx)
+                    .and_then(|&entity_idx| self.spec.entities.get(entity_idx))
+                    .map(|e| e.id.clone())
+            })
             .collect())
     }
 
@@ -2797,17 +3452,9 @@ impl Stage {
     /// Retrieve the world-transformed [`Geometry`] for entity `id`.
     ///
     /// # Errors
-    /// Returns `UNKNOWN_ENTITY` or `SINGULAR_TRANSFORM` on failure.
+    /// Returns `UNKNOWN_ENTITY`, `CYCLE_DETECTED`, or `SINGULAR_TRANSFORM` on failure.
     pub fn entity_world_mesh(&self, id: &str) -> Result<Geometry, StageError> {
-        let Some(entity) = self.entity(id) else {
-            return Err(StageError::new(
-                "UNKNOWN_ENTITY",
-                "entity_world_mesh.id",
-                format!("no entity found with id '{id}'"),
-                available_ids_hint(&self.spec, id),
-            ));
-        };
-        let transform = build_transform(entity, &format!("entity('{id}')"))?;
+        let transform = self.entity_world_transform(id)?;
         let normal_mat = Mat3::from_mat4(transform).inverse().transpose();
         let mut geom = self.entity_mesh(id)?;
         for v in &mut geom.vertices {
@@ -2837,6 +3484,8 @@ impl Stage {
             ));
         }
         validate_geometry(&mesh, &format!("entity('{id}').mesh"))?;
+        self.lod_base_meshes.remove(id);
+        self.lod_applied.remove(id);
         self.mesh_overrides.insert(id.to_owned(), mesh);
         Ok(())
     }
@@ -2844,20 +3493,22 @@ impl Stage {
     /// Compute the exact world-space AABB `(world_min, world_max)` for entity `id`.
     ///
     /// # Errors
-    /// Returns `UNKNOWN_ENTITY` if `id` does not exist or `SINGULAR_TRANSFORM` on invalid transform.
+    /// Returns `UNKNOWN_ENTITY`, `CYCLE_DETECTED`, or `SINGULAR_TRANSFORM` on invalid transform.
     pub fn entity_world_bounds(&self, id: &str) -> Result<([f32; 3], [f32; 3]), StageError> {
-        let Some(entity) = self.entity(id) else {
-            return Err(StageError::new(
-                "UNKNOWN_ENTITY",
-                "entity_world_bounds.id",
-                format!("no entity found with id '{id}'"),
-                available_ids_hint(&self.spec, id),
-            ));
-        };
-        let transform = build_transform(entity, &format!("entity('{id}')"))?;
+        let transform = self.entity_world_transform(id)?;
         let geom = self.entity_mesh(id)?;
         let (min, max) = transformed_vertex_aabb(&geom, transform);
         Ok((min.to_array(), max.to_array()))
+    }
+
+    fn world_delta_to_local(&self, id: &str, delta: Vec3) -> Result<Vec3, StageError> {
+        let parent_id = self.entity(id).and_then(|e| e.parent.as_deref());
+        if let Some(pid) = parent_id {
+            let parent_world = self.entity_world_transform(pid)?;
+            Ok(Mat3::from_mat4(parent_world).inverse() * delta)
+        } else {
+            Ok(delta)
+        }
     }
 
     /// Shift entity `id` vertically so its world minimum `Y` rests cleanly on `y = 0.0`.
@@ -2870,9 +3521,14 @@ impl Stage {
     pub fn align_y0(&mut self, id: &str) -> Result<f32, StageError> {
         let (world_min, _) = self.entity_world_bounds(id)?;
         let dy = -f64::from(world_min[1]);
+        let local_delta = self.world_delta_to_local(id, Vec3::new(0.0, dy as f32, 0.0))?;
         let entity = find_entity_mut(&mut self.spec, id, "align_y0")?;
-        let new_y = (f64::from(entity.at[1]) + dy) as f32;
-        entity.at[1] = new_y;
+        if entity.parent.is_some() {
+            entity.at = (Vec3::from_array(entity.at) + local_delta).to_array();
+        } else {
+            let new_y = (f64::from(entity.at[1]) + dy) as f32;
+            entity.at[1] = new_y;
+        }
         validate_entity(entity, "align_y0")?;
         Ok(dy as f32)
     }
@@ -2943,8 +3599,9 @@ impl Stage {
             }
         };
 
+        let local_delta = self.world_delta_to_local(id, delta)?;
         let entity = find_entity_mut(&mut self.spec, id, "snap_to")?;
-        let new_at = (Vec3::from_array(entity.at) + delta).to_array();
+        let new_at = (Vec3::from_array(entity.at) + local_delta).to_array();
         entity.at = new_at;
         validate_entity(entity, "snap_to")?;
         Ok(new_at)
@@ -3056,15 +3713,7 @@ impl Stage {
         })?;
 
         if id == a_id {
-            let entity_a = self.entity(a_id).cloned().ok_or_else(|| {
-                StageError::new(
-                    "UNKNOWN_ENTITY",
-                    "csg.a_id",
-                    format!("no entity found with id '{a_id}'"),
-                    available_ids_hint(&self.spec, a_id),
-                )
-            })?;
-            let transform_a = build_transform(&entity_a, "csg.a")?;
+            let transform_a = self.entity_world_transform(a_id)?;
             let local = transform_geometry(&result, transform_a.inverse());
             self.replace_entity_mesh(id, local)?;
             return Ok(self);
@@ -3210,6 +3859,10 @@ impl Stage {
             StageSnapshot {
                 spec: self.spec.clone(),
                 mesh_overrides: self.mesh_overrides.clone(),
+                lod_base_meshes: self.lod_base_meshes.clone(),
+                lod_applied: self.lod_applied.clone(),
+                hdr_env_data: self.hdr_env_data.clone(),
+                lines: self.lines.clone(),
             },
         );
         self.revs.push(entry.clone());
@@ -3258,6 +3911,10 @@ impl Stage {
         if let Some(snap) = self.snapshots.get(&full_rev).cloned() {
             self.spec = snap.spec;
             self.mesh_overrides = snap.mesh_overrides;
+            self.lod_base_meshes = snap.lod_base_meshes;
+            self.lod_applied = snap.lod_applied;
+            self.hdr_env_data = snap.hdr_env_data;
+            self.lines = snap.lines;
         }
         self.head_rev = Some(full_rev.clone());
         let found = self
@@ -3297,13 +3954,26 @@ impl Stage {
     pub fn apply_ops(&mut self, ops: &[StageOp]) -> Result<(), StageError> {
         let mut staged = self.spec.clone();
         let mut staged_meshes = self.mesh_overrides.clone();
+        let mut staged_hdr = self.hdr_env_data.clone();
         for (idx, op) in ops.iter().enumerate() {
             let prefix = format!("ops[{idx}]");
-            apply_single_op(&mut staged, &mut staged_meshes, op, &prefix)?;
+            apply_single_op(
+                &mut staged,
+                &mut staged_meshes,
+                &mut staged_hdr,
+                op,
+                &prefix,
+            )?;
         }
         validate_spec(&staged)?;
         self.spec = staged;
         self.mesh_overrides = staged_meshes;
+        self.hdr_env_data = staged_hdr;
+        let active_ids: HashSet<&str> = self.spec.entities.iter().map(|e| e.id.as_str()).collect();
+        self.lod_base_meshes
+            .retain(|id, _| active_ids.contains(id.as_str()));
+        self.lod_applied
+            .retain(|id| active_ids.contains(id.as_str()));
         Ok(())
     }
 
@@ -3445,6 +4115,10 @@ impl Stage {
     /// # Errors
     /// Returns `EMPTY_STAGE` if there are no entities, or a validation [`StageError`].
     pub fn to_scene(&self) -> Result<Scene, StageError> {
+        self.compile_scene_with_map().map(|(scene, _)| scene)
+    }
+
+    fn compile_scene_with_map(&self) -> Result<(Scene, Vec<usize>), StageError> {
         if self.spec.entities.is_empty() {
             return Err(StageError::new(
                 "EMPTY_STAGE",
@@ -3454,15 +4128,24 @@ impl Stage {
             ));
         }
         validate_spec(&self.spec)?;
+        let hier = resolve_hierarchy(&self.spec.entities)?;
 
-        let mut scene = Scene::default();
+        let mut scene = Scene {
+            environment: self.spec.environment.clone(),
+            ..Scene::default()
+        };
+        attach_stage_hdr_env(&mut scene, self.hdr_env_data.as_ref(), self.spec.hdr_studio);
+
         let mut geom_map: HashMap<GeometryKey, usize> = HashMap::new();
         let mut mat_map: HashMap<MaterialKey, usize> = HashMap::new();
         let mut proc_tex_map: HashMap<ProceduralTexture, (usize, usize, usize)> = HashMap::new();
+        let mut instance_map: Vec<usize> = Vec::with_capacity(self.spec.entities.len());
 
         for (idx, entity) in self.spec.entities.iter().enumerate() {
+            if !hier.world_visible[idx] {
+                continue;
+            }
             let path = format!("entities[{idx}]");
-            let transform = build_transform(entity, &path)?;
             let mat_path = format!("{path}.material");
             let mut material = entity.material.resolve(&mat_path)?;
             let proc_tex = resolve_procedural_texture(&entity.material, &mat_path)?;
@@ -3475,23 +4158,13 @@ impl Stage {
                     uv_scale,
                 );
             }
-
-            let geometry_idx = if let Some(override_mesh) = self.mesh_overrides.get(&entity.id) {
-                let next = scene.geometries.len();
-                scene.geometries.push(override_mesh.clone());
-                next
-            } else {
-                let geom_key = entity_geometry_key(entity);
-                if let Some(&existing) = geom_map.get(&geom_key) {
-                    existing
-                } else {
-                    let next = scene.geometries.len();
-                    scene.geometries.push(build_entity_geometry(entity, &path)?);
-                    geom_map.insert(geom_key, next);
-                    next
-                }
-            };
-
+            let geometry_idx = resolve_compiled_geometry(
+                &mut scene,
+                &mut geom_map,
+                &self.mesh_overrides,
+                entity,
+                &path,
+            )?;
             let m_key = material_key(&material, proc_tex);
             let material_idx = if let Some(&existing) = mat_map.get(&m_key) {
                 existing
@@ -3501,25 +4174,16 @@ impl Stage {
                 mat_map.insert(m_key, next);
                 next
             };
-
             scene.instances.push(Instance {
                 geometry: geometry_idx,
                 material: material_idx,
-                transform,
+                transform: hier.world_transforms[idx],
             });
+            instance_map.push(idx);
         }
 
-        scene.environment = self.spec.environment.clone();
-
-        scene.validate().map_err(|err| {
-            StageError::new(
-                "SCENE_INVALID",
-                "entities",
-                err.to_string(),
-                "verify all entities have finite dimensions, materials, and invertible transforms",
-            )
-        })?;
-        Ok(scene)
+        validate_compiled_scene(&scene)?;
+        Ok((scene, instance_map))
     }
 
     /// Snapshot alias for [`Stage::to_scene`], returning a validated compiled [`Scene`].
@@ -3561,6 +4225,65 @@ impl Stage {
 struct GeometryKey {
     shape: ShapeKey,
     modifiers: Vec<ModifierKey>,
+}
+
+fn attach_stage_hdr_env(
+    scene: &mut Scene,
+    hdr_env_data: Option<&(Texture, TextureSampler)>,
+    hdr_studio: bool,
+) {
+    if let Some((tex, sampler)) = hdr_env_data {
+        let hdr_idx = scene.push_texture_with_sampler(tex.clone(), *sampler);
+        scene.environment.hdr_env_texture = Some(hdr_idx);
+    } else if hdr_studio {
+        let (tex, sampler) = generate_studio_hdr(128, 64).to_rgbm_texture_with_sampler();
+        let hdr_idx = scene.push_texture_with_sampler(tex, sampler);
+        scene.environment.hdr_env_texture = Some(hdr_idx);
+    }
+}
+
+fn resolve_compiled_geometry(
+    scene: &mut Scene,
+    geom_map: &mut HashMap<GeometryKey, usize>,
+    mesh_overrides: &HashMap<String, Geometry>,
+    entity: &EntitySpec,
+    path: &str,
+) -> Result<usize, StageError> {
+    if let Some(override_mesh) = mesh_overrides.get(&entity.id) {
+        let next = scene.geometries.len();
+        scene.geometries.push(override_mesh.clone());
+        return Ok(next);
+    }
+    let geom_key = entity_geometry_key(entity);
+    if let Some(&existing) = geom_map.get(&geom_key) {
+        return Ok(existing);
+    }
+    let next = scene.geometries.len();
+    scene.geometries.push(build_entity_geometry(entity, path)?);
+    geom_map.insert(geom_key, next);
+    Ok(next)
+}
+
+fn validate_compiled_scene(scene: &Scene) -> Result<(), StageError> {
+    if scene.instances.is_empty() {
+        scene.environment.validate().map_err(|err| {
+            StageError::new(
+                "SCENE_INVALID",
+                "environment",
+                err.to_string(),
+                "verify environment settings are valid",
+            )
+        })
+    } else {
+        scene.validate().map_err(|err| {
+            StageError::new(
+                "SCENE_INVALID",
+                "entities",
+                err.to_string(),
+                "verify all entities have finite dimensions, materials, and invertible transforms",
+            )
+        })
+    }
 }
 
 fn entity_geometry_key(entity: &EntitySpec) -> GeometryKey {
@@ -3957,6 +4680,16 @@ struct MaterialKey {
     transmission: u32,
     ior: u32,
     iridescence: u32,
+    anisotropy: u32,
+    anisotropy_rotation: u32,
+    specular_intensity: u32,
+    specular_color: [u32; 3],
+    thickness: u32,
+    attenuation_color: [u32; 3],
+    attenuation_distance: u32,
+    stylized_mode: u8,
+    stylized_param: u32,
+    time_phase: u32,
     texture: Option<ProceduralTexture>,
     texture_scale: Option<u32>,
 }
@@ -3978,9 +4711,154 @@ fn material_key(m: &Material, proc_tex: Option<(ProceduralTexture, f32)>) -> Mat
         transmission: f32_bits(m.transmission),
         ior: f32_bits(m.ior),
         iridescence: f32_bits(m.iridescence),
+        anisotropy: f32_bits(m.anisotropy),
+        anisotropy_rotation: f32_bits(m.anisotropy_rotation),
+        specular_intensity: f32_bits(m.specular_intensity),
+        specular_color: m.specular_color.map(f32_bits),
+        thickness: f32_bits(m.thickness),
+        attenuation_color: m.attenuation_color.map(f32_bits),
+        attenuation_distance: f32_bits(m.attenuation_distance),
+        stylized_mode: m.stylized_mode,
+        stylized_param: f32_bits(m.stylized_param),
+        time_phase: f32_bits(m.time_phase),
         texture: proc_tex.map(|(kind, _)| kind),
         texture_scale: proc_tex.map(|(_, scale)| f32_bits(scale)),
     }
+}
+
+struct ResolvedHierarchy {
+    world_transforms: Vec<Mat4>,
+    world_visible: Vec<bool>,
+}
+
+fn available_ids_hint_slice(entities: &[EntitySpec], missing: &str) -> String {
+    if entities.is_empty() {
+        format!("stage is empty; spawn '{missing}' first")
+    } else {
+        let ids: Vec<&str> = entities.iter().map(|e| e.id.as_str()).collect();
+        format!("use an existing id ({ids:?}) or spawn '{missing}' first")
+    }
+}
+
+fn resolve_hierarchy(entities: &[EntitySpec]) -> Result<ResolvedHierarchy, StageError> {
+    let count = entities.len();
+    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(count);
+    let mut local_transforms = Vec::with_capacity(count);
+    for (idx, entity) in entities.iter().enumerate() {
+        id_to_idx.insert(entity.id.as_str(), idx);
+        local_transforms.push(build_transform(entity, &format!("entities[{idx}]"))?);
+    }
+
+    let mut visit_state = vec![0_u8; count]; // 0 = unvisited, 1 = on_stack, 2 = resolved
+    let mut world_transforms = vec![Mat4::IDENTITY; count];
+    let mut world_visible = vec![true; count];
+    let mut chain: Vec<usize> = Vec::new();
+
+    for start in 0..count {
+        if visit_state[start] == 2 {
+            continue;
+        }
+        chain.clear();
+        let mut cur = start;
+        loop {
+            if visit_state[cur] == 1 {
+                return Err(StageError::new(
+                    "CYCLE_DETECTED",
+                    format!("entities[{cur}].parent"),
+                    format!(
+                        "parent hierarchy cycle detected involving entity '{}'",
+                        entities[cur].id
+                    ),
+                    "break the cycle by unparenting one of the entities in the loop",
+                ));
+            }
+            if visit_state[cur] == 2 {
+                break;
+            }
+            visit_state[cur] = 1;
+            chain.push(cur);
+            if let Some(parent_id) = entities[cur].parent.as_deref() {
+                let Some(&parent_slot) = id_to_idx.get(parent_id) else {
+                    return Err(StageError::new(
+                        "UNKNOWN_ENTITY",
+                        format!("entities[{cur}].parent"),
+                        format!(
+                            "entity '{}' references unknown parent '{parent_id}'",
+                            entities[cur].id
+                        ),
+                        available_ids_hint_slice(entities, parent_id),
+                    ));
+                };
+                cur = parent_slot;
+            } else {
+                break;
+            }
+        }
+        while let Some(idx) = chain.pop() {
+            let (parent_world, parent_vis) =
+                if let Some(parent_id) = entities[idx].parent.as_deref() {
+                    let parent_slot = id_to_idx[parent_id];
+                    (world_transforms[parent_slot], world_visible[parent_slot])
+                } else {
+                    (Mat4::IDENTITY, true)
+                };
+            let world = parent_world * local_transforms[idx];
+            if !affine(world) {
+                return Err(StageError::new(
+                    "SINGULAR_TRANSFORM",
+                    format!("entities[{idx}]"),
+                    format!(
+                        "entity '{}' produced a singular or non-finite world transform",
+                        entities[idx].id
+                    ),
+                    "ensure ancestor and local transforms are finite and invertible",
+                ));
+            }
+            world_transforms[idx] = world;
+            world_visible[idx] = parent_vis && entities[idx].visible;
+            visit_state[idx] = 2;
+        }
+    }
+
+    Ok(ResolvedHierarchy {
+        world_transforms,
+        world_visible,
+    })
+}
+
+fn validate_hdr_params(intensity: f32, rotation: f32, path: &str) -> Result<(), StageError> {
+    if !(intensity.is_finite() && (0.0..=10.0).contains(&intensity)) {
+        return Err(StageError::new(
+            "INVALID_ENVIRONMENT",
+            format!("{path}.intensity"),
+            format!("HDR intensity must be in [0.0, 10.0], got {intensity}"),
+            "pass an intensity in 0.0..=10.0, e.g. 1.0",
+        ));
+    }
+    if !rotation.is_finite() {
+        return Err(StageError::new(
+            "INVALID_ENVIRONMENT",
+            format!("{path}.rotation"),
+            format!("HDR rotation must be finite radians, got {rotation}"),
+            "pass a finite rotation angle in radians, e.g. 0.0",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_lod_levels(levels: &[(f32, f32)], path: &str) -> Result<(), StageError> {
+    for (idx, &(dist, ratio)) in levels.iter().enumerate() {
+        if !(dist.is_finite() && dist > 0.0) {
+            return Err(StageError::new(
+                "INVALID_ARGUMENT",
+                format!("{path}[{idx}].distance"),
+                format!("LOD distance must be finite and positive, got {dist}"),
+                "pass positive distances such as (10.0, 0.4)",
+            ));
+        }
+        validate_simplify_ratio(ratio, &format!("{path}[{idx}].ratio"))?;
+    }
+    Ok(())
 }
 
 struct EvaluatedEntity {
@@ -3998,12 +4876,16 @@ fn evaluate_entities(
     entities: &[EntitySpec],
     mesh_overrides: &HashMap<String, Geometry>,
 ) -> Result<Vec<EvaluatedEntity>, StageError> {
+    let hier = resolve_hierarchy(entities)?;
     let mut cache: HashMap<GeometryKey, Geometry> = HashMap::new();
     let mut out = Vec::with_capacity(entities.len());
 
     for (idx, entity) in entities.iter().enumerate() {
+        if !hier.world_visible[idx] {
+            continue;
+        }
         let path = format!("entities[{idx}]");
-        let transform = build_transform(entity, &path)?;
+        let transform = hier.world_transforms[idx];
         let mat_path = format!("{path}.material");
         let material = entity.material.resolve(&mat_path)?;
         let proc_tex = resolve_procedural_texture(&entity.material, &mat_path)?;
@@ -4147,10 +5029,29 @@ fn validate_entity(entity: &EntitySpec, path: &str) -> Result<(), StageError> {
             "assign a unique non-empty string id such as \"hero\"",
         ));
     }
+    if let Some(parent_id) = &entity.parent {
+        if parent_id.trim().is_empty() {
+            return Err(StageError::new(
+                "INVALID_ID",
+                format!("{path}.parent"),
+                "parent entity id must be non-empty",
+                "omit parent or pass a valid parent entity id",
+            ));
+        }
+        if parent_id == &entity.id {
+            return Err(StageError::new(
+                "CYCLE_DETECTED",
+                format!("{path}.parent"),
+                format!("entity '{}' cannot be its own parent", entity.id),
+                "set parent to a different entity id or clear parent",
+            ));
+        }
+    }
     entity.shape.validate(&format!("{path}.shape"))?;
     for (idx, modifier) in entity.modifiers.iter().enumerate() {
         modifier.validate(&format!("{path}.modifiers[{idx}]"))?;
     }
+    validate_lod_levels(&entity.lod_distances, &format!("{path}.lod_distances"))?;
     let _ = build_transform(entity, path)?;
     let _ = entity.material.resolve(&format!("{path}.material"))?;
     Ok(())
@@ -4292,6 +5193,7 @@ fn validate_spec(spec: &SceneSpec) -> Result<(), StageError> {
             ));
         }
     }
+    let _ = resolve_hierarchy(&spec.entities)?;
     Ok(())
 }
 
@@ -4323,9 +5225,34 @@ fn find_entity_mut<'a>(
         })
 }
 
+fn apply_remove_op(
+    spec: &mut SceneSpec,
+    meshes: &mut HashMap<String, Geometry>,
+    id: &str,
+    path: &str,
+) -> Result<(), StageError> {
+    let Some(pos) = spec.entities.iter().position(|e| e.id == id) else {
+        return Err(StageError::new(
+            "UNKNOWN_ENTITY",
+            format!("{path}.id"),
+            format!("cannot remove unknown entity '{id}'"),
+            available_ids_hint(spec, id),
+        ));
+    };
+    spec.entities.remove(pos);
+    meshes.remove(id);
+    for child in &mut spec.entities {
+        if child.parent.as_deref() == Some(id) {
+            child.parent = None;
+        }
+    }
+    Ok(())
+}
+
 fn apply_single_op(
     spec: &mut SceneSpec,
     meshes: &mut HashMap<String, Geometry>,
+    hdr_env: &mut Option<(Texture, TextureSampler)>,
     op: &StageOp,
     path: &str,
 ) -> Result<(), StageError> {
@@ -4369,17 +5296,15 @@ fn apply_single_op(
             entity.material = material.clone();
             validate_entity(entity, path)?;
         }
-        StageOp::SetLight { light } => {
-            spec.light = *light;
+        StageOp::Parent { id, parent } => {
+            let entity = find_entity_mut(spec, id, path)?;
+            entity.parent.clone_from(parent);
+            validate_entity(entity, path)?;
         }
-        StageOp::SetEnvironment { environment } => {
-            validate_environment(environment, path)?;
-            spec.environment = environment.clone();
+        StageOp::Visible { id, visible } => {
+            find_entity_mut(spec, id, path)?.visible = *visible;
         }
-        StageOp::AddLight { light } => append_validated_light(spec, *light, path)?,
-        StageOp::ClearLights => {
-            spec.environment.lights.clear();
-        }
+        StageOp::SetLight { light } => spec.light = *light,
         StageOp::SetCamera { camera } => {
             validate_camera(*camera, path)?;
             spec.camera = *camera;
@@ -4390,18 +5315,58 @@ fn apply_single_op(
             yaw_deg,
             pitch_deg,
         } => apply_focus_op(spec, meshes, id, *fill, *yaw_deg, *pitch_deg, path)?,
-        StageOp::Remove { id } => {
-            let Some(pos) = spec.entities.iter().position(|e| e.id == *id) else {
-                return Err(StageError::new(
-                    "UNKNOWN_ENTITY",
-                    format!("{path}.id"),
-                    format!("cannot remove unknown entity '{id}'"),
-                    available_ids_hint(spec, id),
-                ));
-            };
-            spec.entities.remove(pos);
-            meshes.remove(id);
+        StageOp::Remove { id } => apply_remove_op(spec, meshes, id, path)?,
+        StageOp::SetEnvironment { .. }
+        | StageOp::AddLight { .. }
+        | StageOp::ClearLights
+        | StageOp::ClipPlanes { .. }
+        | StageOp::HdrStudio { .. }
+        | StageOp::ShadowSize { .. } => apply_env_op(spec, hdr_env, op, path)?,
+    }
+    Ok(())
+}
+
+fn apply_env_op(
+    spec: &mut SceneSpec,
+    hdr_env: &mut Option<(Texture, TextureSampler)>,
+    op: &StageOp,
+    path: &str,
+) -> Result<(), StageError> {
+    match op {
+        StageOp::SetEnvironment { environment } => {
+            validate_environment(environment, path)?;
+            if environment.hdr_env_texture.is_none() {
+                *hdr_env = None;
+                spec.hdr_studio = false;
+            }
+            spec.environment = environment.clone();
         }
+        StageOp::AddLight { light } => append_validated_light(spec, *light, path)?,
+        StageOp::ClearLights => spec.environment.lights.clear(),
+        StageOp::ClipPlanes { planes } => {
+            let mut env = spec.environment.clone();
+            env.clip_planes.clone_from(planes);
+            validate_environment(&env, path)?;
+            spec.environment = env;
+        }
+        StageOp::HdrStudio {
+            intensity,
+            rotation,
+        } => {
+            validate_hdr_params(*intensity, *rotation, path)?;
+            *hdr_env = Some(generate_studio_hdr(128, 64).to_rgbm_texture_with_sampler());
+            spec.hdr_studio = true;
+            spec.environment.hdr_env_texture = Some(0);
+            spec.environment.hdr_env_intensity = *intensity;
+            spec.environment.hdr_env_rotation = *rotation;
+        }
+        StageOp::ShadowSize { size } => {
+            let mut env = spec.environment.clone();
+            env.shadow_map_size = *size;
+            validate_environment(&env, path)?;
+            spec.environment = env;
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -4448,7 +5413,7 @@ fn apply_focus_op(
         },
         path,
     )?;
-    let Some(entity) = spec.entities.iter().find(|e| e.id == id) else {
+    let Some(pos) = spec.entities.iter().position(|e| e.id == id) else {
         return Err(StageError::new(
             "UNKNOWN_ENTITY",
             format!("{path}.id"),
@@ -4456,7 +5421,9 @@ fn apply_focus_op(
             available_ids_hint(spec, id),
         ));
     };
-    let transform = build_transform(entity, path)?;
+    let hier = resolve_hierarchy(&spec.entities)?;
+    let entity = &spec.entities[pos];
+    let transform = hier.world_transforms[pos];
     let owned_geom;
     let geom = if let Some(custom) = meshes.get(id) {
         custom
@@ -5779,5 +6746,190 @@ mod tests {
                 .chunks_exact(4)
                 .any(|p| p[0] > 0 || p[1] > 0 || p[2] > 0)
         );
+    }
+
+    #[test]
+    fn scene_graph_hierarchy_visibility_cycle_rejection_and_raycast_mapping() {
+        let mut stage = Stage::new();
+        stage
+            .spawn(
+                EntitySpec::new("root", ShapeSpec::cube(1.0))
+                    .at([2.0, 0.5, 0.0])
+                    .rot_deg([0.0, 90.0, 0.0]),
+            )
+            .expect("root")
+            .spawn(
+                EntitySpec::new("child", ShapeSpec::sphere(0.4))
+                    .at([1.0, 0.0, 0.0])
+                    .parent("root"),
+            )
+            .expect("child")
+            .spawn(
+                EntitySpec::new("grandchild", ShapeSpec::cube(0.2))
+                    .at([0.0, 1.0, 0.0])
+                    .parent("child"),
+            )
+            .expect("grandchild")
+            .spawn(EntitySpec::new("solo", ShapeSpec::cube(1.0)).at([0.0, 0.5, 0.0]))
+            .expect("solo");
+
+        // R_y(+90 deg) * (1, 0, 0) = (0, 0, -1), offset by root at (2, 0.5, 0).
+        let (child_min, child_max) = stage.entity_world_bounds("child").expect("child bounds");
+        let child_center = [
+            (child_min[0] + child_max[0]) * 0.5,
+            (child_min[1] + child_max[1]) * 0.5,
+            (child_min[2] + child_max[2]) * 0.5,
+        ];
+        assert!((child_center[0] - 2.0).abs() < 1e-4);
+        assert!((child_center[1] - 0.5).abs() < 1e-4);
+        assert!((child_center[2] + 1.0).abs() < 1e-4);
+
+        let (grand_min, grand_max) = stage
+            .entity_world_bounds("grandchild")
+            .expect("grandchild bounds");
+        let grand_center_y = (grand_min[1] + grand_max[1]) * 0.5;
+        assert!((grand_center_y - 1.5).abs() < 1e-4);
+
+        // Cycle rejection leaves stage untouched.
+        let snap = stage.clone();
+        let cycle_err = stage
+            .parent("root", "grandchild")
+            .expect_err("ancestor cycle must be rejected");
+        assert_eq!(cycle_err.code, "CYCLE_DETECTED");
+        assert_eq!(stage, snap);
+        let self_err = stage
+            .parent("root", "root")
+            .expect_err("self-parent must be rejected");
+        assert_eq!(self_err.code, "CYCLE_DETECTED");
+
+        // Hiding root omits root, child, and grandchild while keeping solo pickable.
+        stage.set_visible("root", false).expect("hide root");
+        let scene = stage.to_scene().expect("compile visible subset");
+        scene.validate().expect("scene validates");
+        assert_eq!(scene.instances.len(), 1);
+        let hit = stage
+            .raycast([0.0, 0.5, 5.0], [0.0, 0.0, -1.0])
+            .expect("raycast")
+            .expect("solo should still hit");
+        assert_eq!(hit.entity, "solo");
+        assert!(
+            stage
+                .raycast([2.0, 0.5, 5.0], [0.0, 0.0, -1.0])
+                .expect("raycast hidden")
+                .is_none()
+        );
+
+        // Unparenting child makes child + grandchild visible again.
+        stage.unparent("child").expect("unparent child");
+        assert_eq!(stage.to_scene().expect("recompiled").instances.len(), 3);
+    }
+
+    #[test]
+    fn hdr_clip_planes_shadow_lod_lines_and_pbr_next_materials_work() {
+        let mut stage = Stage::new();
+        stage
+            .spawn(
+                EntitySpec::new(
+                    "hero",
+                    ShapeSpec::Sphere {
+                        radius: 0.5,
+                        segments: 32,
+                        rings: 16,
+                    },
+                )
+                .at([0.0, 0.5, 0.0])
+                .material(CustomMaterialSpec {
+                    color: Some(ColorSpec::from("#aaddff")),
+                    anisotropy: Some(0.85),
+                    anisotropy_rotation: Some(0.5),
+                    specular_intensity: Some(1.5),
+                    specular_color: Some(ColorSpec::from("#ffddaa")),
+                    thickness: Some(0.6),
+                    attenuation_color: Some(ColorSpec::from("#22cc88")),
+                    attenuation_distance: Some(2.5),
+                    stylized_mode: Some("hologram".into()),
+                    stylized_param: Some(0.75),
+                    time_phase: Some(1.25),
+                    ..CustomMaterialSpec::default()
+                }),
+            )
+            .expect("hero");
+
+        let full_tris = stage.entity_mesh("hero").expect("full").indices.len() / 3;
+        stage
+            .set_lod("hero", vec![(10.0, 0.35)])
+            .expect("set_lod")
+            .set_camera(CameraSpec::LookAt {
+                eye: [0.0, 0.5, 20.0],
+                target: [0.0, 0.5, 0.0],
+                fov_deg: 40.0,
+            })
+            .expect("far cam")
+            .select_lod_for_camera()
+            .expect("select far lod");
+        let far_tris = stage.entity_mesh("hero").expect("far").indices.len() / 3;
+        assert!(
+            far_tris < (full_tris * 6) / 10,
+            "expected LOD reduction: {full_tris} -> {far_tris}"
+        );
+
+        stage
+            .set_camera(CameraSpec::LookAt {
+                eye: [0.0, 0.5, 3.0],
+                target: [0.0, 0.5, 0.0],
+                fov_deg: 40.0,
+            })
+            .expect("near cam")
+            .select_lod_for_camera()
+            .expect("restore near lod");
+        assert_eq!(
+            stage.entity_mesh("hero").expect("restored").indices.len() / 3,
+            full_tris
+        );
+
+        stage
+            .set_studio_hdr(1.4, 0.25)
+            .expect("studio hdr")
+            .set_clip_planes(vec![[0.0, -1.0, 0.0, 0.0]])
+            .expect("clip planes")
+            .set_shadow_map_size(2048)
+            .expect("shadow size")
+            .set_spot_shadow(Some(0))
+            .expect("spot shadow");
+        stage.add_axes(2.0).add_grid_lines(10.0, 4);
+        assert_eq!(stage.lines.len(), 6 + 20);
+        stage.clear_lines();
+        assert!(stage.lines.is_empty());
+
+        let json = stage.to_json().expect("to_json");
+        let reparsed = Stage::from_json(&json).expect("from_json");
+        assert_eq!(reparsed.environment().shadow_map_size, 2048);
+        assert_eq!(reparsed.environment().clip_planes.len(), 1);
+        assert_eq!(reparsed.environment().spot_shadow_index, Some(0));
+
+        let scene_studio = reparsed.to_scene().expect("studio scene");
+        scene_studio.validate().expect("studio scene validates");
+        assert_eq!(scene_studio.environment.hdr_env_texture, Some(0));
+        assert!(scene_studio.texture_sampler(0).is_hdr_rgbm);
+        let mat = &scene_studio.materials[scene_studio.instances[0].material];
+        assert!((mat.anisotropy - 0.85).abs() < 1e-5);
+        assert!((mat.specular_intensity - 1.5).abs() < 1e-5);
+        assert!((mat.thickness - 0.6).abs() < 1e-5);
+        assert!((mat.attenuation_distance - 2.5).abs() < 1e-5);
+        assert_eq!(mat.stylized_mode, STYLIZED_HOLOGRAM);
+        assert!((mat.stylized_param - 0.75).abs() < 1e-5);
+        assert!((mat.time_phase - 1.25).abs() < 1e-5);
+
+        // Round-trip explicit Radiance RGBE .hdr bytes via load_hdr_bytes.
+        let hdr_bytes = crate::hdr::encode_rgbe_hdr(&generate_studio_hdr(16, 8));
+        stage
+            .load_hdr_bytes(&hdr_bytes, 1.8, 0.5)
+            .expect("load_hdr_bytes");
+        let scene_hdr = stage.to_scene().expect("hdr scene");
+        scene_hdr.validate().expect("hdr scene validates");
+        assert_eq!(scene_hdr.environment.hdr_env_texture, Some(0));
+        assert!((scene_hdr.environment.hdr_env_intensity - 1.8).abs() < 1e-5);
+        stage.clear_clip_planes();
+        assert!(stage.environment().clip_planes.is_empty());
     }
 }

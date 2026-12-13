@@ -23,6 +23,9 @@ struct EnvBlock {
     ssao_dof: vec4f,
     grade_dof: vec4f,
     depth_flags: vec4f,
+    hdr_env_params: vec4f,
+    clip_info: vec4f,
+    clip_planes: array<vec4f, 4>,
     lights: array<GpuLight, 16>,
 }
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -31,6 +34,8 @@ struct EnvBlock {
 @group(1) @binding(2) var bloom_tex: texture_2d<f32>;
 @group(1) @binding(3) var depth_tex: texture_2d<f32>;
 @group(2) @binding(0) var<uniform> env: EnvBlock;
+@group(2) @binding(1) var env_map: texture_2d<f32>;
+@group(2) @binding(2) var env_sampler: sampler;
 
 struct Full { @builtin(position) clip:vec4f, @location(0) uv:vec2f }
 @vertex fn vs_post(@builtin(vertex_index) i:u32)->Full{
@@ -122,10 +127,24 @@ fn sky_ray_dir(uv_coord: vec2f) -> vec3f {
     return safe_unit(w1 - w0);
 }
 
+fn dir_to_equirect_uv(dir: vec3f, rot: f32) -> vec2f {
+    let d = safe_unit(dir);
+    let u = fract((atan2(d.z, d.x) + rot) / 6.2831853 + 0.5);
+    let v = clamp(acos(clamp(d.y, -1.0, 1.0)) / 3.14159265, 0.001, 0.999);
+    return vec2f(u, v);
+}
+
 fn eval_sky_linear(uv_coord: vec2f) -> vec3f {
     let sky_mode = u32(env.fog_sky.w + 0.5);
     if sky_mode == 4u {
         return env.sky_color_exp.rgb;
+    }
+    if env.hdr_env_params.x > 0.5 {
+        let dir = sky_ray_dir(uv_coord);
+        let uv_env = dir_to_equirect_uv(dir, env.hdr_env_params.z);
+        let s = textureSampleLevel(env_map, env_sampler, uv_env, 0.0);
+        let rgb = select(s.rgb, s.rgb * (s.a * 16.0), env.hdr_env_params.x > 1.5);
+        return rgb * env.hdr_env_params.y;
     }
     if sky_mode == 0u {
         let p = (uv_coord - 0.5) * vec2f(frame.options.w, 1.0);

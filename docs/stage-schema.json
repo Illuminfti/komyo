@@ -161,8 +161,45 @@
         "saturation": { "type": "number", "minimum": 0, "maximum": 2.5 },
         "contrast": { "type": "number", "minimum": 0.5, "maximum": 2 },
         "temperature": { "type": "number", "minimum": -1, "maximum": 1 },
-        "fxaa": { "type": "boolean" }
+        "fxaa": { "type": "boolean" },
+        "clipPlanes": { "type": "array", "maxItems": 4, "items": { "$ref": "#/$defs/Vec4" } },
+        "clip_planes": { "type": "array", "maxItems": 4, "items": { "$ref": "#/$defs/Vec4" } },
+        "hdrEnvTexture": { "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }] },
+        "hdr_env_texture": { "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }] },
+        "hdrEnvIntensity": { "type": "number", "minimum": 0, "maximum": 10 },
+        "hdr_env_intensity": { "type": "number", "minimum": 0, "maximum": 10 },
+        "hdrEnvRotation": { "type": "number" },
+        "hdr_env_rotation": { "type": "number" },
+        "shadowMapSize": { "type": "integer", "enum": [512, 1024, 2048] },
+        "shadow_map_size": { "type": "integer", "enum": [512, 1024, 2048] },
+        "spotShadowIndex": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 15 }, { "type": "null" }] },
+        "spot_shadow_index": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 15 }, { "type": "null" }] }
       }
+    },
+    "StylizedMode": {
+      "oneOf": [
+        { "type": "string", "enum": ["pbr", "standard", "toon", "cel", "hologram", "holo", "water", "dissolve"] },
+        { "type": "integer", "minimum": 0, "maximum": 4 }
+      ]
+    },
+    "LodLevel": {
+      "oneOf": [
+        {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0 },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        {
+          "type": "object",
+          "required": ["ratio"],
+          "properties": {
+            "distance": { "type": "number", "minimum": 0 },
+            "dist": { "type": "number", "minimum": 0 },
+            "ratio": { "type": "number", "minimum": 0.05, "maximum": 1 }
+          }
+        }
+      ]
     },
     "MaterialPreset": {
       "type": "string",
@@ -254,6 +291,30 @@
         "iridescence": { "type": "number", "minimum": 0, "maximum": 1 },
         "occlusionStrength": { "type": "number", "minimum": 0, "maximum": 1 },
         "occlusion_strength": { "type": "number", "minimum": 0, "maximum": 1 },
+        "anisotropy": { "type": "number", "minimum": 0, "maximum": 1 },
+        "aniso": { "type": "number", "minimum": 0, "maximum": 1 },
+        "anisotropyRotation": { "type": "number" },
+        "anisotropy_rotation": { "type": "number" },
+        "specularIntensity": { "type": "number", "minimum": 0, "maximum": 2 },
+        "specular_intensity": { "type": "number", "minimum": 0, "maximum": 2 },
+        "specular": { "type": "number", "minimum": 0, "maximum": 2 },
+        "specularColor": { "$ref": "#/$defs/ColorInput" },
+        "specular_color": { "$ref": "#/$defs/ColorInput" },
+        "thickness": { "type": "number", "minimum": 0 },
+        "attenuationColor": { "$ref": "#/$defs/ColorInput" },
+        "attenuation_color": { "$ref": "#/$defs/ColorInput" },
+        "attenuation": { "$ref": "#/$defs/ColorInput" },
+        "attenuationDistance": { "type": "number", "minimum": 0 },
+        "attenuation_distance": { "type": "number", "minimum": 0 },
+        "stylizedMode": { "$ref": "#/$defs/StylizedMode" },
+        "stylized_mode": { "$ref": "#/$defs/StylizedMode" },
+        "style": { "$ref": "#/$defs/StylizedMode" },
+        "stylizedParam": { "type": "number" },
+        "stylized_param": { "type": "number" },
+        "styleParam": { "type": "number" },
+        "timePhase": { "type": "number" },
+        "time_phase": { "type": "number" },
+        "time": { "type": "number" },
         "tex": { "oneOf": [{ "$ref": "#/$defs/ProceduralTexture" }, { "type": "null" }] },
         "texture": { "oneOf": [{ "$ref": "#/$defs/ProceduralTexture" }, { "type": "null" }] },
         "texScale": { "type": "number", "exclusiveMinimum": 0 },
@@ -618,6 +679,10 @@
           ]
         },
         "material": { "$ref": "#/$defs/MaterialSpec" },
+        "parent": { "oneOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] },
+        "visible": { "type": "boolean" },
+        "lodDistances": { "type": "array", "items": { "$ref": "#/$defs/LodLevel" } },
+        "lod_distances": { "type": "array", "items": { "$ref": "#/$defs/LodLevel" } },
         "animated": { "type": "boolean" },
         "clips": { "type": "boolean" }
       }
@@ -685,6 +750,14 @@
         "fxaa": { "type": "boolean" },
         "shadowSoftness": { "type": "number", "minimum": 0, "maximum": 4 },
         "shadow_softness": { "type": "number", "minimum": 0, "maximum": 4 },
+        "clipPlanes": { "type": "array", "maxItems": 4, "items": { "$ref": "#/$defs/Vec4" } },
+        "clip_planes": { "type": "array", "maxItems": 4, "items": { "$ref": "#/$defs/Vec4" } },
+        "shadowMapSize": { "type": "integer", "enum": [512, 1024, 2048] },
+        "shadow_map_size": { "type": "integer", "enum": [512, 1024, 2048] },
+        "spotShadowIndex": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 15 }, { "type": "null" }] },
+        "spot_shadow_index": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 15 }, { "type": "null" }] },
+        "hdrStudio": { "type": "boolean" },
+        "hdr_studio": { "type": "boolean" },
         "entities": {
           "type": "array",
           "items": { "$ref": "#/$defs/EntitySpec" }
@@ -705,7 +778,10 @@
             "rotDeg": { "$ref": "#/$defs/Vec3" },
             "scale": { "$ref": "#/$defs/ScaleSpec" },
             "lookAt": { "oneOf": [{ "$ref": "#/$defs/Vec3" }, { "type": "null" }] },
-            "material": { "$ref": "#/$defs/MaterialSpec" }
+            "material": { "$ref": "#/$defs/MaterialSpec" },
+            "parent": { "oneOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] },
+            "visible": { "type": "boolean" },
+            "lodDistances": { "type": "array", "items": { "$ref": "#/$defs/LodLevel" } }
           }
         },
         {
@@ -1036,6 +1112,83 @@
             "op": { "enum": ["settle_physics", "settlePhysics"] },
             "steps": { "type": "integer", "minimum": 0, "maximum": 10000 },
             "dt": { "type": "number", "exclusiveMinimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "id"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "parent" },
+            "id": { "type": "string", "minLength": 1 },
+            "parent": { "oneOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "id"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "unparent" },
+            "id": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "id", "visible"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["visible", "set_visible", "setVisible"] },
+            "id": { "type": "string", "minLength": 1 },
+            "visible": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "planes"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["clip_planes", "set_clip_planes", "clipPlanes"] },
+            "planes": { "type": "array", "maxItems": 4, "items": { "$ref": "#/$defs/Vec4" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["hdr_studio", "hdrStudio"] },
+            "intensity": { "type": "number", "minimum": 0, "maximum": 10 },
+            "rotation": { "type": "number" },
+            "rot": { "type": "number" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "size"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["shadow_size", "set_shadow_size", "shadowSize"] },
+            "size": { "type": "integer", "enum": [512, 1024, 2048] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["spot_shadow", "set_spot_shadow", "spotShadow"] },
+            "index": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 15 }, { "type": "null" }] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "id", "levels"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["lod", "set_lod", "setLod"] },
+            "id": { "type": "string", "minLength": 1 },
+            "levels": { "type": "array", "items": { "$ref": "#/$defs/LodLevel" } }
           }
         },
         {

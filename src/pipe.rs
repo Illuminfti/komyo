@@ -16,7 +16,7 @@ use crate::mesh_ops::{self, CsgOp, TopologyReport};
 use crate::primitives::MaterialPreset;
 use crate::stage::{
     CameraSpec, ColorSpec, CustomMaterialSpec, EntitySpec, MaterialSpec, ScaleSpec, ShapeSpec,
-    SheenSpec, Stage, StageError, StageOp,
+    SheenSpec, Stage, StageError, StageOp, parse_stylized_mode, stylized_mode_name,
 };
 use crate::textures::ProceduralTexture;
 use crate::{
@@ -44,11 +44,11 @@ Heads:
 Placement & Instancing:
 - place(x,y,z) | rot(rx,ry,rz,unit="deg") | scale(s|sx,sy,sz) | look_at(x,y,z|target)
 - align_y0() | place_on(target) | snap_to(target,side="top"|"bottom"|"left"|"right"|"front"|"back",gap=0)
-- array(nx,ny,nz,step=(dx,dy,dz)) | scatter(count=8,radius=3,seed=1)
+- parent(target) | visible(bool) | lod(dist=10,ratio=0.4) | array(nx,ny,nz,step=(dx,dy,dz)) | scatter(count=8,radius=3,seed=1)
 
 Materials, Textures & Mesh Ops:
 - mat("preset"): brushed_titanium, matte_clay, anodized_dark, gold, chrome, glass, obsidian, ceramic, neon_cyan, neon_amber, car_paint, velvet, crystal, holographic
-- mat(color,metal,rough,emissive,alpha,clearcoat,clearcoat_roughness,sheen,sheen_roughness,transmission,ior,iridescence,double_sided,unlit,tex,tex_scale=1)
+- mat(color,metal,rough,emissive,alpha,clearcoat,clearcoat_roughness,sheen,sheen_roughness,transmission,ior,iridescence,anisotropy,specular,thickness,attenuation,attenuation_dist,style="pbr"|"toon"|"hologram"|"water"|"dissolve",style_param,time,double_sided,unlit,tex,tex_scale=1)
 - tex: carbon_fiber, wood, brick, marble, brushed_metal, hex_grid, concrete, checker
 - subdivide(levels=1) | simplify(ratio=0.5) | smooth(iters=3,lambda=0.4) | csg_union(other,res=36) | csg_subtract(other,res=36) | csg_intersect(other,res=36)
 - weld(eps=1e-5) | recompute_normals() | center() | normalize_scale(size=1) | check_manifold() | play(clip,speed=1)
@@ -58,6 +58,7 @@ Lights, Env, Post-FX, Physics & Asserts:
 - sky("atmospheric"|"sunset"|"night"|"solid"|"studio",color) | fog("linear"|"exp2"|"none",color,near,far,density,height_falloff)
 - bloom(intensity=0.6,threshold=1,radius=1) | tonemap("agx"|"aces"|"neutral"|"reinhard",exposure=1,vignette=0,chromatic=0) | ibl("studio"|"sky"|"sunset"|"night",intensity=1)
 - ssao(intensity=0.7,radius=0.5) | dof(focus=5,aperture=0.25,max_blur=4) | grade(saturation=1.1,contrast=1.05,temperature=0.05) | fxaa(true) | shadow_softness(1.5) | settle_physics(steps=60)
+- clip_plane(nx,ny,nz,d) | hdr_studio(intensity=1,rot=0) | shadow_size(2048) | axes(size=1) | grid_lines(size=10,divs=10)
 - viewport(w,h) | camera(fov=38,eye,target) | frame(target,fill=0.62,az=32,el=20)
 - assert(...): in_view, clipped, grounded, watertight, manifold, healthy(), coverage, triangles, min_y, max_y, height, raycast_hits(origin,dir,entity). Ops: == != >= <= > < !
 "#;
@@ -1258,6 +1259,23 @@ fn expr_as_vec3_exact(expr: &Expr, verb: &str) -> Result<[f32; 3], StageError> {
     }
 }
 
+fn expr_as_vec4_exact(expr: &Expr, verb: &str) -> Result<[f32; 4], StageError> {
+    match expr {
+        Expr::Tuple(items, _) if items.len() == 4 => Ok([
+            expr_as_f32(&items[0], verb)?,
+            expr_as_f32(&items[1], verb)?,
+            expr_as_f32(&items[2], verb)?,
+            expr_as_f32(&items[3], verb)?,
+        ]),
+        _ => Err(pipe_err(
+            "INVALID_ARGUMENT",
+            expr.span(),
+            format!("expected 4-component tuple (nx, ny, nz, d) in '{verb}()'"),
+            "pass a 4-number tuple such as (0, -1, 0, 0)",
+        )),
+    }
+}
+
 fn expr_as_vec3_list(expr: &Expr, verb: &str) -> Result<Vec<[f32; 3]>, StageError> {
     match expr {
         Expr::Tuple(items, _) => items
@@ -1725,11 +1743,12 @@ impl EvalContext {
                 Ok(PipeValue::Unit)
             }
             "dir_light" | "point_light" | "spot_light" | "sky" | "fog" | "bloom" | "tonemap"
-            | "ibl" | "ssao" | "dof" | "grade" | "fxaa" | "shadow_softness" => {
+            | "ibl" | "ssao" | "dof" | "grade" | "fxaa" | "shadow_softness" | "clip_plane"
+            | "hdr_studio" | "shadow_size" | "axes" | "grid_lines" => {
                 require_unbound(
                     binding,
                     call,
-                    "call lighting, environment, and post-FX verbs as standalone statements",
+                    "call lighting, environment, post-FX, and debug line verbs as standalone statements",
                 )?;
                 eval_environment_call(stage, call)?;
                 Ok(PipeValue::Unit)
@@ -1768,7 +1787,7 @@ impl EvalContext {
                 "UNKNOWN_VERB",
                 call.span,
                 format!("unknown head verb '{other}()'"),
-                "use a primitive (box, rounded_box, sphere, cylinder, capsule, cone, torus, torus_knot, tube, lathe, extrude, terrain, plane, grid, ring, octahedron, icosahedron), load, clone, light, dir_light, point_light, spot_light, sky, fog, bloom, tonemap, ibl, ssao, dof, grade, fxaa, shadow_softness, settle_physics, camera, frame, or assert",
+                "use a primitive (box, rounded_box, sphere, cylinder, capsule, cone, torus, torus_knot, tube, lathe, extrude, terrain, plane, grid, ring, octahedron, icosahedron), load, clone, light, dir_light, point_light, spot_light, sky, fog, bloom, tonemap, ibl, ssao, dof, grade, fxaa, shadow_softness, clip_plane, hdr_studio, shadow_size, axes, grid_lines, settle_physics, camera, frame, or assert",
             )),
         }
     }
@@ -1969,13 +1988,16 @@ impl EvalContext {
             | "csg_intersect" => {
                 eval_mesh_modifier_verb(stage, &ids, call)?;
             }
+            "parent" => eval_parent(stage, &ids, call)?,
+            "visible" => eval_visible(stage, &ids, call)?,
+            "lod" => eval_lod(stage, &ids, call)?,
             "play" => self.eval_play(&anchor, call)?,
             other => {
                 return Err(pipe_err(
                     "UNKNOWN_VERB",
                     call.span,
                     format!("unknown entity verb '{other}()'"),
-                    "valid entity verbs: mat, place, rot, scale, align_y0, place_on, snap_to, look_at, array, scatter, subdivide, simplify, smooth, csg_union, csg_subtract, csg_intersect, weld, recompute_normals, center, normalize_scale, check_manifold, play",
+                    "valid entity verbs: mat, place, rot, scale, align_y0, place_on, snap_to, look_at, parent, visible, lod, array, scatter, subdivide, simplify, smooth, csg_union, csg_subtract, csg_intersect, weld, recompute_normals, center, normalize_scale, check_manifold, play",
                 ));
             }
         }
@@ -3638,9 +3660,73 @@ struct MatOverrides<'a> {
     transmission: Option<f32>,
     ior: Option<f32>,
     iridescence: Option<f32>,
+    anisotropy: Option<f32>,
+    anisotropy_rotation: Option<f32>,
+    specular: Option<f32>,
+    specular_color: Option<&'a Arg>,
+    thickness: Option<f32>,
+    attenuation: Option<&'a Arg>,
+    attenuation_dist: Option<f32>,
+    style: Option<String>,
+    style_param: Option<f32>,
+    time: Option<f32>,
     tex: Option<String>,
     tex_scale: Option<f32>,
 }
+
+const MAT_ALLOWED_NAMED: &[&str] = &[
+    "preset",
+    "color",
+    "albedo",
+    "base_color",
+    "metal",
+    "metallic",
+    "rough",
+    "roughness",
+    "emissive",
+    "strength",
+    "emissive_strength",
+    "alpha",
+    "opacity",
+    "double_sided",
+    "unlit",
+    "blend",
+    "name",
+    "clearcoat",
+    "clearcoat_roughness",
+    "clearcoat_rough",
+    "sheen",
+    "sheen_color",
+    "sheen_roughness",
+    "sheen_rough",
+    "transmission",
+    "ior",
+    "iridescence",
+    "anisotropy",
+    "aniso",
+    "anisotropy_rotation",
+    "aniso_rot",
+    "specular",
+    "specular_intensity",
+    "specular_color",
+    "thickness",
+    "attenuation",
+    "attenuation_color",
+    "attenuation_dist",
+    "attenuation_distance",
+    "style",
+    "stylized_mode",
+    "stylized",
+    "style_param",
+    "stylized_param",
+    "time",
+    "time_phase",
+    "tex",
+    "texture",
+    "tex_scale",
+    "texture_scale",
+    "uv_scale",
+];
 
 impl MatOverrides<'_> {
     const fn is_empty(&self) -> bool {
@@ -3660,9 +3746,168 @@ impl MatOverrides<'_> {
             && self.transmission.is_none()
             && self.ior.is_none()
             && self.iridescence.is_none()
+            && self.anisotropy.is_none()
+            && self.anisotropy_rotation.is_none()
+            && self.specular.is_none()
+            && self.specular_color.is_none()
+            && self.thickness.is_none()
+            && self.attenuation.is_none()
+            && self.attenuation_dist.is_none()
+            && self.style.is_none()
+            && self.style_param.is_none()
+            && self.time.is_none()
             && self.tex.is_none()
             && self.tex_scale.is_none()
     }
+}
+
+fn material_to_custom_spec(
+    mat: &crate::Material,
+    tex: Option<String>,
+    tex_scale: Option<f32>,
+) -> CustomMaterialSpec {
+    CustomMaterialSpec {
+        preset: None,
+        name: (!mat.name.is_empty()).then(|| mat.name.clone()),
+        color: Some(ColorSpec::Rgba(mat.base_color)),
+        metallic: Some(mat.metallic),
+        roughness: Some(mat.roughness),
+        emissive: Some(mat.emissive),
+        unlit: Some(mat.unlit),
+        blend: Some(mat.blend),
+        double_sided: Some(mat.double_sided),
+        clearcoat: Some(mat.clearcoat),
+        clearcoat_roughness: Some(mat.clearcoat_roughness),
+        sheen: Some(SheenSpec::from(mat.sheen_color)),
+        sheen_roughness: Some(mat.sheen_roughness),
+        transmission: Some(mat.transmission),
+        ior: Some(mat.ior),
+        iridescence: Some(mat.iridescence),
+        anisotropy: Some(mat.anisotropy),
+        anisotropy_rotation: Some(mat.anisotropy_rotation),
+        specular_intensity: Some(mat.specular_intensity),
+        specular_color: Some(ColorSpec::Rgb(mat.specular_color)),
+        thickness: Some(mat.thickness),
+        attenuation_color: Some(ColorSpec::Rgb(mat.attenuation_color)),
+        attenuation_distance: Some(mat.attenuation_distance),
+        stylized_mode: Some(stylized_mode_name(mat.stylized_mode).to_owned()),
+        stylized_param: Some(mat.stylized_param),
+        time_phase: Some(mat.time_phase),
+        texture: tex,
+        texture_scale: tex_scale,
+    }
+}
+
+fn apply_pbr_next_overrides(
+    mat: &mut crate::Material,
+    ov: &MatOverrides<'_>,
+    span: Span,
+) -> Result<(), StageError> {
+    if let Some(aniso) = ov.anisotropy {
+        require_unit_f32(aniso, span, "anisotropy", "0.0 and 1.0")?;
+        mat.anisotropy = aniso;
+    }
+    if let Some(rot) = ov.anisotropy_rotation {
+        if !rot.is_finite() {
+            return Err(pipe_err(
+                "INVALID_MATERIAL",
+                span,
+                format!("mat anisotropy_rotation must be finite, got {rot}"),
+                "pass a finite angle in radians",
+            ));
+        }
+        mat.anisotropy_rotation = rot;
+    }
+    if let Some(spec) = ov.specular {
+        if !(spec.is_finite() && (0.0..=2.0).contains(&spec)) {
+            return Err(pipe_err(
+                "INVALID_MATERIAL",
+                span,
+                format!("mat specular must be in [0.0, 2.0], got {spec}"),
+                "set specular between 0.0 and 2.0",
+            ));
+        }
+        mat.specular_intensity = spec;
+    }
+    if let Some(arg) = ov.specular_color {
+        mat.specular_color = expr_as_linear_rgb(&arg.value, "mat")?;
+    }
+    if let Some(thickness) = ov.thickness {
+        if !(thickness.is_finite() && thickness >= 0.0) {
+            return Err(pipe_err(
+                "INVALID_MATERIAL",
+                span,
+                format!("mat thickness must be finite and >= 0.0, got {thickness}"),
+                "set thickness >= 0.0, e.g. 0.5",
+            ));
+        }
+        mat.thickness = thickness;
+    }
+    if let Some(arg) = ov.attenuation {
+        let rgb = expr_as_linear_rgb(&arg.value, "mat")?;
+        if !rgb.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)) {
+            return Err(pipe_err(
+                "INVALID_MATERIAL",
+                span,
+                format!("mat attenuation color must be in [0.0, 1.0], got {rgb:?}"),
+                "pass a #rrggbb hex color or linear RGB in 0.0..=1.0",
+            ));
+        }
+        mat.attenuation_color = rgb;
+    }
+    if let Some(dist) = ov.attenuation_dist {
+        if !(dist.is_finite() && dist >= 0.0) {
+            return Err(pipe_err(
+                "INVALID_MATERIAL",
+                span,
+                format!("mat attenuation_dist must be finite and >= 0.0, got {dist}"),
+                "set attenuation_dist >= 0.0 (0.0 disables attenuation)",
+            ));
+        }
+        mat.attenuation_distance = dist;
+    }
+    apply_stylized_overrides(mat, ov, span)
+}
+
+fn apply_stylized_overrides(
+    mat: &mut crate::Material,
+    ov: &MatOverrides<'_>,
+    span: Span,
+) -> Result<(), StageError> {
+    if let Some(style_name) = &ov.style {
+        let Some(mode) = parse_stylized_mode(style_name) else {
+            return Err(pipe_err(
+                "INVALID_MATERIAL",
+                span,
+                format!("unknown mat style '{style_name}'"),
+                "use one of: \"pbr\", \"toon\", \"hologram\", \"water\", \"dissolve\"",
+            ));
+        };
+        mat.stylized_mode = mode;
+    }
+    if let Some(param) = ov.style_param {
+        if !param.is_finite() {
+            return Err(pipe_err(
+                "INVALID_MATERIAL",
+                span,
+                format!("mat style_param must be finite, got {param}"),
+                "pass a finite float such as 0.5",
+            ));
+        }
+        mat.stylized_param = param;
+    }
+    if let Some(phase) = ov.time {
+        if !phase.is_finite() {
+            return Err(pipe_err(
+                "INVALID_MATERIAL",
+                span,
+                format!("mat time must be finite, got {phase}"),
+                "pass a finite float time offset such as 0.0",
+            ));
+        }
+        mat.time_phase = phase;
+    }
+    Ok(())
 }
 
 fn apply_physical_overrides(
@@ -3716,7 +3961,7 @@ fn apply_physical_overrides(
         require_unit_f32(irid, span, "iridescence", "0.0 and 1.0")?;
         mat.iridescence = irid;
     }
-    Ok(())
+    apply_pbr_next_overrides(mat, ov, span)
 }
 
 fn validate_procedural_tex_override(ov: &MatOverrides<'_>, span: Span) -> Result<(), StageError> {
@@ -3803,26 +4048,11 @@ fn apply_material_overrides(
     }
     apply_physical_overrides(&mut mat, ov, span)?;
     validate_procedural_tex_override(ov, span)?;
-    Ok(MaterialSpec::Custom(CustomMaterialSpec {
-        preset: None,
-        name: (!mat.name.is_empty()).then_some(mat.name),
-        color: Some(ColorSpec::Rgba(mat.base_color)),
-        metallic: Some(mat.metallic),
-        roughness: Some(mat.roughness),
-        emissive: Some(mat.emissive),
-        unlit: Some(mat.unlit),
-        blend: Some(mat.blend),
-        double_sided: Some(mat.double_sided),
-        clearcoat: Some(mat.clearcoat),
-        clearcoat_roughness: Some(mat.clearcoat_roughness),
-        sheen: Some(SheenSpec::from(mat.sheen_color)),
-        sheen_roughness: Some(mat.sheen_roughness),
-        transmission: Some(mat.transmission),
-        ior: Some(mat.ior),
-        iridescence: Some(mat.iridescence),
-        texture: ov.tex.clone(),
-        texture_scale: ov.tex_scale,
-    }))
+    Ok(MaterialSpec::Custom(material_to_custom_spec(
+        &mat,
+        ov.tex.clone(),
+        ov.tex_scale,
+    )))
 }
 
 fn parse_material_call(call: &Call) -> Result<MaterialSpec, StageError> {
@@ -3848,43 +4078,20 @@ fn parse_material_call(call: &Call) -> Result<MaterialSpec, StageError> {
         transmission: av.f32_opt(None, &["transmission"])?,
         ior: av.f32_opt(None, &["ior"])?,
         iridescence: av.f32_opt(None, &["iridescence"])?,
+        anisotropy: av.f32_opt(None, &["anisotropy", "aniso"])?,
+        anisotropy_rotation: av.f32_opt(None, &["anisotropy_rotation", "aniso_rot"])?,
+        specular: av.f32_opt(None, &["specular", "specular_intensity"])?,
+        specular_color: av.take_named(&["specular_color"]),
+        thickness: av.f32_opt(None, &["thickness"])?,
+        attenuation: av.take_named(&["attenuation", "attenuation_color"]),
+        attenuation_dist: av.f32_opt(None, &["attenuation_dist", "attenuation_distance"])?,
+        style: av.str_or_ident_opt(None, &["style", "stylized_mode", "stylized"])?,
+        style_param: av.f32_opt(None, &["style_param", "stylized_param"])?,
+        time: av.f32_opt(None, &["time", "time_phase"])?,
         tex: av.str_or_ident_opt(None, &["tex", "texture"])?,
         tex_scale: av.f32_opt(None, &["tex_scale", "texture_scale", "uv_scale"])?,
     };
-    av.finish(&[
-        "preset",
-        "color",
-        "albedo",
-        "base_color",
-        "metal",
-        "metallic",
-        "rough",
-        "roughness",
-        "emissive",
-        "strength",
-        "emissive_strength",
-        "alpha",
-        "opacity",
-        "double_sided",
-        "unlit",
-        "blend",
-        "name",
-        "clearcoat",
-        "clearcoat_roughness",
-        "clearcoat_rough",
-        "sheen",
-        "sheen_color",
-        "sheen_roughness",
-        "sheen_rough",
-        "transmission",
-        "ior",
-        "iridescence",
-        "tex",
-        "texture",
-        "tex_scale",
-        "texture_scale",
-        "uv_scale",
-    ])?;
+    av.finish(MAT_ALLOWED_NAMED)?;
 
     let base_mat = if let Some(ref p_name) = preset_name {
         let resolved = MaterialPreset::from_name(p_name).ok_or_else(|| {
@@ -3925,6 +4132,68 @@ fn require_unit_f32(val: f32, span: Span, field: &str, range_desc: &str) -> Resu
     }
 }
 
+fn eval_parent(stage: &mut Stage, ids: &[String], call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let target = av.str_or_ident_opt(Some(0), &["target", "parent", "to"])?;
+    av.finish(&["target", "parent", "to"])?;
+    let unparent = target.as_deref().is_none_or(|t| {
+        let trimmed = t.trim();
+        trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("null")
+    });
+    for id in ids {
+        if unparent {
+            stage.unparent(id).map_err(|e| attach_span(e, call.span))?;
+        } else if let Some(parent_id) = target.as_deref() {
+            stage
+                .parent(id, parent_id)
+                .map_err(|e| attach_span(e, call.span))?;
+        }
+    }
+    Ok(())
+}
+
+fn eval_visible(stage: &mut Stage, ids: &[String], call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let vis = av
+        .bool_opt(Some(0), &["visible", "on", "show"])?
+        .unwrap_or(true);
+    av.finish(&["visible", "on", "show"])?;
+    for id in ids {
+        stage
+            .set_visible(id, vis)
+            .map_err(|e| attach_span(e, call.span))?;
+    }
+    Ok(())
+}
+
+fn eval_lod(stage: &mut Stage, ids: &[String], call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let dist = av
+        .f32_opt(Some(0), &["dist", "distance", "d"])?
+        .ok_or_else(|| {
+            pipe_err(
+                "INVALID_ARGUMENT",
+                call.span,
+                "lod() requires a positive distance threshold",
+                "pass lod(dist=10.0, ratio=0.4)",
+            )
+        })?;
+    let ratio = av.f32_opt(Some(1), &["ratio", "r"])?.unwrap_or(0.5);
+    av.finish(&["dist", "distance", "d", "ratio", "r"])?;
+    for id in ids {
+        let mut levels = stage
+            .entity(id)
+            .map_or_else(Vec::new, |e| e.lod_distances.clone());
+        levels.push((dist, ratio));
+        stage
+            .set_lod(id, levels)
+            .map_err(|e| attach_span(e, call.span))?;
+    }
+    Ok(())
+}
+
 fn eval_environment_call(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
     match call.name.as_str() {
         "dir_light" => eval_dir_light(stage, call),
@@ -3940,8 +4209,123 @@ fn eval_environment_call(stage: &mut Stage, call: &Call) -> Result<(), StageErro
         "grade" => eval_grade(stage, call),
         "fxaa" => eval_fxaa(stage, call),
         "shadow_softness" => eval_shadow_softness(stage, call),
+        "clip_plane" => eval_clip_plane(stage, call),
+        "hdr_studio" => eval_hdr_studio(stage, call),
+        "shadow_size" => eval_shadow_size(stage, call),
+        "axes" => eval_axes(stage, call),
+        "grid_lines" => eval_grid_lines(stage, call),
         _ => unreachable!(),
     }
+}
+
+fn eval_clip_plane(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let plane = if let Some(arg) = av.take_named(&["plane"]) {
+        expr_as_vec4_exact(&arg.value, "clip_plane")?
+    } else if let Some(arg) = av.take_named(&["normal", "n"]) {
+        let normal = expr_as_vec3_exact(&arg.value, "clip_plane")?;
+        let d = av
+            .f32_opt(Some(0), &["d", "w", "offset", "dist"])?
+            .unwrap_or(0.0);
+        [normal[0], normal[1], normal[2], d]
+    } else {
+        let nx = av.f32_opt(Some(0), &["nx", "x"])?.ok_or_else(|| {
+            pipe_err(
+                "INVALID_ARGUMENT",
+                call.span,
+                "clip_plane() requires (nx, ny, nz, d)",
+                "pass clip_plane(0, -1, 0, 0)",
+            )
+        })?;
+        let ny = av.f32_opt(Some(1), &["ny", "y"])?.ok_or_else(|| {
+            pipe_err(
+                "INVALID_ARGUMENT",
+                call.span,
+                "clip_plane() requires ny component",
+                "pass clip_plane(0, -1, 0, 0)",
+            )
+        })?;
+        let nz = av.f32_opt(Some(2), &["nz", "z"])?.ok_or_else(|| {
+            pipe_err(
+                "INVALID_ARGUMENT",
+                call.span,
+                "clip_plane() requires nz component",
+                "pass clip_plane(0, -1, 0, 0)",
+            )
+        })?;
+        let d = av
+            .f32_opt(Some(3), &["d", "w", "offset", "dist"])?
+            .unwrap_or(0.0);
+        [nx, ny, nz, d]
+    };
+    av.finish(&[
+        "plane", "normal", "n", "nx", "x", "ny", "y", "nz", "z", "d", "w", "offset", "dist",
+    ])?;
+    let n_len_sq = plane[0] * plane[0] + plane[1] * plane[1] + plane[2] * plane[2];
+    if !(n_len_sq.is_finite() && n_len_sq > 1e-12 && plane[3].is_finite()) {
+        return Err(pipe_err(
+            "INVALID_ARGUMENT",
+            call.span,
+            format!("clip_plane normal must be finite and non-zero, got {plane:?}"),
+            "pass a non-zero normal such as clip_plane(0, -1, 0, 0)",
+        ));
+    }
+    stage
+        .add_clip_plane(plane)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_hdr_studio(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let intensity = av
+        .f32_opt(Some(0), &["intensity", "strength"])?
+        .unwrap_or(1.0);
+    let rot = av.f32_opt(Some(1), &["rot", "rotation"])?.unwrap_or(0.0);
+    av.finish(&["intensity", "strength", "rot", "rotation"])?;
+    stage
+        .set_studio_hdr(intensity, rot)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_shadow_size(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let size = av
+        .u32_opt(Some(0), &["size", "res", "resolution"])?
+        .unwrap_or(1024);
+    av.finish(&["size", "res", "resolution"])?;
+    stage
+        .set_shadow_map_size(size)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_axes(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let size = av.f32_opt(Some(0), &["size", "s", "scale"])?.unwrap_or(1.0);
+    av.finish(&["size", "s", "scale"])?;
+    require_positive_f32(size, call.span, "axes size")?;
+    stage.add_axes(size);
+    Ok(())
+}
+
+fn eval_grid_lines(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let size = av.f32_opt(Some(0), &["size", "s"])?.unwrap_or(10.0);
+    let divs = av.u32_opt(Some(1), &["divs", "divisions"])?.unwrap_or(10);
+    av.finish(&["size", "s", "divs", "divisions"])?;
+    require_positive_f32(size, call.span, "grid_lines size")?;
+    if !(1..=256).contains(&divs) {
+        return Err(pipe_err(
+            "INVALID_ARGUMENT",
+            call.span,
+            format!("grid_lines divs must be in 1..=256, got {divs}"),
+            "pass divs between 1 and 256, e.g. grid_lines(size=10, divs=10)",
+        ));
+    }
+    stage.add_grid_lines(size, divs);
+    Ok(())
 }
 
 fn eval_ssao(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
@@ -4666,26 +5050,7 @@ fn merge_scene_to_geometry(
         if first_mat.is_none()
             && let Some(m) = scene.materials.get(inst.material)
         {
-            first_mat = Some(MaterialSpec::Custom(CustomMaterialSpec {
-                preset: None,
-                name: (!m.name.is_empty()).then(|| m.name.clone()),
-                color: Some(ColorSpec::Rgba(m.base_color)),
-                metallic: Some(m.metallic),
-                roughness: Some(m.roughness),
-                emissive: Some(m.emissive),
-                unlit: Some(m.unlit),
-                blend: Some(m.blend),
-                double_sided: Some(m.double_sided),
-                clearcoat: Some(m.clearcoat),
-                clearcoat_roughness: Some(m.clearcoat_roughness),
-                sheen: Some(SheenSpec::from(m.sheen_color)),
-                sheen_roughness: Some(m.sheen_roughness),
-                transmission: Some(m.transmission),
-                ior: Some(m.ior),
-                iridescence: Some(m.iridescence),
-                texture: None,
-                texture_scale: None,
-            }));
+            first_mat = Some(MaterialSpec::Custom(material_to_custom_spec(m, None, None)));
         }
 
         let base = u32::try_from(vertices.len()).map_err(|_| {
@@ -4760,8 +5125,8 @@ mod tests {
             "spec must contain zero em-dashes"
         );
         assert!(
-            (1400..=2800).contains(&spec.len()),
-            "expected ~550-700 tokens (~1400-2800 chars), got {}",
+            (1400..=3200).contains(&spec.len()),
+            "expected concise compact spec (~1400-3200 chars), got {}",
             spec.len()
         );
         for keyword in [
@@ -4800,6 +5165,16 @@ mod tests {
             "fxaa",
             "shadow_softness",
             "settle_physics",
+            "parent(",
+            "visible(",
+            "lod(",
+            "anisotropy",
+            "attenuation_dist",
+            "clip_plane",
+            "hdr_studio",
+            "shadow_size",
+            "axes(",
+            "grid_lines(",
             "assert(",
         ] {
             assert!(
@@ -5304,5 +5679,82 @@ mod tests {
         let bad_tex = eval_pipe(&mut csg_stage, "x = box(1) | mat(tex=\"unknown_tex\")")
             .expect_err("unknown procedural texture must fail");
         assert_eq!(bad_tex.code, "INVALID_MATERIAL");
+    }
+
+    #[test]
+    fn wave9_hierarchy_visibility_lod_hdr_clip_lines_and_pbr_next_pipe_work() {
+        let mut stage = Stage::new();
+        let script = r#"
+            hdr_studio(intensity=1.25, rot=0.5)
+            clip_plane(0, -1, 0, 0)
+            shadow_size(2048)
+            axes(size=1.5)
+            grid_lines(size=8, divs=4)
+
+            root = box(1, 1, 1)
+                | place(2, 0.5, 0)
+                | mat(color=#cccccc, anisotropy=0.8, specular=1.4, style="toon", style_param=0.4, time=1.2)
+            child = sphere(0.4, segs=24, rings=12)
+                | place(0, 1.2, 0)
+                | parent("root")
+                | lod(dist=10.0, ratio=0.4)
+                | mat(transmission=0.9, ior=1.5, thickness=0.6, attenuation=#22cc88, attenuation_dist=2.0)
+            ghost = box(1, 1, 1) | place(-3, 0.5, 0) | visible(false)
+            holo = cylinder(0.3, 1.0) | place(-1.5, 0.5, 0) | mat(style="hologram", style_param=0.65, time=0.5)
+            water = plane(4, 4) | mat(style="water", time=2.0)
+            diss = octahedron(0.4) | place(0, 0.5, -2) | mat(style="dissolve", style_param=0.35)
+        "#;
+        let rep = eval_pipe(&mut stage, script).expect("wave9 pipe script should succeed");
+        assert_eq!(rep.entities_created.len(), 6);
+        assert_eq!(stage.environment().hdr_env_texture, Some(0));
+        assert!((stage.environment().hdr_env_intensity - 1.25).abs() < 1e-5);
+        assert!((stage.environment().hdr_env_rotation - 0.5).abs() < 1e-5);
+        assert_eq!(stage.environment().clip_planes.len(), 1);
+        assert!((stage.environment().clip_planes[0][1] + 1.0).abs() < 1e-5);
+        assert_eq!(stage.environment().shadow_map_size, 2048);
+        assert_eq!(stage.lines.len(), 6 + 20);
+
+        let (child_min, child_max) = stage.entity_world_bounds("child").expect("child bounds");
+        let child_center = [
+            (child_min[0] + child_max[0]) * 0.5,
+            (child_min[1] + child_max[1]) * 0.5,
+            (child_min[2] + child_max[2]) * 0.5,
+        ];
+        assert!((child_center[0] - 2.0).abs() < 1e-4);
+        assert!((child_center[1] - 1.7).abs() < 1e-4);
+        let lods = &stage.entity("child").expect("child").lod_distances;
+        assert_eq!(lods.len(), 1);
+        assert!((lods[0].0 - 10.0).abs() < 1e-5 && (lods[0].1 - 0.4).abs() < 1e-5);
+
+        let scene = stage.to_scene().expect("scene compiles");
+        scene.validate().expect("scene validates");
+        assert_eq!(scene.instances.len(), 5, "hidden ghost must be omitted");
+        assert!(scene.texture_sampler(0).is_hdr_rgbm);
+
+        let root_mat = &scene.materials[scene.instances[0].material];
+        assert!((root_mat.anisotropy - 0.8).abs() < 1e-5);
+        assert!((root_mat.specular_intensity - 1.4).abs() < 1e-5);
+        assert_eq!(root_mat.stylized_mode, crate::STYLIZED_TOON);
+        assert!((root_mat.stylized_param - 0.4).abs() < 1e-5);
+        assert!((root_mat.time_phase - 1.2).abs() < 1e-5);
+
+        let orb_mat = &scene.materials[scene.instances[1].material];
+        assert!((orb_mat.thickness - 0.6).abs() < 1e-5);
+        assert!((orb_mat.attenuation_distance - 2.0).abs() < 1e-5);
+        assert!(orb_mat.attenuation_color[1] > orb_mat.attenuation_color[0]);
+
+        let holo_mat = &scene.materials[scene.instances[2].material];
+        let water_mat = &scene.materials[scene.instances[3].material];
+        let diss_mat = &scene.materials[scene.instances[4].material];
+        assert_eq!(holo_mat.stylized_mode, crate::STYLIZED_HOLOGRAM);
+        assert_eq!(water_mat.stylized_mode, crate::STYLIZED_WATER);
+        assert_eq!(diss_mat.stylized_mode, crate::STYLIZED_DISSOLVE);
+
+        // Cycle rejection rolls back atomically.
+        let snap = stage.clone();
+        let err = eval_pipe(&mut stage, "root | parent(\"child\")")
+            .expect_err("parent cycle must be rejected");
+        assert_eq!(err.code, "CYCLE_DETECTED");
+        assert_eq!(stage, snap);
     }
 }

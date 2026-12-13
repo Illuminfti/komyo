@@ -18,6 +18,8 @@ pub mod clip;
 pub mod curves;
 pub mod effects;
 pub mod export_glb;
+pub mod hdr;
+pub use hdr::HdrImage;
 pub mod hoshi;
 pub mod mcp;
 pub mod mesh_ops;

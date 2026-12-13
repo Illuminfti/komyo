@@ -97,8 +97,10 @@ pub(crate) struct Batch {
     pub range: Range<u32>,
     pub front: bool,
 }
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Plan {
     opaque: Vec<usize>,
+    transmissive: Vec<usize>,
     blend: Vec<usize>,
     bounds: Vec<Bounds>,
     single_opaque_pair: Option<(usize, usize)>,
@@ -114,12 +116,25 @@ pub(crate) struct Plan {
     pub unlit_models: Vec<Mat4>,
     pub triangles: usize,
     pub has_lit: bool,
+    pub has_transmissive: bool,
+    pub transmissive_range: Range<usize>,
     pub need_poses: bool,
 }
 impl Plan {
     pub fn new(scene: &Scene, bounds: Vec<Bounds>) -> Self {
-        let (mut opaque, blend): (Vec<_>, Vec<_>) = (0..scene.instances.len())
-            .partition(|i| !scene.materials[scene.instances[*i].material].blend);
+        let mut opaque = Vec::new();
+        let mut transmissive = Vec::new();
+        let mut blend = Vec::new();
+        for (idx, inst) in scene.instances.iter().enumerate() {
+            let mat = &scene.materials[inst.material];
+            if mat.transmission > 0.01 {
+                transmissive.push(idx);
+            } else if mat.blend {
+                blend.push(idx);
+            } else {
+                opaque.push(idx);
+            }
+        }
         opaque.sort_unstable_by_key(|i| {
             let x = scene.instances[*i];
             let m = &scene.materials[x.material];
@@ -133,15 +148,16 @@ impl Plan {
                 x.material,
             )
         });
-        let single_opaque_pair = if blend.is_empty() && !scene.instances.is_empty() {
-            let first = scene.instances[0];
-            let uniform = scene.instances[1..]
-                .iter()
-                .all(|inst| inst.geometry == first.geometry && inst.material == first.material);
-            uniform.then_some((first.geometry, first.material))
-        } else {
-            None
-        };
+        let single_opaque_pair =
+            if blend.is_empty() && transmissive.is_empty() && !scene.instances.is_empty() {
+                let first = scene.instances[0];
+                let uniform = scene.instances[1..]
+                    .iter()
+                    .all(|inst| inst.geometry == first.geometry && inst.material == first.material);
+                uniform.then_some((first.geometry, first.material))
+            } else {
+                None
+            };
         let single_models = if single_opaque_pair.is_some() {
             Vec::with_capacity(scene.instances.len())
         } else {
@@ -149,6 +165,7 @@ impl Plan {
         };
         let mut plan = Self {
             opaque,
+            transmissive,
             blend,
             bounds,
             single_opaque_pair,
@@ -164,10 +181,27 @@ impl Plan {
             unlit_models: Vec::new(),
             triangles: 0,
             has_lit: false,
+            has_transmissive: false,
+            transmissive_range: 0..0,
             need_poses: false,
         };
         plan.refresh_bounds_fast(scene);
         plan
+    }
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn opaque_batches(&self) -> &[Batch] {
+        &self.batches[..self.transmissive_range.start]
+    }
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn transmissive_batches(&self) -> &[Batch] {
+        &self.batches[self.transmissive_range.clone()]
+    }
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn blend_batches(&self) -> &[Batch] {
+        &self.batches[self.transmissive_range.end..]
     }
     #[must_use]
     #[allow(dead_code)]
@@ -483,6 +517,8 @@ impl Plan {
         self.unlit_models.clear();
         self.triangles = 0;
         self.has_lit = false;
+        self.has_transmissive = false;
+        self.transmissive_range = 0..0;
         self.need_poses = false;
 
         let planes = frustum_planes(wgpu_vp);
@@ -508,6 +544,7 @@ impl Plan {
                         range: 0..count,
                         front: true,
                     });
+                    self.transmissive_range = 1..1;
                     return true;
                 }
                 if self.unlit_models.capacity() < self.single_models.len() {
@@ -523,6 +560,7 @@ impl Plan {
                     range: 0..count,
                     front: true,
                 });
+                self.transmissive_range = 1..1;
                 return false;
             }
         }
@@ -555,6 +593,7 @@ impl Plan {
                 range: 0..count,
                 front: true,
             });
+            self.transmissive_range = 1..1;
         }
         false
     }
@@ -656,6 +695,8 @@ impl Plan {
         self.unlit_models.clear();
         self.triangles = 0;
         self.has_lit = false;
+        self.has_transmissive = false;
+        self.transmissive_range = 0..0;
         self.need_poses = false;
 
         let bounds = self.bounds[geom];
@@ -690,6 +731,7 @@ impl Plan {
                         range: 0..count,
                         front: true,
                     });
+                    self.transmissive_range = 1..1;
                 }
                 return true;
             }
@@ -726,6 +768,7 @@ impl Plan {
                 range: 0..count,
                 front: true,
             });
+            self.transmissive_range = 1..1;
         }
         true
     }
@@ -741,6 +784,16 @@ impl Plan {
         compact_mode: Option<CompactMode>,
     ) {
         let planes = frustum_planes(vp);
+        if self.transmissive.len() > 1 {
+            let distance = |idx: usize| {
+                let inst = &scene.instances[idx];
+                inst.transform
+                    .transform_point3(self.bounds[inst.geometry].center)
+                    .distance_squared(eye)
+            };
+            self.transmissive
+                .sort_unstable_by(|a, b| distance(*b).total_cmp(&distance(*a)).then(a.cmp(b)));
+        }
         if self.blend.len() > 1 {
             let distance = |idx: usize| {
                 let inst = &scene.instances[idx];
@@ -756,9 +809,11 @@ impl Plan {
         self.unlit_models.clear();
         self.triangles = 0;
         self.has_lit = false;
+        self.has_transmissive = false;
+        self.transmissive_range = 0..0;
         let all_unlit = scene.materials.iter().all(|mat| mat.unlit);
         let allow_skip = !projected_geoms.is_empty() && !force_normals && all_unlit;
-        let active_compact = if all_unlit && !force_normals {
+        let active_compact = if all_unlit && !force_normals && self.transmissive.is_empty() {
             compact_mode
         } else {
             None
@@ -767,52 +822,35 @@ impl Plan {
             self.unlit_models
                 .reserve(scene.instances.len() - self.unlit_models.capacity());
         }
-        let mut last_skipped = false;
-        for &idx in self.opaque.iter().chain(&self.blend) {
-            let inst = scene.instances[idx];
-            if !visible(self.bounds[inst.geometry], inst.transform, &planes) {
-                continue;
+        let mut trans_start = 0usize;
+        let mut trans_end = 0usize;
+        for phase in 0..3u8 {
+            let phase_start = self.batches.len();
+            if phase == 1 {
+                trans_start = phase_start;
+            } else if phase == 2 {
+                trans_end = phase_start;
             }
-            let mat = &scene.materials[inst.material];
-            let lit = !mat.unlit;
-            self.has_lit |= lit;
-            let (skipped, front, base) = if let Some(mode) = active_compact {
-                let front = if mat.double_sided {
-                    true
-                } else {
-                    let ax = inst.transform.x_axis.truncate();
-                    let ay = inst.transform.y_axis.truncate();
-                    let az = inst.transform.z_axis.truncate();
-                    ax.dot(ay.cross(az)) > 0.
+            let len = match phase {
+                0 => self.opaque.len(),
+                1 => self.transmissive.len(),
+                _ => self.blend.len(),
+            };
+            let mut last_skipped = false;
+            for pos in 0..len {
+                let idx = match phase {
+                    0 => self.opaque[pos],
+                    1 => self.transmissive[pos],
+                    _ => self.blend[pos],
                 };
-                if matches!(mode, CompactMode::Mvp(_)) && !mat.double_sided && !front {
-                    // Mirrored single-sided draw needs fragment handedness from world model.
-                    self.collect_inner(scene, vp, eye, projected_geoms, force_normals, None);
-                    return;
+                let inst = scene.instances[idx];
+                if !visible(self.bounds[inst.geometry], inst.transform, &planes) {
+                    continue;
                 }
-                let skip = allow_skip
-                    && projected_geoms.get(inst.geometry).copied().unwrap_or(false)
-                    && mat.emissive.iter().all(|&val| val == 0.)
-                    && if mat.double_sided {
-                        !mat.blend && mat.alpha_cutoff == 0.
-                    } else {
-                        front
-                    };
-                let base =
-                    u32::try_from(self.unlit_models.len()).expect("validated instance budget");
-                if !skip {
-                    let matrix = match mode {
-                        CompactMode::World => inst.transform,
-                        CompactMode::Mvp(gl_vp) => gl_vp * inst.transform,
-                    };
-                    self.unlit_models.push(matrix);
-                }
-                (skip, front, base)
-            } else {
-                let (pose, front) = if lit || force_normals {
-                    let (full_pose, is_front) = Pose::from_lit_with_front(inst.transform);
-                    (Some(full_pose), is_front)
-                } else {
+                let mat = &scene.materials[inst.material];
+                let lit = !mat.unlit;
+                self.has_lit |= lit;
+                let (skipped, front, base) = if let Some(mode) = active_compact {
                     let front = if mat.double_sided {
                         true
                     } else {
@@ -821,6 +859,11 @@ impl Plan {
                         let az = inst.transform.z_axis.truncate();
                         ax.dot(ay.cross(az)) > 0.
                     };
+                    if matches!(mode, CompactMode::Mvp(_)) && !mat.double_sided && !front {
+                        // Mirrored single-sided draw needs fragment handedness from world model.
+                        self.collect_inner(scene, vp, eye, projected_geoms, force_normals, None);
+                        return;
+                    }
                     let skip = allow_skip
                         && projected_geoms.get(inst.geometry).copied().unwrap_or(false)
                         && mat.emissive.iter().all(|&val| val == 0.)
@@ -829,41 +872,77 @@ impl Plan {
                         } else {
                             front
                         };
-                    (
-                        if skip {
-                            None
+                    let base =
+                        u32::try_from(self.unlit_models.len()).expect("validated instance budget");
+                    if !skip {
+                        let matrix = match mode {
+                            CompactMode::World => inst.transform,
+                            CompactMode::Mvp(gl_vp) => gl_vp * inst.transform,
+                        };
+                        self.unlit_models.push(matrix);
+                    }
+                    (skip, front, base)
+                } else {
+                    let (pose, front) = if lit || force_normals {
+                        let (full_pose, is_front) = Pose::from_lit_with_front(inst.transform);
+                        (Some(full_pose), is_front)
+                    } else {
+                        let front = if mat.double_sided {
+                            true
                         } else {
-                            Some(Pose::from_unlit(inst.transform))
-                        },
-                        front,
-                    )
+                            let ax = inst.transform.x_axis.truncate();
+                            let ay = inst.transform.y_axis.truncate();
+                            let az = inst.transform.z_axis.truncate();
+                            ax.dot(ay.cross(az)) > 0.
+                        };
+                        let skip = allow_skip
+                            && projected_geoms.get(inst.geometry).copied().unwrap_or(false)
+                            && mat.emissive.iter().all(|&val| val == 0.)
+                            && if mat.double_sided {
+                                !mat.blend && mat.alpha_cutoff == 0.
+                            } else {
+                                front
+                            };
+                        (
+                            if skip {
+                                None
+                            } else {
+                                Some(Pose::from_unlit(inst.transform))
+                            },
+                            front,
+                        )
+                    };
+                    let base = u32::try_from(self.poses.len()).expect("validated instance budget");
+                    let skip = pose.is_none();
+                    if let Some(entry) = pose {
+                        self.poses.push(entry);
+                    }
+                    (skip, front, base)
                 };
-                let base = u32::try_from(self.poses.len()).expect("validated instance budget");
-                let skip = pose.is_none();
-                if let Some(entry) = pose {
-                    self.poses.push(entry);
+                self.triangles += scene.geometries[inst.geometry].indices.len() / 3;
+                if self.batches.len() > phase_start
+                    && let Some(last) = self.batches.last_mut()
+                    && last.geometry == inst.geometry
+                    && last.material == inst.material
+                    && phase == 0
+                    && !mat.blend
+                    && last_skipped == skipped
+                {
+                    last.front &= front;
+                    last.range.end += 1;
+                } else {
+                    self.batches.push(Batch {
+                        geometry: inst.geometry,
+                        material: inst.material,
+                        range: if skipped { 0..1 } else { base..base + 1 },
+                        front,
+                    });
+                    last_skipped = skipped;
                 }
-                (skip, front, base)
-            };
-            self.triangles += scene.geometries[inst.geometry].indices.len() / 3;
-            if let Some(last) = self.batches.last_mut()
-                && last.geometry == inst.geometry
-                && last.material == inst.material
-                && !mat.blend
-                && last_skipped == skipped
-            {
-                last.front &= front;
-                last.range.end += 1;
-            } else {
-                self.batches.push(Batch {
-                    geometry: inst.geometry,
-                    material: inst.material,
-                    range: if skipped { 0..1 } else { base..base + 1 },
-                    front,
-                });
-                last_skipped = skipped;
             }
         }
+        self.transmissive_range = trans_start..trans_end;
+        self.has_transmissive = trans_end > trans_start;
         self.need_poses = !self.poses.is_empty();
     }
 }
@@ -2129,5 +2208,62 @@ mod tests {
         dst.copy_from_slice(bytemuck::cast_slice(&mirrored));
         assert!(plan.update_single_models_in_place(5).unwrap());
         assert_eq!(plan.single_all_front, Some(false));
+    }
+
+    #[test]
+    fn transmissive_draws_split_after_opaque_and_track_visibility() {
+        let mut scene = Scene {
+            materials: vec![
+                Material::default(),
+                Material {
+                    transmission: 0.95,
+                    ior: 1.5,
+                    ..Default::default()
+                },
+                Material {
+                    blend: true,
+                    ..Default::default()
+                },
+            ],
+            geometries: vec![Geometry::default()],
+            instances: vec![
+                Instance {
+                    geometry: 0,
+                    material: 2,
+                    transform: Mat4::from_translation(Vec3::new(0.0, 0.0, 0.3)),
+                },
+                Instance {
+                    geometry: 0,
+                    material: 1,
+                    transform: Mat4::from_translation(Vec3::new(0.0, 0.0, 0.5)),
+                },
+                Instance {
+                    geometry: 0,
+                    material: 0,
+                    transform: Mat4::from_translation(Vec3::new(0.0, 0.0, 0.7)),
+                },
+            ],
+            ..Default::default()
+        };
+        let bounds = vec![Bounds {
+            center: Vec3::ZERO,
+            half: Vec3::splat(0.1),
+        }];
+        let mut plan = Plan::new(&scene, bounds);
+        plan.collect(&scene, Mat4::IDENTITY, Vec3::ZERO);
+        assert!(plan.has_transmissive);
+        assert_eq!(plan.opaque_batches().len(), 1);
+        assert_eq!(plan.transmissive_batches().len(), 1);
+        assert_eq!(plan.blend_batches().len(), 1);
+        assert_eq!(plan.opaque_batches()[0].material, 0);
+        assert_eq!(plan.transmissive_batches()[0].material, 1);
+        assert_eq!(plan.blend_batches()[0].material, 2);
+        assert_eq!(plan.transmissive_range, 1..2);
+
+        // Moving the transmissive draw outside the frustum disables has_transmissive.
+        scene.instances[1].transform = Mat4::from_translation(Vec3::new(5.0, 0.0, 0.5));
+        plan.collect(&scene, Mat4::IDENTITY, Vec3::ZERO);
+        assert!(!plan.has_transmissive);
+        assert_eq!(plan.transmissive_range, 1..1);
     }
 }

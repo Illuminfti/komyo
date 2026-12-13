@@ -30,6 +30,7 @@ fn main() -> anyhow::Result<()> {
         "schema" => return run_schema(&args),
         "inspect" => return run_inspect(&args),
         "pathtrace" => return run_pathtrace(&args),
+        "hdr-info" => return run_hdr_info(&args),
         "simplify" => return run_simplify(&args),
         "render" | "pack" => {}
         _ => {
@@ -94,7 +95,8 @@ fn print_help() {
     println!(
         "Kōmyō · 光明\n  \
          komyo render <demo|input.glb> <output.png> [width height seconds light]\n  \
-         komyo pathtrace <input.pipe|input.glb|spec.json|demo> <output.png> [width height spp]\n  \
+         komyo pathtrace <input.pipe|input.glb|spec.json|demo> <output.png> [width height spp] [--hdr <file.hdr>]\n  \
+         komyo hdr-info <file.hdr> [--json]\n  \
          komyo simplify <input.glb> <output.glb> [ratio]\n  \
          komyo inspect <input.glb|spec.json|script.pipe> [--json] [--strict] [--topology] [--width W] [--height H]\n  \
          komyo eval <script.pipe|-> [--script <src>] [--strict] [--out <file.glb|file.json|file.png>] [--width W] [--height H]\n  \
@@ -164,22 +166,126 @@ fn write_file_with_dirs(path: &str, bytes: &[u8]) -> anyhow::Result<()> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::cast_precision_loss)]
+fn run_hdr_info(args: &[String]) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let mut input: Option<String> = None;
+    let mut json_out = false;
+    for arg in args.iter().skip(1) {
+        match arg.as_str() {
+            "--json" => json_out = true,
+            flag if flag.starts_with("--") => anyhow::bail!("unknown hdr-info flag '{flag}'"),
+            pos if input.is_none() => input = Some(pos.to_owned()),
+            extra => anyhow::bail!("unexpected hdr-info argument '{extra}'"),
+        }
+    }
+    let path = input.context("missing input .hdr file path")?;
+    let bytes = std::fs::read(&path).with_context(|| format!("reading HDR '{path}'"))?;
+    let img = komyo::hdr::decode_rgbe_hdr(&bytes)?;
+
+    let mut min_lum = f32::INFINITY;
+    let mut min_pos_lum = f32::INFINITY;
+    let mut max_lum = 0.0_f32;
+    let mut sum_lum = 0.0_f64;
+    for &[r, g, b] in &img.rgb {
+        let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).max(0.0);
+        if lum < min_lum {
+            min_lum = lum;
+        }
+        if lum > 1e-9 && lum < min_pos_lum {
+            min_pos_lum = lum;
+        }
+        if lum > max_lum {
+            max_lum = lum;
+        }
+        sum_lum += f64::from(lum);
+    }
+    if !min_lum.is_finite() {
+        min_lum = 0.0;
+    }
+    let mean_lum = if img.rgb.is_empty() {
+        0.0_f64
+    } else {
+        sum_lum / (img.rgb.len() as f64)
+    };
+    let dynamic_range_stops = if max_lum > 0.0 && min_pos_lum.is_finite() && max_lum > min_pos_lum {
+        (max_lum / min_pos_lum).log2()
+    } else {
+        0.0
+    };
+
+    if json_out {
+        let payload = serde_json::json!({
+            "path": path,
+            "width": img.width,
+            "height": img.height,
+            "pixels": img.rgb.len(),
+            "min_luminance": min_lum,
+            "max_luminance": max_lum,
+            "mean_luminance": mean_lum,
+            "dynamic_range_stops": dynamic_range_stops,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!(
+            "hdr-info {path}: {}x{} ({} px), min_lum={min_lum:.6}, max_lum={max_lum:.4}, dynamic_range={dynamic_range_stops:.2} stops",
+            img.width,
+            img.height,
+            img.rgb.len()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn attach_hdr_to_scene(scene: &mut komyo::Scene, hdr_bytes: &[u8]) -> anyhow::Result<()> {
+    let img = komyo::hdr::decode_rgbe_hdr(hdr_bytes)?;
+    let (tex, sampler) = img.to_rgbm_texture_with_sampler();
+    let idx = scene.push_texture_with_sampler(tex, sampler);
+    scene.environment.hdr_env_texture = Some(idx);
+    scene.environment.hdr_env_intensity = 1.0;
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn run_pathtrace(args: &[String]) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use image::ImageEncoder;
-    let input = args
-        .get(1)
+    let mut positional: Vec<&str> = Vec::new();
+    let mut hdr_path: Option<&str> = None;
+    let mut idx = 1_usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--hdr" => {
+                idx += 1;
+                hdr_path = Some(args.get(idx).context("missing --hdr file path")?.as_str());
+            }
+            flag if flag.starts_with("--") => anyhow::bail!("unknown pathtrace flag '{flag}'"),
+            val => positional.push(val),
+        }
+        idx += 1;
+    }
+
+    let input = *positional
+        .first()
         .context("missing input (input.pipe, input.glb, spec.json, or demo)")?;
-    let output = args.get(2).context("missing output PNG path")?;
-    let width = args.get(3).map_or("512", String::as_str).parse::<u32>()?;
-    let height = args.get(4).map_or("384", String::as_str).parse::<u32>()?;
-    let spp = args.get(5).map_or("16", String::as_str).parse::<u32>()?;
+    let output = *positional.get(1).context("missing output PNG path")?;
+    let width = positional.get(2).copied().unwrap_or("512").parse::<u32>()?;
+    let height = positional.get(3).copied().unwrap_or("384").parse::<u32>()?;
+    let spp = positional.get(4).copied().unwrap_or("16").parse::<u32>()?;
     ensure!(width > 0 && height > 0, "width and height must be positive");
     ensure!(spp > 0, "spp must be >= 1");
 
+    let hdr_bytes = hdr_path
+        .map(|path| std::fs::read(path).with_context(|| format!("reading HDR '{path}'")))
+        .transpose()?;
+
     let ext = lower_extension(input);
     let result = if input == "demo" {
-        let scene = komyo::showcase();
+        let mut scene = komyo::showcase();
+        if let Some(bytes) = hdr_bytes.as_deref() {
+            attach_hdr_to_scene(&mut scene, bytes)?;
+        }
         scene.validate()?;
         let cfg = komyo::PathTraceConfig::framed_for_scene(&scene, width, height, spp);
         komyo::pathtrace::render_pathtraced_scene(&scene, &cfg)?
@@ -188,15 +294,24 @@ fn run_pathtrace(args: &[String]) -> anyhow::Result<()> {
             std::fs::read_to_string(input).with_context(|| format!("reading pipe '{input}'"))?;
         let mut stage = komyo::stage::Stage::new();
         komyo::pipe::eval_pipe(&mut stage, &raw)?;
+        if let Some(bytes) = hdr_bytes.as_deref() {
+            stage.load_hdr_bytes(bytes, 1.0, 0.0)?;
+        }
         stage.render_pathtraced(width, height, spp)?
     } else if ext.as_deref() == Some("json") {
         let raw =
             std::fs::read_to_string(input).with_context(|| format!("reading stage '{input}'"))?;
-        let stage = komyo::stage::Stage::from_json(&raw)?;
+        let mut stage = komyo::stage::Stage::from_json(&raw)?;
+        if let Some(bytes) = hdr_bytes.as_deref() {
+            stage.load_hdr_bytes(bytes, 1.0, 0.0)?;
+        }
         stage.render_pathtraced(width, height, spp)?
     } else {
         let bytes = std::fs::read(input).with_context(|| format!("reading GLB '{input}'"))?;
-        let scene = komyo::from_glb(&bytes)?;
+        let mut scene = komyo::from_glb(&bytes)?;
+        if let Some(hdr) = hdr_bytes.as_deref() {
+            attach_hdr_to_scene(&mut scene, hdr)?;
+        }
         scene.validate()?;
         let cfg = komyo::PathTraceConfig::framed_for_scene(&scene, width, height, spp);
         komyo::pathtrace::render_pathtraced_scene(&scene, &cfg)?

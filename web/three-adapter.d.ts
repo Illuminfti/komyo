@@ -1,9 +1,20 @@
-/** Compatible with a live Kōmyō Viewer. No dependency on Three.js typings. */
+/** Compatible with a live Komyo Viewer. No dependency on Three.js typings. */
 export interface UploadTarget {
   upload(description: string, vertices: Float32Array, indices: Uint32Array,
          rgba: Uint8Array, matrices: Float32Array): void;
   setTransforms(matrices: Float32Array): void;
   setVertices(vertices: Float32Array): void;
+  setEnvironment?(json: string): void;
+  setMaterialPhysical?(index: number, json: string): void;
+  setLineBatch?(slot: number, vertices: Float32Array): void;
+  clearLineBatches?(): void;
+  setSpriteBatch?(slot: number, sprites: Float32Array, textureId?: number): void;
+  clearSpriteBatches?(): void;
+  loadHdrEnvironment?(bytes: Uint8Array, intensity?: number, rotation?: number): number;
+  setStudioHdr?(intensity?: number, rotation?: number): number;
+  addTexture?(width: number, height: number, rgba: Uint8Array, samplerJson?: string): number;
+  updateTexture?(texId: number, width: number, height: number, rgba: Uint8Array): void;
+  setClipPlanes?(planes: Float32Array): void;
 }
 
 export interface SceneRoot {

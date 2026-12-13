@@ -120,7 +120,7 @@ pub fn tools_list_value() -> Value {
                     "type": "object",
                     "properties": {
                         "script": { "type": "string", "description": "Komyo-Pipe DSL source." },
-                        "ops": { "type": "array", "description": "Atomic StageOp JSON array." },
+                        "ops": { "type": "array", "description": "Atomic StageOp JSON array (spawn, move, rotate_deg, scale, look_at, set_material, set_light, set_environment, add_light, clear_lights, set_camera, focus, remove, parent, visible, clip_planes, hdr_studio, shadow_size)." },
                         "strict": { "type": "boolean", "description": "Evaluate 9-invariant oracle after apply." },
                         "label": { "type": "string", "description": "CAS revision label." }
                     }
@@ -157,7 +157,8 @@ pub fn tools_list_value() -> Value {
                         "action": { "type": "string", "enum": ["begin", "commit", "revert", "rollback", "log", "diff"] },
                         "rev": { "type": "string", "description": "Target or base revision ID." },
                         "other_rev": { "type": "string", "description": "Second revision ID for diff (default: head)." },
-                        "label": { "type": "string", "description": "Optional commit label." }
+                        "label": { "type": "string", "description": "Optional commit label." },
+                        "ops": { "type": "array", "description": "Optional atomic StageOp array (parent, visible, clip_planes, hdr_studio, shadow_size, etc.) applied before commit." }
                     },
                     "required": ["action"]
                 }
@@ -686,6 +687,30 @@ fn tx_commit(session: &mut McpSession, args: &Value) -> Value {
         .get("label")
         .and_then(Value::as_str)
         .unwrap_or("tx:commit");
+    if let Some(raw_ops) = args.get("ops") {
+        let ops: Vec<StageOp> = match serde_json::from_value(raw_ops.clone()) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return tool_error(
+                    format!("invalid ops array: {err}"),
+                    "provide an array of StageOp objects tagged with \"op\"",
+                );
+            }
+        };
+        let mut staged = session.stage.clone();
+        if let Err(err) = staged.apply_ops(&ops) {
+            return tool_result(
+                &json!({
+                    "error": err.message,
+                    "code": err.code,
+                    "path": err.path,
+                    "hint": err.hint,
+                }),
+                true,
+            );
+        }
+        session.stage = staged;
+    }
     match session.commit_current(label) {
         Ok(rev) => {
             session.tx = None;
@@ -1604,5 +1629,62 @@ mod tests {
             }),
         );
         assert_eq!(r_bad["result"]["isError"], json!(true));
+    }
+
+    #[test]
+    fn mcp_wave9_stage_ops_parent_visible_clip_hdr_and_shadow_size_work() {
+        let mut session = McpSession::new();
+        let (r_spawn, _) = call_tool(
+            &mut session,
+            1,
+            "eval",
+            &json!({
+                "ops": [
+                    { "op": "spawn", "id": "parent_box", "shape": { "type": "box", "size": [1.0, 1.0, 1.0] }, "at": [2.0, 0.5, 0.0] },
+                    { "op": "spawn", "id": "child_orb", "shape": { "type": "sphere", "radius": 0.4 }, "at": [0.0, 1.0, 0.0] },
+                    { "op": "spawn", "id": "solo", "shape": { "type": "box", "size": [1.0, 1.0, 1.0] }, "at": [-2.0, 0.5, 0.0] }
+                ]
+            }),
+        );
+        assert_eq!(r_spawn["result"]["isError"], json!(false));
+
+        let (r_begin, _) = call_tool(&mut session, 2, "tx", &json!({ "action": "begin" }));
+        assert_eq!(r_begin["result"]["isError"], json!(false));
+
+        let (r_commit, _) = call_tool(
+            &mut session,
+            3,
+            "tx",
+            &json!({
+                "action": "commit",
+                "label": "wave9 ops",
+                "ops": [
+                    { "op": "parent", "id": "child_orb", "parent": "parent_box" },
+                    { "op": "visible", "id": "parent_box", "visible": false },
+                    { "op": "clip_planes", "planes": [[0.0, -1.0, 0.0, 0.0]] },
+                    { "op": "hdr_studio", "intensity": 1.3, "rotation": 0.4 },
+                    { "op": "shadow_size", "size": 2048 }
+                ]
+            }),
+        );
+        assert_eq!(r_commit["result"]["isError"], json!(false));
+        assert_eq!(session.stage().environment().shadow_map_size, 2048);
+        assert_eq!(session.stage().environment().clip_planes.len(), 1);
+        assert_eq!(session.stage().environment().hdr_env_texture, Some(0));
+        let scene = session.stage().to_scene().expect("scene compiles");
+        assert_eq!(scene.instances.len(), 1, "hidden parent hides child too");
+
+        // Cycle op through tx commit must fail cleanly without mutating state.
+        let (r_cycle, cycle_payload) = call_tool(
+            &mut session,
+            4,
+            "tx",
+            &json!({
+                "action": "commit",
+                "ops": [{ "op": "parent", "id": "parent_box", "parent": "child_orb" }]
+            }),
+        );
+        assert_eq!(r_cycle["result"]["isError"], json!(true));
+        assert_eq!(cycle_payload["code"], json!("CYCLE_DETECTED"));
     }
 }

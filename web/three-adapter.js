@@ -40,9 +40,56 @@ function pixels(texture) {
   return { width, height, rgba };
 }
 
+function threeWrap(mode) {
+  if (mode === 1001 || mode === 33071) return 'clamp_to_edge';
+  if (mode === 1002 || mode === 33648) return 'mirrored_repeat';
+  return 'repeat';
+}
+
+function threeFilter(minFilter, magFilter) {
+  if (magFilter === 1003 || magFilter === 9728 ||
+      minFilter === 1003 || minFilter === 1004 || minFilter === 1005 ||
+      minFilter === 9728 || minFilter === 9984 || minFilter === 9986) {
+    return 'nearest';
+  }
+  return 'linear';
+}
+
+function textureEntry(width, height, tex) {
+  const entry = { width, height };
+  if (tex) {
+    const wu = threeWrap(tex.wrapS);
+    const wv = threeWrap(tex.wrapT);
+    const f = threeFilter(tex.minFilter, tex.magFilter);
+    if (wu !== 'repeat') entry.wrap_u = wu;
+    if (wv !== 'repeat') entry.wrap_v = wv;
+    if (f !== 'linear') entry.filter = f;
+  }
+  return entry;
+}
+
+function uvTransform(tex, texture, warn) {
+  const sx = tex?.repeat?.x ?? 1, sy = tex?.repeat?.y ?? 1;
+  const cx = tex?.center?.x ?? 0, cy = tex?.center?.y ?? 0;
+  const angle = tex?.rotation || 0, c = Math.cos(angle), s = Math.sin(angle);
+  if (angle && sx !== sy) warn('Rotation with unequal texture scaling is approximate.');
+  const offset = [(tex?.offset?.x || 0) + cx - sx * (c * cx + s * cy),
+    (tex?.offset?.y || 0) + cy - sy * (c * cy - s * cx)];
+  return { texture, offset, scale: [sx, sy], rotation: -angle };
+}
+
 function maps(description, warn) {
-  const textures = new Map(), chunks = [];
+  const textures = new Map(), packedMr = new Map(), packedAlpha = new Map(), equirects = new Map();
+  const chunks = [];
   let size = 0;
+
+  function pushImage(entry, rgba) {
+    if (size + rgba.length > 256 * 1024 * 1024) throw Error('Texture budget exceeds 256 MiB.');
+    const texture = description.textures.push(entry) - 1;
+    chunks.push(rgba);
+    size += rgba.length;
+    return texture;
+  }
 
   function reference(tex, channel = 'rgba') {
     if (!tex) return null;
@@ -61,28 +108,119 @@ function maps(description, warn) {
         return null;
       }
       const { width, height, rgba } = image;
-      if (size + rgba.length > 256 * 1024 * 1024) throw Error('Texture budget exceeds 256 MiB.');
       // The metallic/roughness slot multiplies both factors. Leave the absent
       // channel at one when only one of the source maps was supplied.
       if (channel !== 'rgba') {
         for (let i = channel === 'roughness' ? 2 : 1; i < rgba.length; i += 4) rgba[i] = 255;
       }
-      const texture = description.textures.push({ width, height }) - 1;
-      chunks.push(rgba);
-      size += rgba.length;
-      const sx = tex.repeat?.x ?? 1, sy = tex.repeat?.y ?? 1;
-      const cx = tex.center?.x ?? 0, cy = tex.center?.y ?? 0;
-      const angle = tex.rotation || 0, c = Math.cos(angle), s = Math.sin(angle);
-      if (angle && sx !== sy) warn('Rotation with unequal texture scaling is approximate.');
-      const offset = [(tex.offset?.x || 0) + cx - sx * (c * cx + s * cy),
-        (tex.offset?.y || 0) + cy - sy * (c * cy - s * cx)];
-      variants.set(channel, { texture, offset, scale: [sx, sy], rotation: -angle });
+      const texture = pushImage(textureEntry(width, height, tex), rgba);
+      variants.set(channel, uvTransform(tex, texture, warn));
     }
     return variants.get(channel);
   }
 
+  function packRoughMetal(roughTex, metalTex) {
+    if (!packedMr.has(roughTex)) packedMr.set(roughTex, new Map());
+    const sub = packedMr.get(roughTex);
+    if (sub.has(metalTex)) return sub.get(metalTex);
+    let rImg, mImg;
+    try {
+      rImg = pixels(roughTex);
+      mImg = pixels(metalTex);
+    } catch (error) {
+      warn('Skipped texture. ' + error.message);
+      sub.set(metalTex, null);
+      return null;
+    }
+    const width = Math.max(rImg.width, mImg.width);
+    const height = Math.max(rImg.height, mImg.height);
+    const rgba = new Uint8Array(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      const ry = Math.min(rImg.height - 1, Math.floor((y * rImg.height) / height));
+      const my = Math.min(mImg.height - 1, Math.floor((y * mImg.height) / height));
+      for (let x = 0; x < width; x++) {
+        const rx = Math.min(rImg.width - 1, Math.floor((x * rImg.width) / width));
+        const mx = Math.min(mImg.width - 1, Math.floor((x * mImg.width) / width));
+        const o = (y * width + x) * 4;
+        rgba[o] = 255;
+        rgba[o + 1] = rImg.rgba[(ry * rImg.width + rx) * 4 + 1];
+        rgba[o + 2] = mImg.rgba[(my * mImg.width + mx) * 4 + 2];
+        rgba[o + 3] = 255;
+      }
+    }
+    const texture = pushImage(textureEntry(width, height, roughTex), rgba);
+    const ref = uvTransform(roughTex, texture, warn);
+    sub.set(metalTex, ref);
+    return ref;
+  }
+
+  function packBaseAlpha(baseTex, alphaTex) {
+    if (!alphaTex) return reference(baseTex);
+    const key = baseTex || null;
+    if (!packedAlpha.has(key)) packedAlpha.set(key, new Map());
+    const sub = packedAlpha.get(key);
+    if (sub.has(alphaTex)) return sub.get(alphaTex);
+    let baseImg = null, alphaImg;
+    try {
+      if (baseTex) baseImg = pixels(baseTex);
+      alphaImg = pixels(alphaTex);
+    } catch (error) {
+      warn('Skipped texture. ' + error.message);
+      sub.set(alphaTex, null);
+      return null;
+    }
+    const width = baseImg ? baseImg.width : alphaImg.width;
+    const height = baseImg ? baseImg.height : alphaImg.height;
+    const rgba = new Uint8Array(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      const ay = Math.min(alphaImg.height - 1, Math.floor((y * alphaImg.height) / height));
+      for (let x = 0; x < width; x++) {
+        const ax = Math.min(alphaImg.width - 1, Math.floor((x * alphaImg.width) / width));
+        const o = (y * width + x) * 4;
+        const aVal = alphaImg.rgba[(ay * alphaImg.width + ax) * 4 + 1];
+        if (baseImg) {
+          rgba[o] = baseImg.rgba[o];
+          rgba[o + 1] = baseImg.rgba[o + 1];
+          rgba[o + 2] = baseImg.rgba[o + 2];
+          rgba[o + 3] = Math.round((baseImg.rgba[o + 3] * aVal) / 255);
+        } else {
+          rgba[o] = 255;
+          rgba[o + 1] = 255;
+          rgba[o + 2] = 255;
+          rgba[o + 3] = aVal;
+        }
+      }
+    }
+    const primary = baseTex || alphaTex;
+    const texture = pushImage(textureEntry(width, height, primary), rgba);
+    const ref = uvTransform(primary, texture, warn);
+    sub.set(alphaTex, ref);
+    return ref;
+  }
+
+  function equirectTexture(tex) {
+    if (!tex) return null;
+    if (equirects.has(tex)) return equirects.get(tex);
+    let image;
+    try { image = pixels(tex); }
+    catch (error) {
+      warn('Skipped texture. ' + error.message);
+      equirects.set(tex, null);
+      return null;
+    }
+    const texture = pushImage(
+      { width: image.width, height: image.height, wrap_u: 'repeat', wrap_v: 'clamp_to_edge', filter: 'linear' },
+      image.rgba,
+    );
+    equirects.set(tex, texture);
+    return texture;
+  }
+
   return {
     reference,
+    packRoughMetal,
+    packBaseAlpha,
+    equirectTexture,
     pack() {
       const result = new Uint8Array(size);
       let offset = 0;
@@ -107,7 +245,7 @@ function unitDir(from, to) {
   return len > 1e-6 ? [dx / len, dy / len, dz / len] : [0, -1, 0];
 }
 
-function materials(description, map, warn, canPhysical, physicalList) {
+function materials(description, images, warn, canPhysical) {
   // Material identity is intentional. Equal factors do not imply shared edits.
   const handles = new Map();
   return function material(source, tint, i) {
@@ -121,39 +259,58 @@ function materials(description, map, warn, canPhysical, physicalList) {
     } else if (!source.isMeshStandardMaterial && !source.isMeshBasicMaterial) {
       warn('Non-standard materials are approximated with metallic/roughness shading.');
     }
+    const occTex = source.aoMap || source.occlusionMap || null;
     if (!canPhysical) {
       if (source.clearcoat || source.transmission || source.sheen || source.iridescence || source.anisotropy ||
-          source.aoMap || source.envMap || source.displacementMap || source.alphaMap || source.bumpMap) {
+          occTex || source.envMap || source.displacementMap || source.alphaMap || source.bumpMap) {
         warn('Extra physical layers, environment, occlusion, displacement, alpha and bump maps are ignored.');
       }
-    } else if (source.anisotropy || source.aoMap || source.envMap ||
-        source.displacementMap || source.alphaMap || source.bumpMap) {
-      warn('Anisotropy, environment, occlusion, displacement, alpha and bump maps are ignored.');
+    } else if (source.displacementMap || source.bumpMap) {
+      warn('Displacement and bump maps are ignored.');
     }
     if (source.side === 1) warn('Back-side-only materials are rendered double sided.');
     if (source.normalScale && source.normalScale.x !== source.normalScale.y) {
       warn('The X normal scale is applied to both axes.');
     }
+    const baseMap = source.alphaMap
+      ? images.packBaseAlpha(source.map, source.alphaMap)
+      : images.reference(source.map);
+    const normalMap = images.reference(source.normalMap);
     const rough = source.roughnessMap, metal = source.metalnessMap;
-    if (rough && metal && rough !== metal) warn('Separate metallic map ignored. Supply a packed roughness G / metallic B map.');
+    let mrMap = null;
+    if (rough && metal && rough !== metal) {
+      mrMap = images.packRoughMetal(rough, metal);
+    } else if (rough === metal) {
+      mrMap = images.reference(rough);
+    } else if (rough) {
+      mrMap = images.reference(rough, 'roughness');
+    } else if (metal) {
+      mrMap = images.reference(metal, 'metallic');
+    }
+    const emissiveMap = images.reference(source.emissiveMap);
     const color = source.color, intensity = source.emissiveIntensity ?? 1;
-    const id = description.materials.push({
+    const record = {
       name: source.name || '',
       base_color: [(color?.r ?? 1) * r, (color?.g ?? 1) * g, (color?.b ?? 1) * b, source.opacity ?? 1],
       metallic: source.metalness ?? 0,
       roughness: source.roughness ?? 1,
       emissive: ['r', 'g', 'b'].map(k => (source.emissive?.[k] ?? 0) * intensity),
-      base_map: map(source.map), normal_map: map(source.normalMap),
-      mr_map: rough === metal ? map(rough) : rough ? map(rough, 'roughness') : map(metal, 'metallic'),
-      emissive_map: map(source.emissiveMap),
+      base_map: baseMap,
+      normal_map: normalMap,
+      mr_map: mrMap,
+      emissive_map: emissiveMap,
       normal_scale: source.normalScale?.x ?? 1,
       alpha_cutoff: source.alphaTest || 0,
       blend: Boolean(source.transparent),
       double_sided: source.side === 2 || source.side === 1,
       unlit: Boolean(source.isMeshBasicMaterial),
-    }) - 1;
-    if (canPhysical && (source.isMeshPhysicalMaterial || source.clearcoat || source.transmission ||
-        source.sheen || source.iridescence)) {
+    };
+    if (canPhysical) {
+      if (occTex) {
+        const occRef = images.reference(occTex);
+        if (occRef) record.occlusion = occRef;
+      }
+      record.occlusion_strength = clamp(source.aoMapIntensity ?? source.occlusionStrength ?? 1, 0, 1);
       const clearcoat = clamp(source.clearcoat ?? 0, 0, 1);
       const sc = source.sheenColor;
       const sheenAmt = source.sheen !== undefined ? clamp(source.sheen, 0, 1) : (sc ? 1 : 0);
@@ -167,19 +324,37 @@ function materials(description, map, warn, canPhysical, physicalList) {
       const transmission = clamp(source.transmission ?? 0, 0, 1);
       const iridescence = clamp(source.iridescence ?? 0, 0, 1);
       const ior = clamp(source.ior ?? 1.5, 1, 2.5);
-      if (clearcoat > 0 || sheenColor[0] > 0 || sheenColor[1] > 0 || sheenColor[2] > 0 ||
-          transmission > 0 || iridescence > 0 || Math.abs(ior - 1.5) > 1e-4) {
-        physicalList.push([id, {
-          clearcoat,
-          clearcoat_roughness: clamp(source.clearcoatRoughness ?? 0.1, 0.04, 1),
-          sheen_color: sheenColor,
-          sheen_roughness: clamp(source.sheenRoughness ?? 0.5, 0.04, 1),
-          transmission,
-          ior,
-          iridescence,
-        }]);
-      }
+      const anisotropy = clamp(source.anisotropy ?? 0, 0, 1);
+      const anisotropyRotation = Number.isFinite(source.anisotropyRotation) ? source.anisotropyRotation : 0;
+      const specularIntensity = clamp(source.specularIntensity ?? 1, 0, 2);
+      const spc = source.specularColor;
+      const specularColor = spc
+        ? [Math.max(0, spc.r ?? 1), Math.max(0, spc.g ?? 1), Math.max(0, spc.b ?? 1)]
+        : [1, 1, 1];
+      const thickness = Math.max(0, Number.isFinite(source.thickness) ? source.thickness : 0);
+      const ac = source.attenuationColor;
+      const attenuationColor = ac
+        ? [clamp(ac.r ?? 1, 0, 1), clamp(ac.g ?? 1, 0, 1), clamp(ac.b ?? 1, 0, 1)]
+        : [1, 1, 1];
+      const attDist = Number.isFinite(source.attenuationDistance) && source.attenuationDistance > 0
+        ? source.attenuationDistance
+        : 0;
+      record.clearcoat = clearcoat;
+      record.clearcoat_roughness = clamp(source.clearcoatRoughness ?? 0.1, 0.04, 1);
+      record.sheen_color = sheenColor;
+      record.sheen_roughness = clamp(source.sheenRoughness ?? 0.5, 0.04, 1);
+      record.transmission = transmission;
+      record.ior = ior;
+      record.iridescence = iridescence;
+      record.anisotropy = anisotropy;
+      record.anisotropy_rotation = anisotropyRotation;
+      record.specular_intensity = specularIntensity;
+      record.specular_color = specularColor;
+      record.thickness = thickness;
+      record.attenuation_color = attenuationColor;
+      record.attenuation_distance = attDist;
     }
+    const id = description.materials.push(record) - 1;
     variants.set(key, id);
     return id;
   };
@@ -334,22 +509,132 @@ function updateFlatFrom(start, scene, meshes, trs, matrices, count) {
   return true;
 }
 
+function writeWorldPoint(e, x, y, z, dst, o) {
+  dst[o] = e[0] * x + e[4] * y + e[8] * z + e[12];
+  dst[o + 1] = e[1] * x + e[5] * y + e[9] * z + e[13];
+  dst[o + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
+}
+
+function packLineObject(obj, scratch) {
+  const g = obj.geometry;
+  const pos = g?.attributes?.position;
+  if (!pos || pos.count < 2) return null;
+  const idx = g.index;
+  const total = idx ? idx.count : pos.count;
+  const range = g.drawRange || { start: 0, count: Infinity };
+  const start = Math.max(0, range.start || 0);
+  const end = Math.min(total, start + (range.count ?? total));
+  const count = end - start;
+  if (count < 2) return null;
+
+  let vertCount;
+  if (obj.isLineSegments) {
+    vertCount = count - (count % 2);
+  } else if (obj.isLineLoop) {
+    vertCount = count * 2;
+  } else {
+    vertCount = (count - 1) * 2;
+  }
+  if (vertCount <= 0) return null;
+
+  const needed = vertCount * 7;
+  const out = scratch && scratch.length === needed ? scratch : new Float32Array(needed);
+  const mat = obj.material;
+  const br = mat?.color?.r ?? 1, bg = mat?.color?.g ?? 1, bb = mat?.color?.b ?? 1;
+  const ba = mat?.opacity ?? 1;
+  const col = mat?.vertexColors ? g.attributes.color : null;
+  const e = obj.matrixWorld.elements;
+
+  const emitVert = (rawIdx, dstOff) => {
+    const vi = idx ? idx.getX(rawIdx) : rawIdx;
+    writeWorldPoint(e, pos.getX(vi), pos.getY(vi), pos.getZ(vi), out, dstOff);
+    if (col) {
+      out[dstOff + 3] = col.getX(vi) * br;
+      out[dstOff + 4] = col.getY(vi) * bg;
+      out[dstOff + 5] = col.getZ(vi) * bb;
+      out[dstOff + 6] = (col.itemSize === 4 ? col.getW(vi) : 1) * ba;
+    } else {
+      out[dstOff + 3] = br;
+      out[dstOff + 4] = bg;
+      out[dstOff + 5] = bb;
+      out[dstOff + 6] = ba;
+    }
+  };
+
+  if (obj.isLineSegments) {
+    for (let i = 0; i < vertCount; i++) emitVert(start + i, i * 7);
+  } else if (obj.isLineLoop) {
+    let w = 0;
+    for (let i = 0; i < count; i++) {
+      emitVert(start + i, w);
+      emitVert(start + ((i + 1) % count), w + 7);
+      w += 14;
+    }
+  } else {
+    let w = 0;
+    for (let i = 0; i < count - 1; i++) {
+      emitVert(start + i, w);
+      emitVert(start + i + 1, w + 7);
+      w += 14;
+    }
+  }
+  return out;
+}
+
+function packPointsObject(obj, scratch) {
+  const g = obj.geometry;
+  const pos = g?.attributes?.position;
+  if (!pos || pos.count === 0) return null;
+  const count = pos.count;
+  const needed = count * 12;
+  const out = scratch && scratch.length === needed ? scratch : new Float32Array(needed);
+  const mat = obj.material;
+  const br = mat?.color?.r ?? 1, bg = mat?.color?.g ?? 1, bb = mat?.color?.b ?? 1;
+  const ba = mat?.opacity ?? 1;
+  const rawSize = Number.isFinite(mat?.size) ? mat.size : 1;
+  const size = Math.max(0.001, mat?.sizeAttenuation === false ? rawSize * 0.02 : rawSize);
+  const col = mat?.vertexColors ? g.attributes.color : null;
+  const e = obj.matrixWorld.elements;
+  for (let i = 0; i < count; i++) {
+    const o = i * 12;
+    writeWorldPoint(e, pos.getX(i), pos.getY(i), pos.getZ(i), out, o);
+    out[o + 3] = size;
+    if (col) {
+      out[o + 4] = col.getX(i) * br;
+      out[o + 5] = col.getY(i) * bg;
+      out[o + 6] = col.getZ(i) * bb;
+      out[o + 7] = (col.itemSize === 4 ? col.getW(i) : 1) * ba;
+    } else {
+      out[o + 4] = br;
+      out[o + 5] = bg;
+      out[o + 6] = bb;
+      out[o + 7] = ba;
+    }
+    out[o + 8] = 0; out[o + 9] = 0; out[o + 10] = 1; out[o + 11] = 1;
+  }
+  return out;
+}
+
 export function importThree(viewer, scene) {
   const warnings = new Set(), warn = message => warnings.add(message);
   const canEnv = typeof viewer.setEnvironment === 'function';
   const canPhysical = typeof viewer.setMaterialPhysical === 'function';
+  const canLines = typeof viewer.setLineBatch === 'function';
+  const canSprites = typeof viewer.setSpriteBatch === 'function';
   const description = { geometries: [], materials: [], textures: [], instances: [] };
   const images = maps(description, warn);
-  const physicalMaterials = [];
-  const material = materials(description, images.reference, warn, canPhysical, physicalMaterials);
+  const material = materials(description, images, warn, canPhysical);
   const geometry = new Map(), parts = [];
   const simpleMeshes = [], simpleOffsets = [];
   const instancedMeshes = [], instancedOffsets = [], instancedCounts = [];
   const poseMeshes = [], poseSources = [], poseStarts = [];
+  const lineObjects = [], spriteEntries = [], pointsEntries = [];
   const extractedLights = [];
   const ambientSky = [0, 0, 0], ambientGround = [0, 0, 0];
   let hasAmbient = false;
   let fogConfig = null;
+  let bgConfig = null;
+  let hdrEnvConfig = null;
   let numFloats = 0, numIndices = 0;
   if (!canEnv) {
     if (scene.fog || scene.background || scene.environment || scene.overrideMaterial) {
@@ -370,8 +655,40 @@ export function importThree(viewer, scene) {
         warn('Unsupported scene fog type was ignored.');
       }
     }
-    if (scene.background || scene.environment || scene.overrideMaterial) {
-      warn('Scene background, environment and override material are ignored.');
+    if (scene.background) {
+      const bg = scene.background;
+      if (bg.isColor) {
+        bgConfig = {
+          sky_mode: 'solid',
+          sky_color: [Math.max(0, bg.r ?? 0), Math.max(0, bg.g ?? 0), Math.max(0, bg.b ?? 0)],
+        };
+      } else if (bg.isCubeTexture) {
+        warn('CubeTexture background is not supported; use an equirectangular texture or Color.');
+      } else if (bg.isTexture) {
+        const texId = images.equirectTexture(bg);
+        if (texId !== null) {
+          hdrEnvConfig = {
+            hdr_env_texture: texId,
+            hdr_env_intensity: clamp(scene.backgroundIntensity ?? 1, 0, 10),
+            hdr_env_rotation: Number.isFinite(scene.backgroundRotation?.y) ? scene.backgroundRotation.y : 0,
+          };
+        }
+      }
+    }
+    if (scene.environment && !hdrEnvConfig) {
+      const envTex = scene.environment;
+      if (envTex.isCubeTexture) {
+        warn('CubeTexture environment is not supported; use an equirectangular texture.');
+      } else if (envTex.isTexture) {
+        const texId = images.equirectTexture(envTex);
+        if (texId !== null) {
+          hdrEnvConfig = {
+            hdr_env_texture: texId,
+            hdr_env_intensity: clamp(scene.environmentIntensity ?? 1, 0, 10),
+            hdr_env_rotation: Number.isFinite(scene.environmentRotation?.y) ? scene.environmentRotation.y : 0,
+          };
+        }
+      }
     }
   }
 
@@ -446,8 +763,34 @@ export function importThree(viewer, scene) {
       }
       return;
     }
-    if (mesh.isLine || mesh.isSprite || mesh.isPoints || mesh.isBatchedMesh) {
+    if (mesh.isBatchedMesh) {
       warn('Lines, sprites, points and BatchedMesh are skipped.');
+      return;
+    }
+    if (mesh.isLine) {
+      if (canLines) {
+        lineObjects.push({ obj: mesh, scratch: null });
+      } else {
+        warn('Lines, sprites, points and BatchedMesh are skipped.');
+      }
+      return;
+    }
+    if (mesh.isSprite) {
+      if (canSprites) {
+        const texRef = mesh.material?.map ? images.reference(mesh.material.map) : null;
+        spriteEntries.push({ obj: mesh, texRef });
+      } else {
+        warn('Lines, sprites, points and BatchedMesh are skipped.');
+      }
+      return;
+    }
+    if (mesh.isPoints) {
+      if (canSprites) {
+        const texRef = mesh.material?.map ? images.reference(mesh.material.map) : null;
+        pointsEntries.push({ obj: mesh, texRef, scratch: null });
+      } else {
+        warn('Lines, sprites, points and BatchedMesh are skipped.');
+      }
       return;
     }
     if (!mesh.isMesh) return;
@@ -464,11 +807,12 @@ export function importThree(viewer, scene) {
     const variants = geometry.get(owner);
     const total = g.index?.count ?? attr.position.count;
     const range = g.drawRange || { start: 0, count: Infinity };
-    const grouped = Array.isArray(mesh.material);
+    const overrideMat = canEnv && scene.overrideMaterial ? scene.overrideMaterial : null;
+    const grouped = !overrideMat && Array.isArray(mesh.material);
     const groups = grouped ? g.groups : [{ start: 0, count: total }];
     if (!groups.length) warn('Multi-material mesh has no draw groups and was skipped.');
     for (const group of groups) {
-      const m = grouped ? mesh.material[group.materialIndex] : mesh.material;
+      const m = overrideMat || (grouped ? mesh.material[group.materialIndex] : mesh.material);
       if (!m || m.visible === false) continue;
       const start = Math.max(0, range.start, group.start);
       const end = Math.min(total, range.start + range.count, group.start + group.count);
@@ -509,7 +853,26 @@ export function importThree(viewer, scene) {
     }
   });
 
-  if (!description.instances.length) throw Error('No visible triangles in the scene.');
+  const hasOverlays = lineObjects.length > 0 || spriteEntries.length > 0 || pointsEntries.length > 0;
+  if (!description.instances.length) {
+    if (!hasOverlays) throw Error('No visible triangles in the scene.');
+    const holderVerts = new Float32Array([
+      0, -1e6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+      1e-4, -1e6, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0,
+      0, -1e6, 1e-4, 0, 1, 0, 0, 1, 0, 0, 0, 0,
+    ]);
+    const holderIdx = new Uint32Array([0, 1, 2]);
+    parts.push({ vertices: holderVerts, indices: holderIdx, source: new Uint32Array([0, 1, 2]) });
+    numFloats += holderVerts.length;
+    numIndices += 3;
+    const gId = description.geometries.push({ vertex_count: 3, index_count: 3 }) - 1;
+    const mId = description.materials.push({
+      name: '', base_color: [0, 0, 0, 0], metallic: 0, roughness: 1, emissive: [0, 0, 0],
+      base_map: null, normal_map: null, mr_map: null, emissive_map: null,
+      normal_scale: 1, alpha_cutoff: 0.5, blend: false, double_sided: false, unlit: true,
+    }) - 1;
+    description.instances.push({ geometry: gId, material: mId });
+  }
   const vertices = new Float32Array(numFloats), indices = new Uint32Array(numIndices);
   let v = 0, j = 0;
   for (const part of parts) {
@@ -519,6 +882,9 @@ export function importThree(viewer, scene) {
     j += part.indices.length;
   }
   const matrices = new Float32Array(description.instances.length * 16);
+  if (simpleMeshes.length === 0 && instancedMeshes.length === 0 && description.instances.length === 1) {
+    matrices[0] = 1; matrices[5] = 1; matrices[10] = 1; matrices[15] = 1;
+  }
   const simpleCount = simpleMeshes.length;
   const instancedCount = instancedMeshes.length;
   const poseCount = poseMeshes.length;
@@ -560,7 +926,7 @@ export function importThree(viewer, scene) {
       if (typeof nodes[k].quaternion?._x !== 'number') hasPrivateQuat = false;
       if (k > 0 && nodeParents[k] >= 0) hasChild[nodeParents[k]] = 1;
     }
-    if (instancedCount === 0 && simpleCount === nodeCount - 1 && hasPrivateQuat) {
+    if (instancedCount === 0 && !hasOverlays && simpleCount === nodeCount - 1 && hasPrivateQuat) {
       isFlatDirect = true;
       for (let i = 0; i < simpleCount; i++) {
         if (simpleMeshes[i] !== nodes[i + 1] || simpleMeshes[i].parent !== scene || simpleOffsetArr[i] !== i * 16) {
@@ -804,13 +1170,75 @@ export function importThree(viewer, scene) {
       }
     }
   }
-  viewer.upload(JSON.stringify(description), vertices, indices, images.pack(), matrices);
-  if (canPhysical && physicalMaterials.length > 0) {
-    for (let i = 0; i < physicalMaterials.length; i++) {
-      viewer.setMaterialPhysical(physicalMaterials[i][0], JSON.stringify(physicalMaterials[i][1]));
+  function syncOverlays() {
+    if (!hasOverlays) return;
+    if (canLines && lineObjects.length > 0) {
+      for (let i = 0; i < lineObjects.length; i++) {
+        const entry = lineObjects[i];
+        entry.obj.updateWorldMatrix(true, false);
+        const packed = packLineObject(entry.obj, entry.scratch);
+        entry.scratch = packed;
+        viewer.setLineBatch(i, packed || new Float32Array(0));
+      }
+    }
+    if (canSprites && (spriteEntries.length > 0 || pointsEntries.length > 0)) {
+      let spriteSlot = 0;
+      if (spriteEntries.length > 0) {
+        const byTex = new Map();
+        for (let i = 0; i < spriteEntries.length; i++) {
+          const entry = spriteEntries[i];
+          entry.obj.updateWorldMatrix(true, false);
+          const key = entry.texRef ? entry.texRef.texture : -1;
+          let list = byTex.get(key);
+          if (!list) {
+            list = [];
+            byTex.set(key, list);
+          }
+          list.push(entry);
+        }
+        for (const [texKey, list] of byTex) {
+          const buf = new Float32Array(list.length * 12);
+          for (let i = 0; i < list.length; i++) {
+            const { obj, texRef } = list[i];
+            const e = obj.matrixWorld.elements;
+            const sx = Math.hypot(e[0], e[1], e[2]);
+            const sy = Math.hypot(e[4], e[5], e[6]);
+            const size = Math.max(1e-4, sx, sy);
+            const mat = obj.material;
+            const o = i * 12;
+            buf[o] = e[12];
+            buf[o + 1] = e[13];
+            buf[o + 2] = e[14];
+            buf[o + 3] = size;
+            buf[o + 4] = mat?.color?.r ?? 1;
+            buf[o + 5] = mat?.color?.g ?? 1;
+            buf[o + 6] = mat?.color?.b ?? 1;
+            buf[o + 7] = mat?.opacity ?? 1;
+            const u0 = texRef?.offset?.[0] ?? 0;
+            const v0 = texRef?.offset?.[1] ?? 0;
+            const su = texRef?.scale?.[0] ?? 1;
+            const sv = texRef?.scale?.[1] ?? 1;
+            buf[o + 8] = u0;
+            buf[o + 9] = v0;
+            buf[o + 10] = u0 + su;
+            buf[o + 11] = v0 + sv;
+          }
+          viewer.setSpriteBatch(spriteSlot++, buf, texKey >= 0 ? texKey : undefined);
+        }
+      }
+      for (let i = 0; i < pointsEntries.length; i++) {
+        const entry = pointsEntries[i];
+        entry.obj.updateWorldMatrix(true, false);
+        const packed = packPointsObject(entry.obj, entry.scratch);
+        entry.scratch = packed;
+        const texId = entry.texRef ? entry.texRef.texture : undefined;
+        viewer.setSpriteBatch(spriteSlot++, packed || new Float32Array(0), texId);
+      }
     }
   }
-  if (canEnv && (extractedLights.length > 0 || hasAmbient || fogConfig !== null)) {
+  viewer.upload(JSON.stringify(description), vertices, indices, images.pack(), matrices);
+  if (hasOverlays) syncOverlays();
+  if (canEnv && (extractedLights.length > 0 || hasAmbient || fogConfig !== null || bgConfig !== null || hdrEnvConfig !== null)) {
     const env = {};
     if (extractedLights.length > 0) env.lights = extractedLights;
     if (hasAmbient) {
@@ -819,12 +1247,15 @@ export function importThree(viewer, scene) {
       env.ambient_intensity = 1;
     }
     if (fogConfig !== null) Object.assign(env, fogConfig);
+    if (bgConfig !== null) Object.assign(env, bgConfig);
+    if (hdrEnvConfig !== null) Object.assign(env, hdrEnvConfig);
     viewer.setEnvironment(JSON.stringify(env));
   }
   function syncGeneral() {
     update();
     viewer.setTransforms(matrices);
     if (poseCount > 0) viewer.setVertices(vertices);
+    if (hasOverlays) syncOverlays();
   }
   function syncFlat() {
     if (scene.parent === null && !hadParent && scene.matrixAutoUpdate &&

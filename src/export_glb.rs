@@ -9,7 +9,9 @@ use std::collections::{BTreeSet, HashMap};
 use image::ImageEncoder;
 use serde::Serialize;
 
-use crate::{Geometry, Material, Scene, Texture, TextureRef};
+use crate::{
+    Geometry, Material, SamplerFilter, SamplerWrap, Scene, Texture, TextureRef, TextureSampler,
+};
 
 const GLB_MAGIC: &[u8; 4] = b"glTF";
 const GLB_VERSION: u32 = 2;
@@ -23,6 +25,11 @@ const COMPONENT_FLOAT: u32 = 5126;
 const TARGET_ARRAY_BUFFER: u32 = 34_962;
 const TARGET_ELEMENT_ARRAY_BUFFER: u32 = 34_963;
 const MODE_TRIANGLES: u32 = 4;
+const WRAP_REPEAT: u32 = 10_497;
+const WRAP_CLAMP_TO_EDGE: u32 = 33_071;
+const WRAP_MIRRORED_REPEAT: u32 = 33_648;
+const FILTER_NEAREST: u32 = 9728;
+const FILTER_LINEAR: u32 = 9729;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +42,8 @@ struct GltfDocument {
     nodes: Vec<GltfNode>,
     meshes: Vec<GltfMesh>,
     materials: Vec<GltfMaterial>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    samplers: Vec<GltfSampler>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     textures: Vec<GltfTexture>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -124,7 +133,20 @@ struct GltfImage {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GltfSampler {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mag_filter: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_filter: Option<u32>,
+    wrap_s: u32,
+    wrap_t: u32,
+}
+
+#[derive(Serialize)]
 struct GltfTexture {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampler: Option<usize>,
     source: usize,
 }
 
@@ -160,6 +182,16 @@ struct GltfNormalTextureInfo {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GltfOcclusionTextureInfo {
+    index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strength: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extensions: Option<GltfTextureExtensions>,
+}
+
+#[derive(Serialize)]
 struct EmptyObject {}
 
 #[derive(Serialize)]
@@ -169,6 +201,61 @@ struct EmissiveStrength {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClearcoatExt {
+    clearcoat_factor: f32,
+    clearcoat_roughness_factor: f32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SheenExt {
+    sheen_color_factor: [f32; 3],
+    sheen_roughness_factor: f32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TransmissionExt {
+    transmission_factor: f32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IorExt {
+    ior: f32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IridescenceExt {
+    iridescence_factor: f32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SpecularExt {
+    specular_factor: f32,
+    specular_color_factor: [f32; 3],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VolumeExt {
+    thickness_factor: f32,
+    attenuation_color: [f32; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attenuation_distance: Option<f32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AnisotropyExt {
+    anisotropy_strength: f32,
+    anisotropy_rotation: f32,
+}
+
+#[derive(Default, Serialize)]
 struct GltfMaterialExtensions {
     #[serde(
         rename = "KHR_materials_unlit",
@@ -180,6 +267,58 @@ struct GltfMaterialExtensions {
         skip_serializing_if = "Option::is_none"
     )]
     emissive_strength: Option<EmissiveStrength>,
+    #[serde(
+        rename = "KHR_materials_clearcoat",
+        skip_serializing_if = "Option::is_none"
+    )]
+    clearcoat: Option<ClearcoatExt>,
+    #[serde(
+        rename = "KHR_materials_sheen",
+        skip_serializing_if = "Option::is_none"
+    )]
+    sheen: Option<SheenExt>,
+    #[serde(
+        rename = "KHR_materials_transmission",
+        skip_serializing_if = "Option::is_none"
+    )]
+    transmission: Option<TransmissionExt>,
+    #[serde(rename = "KHR_materials_ior", skip_serializing_if = "Option::is_none")]
+    ior: Option<IorExt>,
+    #[serde(
+        rename = "KHR_materials_iridescence",
+        skip_serializing_if = "Option::is_none"
+    )]
+    iridescence: Option<IridescenceExt>,
+    #[serde(
+        rename = "KHR_materials_specular",
+        skip_serializing_if = "Option::is_none"
+    )]
+    specular: Option<SpecularExt>,
+    #[serde(
+        rename = "KHR_materials_volume",
+        skip_serializing_if = "Option::is_none"
+    )]
+    volume: Option<VolumeExt>,
+    #[serde(
+        rename = "KHR_materials_anisotropy",
+        skip_serializing_if = "Option::is_none"
+    )]
+    anisotropy: Option<AnisotropyExt>,
+}
+
+impl GltfMaterialExtensions {
+    fn is_empty(&self) -> bool {
+        self.unlit.is_none()
+            && self.emissive_strength.is_none()
+            && self.clearcoat.is_none()
+            && self.sheen.is_none()
+            && self.transmission.is_none()
+            && self.ior.is_none()
+            && self.iridescence.is_none()
+            && self.specular.is_none()
+            && self.volume.is_none()
+            && self.anisotropy.is_none()
+    }
 }
 
 #[derive(Serialize)]
@@ -202,6 +341,8 @@ struct GltfMaterial {
     pbr_metallic_roughness: GltfPbrMetallicRoughness,
     #[serde(skip_serializing_if = "Option::is_none")]
     normal_texture: Option<GltfNormalTextureInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    occlusion_texture: Option<GltfOcclusionTextureInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     emissive_texture: Option<GltfTextureInfo>,
     emissive_factor: [f32; 3],
@@ -371,8 +512,50 @@ fn write_geometry(
     })
 }
 
+const fn wrap_code(wrap: SamplerWrap) -> u32 {
+    match wrap {
+        SamplerWrap::Repeat => WRAP_REPEAT,
+        SamplerWrap::ClampToEdge => WRAP_CLAMP_TO_EDGE,
+        SamplerWrap::MirroredRepeat => WRAP_MIRRORED_REPEAT,
+    }
+}
+
+const fn filter_code(filter: SamplerFilter) -> u32 {
+    match filter {
+        SamplerFilter::Linear => FILTER_LINEAR,
+        SamplerFilter::Nearest => FILTER_NEAREST,
+    }
+}
+
+fn sampler_index(
+    sampler: TextureSampler,
+    samplers: &mut Vec<GltfSampler>,
+    cache: &mut HashMap<(SamplerWrap, SamplerWrap, SamplerFilter), usize>,
+) -> Option<usize> {
+    if sampler.wrap_u == SamplerWrap::Repeat
+        && sampler.wrap_v == SamplerWrap::Repeat
+        && sampler.filter == SamplerFilter::Linear
+    {
+        return None;
+    }
+    let key = (sampler.wrap_u, sampler.wrap_v, sampler.filter);
+    let idx = *cache.entry(key).or_insert_with(|| {
+        let id = samplers.len();
+        let filter = filter_code(sampler.filter);
+        samplers.push(GltfSampler {
+            mag_filter: Some(filter),
+            min_filter: Some(filter),
+            wrap_s: wrap_code(sampler.wrap_u),
+            wrap_t: wrap_code(sampler.wrap_v),
+        });
+        id
+    });
+    Some(idx)
+}
+
 fn write_texture(
     tex: &Texture,
+    sampler: Option<usize>,
     bin: &mut Vec<u8>,
     views: &mut Vec<GltfBufferView>,
     images: &mut Vec<GltfImage>,
@@ -396,7 +579,10 @@ fn write_texture(
         buffer_view: view_idx,
         mime_type: "image/png",
     });
-    textures.push(GltfTexture { source: image_idx });
+    textures.push(GltfTexture {
+        sampler,
+        source: image_idx,
+    });
     Ok(())
 }
 
@@ -434,6 +620,85 @@ fn build_texture_info(
     })
 }
 
+fn build_material_extensions(
+    mat: &Material,
+    emissive_strength: Option<EmissiveStrength>,
+    extensions_used: &mut BTreeSet<&'static str>,
+) -> Option<GltfMaterialExtensions> {
+    let mut ext = GltfMaterialExtensions {
+        emissive_strength,
+        ..GltfMaterialExtensions::default()
+    };
+    if mat.unlit {
+        extensions_used.insert("KHR_materials_unlit");
+        ext.unlit = Some(EmptyObject {});
+    }
+    if mat.clearcoat > 0.0 {
+        extensions_used.insert("KHR_materials_clearcoat");
+        ext.clearcoat = Some(ClearcoatExt {
+            clearcoat_factor: clean_f32(mat.clearcoat),
+            clearcoat_roughness_factor: clean_f32(mat.clearcoat_roughness),
+        });
+    }
+    if mat.sheen_color.iter().any(|&c| c > 0.0) {
+        extensions_used.insert("KHR_materials_sheen");
+        ext.sheen = Some(SheenExt {
+            sheen_color_factor: mat.sheen_color.map(clean_f32),
+            sheen_roughness_factor: clean_f32(mat.sheen_roughness),
+        });
+    }
+    if mat.transmission > 0.0 {
+        extensions_used.insert("KHR_materials_transmission");
+        ext.transmission = Some(TransmissionExt {
+            transmission_factor: clean_f32(mat.transmission),
+        });
+    }
+    if (mat.ior - 1.5).abs() > 1e-5 {
+        extensions_used.insert("KHR_materials_ior");
+        ext.ior = Some(IorExt {
+            ior: clean_f32(mat.ior),
+        });
+    }
+    if mat.iridescence > 0.0 {
+        extensions_used.insert("KHR_materials_iridescence");
+        ext.iridescence = Some(IridescenceExt {
+            iridescence_factor: clean_f32(mat.iridescence),
+        });
+    }
+    if (mat.specular_intensity - 1.0).abs() > 1e-5
+        || mat.specular_color.iter().any(|&c| (c - 1.0).abs() > 1e-5)
+    {
+        extensions_used.insert("KHR_materials_specular");
+        ext.specular = Some(SpecularExt {
+            specular_factor: clean_f32(mat.specular_intensity),
+            specular_color_factor: mat.specular_color.map(clean_f32),
+        });
+    }
+    if mat.thickness > 0.0
+        || mat.attenuation_distance > 0.0
+        || mat
+            .attenuation_color
+            .iter()
+            .any(|&c| (c - 1.0).abs() > 1e-5)
+    {
+        extensions_used.insert("KHR_materials_volume");
+        ext.volume = Some(VolumeExt {
+            thickness_factor: clean_f32(mat.thickness),
+            attenuation_color: mat.attenuation_color.map(clean_f32),
+            attenuation_distance: (mat.attenuation_distance > 0.0)
+                .then_some(clean_f32(mat.attenuation_distance)),
+        });
+    }
+    if mat.anisotropy > 0.0 {
+        extensions_used.insert("KHR_materials_anisotropy");
+        ext.anisotropy = Some(AnisotropyExt {
+            anisotropy_strength: clean_f32(mat.anisotropy),
+            anisotropy_rotation: clean_f32(mat.anisotropy_rotation),
+        });
+    }
+    (!ext.is_empty()).then_some(ext)
+}
+
 fn build_material(mat: &Material, extensions_used: &mut BTreeSet<&'static str>) -> GltfMaterial {
     let raw_emissive = mat.emissive.map(|c| clean_f32(c.max(0.0)));
     let max_emissive = raw_emissive[0].max(raw_emissive[1]).max(raw_emissive[2]);
@@ -453,21 +718,7 @@ fn build_material(mat: &Material, extensions_used: &mut BTreeSet<&'static str>) 
         (raw_emissive, None)
     };
 
-    let unlit = if mat.unlit {
-        extensions_used.insert("KHR_materials_unlit");
-        Some(EmptyObject {})
-    } else {
-        None
-    };
-
-    let extensions = if unlit.is_some() || emissive_strength.is_some() {
-        Some(GltfMaterialExtensions {
-            unlit,
-            emissive_strength,
-        })
-    } else {
-        None
-    };
+    let extensions = build_material_extensions(mat, emissive_strength, extensions_used);
 
     let (alpha_mode, alpha_cutoff) = if mat.blend {
         ("BLEND", None)
@@ -483,6 +734,15 @@ fn build_material(mat: &Material, extensions_used: &mut BTreeSet<&'static str>) 
         extensions: texture_extensions(t, extensions_used),
     });
 
+    let occlusion_texture = mat.occlusion.map(|t| {
+        let strength = clean_f32(mat.occlusion_strength);
+        GltfOcclusionTextureInfo {
+            index: t.texture,
+            strength: ((strength - 1.0).abs() > 1e-6).then_some(strength),
+            extensions: texture_extensions(t, extensions_used),
+        }
+    });
+
     GltfMaterial {
         name: (!mat.name.is_empty()).then(|| mat.name.clone()),
         pbr_metallic_roughness: GltfPbrMetallicRoughness {
@@ -493,6 +753,7 @@ fn build_material(mat: &Material, extensions_used: &mut BTreeSet<&'static str>) 
             metallic_roughness_texture: build_texture_info(mat.mr_map, extensions_used),
         },
         normal_texture,
+        occlusion_texture,
         emissive_texture: build_texture_info(mat.emissive_map, extensions_used),
         emissive_factor,
         alpha_mode,
@@ -532,12 +793,36 @@ fn assemble_glb(doc: &GltfDocument, bin: &[u8]) -> Result<Vec<u8>, String> {
     Ok(glb)
 }
 
-/// Export a validated [`Scene`] into a self-contained binary glTF 2.0 (`.glb`) byte buffer.
+type WrittenTextures = (Vec<GltfSampler>, Vec<GltfTexture>, Vec<GltfImage>);
+
+fn write_textures(
+    scene: &Scene,
+    bin: &mut Vec<u8>,
+    views: &mut Vec<GltfBufferView>,
+) -> Result<WrittenTextures, String> {
+    let mut images = Vec::with_capacity(scene.textures.len());
+    let mut textures = Vec::with_capacity(scene.textures.len());
+    let mut samplers = Vec::new();
+    let mut sampler_cache: HashMap<(SamplerWrap, SamplerWrap, SamplerFilter), usize> =
+        HashMap::new();
+    for (index, tex) in scene.textures.iter().enumerate() {
+        let sampler = sampler_index(
+            scene.texture_sampler(index),
+            &mut samplers,
+            &mut sampler_cache,
+        );
+        write_texture(tex, sampler, bin, views, &mut images, &mut textures)?;
+    }
+    Ok((samplers, textures, images))
+}
+
+/// Export a validated [`Scene`] into a self-contained binary `glTF` 2.0 (`.glb`) byte buffer.
 ///
 /// Exports all geometries (`POSITION` with `min`/`max`, `NORMAL`, `TEXCOORD_0`, `COLOR_0`,
 /// and `u16`/`u32` indices), materials (`baseColorFactor`, `metallicFactor`, `roughnessFactor`,
-/// `emissiveFactor`, `alphaMode`/`alphaCutoff`, `doubleSided`, `KHR_materials_unlit`,
-/// `KHR_materials_emissive_strength`), embedded PNG textures when present, and every
+/// `emissiveFactor`, `occlusionTexture`, `alphaMode`/`alphaCutoff`, `doubleSided`,
+/// `KHR_materials_unlit`, `KHR_materials_emissive_strength`, and `KHR_materials_*`
+/// physical material extensions), embedded PNG textures with custom `samplers` when non-default, and every
 /// instance as a scene node with its 4x4 column-major transform matrix.
 ///
 /// # Errors
@@ -565,11 +850,7 @@ pub fn export_scene_glb(scene: &Scene) -> Result<Vec<u8>, String> {
         )?);
     }
 
-    let mut images = Vec::with_capacity(scene.textures.len());
-    let mut textures = Vec::with_capacity(scene.textures.len());
-    for tex in &scene.textures {
-        write_texture(tex, &mut bin, &mut buffer_views, &mut images, &mut textures)?;
-    }
+    let (samplers, textures, images) = write_textures(scene, &mut bin, &mut buffer_views)?;
 
     let mut extensions_used = BTreeSet::new();
     let materials: Vec<GltfMaterial> = scene
@@ -621,6 +902,7 @@ pub fn export_scene_glb(scene: &Scene) -> Result<Vec<u8>, String> {
         nodes,
         meshes,
         materials,
+        samplers,
         textures,
         images,
         accessors,
@@ -851,5 +1133,197 @@ mod tests {
     fn export_scene_glb_rejects_empty_scene() {
         let err = export_scene_glb(&Scene::default()).unwrap_err();
         assert!(!err.is_empty());
+    }
+
+    fn build_pbr_next_roundtrip_scene() -> Scene {
+        let pixel_tex = |rgba: [u8; 4]| Texture {
+            width: 2,
+            height: 2,
+            rgba: rgba.repeat(4),
+        };
+        let pbr_mat = Material {
+            name: "pbr_next_full".to_owned(),
+            base_color: [0.8, 0.7, 0.6, 1.0],
+            metallic: 0.15,
+            roughness: 0.25,
+            base_map: Some(TextureRef {
+                texture: 0,
+                ..TextureRef::default()
+            }),
+            normal_map: Some(TextureRef {
+                texture: 1,
+                ..TextureRef::default()
+            }),
+            occlusion: Some(TextureRef {
+                texture: 2,
+                offset: [0.1, 0.2],
+                scale: [1.5, 2.0],
+                rotation: 0.25,
+            }),
+            occlusion_strength: 0.65,
+            clearcoat: 0.85,
+            clearcoat_roughness: 0.18,
+            sheen_color: [0.7, 0.3, 0.9],
+            sheen_roughness: 0.42,
+            transmission: 0.75,
+            ior: 1.33,
+            iridescence: 0.6,
+            specular_intensity: 0.8,
+            specular_color: [0.95, 0.85, 0.75],
+            thickness: 0.55,
+            attenuation_color: [0.2, 0.85, 0.65],
+            attenuation_distance: 2.25,
+            anisotropy: 0.7,
+            anisotropy_rotation: 0.5,
+            ..Material::default()
+        };
+        let default_occ_mat = Material {
+            name: "default_occ_and_volume".to_owned(),
+            occlusion: Some(TextureRef {
+                texture: 2,
+                ..TextureRef::default()
+            }),
+            occlusion_strength: 1.0,
+            thickness: 0.4,
+            attenuation_distance: 0.0,
+            ..Material::default()
+        };
+        let mut scene = Scene {
+            geometries: vec![box_mesh([1.0, 1.0, 1.0])],
+            materials: vec![pbr_mat, default_occ_mat],
+            instances: vec![
+                Instance {
+                    geometry: 0,
+                    material: 0,
+                    transform: Mat4::IDENTITY,
+                },
+                Instance {
+                    geometry: 0,
+                    material: 1,
+                    transform: Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+                },
+            ],
+            ..Scene::default()
+        };
+        scene.push_texture_with_sampler(
+            pixel_tex([220, 40, 40, 255]),
+            TextureSampler {
+                wrap_u: SamplerWrap::ClampToEdge,
+                wrap_v: SamplerWrap::MirroredRepeat,
+                filter: SamplerFilter::Nearest,
+                is_hdr_rgbm: false,
+            },
+        );
+        scene.push_texture_with_sampler(
+            pixel_tex([128, 128, 255, 255]),
+            TextureSampler {
+                wrap_u: SamplerWrap::MirroredRepeat,
+                wrap_v: SamplerWrap::ClampToEdge,
+                filter: SamplerFilter::Linear,
+                is_hdr_rgbm: false,
+            },
+        );
+        scene.push_texture_with_sampler(pixel_tex([180, 180, 180, 255]), TextureSampler::default());
+        scene
+    }
+
+    fn assert_pbr_next_matches(orig: &Material, loaded: &Material) {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        assert!(near(loaded.occlusion_strength, orig.occlusion_strength));
+        assert!(near(loaded.clearcoat, orig.clearcoat));
+        assert!(near(loaded.clearcoat_roughness, orig.clearcoat_roughness));
+        assert!(near(loaded.sheen_roughness, orig.sheen_roughness));
+        assert!(near(loaded.transmission, orig.transmission));
+        assert!(near(loaded.ior, orig.ior));
+        assert!(near(loaded.iridescence, orig.iridescence));
+        assert!(near(loaded.specular_intensity, orig.specular_intensity));
+        assert!(near(loaded.thickness, orig.thickness));
+        assert!(near(loaded.attenuation_distance, orig.attenuation_distance));
+        assert!(near(loaded.anisotropy, orig.anisotropy));
+        assert!(near(loaded.anisotropy_rotation, orig.anisotropy_rotation));
+        for i in 0..3 {
+            assert!(near(loaded.sheen_color[i], orig.sheen_color[i]));
+            assert!(near(loaded.specular_color[i], orig.specular_color[i]));
+            assert!(near(loaded.attenuation_color[i], orig.attenuation_color[i]));
+        }
+        let orig_occ = orig.occlusion.expect("orig occlusion");
+        let rt_occ = loaded.occlusion.expect("round-tripped occlusion");
+        assert!(near(rt_occ.offset[0], orig_occ.offset[0]));
+        assert!(near(rt_occ.offset[1], orig_occ.offset[1]));
+        assert!(near(rt_occ.scale[0], orig_occ.scale[0]));
+        assert!(near(rt_occ.scale[1], orig_occ.scale[1]));
+        assert!(near(rt_occ.rotation, orig_occ.rotation));
+    }
+
+    #[test]
+    fn export_scene_glb_round_trips_pbr_next_occlusion_and_samplers() {
+        let scene = build_pbr_next_roundtrip_scene();
+        let bytes = export_scene_glb(&scene).expect("PBR-Next GLB export should succeed");
+        let doc = parse_glb_json(&bytes);
+
+        let exts: Vec<&str> = doc["extensionsUsed"]
+            .as_array()
+            .expect("extensionsUsed array")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        for expected in [
+            "KHR_materials_anisotropy",
+            "KHR_materials_clearcoat",
+            "KHR_materials_ior",
+            "KHR_materials_iridescence",
+            "KHR_materials_sheen",
+            "KHR_materials_specular",
+            "KHR_materials_transmission",
+            "KHR_materials_volume",
+            "KHR_texture_transform",
+        ] {
+            assert!(exts.contains(&expected), "missing {expected} in {exts:?}");
+        }
+        assert_eq!(doc["samplers"].as_array().expect("samplers").len(), 2);
+        assert!(doc["textures"][2]["sampler"].is_null());
+        assert!(doc["materials"][0]["occlusionTexture"]["strength"].is_number());
+        assert!(doc["materials"][1]["occlusionTexture"]["strength"].is_null());
+        assert!(
+            doc["materials"][1]["extensions"]["KHR_materials_volume"]["attenuationDistance"]
+                .is_null()
+        );
+
+        let loaded = from_glb(&bytes).expect("PBR-Next GLB must round-trip losslessly");
+        assert!(
+            loaded.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            loaded.warnings
+        );
+        let rt_pbr = &loaded.materials[loaded.instances[0].material];
+        assert_pbr_next_matches(&scene.materials[0], rt_pbr);
+
+        let rt_occ_mat = &loaded.materials[loaded.instances[1].material];
+        assert!((rt_occ_mat.occlusion_strength - 1.0).abs() < 1e-5);
+        assert!((rt_occ_mat.thickness - 0.4).abs() < 1e-5);
+        assert!(rt_occ_mat.attenuation_distance.abs() < 1e-5);
+
+        assert_eq!(
+            loaded.texture_sampler(rt_pbr.base_map.unwrap().texture),
+            TextureSampler {
+                wrap_u: SamplerWrap::ClampToEdge,
+                wrap_v: SamplerWrap::MirroredRepeat,
+                filter: SamplerFilter::Nearest,
+                is_hdr_rgbm: false,
+            }
+        );
+        assert_eq!(
+            loaded.texture_sampler(rt_pbr.normal_map.unwrap().texture),
+            TextureSampler {
+                wrap_u: SamplerWrap::MirroredRepeat,
+                wrap_v: SamplerWrap::ClampToEdge,
+                filter: SamplerFilter::Linear,
+                is_hdr_rgbm: false,
+            }
+        );
+        assert_eq!(
+            loaded.texture_sampler(rt_occ_mat.occlusion.unwrap().texture),
+            TextureSampler::default()
+        );
     }
 }

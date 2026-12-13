@@ -6,11 +6,21 @@ use serde::{Deserialize, Serialize};
 /// Maximum number of dynamic scene lights supported in [`EnvironmentConfig::lights`].
 pub const MAX_SCENE_LIGHTS: usize = 16;
 
+/// Maximum number of world clipping planes supported in [`EnvironmentConfig::clip_planes`].
+pub const MAX_CLIP_PLANES: usize = 4;
+
 /// Built-in analytic IBL preset indices for [`EnvironmentConfig::ibl_preset`].
 pub const IBL_STUDIO: u8 = 0;
 pub const IBL_SKY: u8 = 1;
 pub const IBL_SUNSET: u8 = 2;
 pub const IBL_NIGHT: u8 = 3;
+
+/// Built-in stylized shading mode indices for [`Material::stylized_mode`].
+pub const STYLIZED_PBR: u8 = 0;
+pub const STYLIZED_TOON: u8 = 1;
+pub const STYLIZED_HOLOGRAM: u8 = 2;
+pub const STYLIZED_WATER: u8 = 3;
+pub const STYLIZED_DISSOLVE: u8 = 4;
 
 /// Linear colors, right-handed coordinates, +Y up, counterclockwise front faces.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -22,10 +32,87 @@ pub struct Vertex {
     pub color: [f32; 4],
 }
 
+/// Single colored vertex endpoint for native GPU line-list rendering (28 bytes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct LineVertex {
+    pub position: [f32; 3],
+    pub color: [f32; 4],
+}
+
+/// Camera-facing textured billboard quad instance (48 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct SpriteInstance {
+    /// World center `(x, y, z)` and uniform world size `w`.
+    pub pos_size: [f32; 4],
+    /// Linear RGBA tint multiplier.
+    pub color: [f32; 4],
+    /// Texture sub-rectangle `[u0, v0, u1, v1]`.
+    pub uv_rect: [f32; 4],
+}
+
+impl Default for SpriteInstance {
+    fn default() -> Self {
+        Self {
+            pos_size: [0.0, 0.0, 0.0, 1.0],
+            color: [1.0; 4],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Geometry {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
+}
+
+/// Texture UV coordinate wrapping mode along one axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SamplerWrap {
+    #[default]
+    #[serde(alias = "Repeat")]
+    Repeat,
+    #[serde(alias = "ClampToEdge", alias = "clamp")]
+    ClampToEdge,
+    #[serde(alias = "MirroredRepeat", alias = "mirror")]
+    MirroredRepeat,
+}
+
+/// Texture magnification/minification filtering mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SamplerFilter {
+    #[default]
+    #[serde(alias = "Linear")]
+    Linear,
+    #[serde(alias = "Nearest")]
+    Nearest,
+}
+
+/// Per-texture sampling and color-encoding metadata stored in [`Scene::texture_samplers`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TextureSampler {
+    pub wrap_u: SamplerWrap,
+    pub wrap_v: SamplerWrap,
+    pub filter: SamplerFilter,
+    pub is_hdr_rgbm: bool,
+}
+
+impl TextureSampler {
+    /// Canonical sampler settings for an equirectangular `RGBM`-encoded `HDR` panorama.
+    #[must_use]
+    pub const fn hdr_rgbm() -> Self {
+        Self {
+            wrap_u: SamplerWrap::Repeat,
+            wrap_v: SamplerWrap::ClampToEdge,
+            filter: SamplerFilter::Linear,
+            is_hdr_rgbm: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -80,6 +167,16 @@ pub struct Material {
     pub iridescence: f32,
     pub occlusion: Option<TextureRef>,
     pub occlusion_strength: f32,
+    pub anisotropy: f32,
+    pub anisotropy_rotation: f32,
+    pub specular_intensity: f32,
+    pub specular_color: [f32; 3],
+    pub thickness: f32,
+    pub attenuation_color: [f32; 3],
+    pub attenuation_distance: f32,
+    pub stylized_mode: u8,
+    pub stylized_param: f32,
+    pub time_phase: f32,
 }
 impl Default for Material {
     fn default() -> Self {
@@ -107,6 +204,16 @@ impl Default for Material {
             iridescence: 0.0,
             occlusion: None,
             occlusion_strength: 1.0,
+            anisotropy: 0.0,
+            anisotropy_rotation: 0.0,
+            specular_intensity: 1.0,
+            specular_color: [1.0; 3],
+            thickness: 0.0,
+            attenuation_color: [1.0; 3],
+            attenuation_distance: 0.0,
+            stylized_mode: STYLIZED_PBR,
+            stylized_param: 0.5,
+            time_phase: 0.0,
         }
     }
 }
@@ -120,7 +227,7 @@ impl Material {
         ]
     }
 
-    /// Returns `true` when any physical PBR extension or occlusion map is active.
+    /// Returns `true` when any physical `PBR` extension, occlusion map, or stylized mode is active.
     #[must_use]
     pub fn has_physical(&self) -> bool {
         self.clearcoat > 0.0
@@ -130,12 +237,30 @@ impl Material {
             || self.transmission > 0.0
             || self.iridescence > 0.0
             || self.occlusion.is_some()
+            || self.anisotropy > 0.0
+            || (self.specular_intensity - 1.0).abs() > 1e-4
+            || (self.specular_color[0] - 1.0).abs() > 1e-4
+            || (self.specular_color[1] - 1.0).abs() > 1e-4
+            || (self.specular_color[2] - 1.0).abs() > 1e-4
+            || self.thickness > 0.0
+            || self.attenuation_distance > 0.0
+            || (self.attenuation_color[0] - 1.0).abs() > 1e-4
+            || (self.attenuation_color[1] - 1.0).abs() > 1e-4
+            || (self.attenuation_color[2] - 1.0).abs() > 1e-4
+            || self.stylized_mode != STYLIZED_PBR
+    }
+
+    /// Alias for [`Self::has_physical`].
+    #[must_use]
+    pub fn has_physical_extensions(&self) -> bool {
+        self.has_physical()
     }
 
     /// Validate all material parameters and texture indices.
     ///
     /// # Errors
-    /// Rejects non-finite values, out-of-range physical parameters, and invalid texture indices.
+    /// Rejects non-finite values, out-of-range physical or stylized parameters,
+    /// and invalid texture indices.
     pub fn validate(&self, textures: usize) -> Result<()> {
         ensure!(
             self.base_color
@@ -147,43 +272,57 @@ impl Material {
                     self.metallic,
                     self.normal_scale,
                     self.alpha_cutoff,
+                    self.anisotropy_rotation,
+                    self.stylized_param,
+                    self.time_phase,
                 ]
                 .into_iter()
                 .all(f32::is_finite),
             "non-finite material"
         );
-        ensure!(
-            self.clearcoat.is_finite() && (0.0..=1.0).contains(&self.clearcoat),
-            "clearcoat must be in 0.0..=1.0"
-        );
-        ensure!(
-            self.clearcoat_roughness.is_finite()
-                && (0.04..=1.0).contains(&self.clearcoat_roughness),
-            "clearcoat_roughness must be in 0.04..=1.0"
-        );
+        for (name, val, min, max) in [
+            ("clearcoat", self.clearcoat, 0.0, 1.0),
+            ("clearcoat_roughness", self.clearcoat_roughness, 0.04, 1.0),
+            ("sheen_roughness", self.sheen_roughness, 0.04, 1.0),
+            ("transmission", self.transmission, 0.0, 1.0),
+            ("ior", self.ior, 1.0, 2.5),
+            ("iridescence", self.iridescence, 0.0, 1.0),
+            ("occlusion_strength", self.occlusion_strength, 0.0, 1.0),
+            ("anisotropy", self.anisotropy, 0.0, 1.0),
+            ("specular_intensity", self.specular_intensity, 0.0, 2.0),
+        ] {
+            ensure!(
+                val.is_finite() && (min..=max).contains(&val),
+                "{name} must be in {min}..={max}"
+            );
+        }
         ensure!(
             self.sheen_color.iter().all(|c| c.is_finite() && *c >= 0.0),
             "sheen_color must be finite and non-negative"
         );
         ensure!(
-            self.sheen_roughness.is_finite() && (0.04..=1.0).contains(&self.sheen_roughness),
-            "sheen_roughness must be in 0.04..=1.0"
+            self.specular_color
+                .iter()
+                .all(|c| c.is_finite() && *c >= 0.0),
+            "specular_color must be finite and non-negative"
         );
         ensure!(
-            self.transmission.is_finite() && (0.0..=1.0).contains(&self.transmission),
-            "transmission must be in 0.0..=1.0"
+            self.thickness.is_finite() && self.thickness >= 0.0,
+            "thickness must be finite and non-negative"
         );
         ensure!(
-            self.ior.is_finite() && (1.0..=2.5).contains(&self.ior),
-            "ior must be in 1.0..=2.5"
+            self.attenuation_color
+                .iter()
+                .all(|c| c.is_finite() && (0.0..=1.0).contains(c)),
+            "attenuation_color must be in 0.0..=1.0"
         );
         ensure!(
-            self.iridescence.is_finite() && (0.0..=1.0).contains(&self.iridescence),
-            "iridescence must be in 0.0..=1.0"
+            self.attenuation_distance.is_finite() && self.attenuation_distance >= 0.0,
+            "attenuation_distance must be finite and non-negative"
         );
         ensure!(
-            self.occlusion_strength.is_finite() && (0.0..=1.0).contains(&self.occlusion_strength),
-            "occlusion_strength must be in 0.0..=1.0"
+            self.stylized_mode <= STYLIZED_DISSOLVE,
+            "stylized_mode must be in 0..=4"
         );
         for t in self
             .maps()
@@ -448,6 +587,12 @@ pub struct EnvironmentConfig {
     pub contrast: f32,
     pub temperature: f32,
     pub fxaa: bool,
+    pub clip_planes: Vec<[f32; 4]>,
+    pub hdr_env_texture: Option<usize>,
+    pub hdr_env_intensity: f32,
+    pub hdr_env_rotation: f32,
+    pub shadow_map_size: u32,
+    pub spot_shadow_index: Option<u8>,
 }
 
 impl Default for EnvironmentConfig {
@@ -485,13 +630,19 @@ impl Default for EnvironmentConfig {
             contrast: 1.0,
             temperature: 0.0,
             fxaa: false,
+            clip_planes: Vec::new(),
+            hdr_env_texture: None,
+            hdr_env_intensity: 1.0,
+            hdr_env_rotation: 0.0,
+            shadow_map_size: 1024,
+            spot_shadow_index: None,
         }
     }
 }
 
 impl EnvironmentConfig {
-    /// Returns `true` when all lighting, IBL, fog, sky, bloom, shadow, and post-FX
-    /// extensions are off and the legacy renderer path should be used untouched.
+    /// Returns `true` when all lighting, IBL, fog, sky, bloom, shadow, clip-plane,
+    /// `HDR` environment, and post-FX extensions are off and the legacy path should run untouched.
     #[must_use]
     pub fn is_legacy_default(&self) -> bool {
         self.lights.is_empty()
@@ -499,15 +650,20 @@ impl EnvironmentConfig {
             && self.ibl_intensity <= 0.0
             && self.fog_mode == FogMode::None
             && self.shadow_softness <= 0.0
+            && self.clip_planes.is_empty()
+            && self.hdr_env_texture.is_none()
+            && self.shadow_map_size == 1024
+            && self.spot_shadow_index.is_none()
             && !self.needs_finish_pro()
     }
 
-    /// Returns `true` when the extended finish pass (procedural sky, bloom, alternate
+    /// Returns `true` when the extended finish pass (procedural or `HDR` sky, bloom, alternate
     /// tonemapper, custom exposure, vignette, chromatic aberration, `SSAO`, depth of field,
     /// color grading, or `FXAA`) is required.
     #[must_use]
     pub fn needs_finish_pro(&self) -> bool {
         self.sky_mode != SkyMode::Backdrop
+            || self.hdr_env_texture.is_some()
             || self.bloom_intensity > 0.0
             || self.tonemap != TonemapMode::Aces
             || (self.exposure - 1.0).abs() > f32::EPSILON
@@ -603,10 +759,33 @@ impl EnvironmentConfig {
             ("saturation", self.saturation, 0.0, 2.5),
             ("contrast", self.contrast, 0.5, 2.0),
             ("temperature", self.temperature, -1.0, 1.0),
+            ("hdr_env_intensity", self.hdr_env_intensity, 0.0, 10.0),
         ] {
             ensure!(
                 val.is_finite() && (min..=max).contains(&val),
                 "{name} must be in {min}..={max}"
+            );
+        }
+        ensure!(
+            self.clip_planes.len() <= MAX_CLIP_PLANES,
+            "too many clip planes (max {MAX_CLIP_PLANES})"
+        );
+        ensure!(
+            self.clip_planes.iter().flatten().all(|v| v.is_finite()),
+            "clip_planes must be finite"
+        );
+        ensure!(
+            self.hdr_env_rotation.is_finite(),
+            "hdr_env_rotation must be finite"
+        );
+        ensure!(
+            matches!(self.shadow_map_size, 512 | 1024 | 2048),
+            "shadow_map_size must be 512, 1024, or 2048"
+        );
+        if let Some(idx) = self.spot_shadow_index {
+            ensure!(
+                usize::from(idx) < MAX_SCENE_LIGHTS,
+                "spot_shadow_index must be < {MAX_SCENE_LIGHTS}"
             );
         }
         Ok(())
@@ -756,6 +935,9 @@ pub struct Scene {
     pub front_yaw: f32,
     pub geometries: Vec<Geometry>,
     pub textures: Vec<Texture>,
+    /// Optional per-texture sampler and `RGBM` metadata parallel to [`Self::textures`].
+    /// Entries beyond `texture_samplers.len()` default to [`TextureSampler::default`].
+    pub texture_samplers: Vec<TextureSampler>,
     pub materials: Vec<Material>,
     pub instances: Vec<Instance>,
     pub warnings: Vec<String>,
@@ -841,6 +1023,10 @@ impl Scene {
                 "invalid RGBA texture"
             );
         }
+        ensure!(
+            self.texture_samplers.len() <= self.textures.len(),
+            "texture_samplers exceeds textures length"
+        );
         for m in &self.materials {
             m.validate(self.textures.len())?;
         }
@@ -852,9 +1038,85 @@ impl Scene {
             ensure!(affine(i.transform), "singular or invalid transform");
         }
         self.environment.validate()?;
+        if let Some(tex_idx) = self.environment.hdr_env_texture {
+            ensure!(
+                tex_idx < self.textures.len(),
+                "invalid hdr_env_texture index"
+            );
+        }
         for morph in &self.morph_targets {
             morph.validate(&self.geometries)?;
         }
+        Ok(())
+    }
+
+    /// Return the [`TextureSampler`] for `self.textures[index]`, falling back to
+    /// [`TextureSampler::default`] when omitted.
+    #[must_use]
+    pub fn texture_sampler(&self, index: usize) -> TextureSampler {
+        self.texture_samplers
+            .get(index)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Assign [`TextureSampler`] metadata for `self.textures[index]`.
+    ///
+    /// # Errors
+    /// Rejects an out-of-range texture index.
+    pub fn set_texture_sampler(&mut self, index: usize, sampler: TextureSampler) -> Result<()> {
+        ensure!(index < self.textures.len(), "unknown texture index");
+        if self.texture_samplers.len() <= index {
+            self.texture_samplers
+                .resize(index + 1, TextureSampler::default());
+        }
+        self.texture_samplers[index] = sampler;
+        Ok(())
+    }
+
+    /// Append a [`Texture`] together with its [`TextureSampler`] metadata and return its index.
+    pub fn push_texture_with_sampler(
+        &mut self,
+        texture: Texture,
+        sampler: TextureSampler,
+    ) -> usize {
+        let index = self.textures.len();
+        self.textures.push(texture);
+        if sampler != TextureSampler::default() || !self.texture_samplers.is_empty() {
+            self.texture_samplers
+                .resize(index, TextureSampler::default());
+            self.texture_samplers.push(sampler);
+        }
+        index
+    }
+
+    /// Replace the pixel buffer and dimensions of an existing texture in place, preserving
+    /// any attached [`TextureSampler`] metadata.
+    ///
+    /// # Errors
+    /// Rejects unknown texture indices, dimensions outside `1..=4096`, or mismatched `RGBA8`
+    /// byte lengths.
+    pub fn update_texture(
+        &mut self,
+        index: usize,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> Result<()> {
+        ensure!(
+            (1..=4096).contains(&width) && (1..=4096).contains(&height),
+            "invalid texture dimensions"
+        );
+        let expected = usize::try_from(u64::from(width) * u64::from(height) * 4)
+            .map_err(|_| anyhow::anyhow!("texture size overflow"))?;
+        ensure!(rgba.len() == expected, "invalid RGBA texture length");
+        let slot = self
+            .textures
+            .get_mut(index)
+            .ok_or_else(|| anyhow::anyhow!("unknown texture index"))?;
+        slot.width = width;
+        slot.height = height;
+        slot.rgba = rgba;
         Ok(())
     }
 
@@ -1346,5 +1608,155 @@ mod tests {
         assert!((geom.vertices[0].position[1] - 1.0).abs() < 1e-6);
         morph.apply_weights(&mut geom, &[0.0]).unwrap();
         assert!(geom.vertices[0].position[1].abs() < 1e-6);
+    }
+
+    #[test]
+    fn wave9_gpu_vertex_layouts_samplers_and_update_texture() {
+        assert_eq!(std::mem::size_of::<LineVertex>(), 28);
+        assert_eq!(std::mem::size_of::<SpriteInstance>(), 48);
+        assert_eq!(
+            SpriteInstance::default().uv_rect.map(f32::to_bits),
+            [0.0_f32, 0.0, 1.0, 1.0].map(f32::to_bits)
+        );
+
+        let sampler_json =
+            r#"{"wrap_u":"repeat","wrap_v":"clamp_to_edge","filter":"nearest","is_hdr_rgbm":true}"#;
+        let parsed: TextureSampler = serde_json::from_str(sampler_json).unwrap();
+        assert_eq!(parsed.wrap_u, SamplerWrap::Repeat);
+        assert_eq!(parsed.wrap_v, SamplerWrap::ClampToEdge);
+        assert_eq!(parsed.filter, SamplerFilter::Nearest);
+        assert!(parsed.is_hdr_rgbm);
+
+        let mut scene = Scene {
+            geometries: vec![Geometry {
+                vertices: vec![Vertex::default(); 3],
+                indices: vec![0, 1, 2],
+            }],
+            materials: vec![Material::default()],
+            instances: vec![Instance::default()],
+            ..Scene::default()
+        };
+        let tex_idx = scene.push_texture_with_sampler(
+            Texture {
+                width: 1,
+                height: 1,
+                rgba: vec![255, 0, 0, 255],
+            },
+            TextureSampler::hdr_rgbm(),
+        );
+        assert_eq!(tex_idx, 0);
+        assert_eq!(scene.texture_sampler(0), TextureSampler::hdr_rgbm());
+        assert_eq!(scene.texture_sampler(99), TextureSampler::default());
+
+        scene
+            .update_texture(0, 2, 1, vec![0, 255, 0, 255, 0, 0, 255, 255])
+            .unwrap();
+        assert_eq!(scene.textures[0].width, 2);
+        assert_eq!(scene.textures[0].rgba[1], 255);
+        assert_eq!(scene.texture_sampler(0), TextureSampler::hdr_rgbm());
+        assert!(scene.update_texture(0, 2, 2, vec![0; 4]).is_err());
+        assert!(scene.update_texture(5, 1, 1, vec![0; 4]).is_err());
+        scene.validate().unwrap();
+    }
+
+    #[test]
+    fn wave9_material_pbr_next_validation() {
+        let pbr_next = Material {
+            anisotropy: 0.8,
+            anisotropy_rotation: 0.4,
+            specular_intensity: 1.5,
+            specular_color: [0.9, 0.85, 1.0],
+            thickness: 0.6,
+            attenuation_color: [0.3, 0.9, 0.8],
+            attenuation_distance: 2.0,
+            stylized_mode: STYLIZED_TOON,
+            stylized_param: 0.35,
+            time_phase: 1.25,
+            ..Material::default()
+        };
+        assert!(pbr_next.has_physical());
+        assert!(pbr_next.has_physical_extensions());
+        pbr_next.validate(0).unwrap();
+
+        let json = serde_json::to_string(&pbr_next).unwrap();
+        let roundtrip: Material = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, pbr_next);
+
+        for bad in [
+            Material {
+                anisotropy: 1.2,
+                ..Material::default()
+            },
+            Material {
+                specular_intensity: 2.5,
+                ..Material::default()
+            },
+            Material {
+                specular_color: [-0.1, 1.0, 1.0],
+                ..Material::default()
+            },
+            Material {
+                thickness: -0.2,
+                ..Material::default()
+            },
+            Material {
+                attenuation_color: [1.5, 1.0, 1.0],
+                ..Material::default()
+            },
+            Material {
+                attenuation_distance: -1.0,
+                ..Material::default()
+            },
+            Material {
+                stylized_mode: 5,
+                ..Material::default()
+            },
+        ] {
+            assert!(bad.validate(0).is_err());
+        }
+    }
+
+    #[test]
+    fn wave9_environment_extensions_validation() {
+        let env = EnvironmentConfig {
+            clip_planes: vec![[0.0, -1.0, 0.0, 0.0]],
+            hdr_env_texture: Some(0),
+            hdr_env_intensity: 2.0,
+            hdr_env_rotation: 0.75,
+            shadow_map_size: 2048,
+            spot_shadow_index: Some(3),
+            ..EnvironmentConfig::default()
+        };
+        assert!(!env.is_legacy_default());
+        assert!(env.needs_finish_pro());
+        env.validate().unwrap();
+
+        let clip_only = EnvironmentConfig {
+            clip_planes: vec![[0.0, -1.0, 0.0, 0.0]],
+            ..EnvironmentConfig::default()
+        };
+        assert!(!clip_only.is_legacy_default());
+        assert!(!clip_only.needs_finish_pro());
+
+        for bad_env in [
+            EnvironmentConfig {
+                clip_planes: vec![[0.0, -1.0, 0.0, 0.0]; MAX_CLIP_PLANES + 1],
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                hdr_env_intensity: 11.0,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                shadow_map_size: 768,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                spot_shadow_index: Some(16),
+                ..EnvironmentConfig::default()
+            },
+        ] {
+            assert!(bad_env.validate().is_err());
+        }
     }
 }

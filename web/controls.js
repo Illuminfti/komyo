@@ -232,6 +232,7 @@ export class CameraControls {
     this.canvas = isStage ? canvasOrStage.canvas : (canvasOrStage || null);
 
     // Feature toggles
+    this.mode = options.mode === 'fly' ? 'fly' : 'orbit';
     this.enabled = options.enabled !== false;
     this.orbit = options.orbit !== false;
     this.pan = options.pan !== false;
@@ -246,6 +247,7 @@ export class CameraControls {
     this.damping = isFiniteNum(options.damping) ? Math.max(0, options.damping) : 10.0;
     this.spring = Boolean(options.spring);
     this.orbitSpeed = isFiniteNum(options.orbitSpeed) ? options.orbitSpeed : 3.5;
+    this.lookSpeed = isFiniteNum(options.lookSpeed) ? options.lookSpeed : 2.2;
     this.panSpeed = isFiniteNum(options.panSpeed) ? options.panSpeed : 1.0;
     this.zoomSpeed = isFiniteNum(options.zoomSpeed) ? options.zoomSpeed : 1.0;
     this.flySpeed = isFiniteNum(options.flySpeed) ? options.flySpeed : 3.5;
@@ -271,6 +273,7 @@ export class CameraControls {
 
     // Goal state (damped toward)
     this._goalTarget = [0, 0, 0];
+    this._goalEye = [0, 1.5, 4.0];
     this._goalDistance = this.distance;
     this._goalYaw = this.yaw;
     this._goalPitch = this.pitch;
@@ -278,6 +281,7 @@ export class CameraControls {
 
     // Critically damped spring velocities (only used when spring=true)
     this._velTarget = [0, 0, 0];
+    this._velEye = [0, 0, 0];
     this._velDistance = 0;
     this._velYaw = 0;
     this._velPitch = 0;
@@ -313,6 +317,9 @@ export class CameraControls {
       this.syncFromStage(this._stage, true);
     } else {
       this._recomputeEyeFromSpherical();
+      this._goalEye[0] = this.eye[0];
+      this._goalEye[1] = this.eye[1];
+      this._goalEye[2] = this.eye[2];
     }
     this.saveHome();
 
@@ -332,6 +339,42 @@ export class CameraControls {
 
   get isTweening() {
     return this._tween !== null;
+  }
+
+  setMode(mode) {
+    const next = String(mode || 'orbit').trim().toLowerCase();
+    if (next !== 'orbit' && next !== 'fly') {
+      throw new Error(`Unknown camera control mode "${mode}". Expected "orbit" or "fly".`);
+    }
+    if (this.mode === next) return this;
+    this.mode = next;
+    this._zeroVelocities();
+    if (next === 'fly') {
+      this._goalEye[0] = this.eye[0];
+      this._goalEye[1] = this.eye[1];
+      this._goalEye[2] = this.eye[2];
+      this._goalYaw = this.yaw;
+      this._goalPitch = this.pitch;
+    } else {
+      this._goalTarget[0] = this.target[0];
+      this._goalTarget[1] = this.target[1];
+      this._goalTarget[2] = this.target[2];
+      this._goalDistance = this.distance;
+      this._goalYaw = this.yaw;
+      this._goalPitch = this.pitch;
+    }
+    this._dirty = true;
+    return this;
+  }
+
+  getMode() {
+    return this.mode;
+  }
+
+  setKey(code, pressed = true) {
+    if (pressed) this._keys.add(code);
+    else this._keys.delete(code);
+    return this;
   }
 
   setEnabled(enabled) {
@@ -432,6 +475,14 @@ export class CameraControls {
       this.fovDeg = this._goalFovDeg;
       this._zeroVelocities();
       this._recomputeEyeFromSpherical();
+      this._goalEye[0] = this.eye[0];
+      this._goalEye[1] = this.eye[1];
+      this._goalEye[2] = this.eye[2];
+    } else {
+      const cp = Math.cos(this._goalPitch);
+      this._goalEye[0] = this._goalTarget[0] + Math.sin(this._goalYaw) * cp * this._goalDistance;
+      this._goalEye[1] = this._goalTarget[1] + Math.sin(this._goalPitch) * this._goalDistance;
+      this._goalEye[2] = this._goalTarget[2] + Math.cos(this._goalYaw) * cp * this._goalDistance;
     }
     this._dirty = true;
     return this;
@@ -439,6 +490,7 @@ export class CameraControls {
 
   getState() {
     return {
+      mode: this.mode,
       eye: [this.eye[0], this.eye[1], this.eye[2]],
       target: [this.target[0], this.target[1], this.target[2]],
       distance: this.distance,
@@ -716,21 +768,70 @@ export class CameraControls {
         const boost = (this._keys.has('ShiftLeft') || this._keys.has('ShiftRight')) ? this.flyBoost : 1.0;
         const slow = (this._keys.has('AltLeft') || this._keys.has('AltRight')) ? 0.3 : 1.0;
         const flyStep = Math.min(step, 0.1);
-        const speed = this.flySpeed * boost * slow * Math.max(0.25, this.distance * 0.25) * flyStep;
+        const scaleDist = this.mode === 'fly' ? 1.0 : Math.max(0.25, this.distance * 0.25);
+        const speed = this.flySpeed * boost * slow * scaleDist * flyStep;
         const norm = 1 / Math.hypot(fwd, side, vert);
         const f = fwd * norm * speed;
         const r = side * norm * speed;
         const u = vert * norm * speed;
 
         this._updateBasis();
-        this._goalTarget[0] += this._forward[0] * f + this._right[0] * r;
-        this._goalTarget[1] += this._forward[1] * f + this._right[1] * r + u;
-        this._goalTarget[2] += this._forward[2] * f + this._right[2] * r;
+        const dx = this._forward[0] * f + this._right[0] * r;
+        const dy = this._forward[1] * f + this._right[1] * r + u;
+        const dz = this._forward[2] * f + this._right[2] * r;
+        if (this.mode === 'fly') {
+          this._goalEye[0] += dx;
+          this._goalEye[1] += dy;
+          this._goalEye[2] += dz;
+          this._syncGoalTargetFromFly();
+        } else {
+          this._goalTarget[0] += dx;
+          this._goalTarget[1] += dy;
+          this._goalTarget[2] += dz;
+        }
         moved = true;
       }
     }
 
     // 4. Frame-rate-independent exponential or critically damped spring smoothing
+    if (this.mode === 'fly') {
+      const flyErr = Math.abs(this._goalYaw - this.yaw) +
+        Math.abs(this._goalPitch - this.pitch) +
+        Math.abs(this._goalFovDeg - this.fovDeg) +
+        Math.abs(this._goalEye[0] - this.eye[0]) +
+        Math.abs(this._goalEye[1] - this.eye[1]) +
+        Math.abs(this._goalEye[2] - this.eye[2]);
+
+      if (flyErr > 1e-6) {
+        if (this.damping <= 0 || step <= 0) {
+          this.eye[0] = this._goalEye[0];
+          this.eye[1] = this._goalEye[1];
+          this.eye[2] = this._goalEye[2];
+          this.yaw = this._goalYaw;
+          this.pitch = this._goalPitch;
+          this.fovDeg = this._goalFovDeg;
+          this._zeroVelocities();
+        } else {
+          const k = 1 - Math.exp(-this.damping * step);
+          this.eye[0] += (this._goalEye[0] - this.eye[0]) * k;
+          this.eye[1] += (this._goalEye[1] - this.eye[1]) * k;
+          this.eye[2] += (this._goalEye[2] - this.eye[2]) * k;
+          this.yaw += (this._goalYaw - this.yaw) * k;
+          this.pitch += (this._goalPitch - this.pitch) * k;
+          this.fovDeg += (this._goalFovDeg - this.fovDeg) * k;
+        }
+        this.pitch = clamp(this.pitch, this.minPitch, this.maxPitch);
+        this._recomputeTargetFromFly();
+        moved = true;
+      } else if (this._dirty) {
+        this._recomputeTargetFromFly();
+      }
+
+      this._dirty = false;
+      if (moved && this.onChange) this.onChange(this);
+      return moved;
+    }
+
     const dtErr = Math.abs(this._goalDistance - this.distance) +
       Math.abs(this._goalYaw - this.yaw) +
       Math.abs(this._goalPitch - this.pitch) +
@@ -828,6 +929,42 @@ export class CameraControls {
   }
 
   /**
+   * Programmatically rotate first-person look orientation in place around eye (radians).
+   */
+  lookBy(deltaYaw, deltaPitch) {
+    this._interruptAutomation();
+    this._goalYaw += deltaYaw;
+    this._goalPitch = clamp(this._goalPitch + deltaPitch, this.minPitch, this.maxPitch);
+    if (this.mode === 'fly') this._syncGoalTargetFromFly();
+    this._dirty = true;
+    return this;
+  }
+
+  /**
+   * Programmatically fly along camera forward, right, and world +Y axes.
+   */
+  moveFly(forward = 0, right = 0, up = 0, dt = 1 / 60, boost = false) {
+    this._interruptAutomation();
+    this._updateBasis();
+    const mult = this.flySpeed * (boost ? this.flyBoost : 1.0) * Math.max(0, dt);
+    const dx = (this._forward[0] * forward + this._right[0] * right) * mult;
+    const dy = (this._forward[1] * forward + this._right[1] * right + up) * mult;
+    const dz = (this._forward[2] * forward + this._right[2] * right) * mult;
+    if (this.mode === 'fly') {
+      this._goalEye[0] += dx;
+      this._goalEye[1] += dy;
+      this._goalEye[2] += dz;
+      this._syncGoalTargetFromFly();
+    } else {
+      this._goalTarget[0] += dx;
+      this._goalTarget[1] += dy;
+      this._goalTarget[2] += dz;
+    }
+    this._dirty = true;
+    return this;
+  }
+
+  /**
    * Programmatically inject orbit delta (radians).
    */
   orbitBy(deltaYaw, deltaPitch) {
@@ -892,10 +1029,41 @@ export class CameraControls {
     this._velTarget[0] = 0;
     this._velTarget[1] = 0;
     this._velTarget[2] = 0;
+    this._velEye[0] = 0;
+    this._velEye[1] = 0;
+    this._velEye[2] = 0;
     this._velDistance = 0;
     this._velYaw = 0;
     this._velPitch = 0;
     this._velFov = 0;
+  }
+
+  _syncGoalTargetFromFly() {
+    const cp = Math.cos(this._goalPitch);
+    const sp = Math.sin(this._goalPitch);
+    const sy = Math.sin(this._goalYaw);
+    const cy = Math.cos(this._goalYaw);
+    this._goalTarget[0] = this._goalEye[0] - sy * cp * this._goalDistance;
+    this._goalTarget[1] = this._goalEye[1] - sp * this._goalDistance;
+    this._goalTarget[2] = this._goalEye[2] - cy * cp * this._goalDistance;
+  }
+
+  _recomputeTargetFromFly() {
+    const cp = Math.cos(this.pitch);
+    const sp = Math.sin(this.pitch);
+    const sy = Math.sin(this.yaw);
+    const cy = Math.cos(this.yaw);
+    this.target[0] = this.eye[0] - sy * cp * this.distance;
+    this.target[1] = this.eye[1] - sp * this.distance;
+    this.target[2] = this.eye[2] - cy * cp * this.distance;
+    this._goalTarget[0] = this.target[0];
+    this._goalTarget[1] = this.target[1];
+    this._goalTarget[2] = this.target[2];
+    if (this.autoNearFar) {
+      this.near = Math.max(0.01, Math.min(this.distance * 0.05, 1.0));
+      this.far = Math.max(this.distance * 25, 200);
+    }
+    this._updateBasis();
   }
 
   _interruptAutomation() {
@@ -1090,13 +1258,26 @@ export class CameraControls {
 
       const dx = e.clientX - prev.clientX;
       const dy = e.clientY - prev.clientY;
-      if (this._dragMode === 'orbit' && this.orbit) {
+      if (this._dragMode === 'orbit' && this.mode === 'fly' && this.fly) {
+        const k = this.lookSpeed / minDim;
+        this.lookBy(-dx * k, -dy * k);
+        this._notifyInstantRender();
+      } else if (this._dragMode === 'orbit' && this.orbit) {
         const k = this.orbitSpeed / minDim;
         this.orbitBy(-dx * k, dy * k);
         this._notifyInstantRender();
       } else if (this._dragMode === 'pan' && this.pan) {
         const k = (2 * this._goalDistance * Math.tan(this._goalFovDeg * DEG2RAD * 0.5) * this.panSpeed) / minDim;
-        this.panBy(-dx * k, dy * k);
+        if (this.mode === 'fly') {
+          this._updateBasis();
+          this._goalEye[0] += -this._right[0] * dx * k + this._up[0] * dy * k;
+          this._goalEye[1] += -this._right[1] * dx * k + this._up[1] * dy * k;
+          this._goalEye[2] += -this._right[2] * dx * k + this._up[2] * dy * k;
+          this._syncGoalTargetFromFly();
+          this._dirty = true;
+        } else {
+          this.panBy(-dx * k, dy * k);
+        }
         this._notifyInstantRender();
       }
     };
@@ -1201,6 +1382,425 @@ export class CameraControls {
         win.removeEventListener('blur', onBlur);
       }
     });
+  }
+}
+
+export class FlyControls extends CameraControls {
+  constructor(canvasOrStage = null, options = {}) {
+    super(canvasOrStage, { ...options, mode: 'fly', fly: true });
+  }
+}
+
+const GIZMO_AXES = Object.freeze([
+  Object.freeze({ name: 'x', idx: 0, dir: [1, 0, 0], t1: [0, 1, 0], t2: [0, 0, 1], color: [1.0, 0.16, 0.16, 1.0] }),
+  Object.freeze({ name: 'y', idx: 1, dir: [0, 1, 0], t1: [0, 0, 1], t2: [1, 0, 0], color: [0.16, 1.0, 0.28, 1.0] }),
+  Object.freeze({ name: 'z', idx: 2, dir: [0, 0, 1], t1: [1, 0, 0], t2: [0, 1, 0], color: [0.2, 0.52, 1.0, 1.0] }),
+]);
+
+const GIZMO_HIGHLIGHT = Object.freeze([1.0, 0.95, 0.25, 1.0]);
+
+function gizmoRayToSegmentDist(ro, rd, a, b) {
+  const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+  const wx = a[0] - ro[0], wy = a[1] - ro[1], wz = a[2] - ro[2];
+  const A = 1.0;
+  const B = rd[0] * ux + rd[1] * uy + rd[2] * uz;
+  const C = ux * ux + uy * uy + uz * uz;
+  const D = rd[0] * wx + rd[1] * wy + rd[2] * wz;
+  const E = ux * wx + uy * wy + uz * wz;
+  const denom = A * C - B * B;
+  let tSeg;
+  if (denom < 1e-8) {
+    tSeg = 0;
+  } else {
+    tSeg = clamp((B * D - A * E) / denom, 0, 1);
+  }
+  const px = a[0] + ux * tSeg, py = a[1] + uy * tSeg, pz = a[2] + uz * tSeg;
+  const sRay = Math.max(0, (px - ro[0]) * rd[0] + (py - ro[1]) * rd[1] + (pz - ro[2]) * rd[2]);
+  const rx = ro[0] + rd[0] * sRay, ry = ro[1] + rd[1] * sRay, rz = ro[2] + rd[2] * sRay;
+  return Math.hypot(px - rx, py - ry, pz - rz);
+}
+
+function gizmoClosestAxisParam(ro, rd, origin, axisDir) {
+  const wx = ro[0] - origin[0], wy = ro[1] - origin[1], wz = ro[2] - origin[2];
+  const b = rd[0] * axisDir[0] + rd[1] * axisDir[1] + rd[2] * axisDir[2];
+  const d = rd[0] * wx + rd[1] * wy + rd[2] * wz;
+  const e = axisDir[0] * wx + axisDir[1] * wy + axisDir[2] * wz;
+  const denom = 1 - b * b;
+  if (denom < 1e-6) return e;
+  return (e - b * d) / denom;
+}
+
+function gizmoRayPlaneHit(ro, rd, origin, normal) {
+  const denom = rd[0] * normal[0] + rd[1] * normal[1] + rd[2] * normal[2];
+  if (Math.abs(denom) < 1e-6) return null;
+  const num = (origin[0] - ro[0]) * normal[0] + (origin[1] - ro[1]) * normal[1] + (origin[2] - ro[2]) * normal[2];
+  const t = num / denom;
+  if (t <= 0) return null;
+  return [ro[0] + rd[0] * t, ro[1] + rd[1] * t, ro[2] + rd[2] * t];
+}
+
+function invert3x3Linear(m) {
+  const a00 = m[0], a01 = m[4], a02 = m[8];
+  const a10 = m[1], a11 = m[5], a12 = m[9];
+  const a20 = m[2], a21 = m[6], a22 = m[10];
+  const b01 = a22 * a11 - a12 * a21;
+  const b11 = -a22 * a10 + a12 * a20;
+  const b21 = a21 * a10 - a11 * a20;
+  const det = a00 * b01 + a01 * b11 + a02 * b21;
+  if (Math.abs(det) < 1e-10) return null;
+  const inv = 1 / det;
+  return [
+    b01 * inv, (-a22 * a01 + a02 * a21) * inv, (a12 * a01 - a02 * a11) * inv,
+    b11 * inv, (a22 * a00 - a02 * a20) * inv, (-a12 * a00 + a02 * a10) * inv,
+    b21 * inv, (-a21 * a00 + a01 * a20) * inv, (a11 * a00 - a01 * a10) * inv,
+  ];
+}
+
+/**
+ * Interactive 3D TransformGizmo rendered natively via Komyo GPU line batches.
+ * Supports translate (RGB arrows), rotate (RGB rings), and scale (RGB cube tips).
+ */
+export class TransformGizmo {
+  constructor(stage, { mode = 'translate', size = 1.0, slot = 250 } = {}) {
+    if (!stage || !stage.viewer) {
+      throw new Error('TransformGizmo requires a live Stage instance.');
+    }
+    this.stage = stage;
+    this.mode = ['translate', 'rotate', 'scale'].includes(mode) ? mode : 'translate';
+    this.size = isFiniteNum(size) && size > 0 ? size : 1.0;
+    this.slot = Number.isInteger(slot) && slot >= 0 && slot < 256 ? slot : 250;
+    this.entityId = null;
+    this._activeAxis = null;
+    this._drag = null;
+    this._disposed = false;
+  }
+
+  attach(entityId) {
+    if (this._disposed) return this;
+    if (!this.stage._byId || !this.stage._byId.has(entityId)) {
+      throw new Error(`TransformGizmo.attach: unknown entity "${entityId}".`);
+    }
+    this.entityId = entityId;
+    this._drag = null;
+    this._activeAxis = null;
+    this.update();
+    return this;
+  }
+
+  detach() {
+    this.entityId = null;
+    this._drag = null;
+    this._activeAxis = null;
+    if (!this._disposed && typeof this.stage?.viewer?.setLineBatch === 'function') {
+      try {
+        this.stage.viewer.setLineBatch(this.slot, new Float32Array(0));
+      } catch { /* ignore if viewer already disposed */ }
+    }
+    return this;
+  }
+
+  setMode(mode) {
+    const next = String(mode || '').trim().toLowerCase();
+    if (next !== 'translate' && next !== 'rotate' && next !== 'scale') {
+      throw new Error(`Invalid TransformGizmo mode "${mode}". Use "translate", "rotate", or "scale".`);
+    }
+    this.mode = next;
+    this._drag = null;
+    this._activeAxis = null;
+    this.update();
+    return this;
+  }
+
+  setSize(size) {
+    if (!isFiniteNum(size) || size <= 0) {
+      throw new Error('TransformGizmo size must be > 0.');
+    }
+    this.size = size;
+    this.update();
+    return this;
+  }
+
+  _entityOrigin() {
+    const ent = this.entityId ? this.stage._byId?.get(this.entityId) : null;
+    if (!ent) return null;
+    if (ent.matrix && ent.matrix.length >= 15) {
+      return [ent.matrix[12], ent.matrix[13], ent.matrix[14]];
+    }
+    return ent.at ? [ent.at[0], ent.at[1], ent.at[2]] : [0, 0, 0];
+  }
+
+  _ndcToRay(ndcX, ndcY) {
+    const cam = this.stage._camera;
+    const eye = cam.eye;
+    const tgt = cam.target;
+    const dx = tgt[0] - eye[0], dy = tgt[1] - eye[1], dz = tgt[2] - eye[2];
+    const len = Math.max(EPS, Math.hypot(dx, dy, dz));
+    const fx = dx / len, fy = dy / len, fz = dz / len;
+    const upY = Math.abs(fy) > 0.999 ? 0 : 1;
+    const upZ = Math.abs(fy) > 0.999 ? -1 : 0;
+    let rx = fy * upZ - fz * upY;
+    let ry = -fx * upZ;
+    let rz = fx * upY;
+    const rLen = Math.hypot(rx, ry, rz) || 1;
+    rx /= rLen; ry /= rLen; rz /= rLen;
+    const ux = ry * fz - rz * fy;
+    const uy = rz * fx - rx * fz;
+    const uz = rx * fy - ry * fx;
+    const aspect = typeof this.stage._aspect === 'function' ? this.stage._aspect() : 4 / 3;
+    const tanY = Math.tan(clamp(cam.fovDeg, 1, 175) * DEG2RAD * 0.5);
+    const tanX = tanY * aspect;
+    const vx = fx + rx * (ndcX * tanX) + ux * (ndcY * tanY);
+    const vy = fy + ry * (ndcX * tanX) + uy * (ndcY * tanY);
+    const vz = fz + rz * (ndcX * tanX) + uz * (ndcY * tanY);
+    const vLen = Math.max(EPS, Math.hypot(vx, vy, vz));
+    return { origin: [eye[0], eye[1], eye[2]], dir: [vx / vLen, vy / vLen, vz / vLen] };
+  }
+
+  hitAxis(ndcX, ndcY) {
+    if (this._disposed || !this.entityId) return null;
+    const O = this._entityOrigin();
+    if (!O) return null;
+    const { origin: ro, dir: rd } = this._ndcToRay(ndcX, ndcY);
+    const camDist = Math.hypot(ro[0] - O[0], ro[1] - O[1], ro[2] - O[2]);
+    const L = this.size;
+    const threshold = Math.max(0.14 * L, camDist * 0.05);
+    let bestAxis = null;
+    let bestDist = threshold;
+
+    if (this.mode === 'rotate') {
+      const ringR = 0.85 * L;
+      for (const ax of GIZMO_AXES) {
+        const hit = gizmoRayPlaneHit(ro, rd, O, ax.dir);
+        if (!hit) continue;
+        const radial = Math.hypot(hit[0] - O[0], hit[1] - O[1], hit[2] - O[2]);
+        const d = Math.abs(radial - ringR);
+        if (d < bestDist) {
+          bestDist = d;
+          bestAxis = ax.name;
+        }
+      }
+      return bestAxis;
+    }
+
+    for (const ax of GIZMO_AXES) {
+      const a = [O[0] + ax.dir[0] * 0.05 * L, O[1] + ax.dir[1] * 0.05 * L, O[2] + ax.dir[2] * 0.05 * L];
+      const b = [O[0] + ax.dir[0] * 1.08 * L, O[1] + ax.dir[1] * 1.08 * L, O[2] + ax.dir[2] * 1.08 * L];
+      const d = gizmoRayToSegmentDist(ro, rd, a, b);
+      if (d < bestDist) {
+        bestDist = d;
+        bestAxis = ax.name;
+      }
+    }
+    return bestAxis;
+  }
+
+  beginDrag(ndcX, ndcY, axisOverride = null) {
+    if (this._disposed || !this.entityId) return null;
+    const ent = this.stage._byId?.get(this.entityId);
+    if (!ent) return null;
+    const axisName = axisOverride || this.hitAxis(ndcX, ndcY);
+    const ax = GIZMO_AXES.find(a => a.name === axisName);
+    if (!ax) return null;
+
+    const O = this._entityOrigin();
+    const { origin: ro, dir: rd } = this._ndcToRay(ndcX, ndcY);
+    let t0 = 0;
+    if (this.mode === 'rotate') {
+      const hit = gizmoRayPlaneHit(ro, rd, O, ax.dir);
+      if (hit) {
+        const px = hit[0] - O[0], py = hit[1] - O[1], pz = hit[2] - O[2];
+        const c1 = px * ax.t1[0] + py * ax.t1[1] + pz * ax.t1[2];
+        const c2 = px * ax.t2[0] + py * ax.t2[1] + pz * ax.t2[2];
+        t0 = Math.atan2(c2, c1);
+      } else {
+        t0 = ndcX * Math.PI;
+      }
+    } else {
+      t0 = gizmoClosestAxisParam(ro, rd, O, ax.dir);
+    }
+
+    let parentInv = null;
+    if (ent.parent) {
+      const pEnt = this.stage._byId?.get(ent.parent);
+      if (pEnt && pEnt.matrix) parentInv = invert3x3Linear(pEnt.matrix);
+    }
+
+    this._drag = {
+      ax,
+      startOrigin: O,
+      startAt: [...ent.at],
+      startRotDeg: [...ent.rotDeg],
+      startScale: [...ent.scale],
+      t0,
+      parentInv,
+    };
+    this._activeAxis = ax.name;
+    this.update();
+    return ax.name;
+  }
+
+  dragTo(ndcX, ndcY) {
+    if (this._disposed || !this._drag || !this.entityId) return null;
+    const ent = this.stage._byId?.get(this.entityId);
+    if (!ent) return null;
+    const d = this._drag;
+    const ax = d.ax;
+    const { origin: ro, dir: rd } = this._ndcToRay(ndcX, ndcY);
+
+    let delta = 0;
+    if (this.mode === 'rotate') {
+      const hit = gizmoRayPlaneHit(ro, rd, d.startOrigin, ax.dir);
+      let t1;
+      if (hit) {
+        const px = hit[0] - d.startOrigin[0], py = hit[1] - d.startOrigin[1], pz = hit[2] - d.startOrigin[2];
+        const c1 = px * ax.t1[0] + py * ax.t1[1] + pz * ax.t1[2];
+        const c2 = px * ax.t2[0] + py * ax.t2[1] + pz * ax.t2[2];
+        t1 = Math.atan2(c2, c1);
+      } else {
+        t1 = ndcX * Math.PI;
+      }
+      delta = wrapAngleDelta(t1 - d.t0) / DEG2RAD;
+      const nextRot = [...d.startRotDeg];
+      nextRot[ax.idx] += delta;
+      this.stage.move(this.entityId, { rotDeg: nextRot });
+    } else if (this.mode === 'scale') {
+      const t1 = gizmoClosestAxisParam(ro, rd, d.startOrigin, ax.dir);
+      delta = t1 - d.t0;
+      const factor = Math.max(0.05, 1 + delta / Math.max(0.1, this.size));
+      const nextScale = [...d.startScale];
+      nextScale[ax.idx] = d.startScale[ax.idx] * factor;
+      this.stage.move(this.entityId, { scale: nextScale });
+    } else {
+      const t1 = gizmoClosestAxisParam(ro, rd, d.startOrigin, ax.dir);
+      delta = t1 - d.t0;
+      const wx = ax.dir[0] * delta, wy = ax.dir[1] * delta, wz = ax.dir[2] * delta;
+      let lx = wx, ly = wy, lz = wz;
+      if (d.parentInv) {
+        const inv = d.parentInv;
+        lx = inv[0] * wx + inv[1] * wy + inv[2] * wz;
+        ly = inv[3] * wx + inv[4] * wy + inv[5] * wz;
+        lz = inv[6] * wx + inv[7] * wy + inv[8] * wz;
+      }
+      const nextAt = [d.startAt[0] + lx, d.startAt[1] + ly, d.startAt[2] + lz];
+      this.stage.move(this.entityId, { at: nextAt });
+    }
+    this.update();
+    return {
+      axis: ax.name,
+      delta,
+      at: [...ent.at],
+      rotDeg: [...ent.rotDeg],
+      scale: [...ent.scale],
+    };
+  }
+
+  endDrag() {
+    this._drag = null;
+    this._activeAxis = null;
+    this.update();
+    return this;
+  }
+
+  update() {
+    if (this._disposed || typeof this.stage?.viewer?.setLineBatch !== 'function') return this;
+    const O = this._entityOrigin();
+    if (!O) {
+      try {
+        this.stage.viewer.setLineBatch(this.slot, new Float32Array(0));
+      } catch { /* ignore */ }
+      return this;
+    }
+
+    const L = this.size;
+    const verts = [];
+    const pushSeg = (ax, ay, az, bx, by, bz, col) => {
+      verts.push(ax, ay, az, col[0], col[1], col[2], col[3], bx, by, bz, col[0], col[1], col[2], col[3]);
+    };
+
+    if (this.mode === 'rotate') {
+      const segs = 32;
+      const r = 0.85 * L;
+      for (const ax of GIZMO_AXES) {
+        const col = this._activeAxis === ax.name ? GIZMO_HIGHLIGHT : ax.color;
+        for (let i = 0; i < segs; i++) {
+          const a0 = (i / segs) * TWO_PI;
+          const a1 = ((i + 1) / segs) * TWO_PI;
+          const c0 = Math.cos(a0) * r, s0 = Math.sin(a0) * r;
+          const c1 = Math.cos(a1) * r, s1 = Math.sin(a1) * r;
+          pushSeg(
+            O[0] + ax.t1[0] * c0 + ax.t2[0] * s0, O[1] + ax.t1[1] * c0 + ax.t2[1] * s0, O[2] + ax.t1[2] * c0 + ax.t2[2] * s0,
+            O[0] + ax.t1[0] * c1 + ax.t2[0] * s1, O[1] + ax.t1[1] * c1 + ax.t2[1] * s1, O[2] + ax.t1[2] * c1 + ax.t2[2] * s1,
+            col,
+          );
+        }
+      }
+    } else {
+      const thick = 0.012 * L;
+      for (const ax of GIZMO_AXES) {
+        const col = this._activeAxis === ax.name ? GIZMO_HIGHLIGHT : ax.color;
+        const tipScale = this.mode === 'scale' ? 0.9 * L : L;
+        const tx = O[0] + ax.dir[0] * tipScale;
+        const ty = O[1] + ax.dir[1] * tipScale;
+        const tz = O[2] + ax.dir[2] * tipScale;
+        // 5-ray thickened shaft for crisp visibility at all resolutions
+        const offsets = [[0, 0], [thick, 0], [-thick, 0], [0, thick], [0, -thick]];
+        for (const [o1, o2] of offsets) {
+          const ox = ax.t1[0] * o1 + ax.t2[0] * o2;
+          const oy = ax.t1[1] * o1 + ax.t2[1] * o2;
+          const oz = ax.t1[2] * o1 + ax.t2[2] * o2;
+          pushSeg(O[0] + ox, O[1] + oy, O[2] + oz, tx + ox, ty + oy, tz + oz, col);
+        }
+        if (this.mode === 'translate') {
+          const base = 0.8 * L;
+          const rad = 0.095 * L;
+          const bx0 = O[0] + ax.dir[0] * base;
+          const by0 = O[1] + ax.dir[1] * base;
+          const bz0 = O[2] + ax.dir[2] * base;
+          const fins = [
+            [bx0 + ax.t1[0] * rad, by0 + ax.t1[1] * rad, bz0 + ax.t1[2] * rad],
+            [bx0 - ax.t1[0] * rad, by0 - ax.t1[1] * rad, bz0 - ax.t1[2] * rad],
+            [bx0 + ax.t2[0] * rad, by0 + ax.t2[1] * rad, bz0 + ax.t2[2] * rad],
+            [bx0 - ax.t2[0] * rad, by0 - ax.t2[1] * rad, bz0 - ax.t2[2] * rad],
+          ];
+          for (const f of fins) pushSeg(f[0], f[1], f[2], tx, ty, tz, col);
+          pushSeg(fins[0][0], fins[0][1], fins[0][2], fins[2][0], fins[2][1], fins[2][2], col);
+          pushSeg(fins[2][0], fins[2][1], fins[2][2], fins[1][0], fins[1][1], fins[1][2], col);
+          pushSeg(fins[1][0], fins[1][1], fins[1][2], fins[3][0], fins[3][1], fins[3][2], col);
+          pushSeg(fins[3][0], fins[3][1], fins[3][2], fins[0][0], fins[0][1], fins[0][2], col);
+        } else {
+          const h = 0.075 * L;
+          const corners = [];
+          for (const s0 of [-h, h]) {
+            for (const s1 of [-h, h]) {
+              for (const s2 of [-h, h]) {
+                corners.push([
+                  tx + ax.dir[0] * s0 + ax.t1[0] * s1 + ax.t2[0] * s2,
+                  ty + ax.dir[1] * s0 + ax.t1[1] * s1 + ax.t2[1] * s2,
+                  tz + ax.dir[2] * s0 + ax.t1[2] * s1 + ax.t2[2] * s2,
+                ]);
+              }
+            }
+          }
+          const edges = [
+            [0, 1], [2, 3], [4, 5], [6, 7],
+            [0, 2], [1, 3], [4, 6], [5, 7],
+            [0, 4], [1, 5], [2, 6], [3, 7],
+          ];
+          for (const [i, j] of edges) {
+            pushSeg(corners[i][0], corners[i][1], corners[i][2], corners[j][0], corners[j][1], corners[j][2], col);
+          }
+        }
+      }
+    }
+
+    this.stage.viewer.setLineBatch(this.slot, new Float32Array(verts));
+    return this;
+  }
+
+  dispose() {
+    if (this._disposed) return;
+    this.detach();
+    this._disposed = true;
   }
 }
 

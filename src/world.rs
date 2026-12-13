@@ -1,8 +1,8 @@
 //! Combine independently posed characters and scenery into a single render pass.
 //! The world owns the data. A mounted world moves its buffers into the renderer.
 use crate::{
-    EnvironmentConfig, Instance, MAX_SCENE_LIGHTS, Rig, Scene, SceneLight, Texture, affine,
-    from_glb,
+    EnvironmentConfig, Instance, MAX_SCENE_LIGHTS, Rig, Scene, SceneLight, Texture, TextureSampler,
+    affine, from_glb,
     glb::{Skinning, from_glb_with_images, rigged_glb_with_images},
     rigged_glb,
 };
@@ -366,6 +366,9 @@ impl World {
             dst.morph_targets.push(morph);
         }
         if dst.environment.is_legacy_default() && !src.environment.is_legacy_default() {
+            if let Some(hdr_idx) = &mut src.environment.hdr_env_texture {
+                *hdr_idx += t;
+            }
             dst.environment = src.environment;
         }
         dst.instances
@@ -376,6 +379,10 @@ impl World {
             }));
         dst.geometries.extend(src.geometries);
         dst.materials.extend(src.materials);
+        if !src.texture_samplers.is_empty() {
+            dst.texture_samplers.resize(t, TextureSampler::default());
+            dst.texture_samplers.extend(src.texture_samplers);
+        }
         dst.textures.extend(src.textures);
         #[cfg(target_arch = "wasm32")]
         self.bitmaps.resize_with(dst.textures.len(), || None);
@@ -411,14 +418,51 @@ impl World {
         &mut self.scene.environment
     }
 
-    /// Replace the world's lighting, IBL, fog, sky, bloom, and post-processing configuration.
+    /// Replace the world's lighting, IBL, fog, sky, bloom, `HDR`, clip-plane, and post-processing
+    /// configuration.
     ///
     /// # Errors
-    /// Rejects invalid environment parameters or more than [`MAX_SCENE_LIGHTS`] lights.
+    /// Rejects invalid environment parameters, out-of-range `hdr_env_texture` indices,
+    /// or more than [`MAX_SCENE_LIGHTS`] lights.
     pub fn set_environment(&mut self, env: EnvironmentConfig) -> Result<()> {
         env.validate()?;
+        if let Some(tex_idx) = env.hdr_env_texture {
+            ensure!(
+                tex_idx < self.scene.textures.len(),
+                "invalid hdr_env_texture index"
+            );
+        }
         self.scene.environment = env;
         Ok(())
+    }
+
+    /// Replace the pixel buffer and dimensions of an existing texture in place, preserving
+    /// any attached [`TextureSampler`] metadata.
+    ///
+    /// # Errors
+    /// Rejects unknown texture indices, dimensions outside `1..=4096`, or mismatched `RGBA8`
+    /// byte lengths.
+    pub fn update_texture(
+        &mut self,
+        index: usize,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> Result<()> {
+        self.scene.update_texture(index, width, height, rgba)?;
+        #[cfg(target_arch = "wasm32")]
+        if let Some(bmp) = self.bitmaps.get_mut(index).and_then(Option::take) {
+            bmp.close();
+        }
+        Ok(())
+    }
+
+    /// Assign [`TextureSampler`] metadata for `self.scene.textures[index]`.
+    ///
+    /// # Errors
+    /// Rejects an out-of-range texture index.
+    pub fn set_texture_sampler(&mut self, index: usize, sampler: TextureSampler) -> Result<()> {
+        self.scene.set_texture_sampler(index, sampler)
     }
 
     /// Append a dynamic light to the world's environment and return its index.
@@ -760,5 +804,65 @@ mod tests {
         assert!(d_skin[0].abs_diff_eq(e_mat, 1e-6));
         let expected_proj = (vp * eager_world.actors[e_id].placement()) * e_mat;
         assert!(d_proj[0].abs_diff_eq(expected_proj, 1e-5));
+    }
+
+    #[test]
+    fn world_update_texture_sampler_rebasing_and_hdr_environment() {
+        let mut base_scene = Scene {
+            geometries: vec![Geometry {
+                vertices: vec![Vertex::default(); 3],
+                indices: vec![0, 1, 2],
+            }],
+            materials: vec![Material::default()],
+            instances: vec![Instance::default()],
+            ..Scene::default()
+        };
+        base_scene.textures.push(Texture {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 0, 255],
+        });
+
+        let mut hdr_scene = base_scene.clone();
+        hdr_scene
+            .set_texture_sampler(0, TextureSampler::hdr_rgbm())
+            .unwrap();
+        hdr_scene.environment = EnvironmentConfig {
+            clip_planes: vec![[0.0, -1.0, 0.0, 0.0]],
+            hdr_env_texture: Some(0),
+            hdr_env_intensity: 1.75,
+            hdr_env_rotation: 0.5,
+            shadow_map_size: 2048,
+            spot_shadow_index: Some(1),
+            ..EnvironmentConfig::default()
+        };
+
+        let mut world = World::default();
+        world.add(base_scene, Mat4::IDENTITY).unwrap();
+        world
+            .add(hdr_scene, Mat4::from_translation(Vec3::X))
+            .unwrap();
+
+        // Appending hdr_scene after base_scene rebases hdr_env_texture and texture_samplers by +1.
+        assert_eq!(world.environment().hdr_env_texture, Some(1));
+        assert_eq!(world.scene().texture_sampler(0), TextureSampler::default());
+        assert_eq!(world.scene().texture_sampler(1), TextureSampler::hdr_rgbm());
+
+        world
+            .update_texture(1, 2, 1, vec![0, 255, 0, 255, 0, 0, 255, 255])
+            .unwrap();
+        assert_eq!(world.scene().textures[1].width, 2);
+        assert_eq!(world.scene().texture_sampler(1), TextureSampler::hdr_rgbm());
+
+        // Reject out-of-range hdr_env_texture in set_environment.
+        assert!(
+            world
+                .set_environment(EnvironmentConfig {
+                    hdr_env_texture: Some(9),
+                    ..EnvironmentConfig::default()
+                })
+                .is_err()
+        );
+        world.into_scene().validate().unwrap();
     }
 }

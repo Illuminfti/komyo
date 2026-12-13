@@ -13,7 +13,7 @@ use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Lim
 use serde::Deserialize;
 
 use super::Importer;
-use crate::{Material, Texture, TextureRef};
+use crate::{Material, SamplerFilter, SamplerWrap, Texture, TextureRef, TextureSampler};
 
 const LIT_BITS: usize = 11;
 const LIT_SIZE: usize = 1 << LIT_BITS;
@@ -93,8 +93,19 @@ pub(super) struct Image {
     mime_type: String,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct Sampler {
+    mag_filter: Option<u32>,
+    min_filter: Option<u32>,
+    wrap_s: Option<u32>,
+    wrap_t: Option<u32>,
+}
+
+#[allow(clippy::struct_field_names)]
 #[derive(Deserialize)]
 pub(super) struct Source {
+    sampler: Option<usize>,
     source: Option<usize>,
     #[serde(default)]
     extensions: Webp,
@@ -118,6 +129,7 @@ struct Map {
     #[serde(default)]
     tex_coord: usize,
     scale: Option<f32>,
+    strength: Option<f32>,
     #[serde(default)]
     extensions: MapExtensions,
 }
@@ -153,12 +165,82 @@ struct Extensions {
     unlit: Option<serde::de::IgnoredAny>,
     #[serde(rename = "KHR_materials_emissive_strength")]
     strength: Option<Strength>,
+    #[serde(rename = "KHR_materials_clearcoat")]
+    clearcoat: Option<Clearcoat>,
+    #[serde(rename = "KHR_materials_sheen")]
+    sheen: Option<Sheen>,
+    #[serde(rename = "KHR_materials_transmission")]
+    transmission: Option<Transmission>,
+    #[serde(rename = "KHR_materials_ior")]
+    ior: Option<Ior>,
+    #[serde(rename = "KHR_materials_iridescence")]
+    iridescence: Option<Iridescence>,
+    #[serde(rename = "KHR_materials_specular")]
+    specular: Option<Specular>,
+    #[serde(rename = "KHR_materials_volume")]
+    volume: Option<Volume>,
+    #[serde(rename = "KHR_materials_anisotropy")]
+    anisotropy: Option<Anisotropy>,
 }
 
 #[derive(Deserialize)]
 struct Strength {
     #[serde(rename = "emissiveStrength")]
     value: Option<f32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Clearcoat {
+    clearcoat_factor: Option<f32>,
+    clearcoat_roughness_factor: Option<f32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Sheen {
+    sheen_color_factor: Option<[f32; 3]>,
+    sheen_roughness_factor: Option<f32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Transmission {
+    transmission_factor: Option<f32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Ior {
+    ior: Option<f32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Iridescence {
+    iridescence_factor: Option<f32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Specular {
+    specular_factor: Option<f32>,
+    specular_color_factor: Option<[f32; 3]>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Volume {
+    thickness_factor: Option<f32>,
+    attenuation_color: Option<[f32; 3]>,
+    attenuation_distance: Option<f32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Anisotropy {
+    anisotropy_strength: Option<f32>,
+    anisotropy_rotation: Option<f32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -172,8 +254,80 @@ pub(super) struct Description {
     emissive_factor: [f32; 3],
     normal_texture: Option<Map>,
     emissive_texture: Option<Map>,
-    occlusion_texture: Option<serde::de::IgnoredAny>,
+    occlusion_texture: Option<Map>,
     extensions: Extensions,
+}
+
+fn clamp_ext_roughness(val: f32) -> f32 {
+    if val.is_finite() && (0.0..=1.0).contains(&val) {
+        val.max(0.04)
+    } else {
+        val
+    }
+}
+
+fn apply_pbr_extensions(material: &mut Material, ext: &Extensions) {
+    if let Some(coat) = &ext.clearcoat {
+        material.clearcoat = coat.clearcoat_factor.unwrap_or(0.0);
+        material.clearcoat_roughness =
+            clamp_ext_roughness(coat.clearcoat_roughness_factor.unwrap_or(0.0));
+    }
+    if let Some(sheen) = &ext.sheen {
+        material.sheen_color = sheen.sheen_color_factor.unwrap_or([0.0; 3]);
+        material.sheen_roughness = clamp_ext_roughness(sheen.sheen_roughness_factor.unwrap_or(0.0));
+    }
+    if let Some(trans) = &ext.transmission {
+        material.transmission = trans.transmission_factor.unwrap_or(0.0);
+    }
+    if let Some(ior_ext) = &ext.ior {
+        let val = ior_ext.ior.unwrap_or(1.5);
+        material.ior = if val.is_finite() && val >= 0.0 {
+            val.clamp(1.0, 2.5)
+        } else {
+            val
+        };
+    }
+    if let Some(irid) = &ext.iridescence {
+        material.iridescence = irid.iridescence_factor.unwrap_or(0.0);
+    }
+    if let Some(spec) = &ext.specular {
+        material.specular_intensity = spec.specular_factor.unwrap_or(1.0);
+        material.specular_color = spec.specular_color_factor.unwrap_or([1.0; 3]);
+    }
+    if let Some(vol) = &ext.volume {
+        material.thickness = vol.thickness_factor.unwrap_or(0.0);
+        material.attenuation_color = vol.attenuation_color.unwrap_or([1.0; 3]);
+        material.attenuation_distance = vol.attenuation_distance.unwrap_or(0.0);
+    }
+    if let Some(aniso) = &ext.anisotropy {
+        material.anisotropy = aniso.anisotropy_strength.unwrap_or(0.0);
+        material.anisotropy_rotation = aniso.anisotropy_rotation.unwrap_or(0.0);
+    }
+}
+
+fn parse_sampler_wrap(code: Option<u32>) -> Result<SamplerWrap> {
+    match code.unwrap_or(10_497) {
+        10_497 => Ok(SamplerWrap::Repeat),
+        33_071 => Ok(SamplerWrap::ClampToEdge),
+        33_648 => Ok(SamplerWrap::MirroredRepeat),
+        _ => bail!("invalid sampler wrap mode"),
+    }
+}
+
+fn is_nearest_mag_filter(code: Option<u32>) -> Result<bool> {
+    match code {
+        None | Some(9729) => Ok(false),
+        Some(9728) => Ok(true),
+        Some(_) => bail!("invalid sampler magFilter"),
+    }
+}
+
+fn is_nearest_min_filter(code: Option<u32>) -> Result<bool> {
+    match code {
+        None | Some(9729 | 9985 | 9987) => Ok(false),
+        Some(9728 | 9984 | 9986) => Ok(true),
+        Some(_) => bail!("invalid sampler minFilter"),
+    }
 }
 
 impl Importer<'_> {
@@ -208,10 +362,7 @@ impl Importer<'_> {
             "BLEND" => (0., true),
             _ => bail!("invalid material alpha mode"),
         };
-        if desc.occlusion_texture.is_some() {
-            self.warn("Occlusion maps are ignored");
-        }
-        let material = Material {
+        let mut material = Material {
             name: desc.name.clone(),
             base_color: pbr.base_color_factor.unwrap_or([1.; 4]),
             metallic: pbr.metallic_factor.unwrap_or(1.),
@@ -226,17 +377,47 @@ impl Importer<'_> {
                 .as_ref()
                 .and_then(|m| m.scale)
                 .unwrap_or(1.),
+            occlusion: self.map(desc.occlusion_texture.as_ref())?,
+            occlusion_strength: desc
+                .occlusion_texture
+                .as_ref()
+                .and_then(|m| m.strength)
+                .unwrap_or(1.),
             alpha_cutoff,
             blend,
             double_sided: desc.double_sided,
             unlit: desc.extensions.unlit.is_some(),
             ..Material::default()
         };
+        apply_pbr_extensions(&mut material, &desc.extensions);
         material.validate(self.scene.textures.len())?;
         let id = self.scene.materials.len();
         self.scene.materials.push(material);
         self.materials.insert(index, id);
         Ok(id)
+    }
+
+    fn resolve_sampler(&self, sampler: Option<usize>) -> Result<TextureSampler> {
+        let Some(index) = sampler else {
+            return Ok(TextureSampler::default());
+        };
+        let s = self
+            .doc
+            .samplers
+            .get(index)
+            .context("invalid sampler index")?;
+        let filter = if is_nearest_mag_filter(s.mag_filter)? || is_nearest_min_filter(s.min_filter)?
+        {
+            SamplerFilter::Nearest
+        } else {
+            SamplerFilter::Linear
+        };
+        Ok(TextureSampler {
+            wrap_u: parse_sampler_wrap(s.wrap_s)?,
+            wrap_v: parse_sampler_wrap(s.wrap_t)?,
+            filter,
+            is_hdr_rgbm: false,
+        })
     }
 
     fn map(&mut self, map: Option<&Map>) -> Result<Option<TextureRef>> {
@@ -256,19 +437,38 @@ impl Importer<'_> {
             .map(|webp| webp.source)
             .or(src.source)
             .context("texture has no supported source")?;
+        let sampler = self.resolve_sampler(src.sampler)?;
 
-        // The same image can have many independent UV transforms and color usages.
-        let texture = if let Some(&id) = self.images.get(&image) {
+        // The same image can have many independent UV transforms and color usages,
+        // while differing samplers require distinct Scene::textures slots.
+        let texture = if let Some(&id) = self.images.get(&(image, sampler)) {
             id
         } else {
-            let (pixels, from_predecoded) = self
-                .decode(image)
-                .with_context(|| format!("image {image}"))?;
-            let id = self.scene.textures.len();
-            self.scene.textures.push(pixels);
+            let (pixels, from_predecoded) = if let Some(&existing) = self.decoded_images.get(&image)
+                && self
+                    .predecoded_sources
+                    .get(existing)
+                    .is_some_and(Option::is_none)
+            {
+                ensure!(
+                    self.scene.textures.len() < 512,
+                    "too many resident textures"
+                );
+                let cloned = self.scene.textures[existing].clone();
+                self.held_bytes = self
+                    .held_bytes
+                    .checked_sub(cloned.rgba.len())
+                    .context("texture memory budget exceeded")?;
+                (cloned, false)
+            } else {
+                self.decode(image)
+                    .with_context(|| format!("image {image}"))?
+            };
+            let id = self.scene.push_texture_with_sampler(pixels, sampler);
             self.predecoded_sources
                 .push(from_predecoded.then_some(image));
-            self.images.insert(image, id);
+            self.images.insert((image, sampler), id);
+            self.decoded_images.entry(image).or_insert(id);
             id
         };
         Ok(Some(TextureRef {
@@ -2176,6 +2376,7 @@ fn collect_used_images(doc: &SliceDoc, used_materials: &[bool]) -> Vec<bool> {
             desc.normal_texture.as_ref(),
             pbr.metallic_roughness_texture.as_ref(),
             desc.emissive_texture.as_ref(),
+            desc.occlusion_texture.as_ref(),
         ];
         for map in maps.into_iter().flatten() {
             let tr = map.extensions.transform.as_ref();

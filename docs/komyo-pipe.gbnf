@@ -30,6 +30,11 @@ stmt ::=
   | grade-call
   | fxaa-call
   | shadow-softness-call
+  | clip-plane-call
+  | hdr-studio-call
+  | shadow-size-call
+  | axes-call
+  | grid-lines-call
   | settle-physics-call
   | assert-call
   | viewport-call
@@ -65,6 +70,9 @@ entity-verb ::=
   | place-on-call
   | snap-to-call
   | look-at-call
+  | parent-call
+  | visible-call
+  | lod-call
   | array-call
   | scatter-call
   | subdivide-call
@@ -112,12 +120,15 @@ mat-preset-name ::=
   | "holographic"
 
 mat-kwarg ::=
-    ("color" | "emissive") hws "=" hws (hex-color | string | tuple | array-lit)
+    ("color" | "emissive" | "specular_color" | "attenuation" | "attenuation_color") hws "=" hws (hex-color | string | tuple | array-lit)
   | ("sheen" | "sheen_color") hws "=" hws (number | hex-color | string | tuple | array-lit)
-  | ("metal" | "metallic" | "rough" | "roughness" | "alpha" | "opacity" | "strength" | "emissive_strength" | "clearcoat" | "clearcoat_roughness" | "clearcoat_rough" | "sheen_roughness" | "sheen_rough" | "transmission" | "ior" | "iridescence" | "tex_scale" | "texture_scale" | "uv_scale") hws "=" hws number
+  | ("metal" | "metallic" | "rough" | "roughness" | "alpha" | "opacity" | "strength" | "emissive_strength" | "clearcoat" | "clearcoat_roughness" | "clearcoat_rough" | "sheen_roughness" | "sheen_rough" | "transmission" | "ior" | "iridescence" | "anisotropy" | "aniso" | "anisotropy_rotation" | "aniso_rot" | "specular" | "specular_intensity" | "thickness" | "attenuation_dist" | "attenuation_distance" | "style_param" | "stylized_param" | "time" | "time_phase" | "tex_scale" | "texture_scale" | "uv_scale") hws "=" hws number
   | ("double_sided" | "unlit" | "blend") hws "=" hws bool
+  | ("style" | "stylized_mode" | "stylized") hws "=" hws (("\"" style-mode "\"") | style-mode)
   | ("tex" | "texture") hws "=" hws (("\"" proc-tex-name "\"") | proc-tex-name)
   | ("preset" | "name") hws "=" hws (string | ident)
+
+style-mode ::= "pbr" | "toon" | "hologram" | "water" | "dissolve"
 
 proc-tex-name ::=
     "carbon_fiber"
@@ -142,6 +153,9 @@ snap-arg ::=
 side-name ::= "top" | "bottom" | "left" | "right" | "front" | "back"
 
 look-at-call ::= "look_at" hws "(" arg-list ")"
+parent-call ::= "parent" hws "(" arg-list? ")"
+visible-call ::= "visible" hws "(" arg-list? ")"
+lod-call ::= "lod" hws "(" arg-list ")"
 array-call ::= "array" hws "(" arg-list ")"
 scatter-call ::= "scatter" hws "(" arg-list ")"
 subdivide-call ::= "subdivide" hws "(" arg-list? ")"
@@ -210,6 +224,11 @@ dof-call ::= "dof" hws "(" arg-list? ")"
 grade-call ::= "grade" hws "(" arg-list? ")"
 fxaa-call ::= "fxaa" hws "(" arg-list? ")"
 shadow-softness-call ::= "shadow_softness" hws "(" arg-list? ")"
+clip-plane-call ::= "clip_plane" hws "(" arg-list ")"
+hdr-studio-call ::= "hdr_studio" hws "(" arg-list? ")"
+shadow-size-call ::= "shadow_size" hws "(" arg-list? ")"
+axes-call ::= "axes" hws "(" arg-list? ")"
+grid-lines-call ::= "grid_lines" hws "(" arg-list? ")"
 settle-physics-call ::= "settle_physics" hws "(" arg-list? ")"
 
 assert-call ::= "assert" hws "(" ws assert-expr (ws ("," | "&&") ws assert-expr)* (ws ",")? ws ")"

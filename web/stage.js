@@ -91,6 +91,19 @@ const CSG_OP_ALIASES = Object.freeze({
 const EMPTY_F32 = new Float32Array(0);
 const EMPTY_U32 = new Uint32Array(0);
 
+const STYLIZED_MODE_ALIASES = Object.freeze({
+  pbr: 0,
+  standard: 0,
+  toon: 1,
+  cel: 1,
+  hologram: 2,
+  holo: 2,
+  water: 3,
+  dissolve: 4,
+});
+
+const STYLIZED_MODE_NAMES = Object.freeze(['pbr', 'toon', 'hologram', 'water', 'dissolve']);
+
 const PHYSICAL_MAT_DEFAULTS = Object.freeze({
   clearcoat: 0,
   clearcoat_roughness: 0.1,
@@ -100,6 +113,16 @@ const PHYSICAL_MAT_DEFAULTS = Object.freeze({
   ior: 1.5,
   iridescence: 0,
   occlusion_strength: 1,
+  anisotropy: 0,
+  anisotropy_rotation: 0,
+  specular_intensity: 1,
+  specular_color: Object.freeze([1, 1, 1]),
+  thickness: 0,
+  attenuation_color: Object.freeze([1, 1, 1]),
+  attenuation_distance: 0,
+  stylized_mode: 0,
+  stylized_param: 0.5,
+  time_phase: 0,
 });
 
 export const MATERIAL_PRESETS = Object.freeze({
@@ -476,11 +499,35 @@ function cloneMaterial(m) {
     ior: m.ior ?? PHYSICAL_MAT_DEFAULTS.ior,
     iridescence: m.iridescence ?? PHYSICAL_MAT_DEFAULTS.iridescence,
     occlusion_strength: m.occlusion_strength ?? PHYSICAL_MAT_DEFAULTS.occlusion_strength,
+    anisotropy: m.anisotropy ?? PHYSICAL_MAT_DEFAULTS.anisotropy,
+    anisotropy_rotation: m.anisotropy_rotation ?? PHYSICAL_MAT_DEFAULTS.anisotropy_rotation,
+    specular_intensity: m.specular_intensity ?? PHYSICAL_MAT_DEFAULTS.specular_intensity,
+    specular_color: m.specular_color ? [...m.specular_color] : [...PHYSICAL_MAT_DEFAULTS.specular_color],
+    thickness: m.thickness ?? PHYSICAL_MAT_DEFAULTS.thickness,
+    attenuation_color: m.attenuation_color ? [...m.attenuation_color] : [...PHYSICAL_MAT_DEFAULTS.attenuation_color],
+    attenuation_distance: m.attenuation_distance ?? PHYSICAL_MAT_DEFAULTS.attenuation_distance,
+    stylized_mode: m.stylized_mode ?? PHYSICAL_MAT_DEFAULTS.stylized_mode,
+    stylized_param: m.stylized_param ?? PHYSICAL_MAT_DEFAULTS.stylized_param,
+    time_phase: m.time_phase ?? PHYSICAL_MAT_DEFAULTS.time_phase,
     texture: m.texture || null,
     texture_scale: m.texture_scale ?? 1,
     texture_size: m.texture_size ?? 256,
     texture_seed: m.texture_seed ?? 1,
   };
+}
+
+function resolveStylizedMode(raw, path = 'material.stylizedMode') {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw <= 4) return raw;
+  if (typeof raw === 'string') {
+    const key = raw.trim().toLowerCase();
+    if (STYLIZED_MODE_ALIASES[key] !== undefined) return STYLIZED_MODE_ALIASES[key];
+  }
+  fail(
+    'INVALID_MATERIAL',
+    `Unknown stylized mode "${raw}".`,
+    path,
+    'Use "pbr", "toon", "hologram", "water", "dissolve", or 0..4.',
+  );
 }
 
 function resolveProceduralTextureName(raw, path = 'material.texture') {
@@ -505,7 +552,22 @@ function hasPhysicalMaterial(m) {
     (m.transmission ?? 0) > 0 ||
     (m.iridescence ?? 0) > 0 ||
     Math.abs((m.ior ?? 1.5) - 1.5) > 1e-5 ||
-    Math.abs((m.occlusion_strength ?? 1) - 1) > 1e-5;
+    Math.abs((m.occlusion_strength ?? 1) - 1) > 1e-5 ||
+    (m.anisotropy ?? 0) > 0 ||
+    Math.abs((m.specular_intensity ?? 1) - 1) > 1e-4 ||
+    (m.specular_color && (
+      Math.abs(m.specular_color[0] - 1) > 1e-4 ||
+      Math.abs(m.specular_color[1] - 1) > 1e-4 ||
+      Math.abs(m.specular_color[2] - 1) > 1e-4
+    )) ||
+    (m.thickness ?? 0) > 0 ||
+    (m.attenuation_distance ?? 0) > 0 ||
+    (m.attenuation_color && (
+      Math.abs(m.attenuation_color[0] - 1) > 1e-4 ||
+      Math.abs(m.attenuation_color[1] - 1) > 1e-4 ||
+      Math.abs(m.attenuation_color[2] - 1) > 1e-4
+    )) ||
+    (m.stylized_mode ?? 0) !== 0;
 }
 
 function serializeMaterialForWasm(m, supportsPhysical = true, procTexRefs = null) {
@@ -530,6 +592,16 @@ function serializeMaterialForWasm(m, supportsPhysical = true, procTexRefs = null
     base.ior = Math.max(1, Math.min(2.5, m.ior ?? 1.5));
     base.iridescence = m.iridescence ?? 0;
     base.occlusion_strength = Math.max(0, Math.min(1, m.occlusion_strength ?? 1));
+    base.anisotropy = Math.max(0, Math.min(1, m.anisotropy ?? 0));
+    base.anisotropy_rotation = Number.isFinite(m.anisotropy_rotation) ? m.anisotropy_rotation : 0;
+    base.specular_intensity = Math.max(0, Math.min(2, m.specular_intensity ?? 1));
+    base.specular_color = m.specular_color ? [...m.specular_color] : [1, 1, 1];
+    base.thickness = Math.max(0, Number.isFinite(m.thickness) ? m.thickness : 0);
+    base.attenuation_color = m.attenuation_color ? [...m.attenuation_color] : [1, 1, 1];
+    base.attenuation_distance = Math.max(0, Number.isFinite(m.attenuation_distance) ? m.attenuation_distance : 0);
+    base.stylized_mode = Math.max(0, Math.min(4, Math.floor(m.stylized_mode ?? 0)));
+    base.stylized_param = Number.isFinite(m.stylized_param) ? m.stylized_param : 0.5;
+    base.time_phase = Number.isFinite(m.time_phase) ? m.time_phase : 0;
   }
   if (procTexRefs) {
     const s = procTexRefs.scale ?? 1;
@@ -747,6 +819,74 @@ function normalizeMaterial(spec, base = null, path = 'material') {
     }
     out.occlusion_strength = occStr;
   }
+  const aniso = spec.anisotropy ?? spec.aniso;
+  if (aniso !== undefined) {
+    if (typeof aniso !== 'number' || !Number.isFinite(aniso) || aniso < 0 || aniso > 1) {
+      fail('INVALID_MATERIAL', 'anisotropy must be in [0, 1].', `${path}.anisotropy`, 'Set anisotropy between 0 and 1.');
+    }
+    out.anisotropy = aniso;
+  }
+  const anisoRot = spec.anisotropyRotation ?? spec.anisotropy_rotation ?? spec.anisoRot ?? spec.aniso_rot;
+  if (anisoRot !== undefined) {
+    if (typeof anisoRot !== 'number' || !Number.isFinite(anisoRot)) {
+      fail('INVALID_MATERIAL', 'anisotropyRotation must be finite radians.', `${path}.anisotropyRotation`);
+    }
+    out.anisotropy_rotation = anisoRot;
+  }
+  const specInt = spec.specularIntensity ?? spec.specular_intensity ?? spec.specular;
+  if (specInt !== undefined) {
+    if (typeof specInt !== 'number' || !Number.isFinite(specInt) || specInt < 0 || specInt > 2) {
+      fail('INVALID_MATERIAL', 'specularIntensity must be in [0, 2].', `${path}.specularIntensity`);
+    }
+    out.specular_intensity = specInt;
+  }
+  const specCol = spec.specularColor ?? spec.specular_color;
+  if (specCol !== undefined) {
+    out.specular_color = parseRgbLinear(specCol, [1, 1, 1], `${path}.specularColor`);
+  }
+  if (spec.thickness !== undefined) {
+    if (typeof spec.thickness !== 'number' || !Number.isFinite(spec.thickness) || spec.thickness < 0) {
+      fail('INVALID_MATERIAL', 'thickness must be finite and >= 0.', `${path}.thickness`);
+    }
+    out.thickness = spec.thickness;
+  }
+  const attCol = spec.attenuationColor ?? spec.attenuation_color ?? spec.attenuation;
+  if (attCol !== undefined) {
+    const rgb = parseRgbLinear(attCol, [1, 1, 1], `${path}.attenuationColor`);
+    out.attenuation_color = [
+      Math.max(0, Math.min(1, rgb[0])),
+      Math.max(0, Math.min(1, rgb[1])),
+      Math.max(0, Math.min(1, rgb[2])),
+    ];
+  }
+  const attDist = spec.attenuationDistance ?? spec.attenuation_distance ?? spec.attenuationDist ?? spec.attenuation_dist;
+  if (attDist !== undefined) {
+    if (attDist === Infinity) {
+      out.attenuation_distance = 0;
+    } else if (typeof attDist !== 'number' || !Number.isFinite(attDist) || attDist < 0) {
+      fail('INVALID_MATERIAL', 'attenuationDistance must be finite and >= 0.', `${path}.attenuationDistance`);
+    } else {
+      out.attenuation_distance = attDist;
+    }
+  }
+  const styleRaw = spec.stylizedMode ?? spec.stylized_mode ?? spec.style ?? spec.stylized;
+  if (styleRaw !== undefined) {
+    out.stylized_mode = resolveStylizedMode(styleRaw, `${path}.stylizedMode`);
+  }
+  const styleParam = spec.stylizedParam ?? spec.stylized_param ?? spec.styleParam ?? spec.style_param;
+  if (styleParam !== undefined) {
+    if (typeof styleParam !== 'number' || !Number.isFinite(styleParam)) {
+      fail('INVALID_MATERIAL', 'stylizedParam must be finite.', `${path}.stylizedParam`);
+    }
+    out.stylized_param = styleParam;
+  }
+  const timePhase = spec.timePhase ?? spec.time_phase ?? spec.time;
+  if (timePhase !== undefined) {
+    if (typeof timePhase !== 'number' || !Number.isFinite(timePhase)) {
+      fail('INVALID_MATERIAL', 'timePhase must be finite.', `${path}.timePhase`);
+    }
+    out.time_phase = timePhase;
+  }
   const rawTex = spec.texture !== undefined ? spec.texture : spec.tex;
   if (rawTex !== undefined) {
     out.texture = resolveProceduralTextureName(rawTex, `${path}.texture`);
@@ -818,6 +958,12 @@ function defaultEnvironment() {
     contrast: 1,
     temperature: 0,
     fxaa: false,
+    clip_planes: [],
+    hdr_env_texture: null,
+    hdr_env_intensity: 1,
+    hdr_env_rotation: 0,
+    shadow_map_size: 1024,
+    spot_shadow_index: null,
   };
 }
 
@@ -835,6 +981,7 @@ function cloneEnvironment(env) {
     fog_color: [...env.fog_color],
     sky_color: [...env.sky_color],
     sun_direction: [...env.sun_direction],
+    clip_planes: (env.clip_planes || []).map(p => [...p]),
   };
 }
 
@@ -855,7 +1002,11 @@ function isLegacyDefaultEnvironment(env) {
     Math.abs((env.saturation ?? 1) - 1) <= 1e-4 &&
     Math.abs((env.contrast ?? 1) - 1) <= 1e-4 &&
     Math.abs(env.temperature ?? 0) <= 1e-4 &&
-    !env.fxaa;
+    !env.fxaa &&
+    (!env.clip_planes || env.clip_planes.length === 0) &&
+    (env.hdr_env_texture === null || env.hdr_env_texture === undefined) &&
+    (env.shadow_map_size ?? 1024) === 1024 &&
+    (env.spot_shadow_index === null || env.spot_shadow_index === undefined);
 }
 
 function resolveIblPreset(input, path = 'ibl.preset') {
@@ -1087,7 +1238,85 @@ function normalizeEnvironment(patch, base = null, path = 'environment') {
   if (patch.fxaa !== undefined) {
     out.fxaa = Boolean(patch.fxaa);
   }
+  const clipPlanes = patch.clip_planes ?? patch.clipPlanes;
+  if (clipPlanes !== undefined) {
+    out.clip_planes = normalizeClipPlanes(clipPlanes, `${path}.clipPlanes`);
+  }
+  const hdrTex = patch.hdr_env_texture !== undefined ? patch.hdr_env_texture : patch.hdrEnvTexture;
+  if (hdrTex !== undefined) {
+    if (hdrTex === null) {
+      out.hdr_env_texture = null;
+    } else if (Number.isInteger(hdrTex) && hdrTex >= 0) {
+      out.hdr_env_texture = hdrTex;
+    } else {
+      fail('INVALID_ENVIRONMENT', 'hdrEnvTexture must be null or a non-negative integer.', `${path}.hdrEnvTexture`);
+    }
+  }
+  const hdrInt = patch.hdr_env_intensity ?? patch.hdrEnvIntensity;
+  if (hdrInt !== undefined) {
+    if (!isFiniteNum(hdrInt) || hdrInt < 0 || hdrInt > 10) {
+      fail('INVALID_ENVIRONMENT', 'hdrEnvIntensity must be in [0, 10].', `${path}.hdrEnvIntensity`);
+    }
+    out.hdr_env_intensity = hdrInt;
+  }
+  const hdrRot = patch.hdr_env_rotation ?? patch.hdrEnvRotation;
+  if (hdrRot !== undefined) {
+    if (!isFiniteNum(hdrRot)) {
+      fail('INVALID_ENVIRONMENT', 'hdrEnvRotation must be finite radians.', `${path}.hdrEnvRotation`);
+    }
+    out.hdr_env_rotation = hdrRot;
+  }
+  const shadowSize = patch.shadow_map_size ?? patch.shadowMapSize;
+  if (shadowSize !== undefined) {
+    if (shadowSize !== 512 && shadowSize !== 1024 && shadowSize !== 2048) {
+      fail('INVALID_ENVIRONMENT', 'shadowMapSize must be 512, 1024, or 2048.', `${path}.shadowMapSize`);
+    }
+    out.shadow_map_size = shadowSize;
+  }
+  const spotShadow = patch.spot_shadow_index !== undefined ? patch.spot_shadow_index : patch.spotShadowIndex;
+  if (spotShadow !== undefined) {
+    if (spotShadow === null) {
+      out.spot_shadow_index = null;
+    } else if (Number.isInteger(spotShadow) && spotShadow >= 0 && spotShadow < 16) {
+      out.spot_shadow_index = spotShadow;
+    } else {
+      fail('INVALID_ENVIRONMENT', 'spotShadowIndex must be null or an integer in 0..15.', `${path}.spotShadowIndex`);
+    }
+  }
   return out;
+}
+
+function normalizeClipPlanes(planes, path = 'clipPlanes') {
+  if (planes === null || planes === undefined) return [];
+  if (planes instanceof Float32Array) {
+    if (planes.length % 4 !== 0 || planes.length > 16) {
+      fail('INVALID_ENVIRONMENT', 'clipPlanes Float32Array must have 0, 4, 8, 12, or 16 finite floats.', path);
+    }
+    const out = [];
+    for (let i = 0; i < planes.length; i += 4) {
+      const p = [planes[i], planes[i + 1], planes[i + 2], planes[i + 3]];
+      if (!p.every(isFiniteNum)) fail('INVALID_ENVIRONMENT', 'Clip plane values must be finite.', path);
+      out.push(p);
+    }
+    return out;
+  }
+  if (!Array.isArray(planes) || planes.length > 4) {
+    fail('INVALID_ENVIRONMENT', 'clipPlanes must be an array of at most 4 [nx, ny, nz, d] planes.', path);
+  }
+  return planes.map((p, idx) => {
+    if (!Array.isArray(p) || p.length !== 4 || !p.every(isFiniteNum)) {
+      fail('INVALID_ENVIRONMENT', `Clip plane at index ${idx} must be 4 finite numbers [nx, ny, nz, d].`, `${path}[${idx}]`);
+    }
+    return [p[0], p[1], p[2], p[3]];
+  });
+}
+
+function toUint8Bytes(data, path = 'bytes') {
+  if (data instanceof Uint8Array && !(data instanceof Uint8ClampedArray)) return data;
+  if (data instanceof Uint8ClampedArray) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  fail('INVALID_BYTES', 'Expected a Uint8Array, Uint8ClampedArray, ArrayBuffer, or TypedArray view.', path);
 }
 
 function normalizeParticleConfig(cfg = {}, path = 'particles') {
@@ -3149,6 +3378,65 @@ export async function addGlbAsync(world, bytes, root = mat4Identity(), rigged = 
   return world.addGlb(rawBytes, rootF32, Boolean(rigged));
 }
 
+function appendGltfMaterialExtensions(mat, matExt, addExt) {
+  if (mat.unlit) {
+    addExt('KHR_materials_unlit');
+    matExt.KHR_materials_unlit = {};
+  }
+  if ((mat.clearcoat ?? 0) > 0) {
+    addExt('KHR_materials_clearcoat');
+    matExt.KHR_materials_clearcoat = {
+      clearcoatFactor: mat.clearcoat,
+      clearcoatRoughnessFactor: mat.clearcoat_roughness ?? 0.1,
+    };
+  }
+  const sc = mat.sheen_color;
+  if (sc && (sc[0] > 0 || sc[1] > 0 || sc[2] > 0)) {
+    addExt('KHR_materials_sheen');
+    matExt.KHR_materials_sheen = {
+      sheenColorFactor: [sc[0], sc[1], sc[2]],
+      sheenRoughnessFactor: mat.sheen_roughness ?? 0.5,
+    };
+  }
+  if ((mat.transmission ?? 0) > 0) {
+    addExt('KHR_materials_transmission');
+    matExt.KHR_materials_transmission = { transmissionFactor: mat.transmission };
+  }
+  if (mat.ior !== undefined && Math.abs(mat.ior - 1.5) > 1e-4) {
+    addExt('KHR_materials_ior');
+    matExt.KHR_materials_ior = { ior: mat.ior };
+  }
+  if ((mat.iridescence ?? 0) > 0) {
+    addExt('KHR_materials_iridescence');
+    matExt.KHR_materials_iridescence = { iridescenceFactor: mat.iridescence };
+  }
+  const spc = mat.specular_color || [1, 1, 1];
+  const spInt = mat.specular_intensity ?? 1;
+  if (Math.abs(spInt - 1) > 1e-4 || Math.abs(spc[0] - 1) > 1e-4 || Math.abs(spc[1] - 1) > 1e-4 || Math.abs(spc[2] - 1) > 1e-4) {
+    addExt('KHR_materials_specular');
+    matExt.KHR_materials_specular = {
+      specularFactor: Math.min(1, Math.max(0, spInt)),
+      specularColorFactor: [spc[0], spc[1], spc[2]],
+    };
+  }
+  const attCol = mat.attenuation_color || [1, 1, 1];
+  const attDist = mat.attenuation_distance ?? 0;
+  const thick = mat.thickness ?? 0;
+  if (thick > 0 || attDist > 0 || Math.abs(attCol[0] - 1) > 1e-4 || Math.abs(attCol[1] - 1) > 1e-4 || Math.abs(attCol[2] - 1) > 1e-4) {
+    addExt('KHR_materials_volume');
+    const vol = { thicknessFactor: thick, attenuationColor: [attCol[0], attCol[1], attCol[2]] };
+    if (attDist > 0) vol.attenuationDistance = attDist;
+    matExt.KHR_materials_volume = vol;
+  }
+  if ((mat.anisotropy ?? 0) > 0) {
+    addExt('KHR_materials_anisotropy');
+    matExt.KHR_materials_anisotropy = {
+      anisotropyStrength: mat.anisotropy,
+      anisotropyRotation: mat.anisotropy_rotation ?? 0,
+    };
+  }
+}
+
 function encodePrimitiveGlb(mesh, mat) {
   const vCount = mesh.vertices.length / STRIDE;
   const pos = new Float32Array(vCount * 3);
@@ -3190,15 +3478,13 @@ function encodePrimitiveGlb(mesh, mat) {
   const totalBin = binLen + binPad;
 
   const extensionsUsed = [];
+  const addExt = name => { if (!extensionsUsed.includes(name)) extensionsUsed.push(name); };
   const matExt = {};
-  if (mat.unlit) {
-    extensionsUsed.push('KHR_materials_unlit');
-    matExt.KHR_materials_unlit = {};
-  }
+  appendGltfMaterialExtensions(mat, matExt, addExt);
   const maxEm = Math.max(mat.emissive[0], mat.emissive[1], mat.emissive[2]);
   let emissiveFactor = [...mat.emissive];
   if (maxEm > 1) {
-    extensionsUsed.push('KHR_materials_emissive_strength');
+    addExt('KHR_materials_emissive_strength');
     matExt.KHR_materials_emissive_strength = { emissiveStrength: maxEm };
     emissiveFactor = [mat.emissive[0] / maxEm, mat.emissive[1] / maxEm, mat.emissive[2] / maxEm];
   }
@@ -3608,6 +3894,7 @@ function encodeSceneGlb(entities) {
   };
 
   for (const ent of entities) {
+    if (ent._effectiveVisible === false) continue;
     const mesh = ent.mesh || (ent.bytes ? extractGlbGeometry(ent.bytes) : null);
     if (!mesh) continue;
 
@@ -3637,10 +3924,7 @@ function encodeSceneGlb(entities) {
 
     const mat = ent.material || MATERIAL_PRESETS.matte;
     const matExt = {};
-    if (mat.unlit) {
-      extensionsUsed.add('KHR_materials_unlit');
-      matExt.KHR_materials_unlit = {};
-    }
+    appendGltfMaterialExtensions(mat, matExt, name => extensionsUsed.add(name));
     const maxEm = Math.max(mat.emissive[0], mat.emissive[1], mat.emissive[2]);
     let emissiveFactor = [...mat.emissive];
     if (maxEm > 1) {
@@ -3729,33 +4013,30 @@ function encodeSceneGlb(entities) {
 
 export function pipeSpecCompact() {
   return [
-    'Komyo-Pipe DSL (newlines/; separate statements; # or // comments):',
-    '  Binding:   name = prim(...) | verb(...) | ...',
-    '  Prims:     box(w,h,d) rounded_box(w,h,d,r=0.1) sphere(r) cylinder(r,h) capsule(r,h)',
-    '             cone(r,h) torus(major,minor) torus_knot(p=2,q=3,r=0.8,tube=0.2)',
-    '             tube(pts,r=0.1,closed=false) lathe(pts,segs=32) extrude(pts,depth=0.4,bevel=0.05)',
-    '             terrain(size=20,divs=64,height=3,seed=1) plane(w,d) grid(size,divs) ring(in,out)',
-    '             octahedron(r) icosahedron(r) clone(name)',
-    '  Place:     place(x,y,z) rot(rx,ry,rz) scale(s|sx,sy,sz) align_y0() place_on(target)',
-    '             snap_to(target, side="top"|"bottom"|"left"|"right"|"front"|"back") look_at(x,y,z|id)',
-    '  Instance:  array(nx,ny,nz, step=(dx,dy,dz)) scatter(count=N, radius=R, seed=S)',
-    '  Materials: mat("brushed_titanium"|"matte_clay"|"anodized_dark"|"gold"|"chrome"|"glass"|',
-    '                 "obsidian"|"ceramic"|"neon_cyan"|"neon_amber"|"car_paint"|"velvet"|"crystal"|"holographic")',
-    '             mat(color=#hex, metal=0..1, rough=0..1, emissive=#hex, alpha=0..1, clearcoat=0..1,',
-    '                 sheen=#hex, transmission=0..1, ior=1.5, iridescence=0..1,',
-    '                 tex="checker"|"brick"|"wood"|"marble"|"brushed_metal"|"carbon_fiber"|"hex_grid"|"concrete", tex_scale=1)',
-    '  Mesh/CSG:  subdivide(levels=1) simplify(ratio=0.5) smooth(iters=3, lambda=0.4)',
-    '             csg_union(other, res=36) csg_subtract(other, res=36) csg_intersect(other, res=36)',
-    '             weld(eps=1e-5) recompute_normals() center() normalize_scale(size=1) check_manifold()',
-    '  Env/Post:  light("studio"|"sunset"|"moon"|"ink") dir_light(dir=(...), color=#hex, intensity=1)',
-    '             point_light(x,y,z, color=#hex, intensity=2, range=10) spot_light(pos=(...), dir=(...))',
-    '             sky("atmospheric"|"sunset"|"night"|"solid"|"studio") ibl("studio"|"sky"|"sunset"|"night", intensity=1)',
-    '             fog("linear"|"exp2"|"none", color=#hex, near=10, far=100, density=0.02)',
-    '             bloom(intensity=0.6, threshold=1, radius=1) tonemap("agx"|"aces"|"neutral"|"reinhard", exposure=1)',
-    '             ssao(intensity=0.7, radius=0.5) dof(focus=5, aperture=0.25, max_blur=4) fxaa(true)',
-    '             grade(saturation=1.1, contrast=1.05, temperature=0.05) shadow_softness(1.5) settle_physics(steps=60)',
-    '  Anim/View: play(clip, speed=1) camera(fov=38) | frame(target, fill=0.62, az=32, el=20)',
-    '  Asserts:   assert(in_view(id), clipped(id)==false, coverage(id)>=0.15, grounded(id), watertight(id), raycast_hits(origin,dir,id))',
+    'Komyo-Pipe DSL (newlines/; separate stmts; # or // comments):',
+    '  Bind:   name = prim(...) | verb(...) | ...',
+    '  Prims:  box(w,h,d) rounded_box(w,h,d,r) sphere(r) cylinder(r,h) capsule(r,h) cone(r,h)',
+    '          torus(maj,min) torus_knot(p,q,r,tube) tube(pts,r,closed) lathe(pts,segs)',
+    '          extrude(pts,depth,bevel) terrain(size,divs,height,seed) plane(w,d) grid(s,d)',
+    '          ring(in,out) octahedron(r) icosahedron(r) clone(name)',
+    '  Place:  place(x,y,z) rot(rx,ry,rz) scale(s|sx,sy,sz) align_y0() place_on(t)',
+    '          snap_to(t,side) look_at(x,y,z|id) parent(id) visible(bool) lod(dist,ratio)',
+    '  Inst:   array(nx,ny,nz,step=(dx,dy,dz)) scatter(count,radius,seed)',
+    '  Mats:   mat("brushed_titanium"|"matte_clay"|"anodized_dark"|"gold"|"chrome"|"glass"|',
+    '              "obsidian"|"ceramic"|"neon_cyan"|"neon_amber"|"car_paint"|"velvet"|"crystal"|"holographic")',
+    '          mat(color,metal,rough,emissive,alpha,clearcoat,sheen,transmission,ior,iridescence,',
+    '              anisotropy,specular,thickness,attenuation,attenuation_dist,',
+    '              style="pbr"|"toon"|"hologram"|"water"|"dissolve",style_param,time,',
+    '              tex="checker"|"brick"|"wood"|"marble"|"brushed_metal"|"carbon_fiber"|"hex_grid"|"concrete",tex_scale)',
+    '  Mesh:   subdivide(n) simplify(r) smooth(it,lam) csg_union|csg_subtract|csg_intersect(other,res)',
+    '          weld(eps) recompute_normals() center() normalize_scale(s) check_manifold()',
+    '  Env:    light("studio"|"sunset"|"moon"|"ink") dir_light(dir,color,i) point_light(x,y,z,c,i,r) spot_light(pos,dir)',
+    '          sky("atmospheric"|"sunset"|"night"|"solid"|"studio") ibl("studio"|"sky"|"sunset"|"night",i)',
+    '          hdr_studio(i,rot) clip_plane(nx,ny,nz,d) shadow_size(2048) axes(s) grid_lines(s,d)',
+    '          fog("linear"|"exp2"|"none",c,near,far,density) bloom(i,thr,rad) tonemap("agx"|"aces"|"neutral"|"reinhard",exp)',
+    '          ssao(i,r) dof(focus,ap,blur) fxaa(bool) grade(sat,con,temp) shadow_softness(s) settle_physics(steps)',
+    '  View:   play(clip,speed) camera(fov) | frame(target,fill,az,el)',
+    '  Assert: assert(in_view(id), clipped(id)==false, coverage(id)>=0.15, grounded(id), watertight(id), raycast_hits(o,d,id))',
   ].join('\n');
 }
 
@@ -4144,6 +4425,7 @@ export class CameraControls {
     const isStage = Boolean(canvasOrStage && typeof canvasOrStage === 'object' && canvasOrStage.canvas && typeof canvasOrStage.camera === 'function');
     this._stage = isStage ? canvasOrStage : (options.stage || null);
     this.canvas = isStage ? canvasOrStage.canvas : (canvasOrStage || null);
+    this.mode = options.mode === 'fly' ? 'fly' : 'orbit';
     this.enabled = options.enabled !== false;
     this.orbit = options.orbit !== false;
     this.pan = options.pan !== false;
@@ -4156,6 +4438,7 @@ export class CameraControls {
     this.damping = isFiniteNum(options.damping) ? Math.max(0, options.damping) : 10.0;
     this.spring = Boolean(options.spring);
     this.orbitSpeed = isFiniteNum(options.orbitSpeed) ? options.orbitSpeed : 3.5;
+    this.lookSpeed = isFiniteNum(options.lookSpeed) ? options.lookSpeed : 2.2;
     this.panSpeed = isFiniteNum(options.panSpeed) ? options.panSpeed : 1.0;
     this.zoomSpeed = isFiniteNum(options.zoomSpeed) ? options.zoomSpeed : 1.0;
     this.flySpeed = isFiniteNum(options.flySpeed) ? options.flySpeed : 3.5;
@@ -4176,11 +4459,13 @@ export class CameraControls {
     this.yaw = 0;
     this.pitch = 0.36;
     this._goalTarget = [0, 0, 0];
+    this._goalEye = [0, 1.5, 4.0];
     this._goalDistance = this.distance;
     this._goalYaw = this.yaw;
     this._goalPitch = this.pitch;
     this._goalFovDeg = this.fovDeg;
     this._velTarget = [0, 0, 0];
+    this._velEye = [0, 0, 0];
     this._velDistance = 0;
     this._velYaw = 0;
     this._velPitch = 0;
@@ -4209,6 +4494,7 @@ export class CameraControls {
       this.syncFromStage(this._stage, true);
     } else {
       this._recomputeEye();
+      this._goalEye = [...this.eye];
     }
     this.saveHome();
     if (this.canvas && typeof this.canvas.addEventListener === 'function') this._bindEvents();
@@ -4217,6 +4503,36 @@ export class CameraControls {
   get isPlayingPath() { return Boolean(this._path && !this._path.paused); }
   get pathProgress() { return (!this._path || this._path.duration <= 0) ? 0 : ctrlClamp(this._path.elapsed / this._path.duration, 0, 1); }
   get isTweening() { return this._tween !== null; }
+
+  setMode(mode) {
+    const next = String(mode || 'orbit').trim().toLowerCase();
+    if (next !== 'orbit' && next !== 'fly') {
+      fail('INVALID_CAMERA', `Unknown camera control mode "${mode}".`, 'controls.mode', 'Use "orbit" or "fly".');
+    }
+    if (this.mode === next) return this;
+    this.mode = next;
+    this._zeroVelocities();
+    if (next === 'fly') {
+      this._goalEye = [...this.eye];
+      this._goalYaw = this.yaw;
+      this._goalPitch = this.pitch;
+    } else {
+      this._goalTarget = [...this.target];
+      this._goalDistance = this.distance;
+      this._goalYaw = this.yaw;
+      this._goalPitch = this.pitch;
+    }
+    this._dirty = true;
+    return this;
+  }
+
+  getMode() { return this.mode; }
+
+  setKey(code, pressed = true) {
+    if (pressed) this._keys.add(code);
+    else this._keys.delete(code);
+    return this;
+  }
 
   setEnabled(enabled) {
     this.enabled = Boolean(enabled);
@@ -4267,6 +4583,14 @@ export class CameraControls {
       this.distance = this._goalDistance; this.yaw = this._goalYaw; this.pitch = this._goalPitch; this.fovDeg = this._goalFovDeg;
       this._zeroVelocities();
       this._recomputeEye();
+      this._goalEye = [...this.eye];
+    } else {
+      const cp = Math.cos(this._goalPitch);
+      this._goalEye = [
+        this._goalTarget[0] + Math.sin(this._goalYaw) * cp * this._goalDistance,
+        this._goalTarget[1] + Math.sin(this._goalPitch) * this._goalDistance,
+        this._goalTarget[2] + Math.cos(this._goalYaw) * cp * this._goalDistance,
+      ];
     }
     this._dirty = true;
     return this;
@@ -4274,6 +4598,7 @@ export class CameraControls {
 
   getState() {
     return {
+      mode: this.mode,
       eye: [...this.eye], target: [...this.target], distance: this.distance,
       yaw: this.yaw, pitch: this.pitch, yawDeg: this.yaw / DEG2RAD, pitchDeg: this.pitch / DEG2RAD,
       fovDeg: this.fovDeg, near: this.near, far: this.far,
@@ -4362,6 +4687,32 @@ export class CameraControls {
   resumePath() { if (this._path) this._path.paused = false; return this; }
   stopPath() { this._path = null; return this; }
 
+  lookBy(deltaYaw, deltaPitch) {
+    this._interruptAutomation();
+    this._goalYaw += deltaYaw;
+    this._goalPitch = ctrlClamp(this._goalPitch + deltaPitch, this.minPitch, this.maxPitch);
+    if (this.mode === 'fly') this._syncGoalTargetFromFly();
+    this._dirty = true;
+    return this;
+  }
+
+  moveFly(forward = 0, right = 0, up = 0, dt = 1 / 60, boost = false) {
+    this._interruptAutomation();
+    this._updateBasis();
+    const mult = this.flySpeed * (boost ? this.flyBoost : 1.0) * Math.max(0, dt);
+    const dx = (this._forward[0] * forward + this._right[0] * right) * mult;
+    const dy = (this._forward[1] * forward + this._right[1] * right + up) * mult;
+    const dz = (this._forward[2] * forward + this._right[2] * right) * mult;
+    if (this.mode === 'fly') {
+      this._goalEye[0] += dx; this._goalEye[1] += dy; this._goalEye[2] += dz;
+      this._syncGoalTargetFromFly();
+    } else {
+      this._goalTarget[0] += dx; this._goalTarget[1] += dy; this._goalTarget[2] += dz;
+    }
+    this._dirty = true;
+    return this;
+  }
+
   orbitBy(deltaYaw, deltaPitch) {
     this._interruptAutomation();
     this._goalYaw += deltaYaw;
@@ -4447,15 +4798,51 @@ export class CameraControls {
       if (fwd !== 0 || side !== 0 || vert !== 0) {
         const boost = (this._keys.has('ShiftLeft') || this._keys.has('ShiftRight')) ? this.flyBoost : 1.0;
         const slow = (this._keys.has('AltLeft') || this._keys.has('AltRight')) ? 0.3 : 1.0;
-        const speed = this.flySpeed * boost * slow * Math.max(0.25, this.distance * 0.25) * Math.min(step, 0.1);
+        const scaleDist = this.mode === 'fly' ? 1.0 : Math.max(0.25, this.distance * 0.25);
+        const speed = this.flySpeed * boost * slow * scaleDist * Math.min(step, 0.1);
         const norm = 1 / Math.hypot(fwd, side, vert);
         const f = fwd * norm * speed, r = side * norm * speed, u = vert * norm * speed;
         this._updateBasis();
-        this._goalTarget[0] += this._forward[0] * f + this._right[0] * r;
-        this._goalTarget[1] += this._forward[1] * f + this._right[1] * r + u;
-        this._goalTarget[2] += this._forward[2] * f + this._right[2] * r;
+        const dx = this._forward[0] * f + this._right[0] * r;
+        const dy = this._forward[1] * f + this._right[1] * r + u;
+        const dz = this._forward[2] * f + this._right[2] * r;
+        if (this.mode === 'fly') {
+          this._goalEye[0] += dx; this._goalEye[1] += dy; this._goalEye[2] += dz;
+          this._syncGoalTargetFromFly();
+        } else {
+          this._goalTarget[0] += dx; this._goalTarget[1] += dy; this._goalTarget[2] += dz;
+        }
         moved = true;
       }
+    }
+
+    if (this.mode === 'fly') {
+      const flyErr = Math.abs(this._goalYaw - this.yaw) + Math.abs(this._goalPitch - this.pitch) +
+        Math.abs(this._goalFovDeg - this.fovDeg) +
+        Math.abs(this._goalEye[0] - this.eye[0]) + Math.abs(this._goalEye[1] - this.eye[1]) + Math.abs(this._goalEye[2] - this.eye[2]);
+      if (flyErr > 1e-6) {
+        if (this.damping <= 0 || step <= 0) {
+          this.eye[0] = this._goalEye[0]; this.eye[1] = this._goalEye[1]; this.eye[2] = this._goalEye[2];
+          this.yaw = this._goalYaw; this.pitch = this._goalPitch; this.fovDeg = this._goalFovDeg;
+          this._zeroVelocities();
+        } else {
+          const k = 1 - Math.exp(-this.damping * step);
+          this.eye[0] += (this._goalEye[0] - this.eye[0]) * k;
+          this.eye[1] += (this._goalEye[1] - this.eye[1]) * k;
+          this.eye[2] += (this._goalEye[2] - this.eye[2]) * k;
+          this.yaw += (this._goalYaw - this.yaw) * k;
+          this.pitch += (this._goalPitch - this.pitch) * k;
+          this.fovDeg += (this._goalFovDeg - this.fovDeg) * k;
+        }
+        this.pitch = ctrlClamp(this.pitch, this.minPitch, this.maxPitch);
+        this._recomputeTargetFromFly();
+        moved = true;
+      } else if (this._dirty) {
+        this._recomputeTargetFromFly();
+      }
+      this._dirty = false;
+      if (moved && this.onChange) this.onChange(this);
+      return moved;
     }
 
     const err = Math.abs(this._goalDistance - this.distance) + Math.abs(this._goalYaw - this.yaw) +
@@ -4542,7 +4929,28 @@ export class CameraControls {
 
   _zeroVelocities() {
     this._velTarget[0] = 0; this._velTarget[1] = 0; this._velTarget[2] = 0;
+    this._velEye[0] = 0; this._velEye[1] = 0; this._velEye[2] = 0;
     this._velDistance = 0; this._velYaw = 0; this._velPitch = 0; this._velFov = 0;
+  }
+
+  _syncGoalTargetFromFly() {
+    const cp = Math.cos(this._goalPitch), sp = Math.sin(this._goalPitch);
+    this._goalTarget[0] = this._goalEye[0] - Math.sin(this._goalYaw) * cp * this._goalDistance;
+    this._goalTarget[1] = this._goalEye[1] - sp * this._goalDistance;
+    this._goalTarget[2] = this._goalEye[2] - Math.cos(this._goalYaw) * cp * this._goalDistance;
+  }
+
+  _recomputeTargetFromFly() {
+    const cp = Math.cos(this.pitch), sp = Math.sin(this.pitch);
+    this.target[0] = this.eye[0] - Math.sin(this.yaw) * cp * this.distance;
+    this.target[1] = this.eye[1] - sp * this.distance;
+    this.target[2] = this.eye[2] - Math.cos(this.yaw) * cp * this.distance;
+    this._goalTarget[0] = this.target[0]; this._goalTarget[1] = this.target[1]; this._goalTarget[2] = this.target[2];
+    if (this.autoNearFar) {
+      this.near = Math.max(0.01, Math.min(this.distance * 0.05, 1.0));
+      this.far = Math.max(this.distance * 25, 200);
+    }
+    this._updateBasis();
   }
 
   _interruptAutomation() {
@@ -4669,12 +5077,24 @@ export class CameraControls {
         return;
       }
       const dx = e.clientX - prev.clientX, dy = e.clientY - prev.clientY;
-      if (this._dragMode === 'orbit' && this.orbit) {
+      if (this._dragMode === 'orbit' && this.mode === 'fly' && this.fly) {
+        this.lookBy(-dx * (this.lookSpeed / minDim), -dy * (this.lookSpeed / minDim));
+        this._notifyInstantRender();
+      } else if (this._dragMode === 'orbit' && this.orbit) {
         this.orbitBy(-dx * (this.orbitSpeed / minDim), dy * (this.orbitSpeed / minDim));
         this._notifyInstantRender();
       } else if (this._dragMode === 'pan' && this.pan) {
         const k = (2 * this._goalDistance * Math.tan(this._goalFovDeg * DEG2RAD * 0.5) * this.panSpeed) / minDim;
-        this.panBy(-dx * k, dy * k);
+        if (this.mode === 'fly') {
+          this._updateBasis();
+          this._goalEye[0] += -this._right[0] * dx * k + this._up[0] * dy * k;
+          this._goalEye[1] += -this._right[1] * dx * k + this._up[1] * dy * k;
+          this._goalEye[2] += -this._right[2] * dx * k + this._up[2] * dy * k;
+          this._syncGoalTargetFromFly();
+          this._dirty = true;
+        } else {
+          this.panBy(-dx * k, dy * k);
+        }
         this._notifyInstantRender();
       }
     };
@@ -4737,6 +5157,336 @@ export class CameraControls {
   }
 }
 
+export class FlyControls extends CameraControls {
+  constructor(canvasOrStage = null, options = {}) {
+    super(canvasOrStage, { ...options, mode: 'fly', fly: true });
+  }
+}
+
+const STAGE_GIZMO_AXES = Object.freeze([
+  Object.freeze({ name: 'x', idx: 0, dir: [1, 0, 0], t1: [0, 1, 0], t2: [0, 0, 1], color: [1.0, 0.16, 0.16, 1.0] }),
+  Object.freeze({ name: 'y', idx: 1, dir: [0, 1, 0], t1: [0, 0, 1], t2: [1, 0, 0], color: [0.16, 1.0, 0.28, 1.0] }),
+  Object.freeze({ name: 'z', idx: 2, dir: [0, 0, 1], t1: [1, 0, 0], t2: [0, 1, 0], color: [0.2, 0.52, 1.0, 1.0] }),
+]);
+
+const STAGE_GIZMO_HILITE = Object.freeze([1.0, 0.95, 0.25, 1.0]);
+
+function stageInvert3x3(m) {
+  const a00 = m[0], a01 = m[4], a02 = m[8];
+  const a10 = m[1], a11 = m[5], a12 = m[9];
+  const a20 = m[2], a21 = m[6], a22 = m[10];
+  const b01 = a22 * a11 - a12 * a21;
+  const b11 = -a22 * a10 + a12 * a20;
+  const b21 = a21 * a10 - a11 * a20;
+  const det = a00 * b01 + a01 * b11 + a02 * b21;
+  if (Math.abs(det) < 1e-10) return null;
+  const inv = 1 / det;
+  return [
+    b01 * inv, (-a22 * a01 + a02 * a21) * inv, (a12 * a01 - a02 * a11) * inv,
+    b11 * inv, (a22 * a00 - a02 * a20) * inv, (-a12 * a00 + a02 * a10) * inv,
+    b21 * inv, (-a21 * a00 + a01 * a20) * inv, (a11 * a00 - a01 * a10) * inv,
+  ];
+}
+
+function stageRaySegDist(ro, rd, a, b) {
+  const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+  const wx = a[0] - ro[0], wy = a[1] - ro[1], wz = a[2] - ro[2];
+  const B = rd[0] * ux + rd[1] * uy + rd[2] * uz;
+  const C = ux * ux + uy * uy + uz * uz;
+  const D = rd[0] * wx + rd[1] * wy + rd[2] * wz;
+  const E = ux * wx + uy * wy + uz * wz;
+  const denom = C - B * B;
+  const tSeg = denom < 1e-8 ? 0 : ctrlClamp((B * D - E) / denom, 0, 1);
+  const px = a[0] + ux * tSeg, py = a[1] + uy * tSeg, pz = a[2] + uz * tSeg;
+  const sRay = Math.max(0, (px - ro[0]) * rd[0] + (py - ro[1]) * rd[1] + (pz - ro[2]) * rd[2]);
+  return Math.hypot(px - (ro[0] + rd[0] * sRay), py - (ro[1] + rd[1] * sRay), pz - (ro[2] + rd[2] * sRay));
+}
+
+function stageClosestAxisParam(ro, rd, origin, axisDir) {
+  const wx = ro[0] - origin[0], wy = ro[1] - origin[1], wz = ro[2] - origin[2];
+  const b = rd[0] * axisDir[0] + rd[1] * axisDir[1] + rd[2] * axisDir[2];
+  const d = rd[0] * wx + rd[1] * wy + rd[2] * wz;
+  const e = axisDir[0] * wx + axisDir[1] * wy + axisDir[2] * wz;
+  const denom = 1 - b * b;
+  return denom < 1e-6 ? e : (e - b * d) / denom;
+}
+
+function stageRayPlaneHit(ro, rd, origin, normal) {
+  const denom = rd[0] * normal[0] + rd[1] * normal[1] + rd[2] * normal[2];
+  if (Math.abs(denom) < 1e-6) return null;
+  const num = (origin[0] - ro[0]) * normal[0] + (origin[1] - ro[1]) * normal[1] + (origin[2] - ro[2]) * normal[2];
+  const t = num / denom;
+  return t > 0 ? [ro[0] + rd[0] * t, ro[1] + rd[1] * t, ro[2] + rd[2] * t] : null;
+}
+
+export class TransformGizmo {
+  constructor(stage, { mode = 'translate', size = 1.0, slot = 250 } = {}) {
+    if (!stage || !stage.viewer) {
+      fail('INVALID_GIZMO', 'TransformGizmo requires a live Stage instance.', 'gizmo');
+    }
+    this.stage = stage;
+    this.mode = ['translate', 'rotate', 'scale'].includes(mode) ? mode : 'translate';
+    this.size = isFiniteNum(size) && size > 0 ? size : 1.0;
+    this.slot = Number.isInteger(slot) && slot >= 0 && slot < 256 ? slot : 250;
+    this.entityId = null;
+    this._activeAxis = null;
+    this._drag = null;
+    this._disposed = false;
+  }
+
+  attach(entityId) {
+    if (this._disposed) return this;
+    if (!this.stage._byId?.has(entityId)) {
+      fail('UNKNOWN_ENTITY', `TransformGizmo.attach: unknown entity "${entityId}".`, 'gizmo.attach');
+    }
+    this.entityId = entityId;
+    this._drag = null;
+    this._activeAxis = null;
+    this.update();
+    return this;
+  }
+
+  detach() {
+    this.entityId = null;
+    this._drag = null;
+    this._activeAxis = null;
+    if (!this._disposed && typeof this.stage?.viewer?.setLineBatch === 'function') {
+      try { this.stage.viewer.setLineBatch(this.slot, new Float32Array(0)); } catch { /* ignore */ }
+    }
+    return this;
+  }
+
+  setMode(mode) {
+    const next = String(mode || '').trim().toLowerCase();
+    if (next !== 'translate' && next !== 'rotate' && next !== 'scale') {
+      fail('INVALID_GIZMO', `Invalid TransformGizmo mode "${mode}".`, 'gizmo.mode', 'Use "translate", "rotate", or "scale".');
+    }
+    this.mode = next;
+    this._drag = null;
+    this._activeAxis = null;
+    this.update();
+    return this;
+  }
+
+  setSize(size) {
+    if (!isFiniteNum(size) || size <= 0) {
+      fail('INVALID_GIZMO', 'TransformGizmo size must be > 0.', 'gizmo.size');
+    }
+    this.size = size;
+    this.update();
+    return this;
+  }
+
+  _entityOrigin() {
+    const ent = this.entityId ? this.stage._byId?.get(this.entityId) : null;
+    if (!ent) return null;
+    return ent.matrix && ent.matrix.length >= 15
+      ? [ent.matrix[12], ent.matrix[13], ent.matrix[14]]
+      : [ent.at[0], ent.at[1], ent.at[2]];
+  }
+
+  _ndcToRay(ndcX, ndcY) {
+    const cam = this.stage._camera;
+    const eye = cam.eye, tgt = cam.target;
+    const f = v3Norm(v3Sub(tgt, eye));
+    const worldUp = Math.abs(f[1]) > 0.999 ? [0, 0, -1] : [0, 1, 0];
+    const r = v3Norm(v3Cross(f, worldUp));
+    const u = v3Cross(r, f);
+    const aspect = typeof this.stage._aspect === 'function' ? this.stage._aspect() : 4 / 3;
+    const tanY = Math.tan(ctrlClamp(cam.fovDeg, 1, 175) * DEG2RAD * 0.5);
+    const tanX = tanY * aspect;
+    const dir = v3Norm([
+      f[0] + r[0] * (ndcX * tanX) + u[0] * (ndcY * tanY),
+      f[1] + r[1] * (ndcX * tanX) + u[1] * (ndcY * tanY),
+      f[2] + r[2] * (ndcX * tanX) + u[2] * (ndcY * tanY),
+    ]);
+    return { origin: [...eye], dir };
+  }
+
+  hitAxis(ndcX, ndcY) {
+    if (this._disposed || !this.entityId) return null;
+    const O = this._entityOrigin();
+    if (!O) return null;
+    const { origin: ro, dir: rd } = this._ndcToRay(ndcX, ndcY);
+    const camDist = v3Len(v3Sub(ro, O));
+    const L = this.size;
+    let bestAxis = null;
+    let bestDist = Math.max(0.14 * L, camDist * 0.05);
+    if (this.mode === 'rotate') {
+      const ringR = 0.85 * L;
+      for (const ax of STAGE_GIZMO_AXES) {
+        const hit = stageRayPlaneHit(ro, rd, O, ax.dir);
+        if (!hit) continue;
+        const d = Math.abs(v3Len(v3Sub(hit, O)) - ringR);
+        if (d < bestDist) { bestDist = d; bestAxis = ax.name; }
+      }
+      return bestAxis;
+    }
+    for (const ax of STAGE_GIZMO_AXES) {
+      const a = [O[0] + ax.dir[0] * 0.05 * L, O[1] + ax.dir[1] * 0.05 * L, O[2] + ax.dir[2] * 0.05 * L];
+      const b = [O[0] + ax.dir[0] * 1.08 * L, O[1] + ax.dir[1] * 1.08 * L, O[2] + ax.dir[2] * 1.08 * L];
+      const d = stageRaySegDist(ro, rd, a, b);
+      if (d < bestDist) { bestDist = d; bestAxis = ax.name; }
+    }
+    return bestAxis;
+  }
+
+  beginDrag(ndcX, ndcY, axisOverride = null) {
+    if (this._disposed || !this.entityId) return null;
+    const ent = this.stage._byId?.get(this.entityId);
+    if (!ent) return null;
+    const axisName = axisOverride || this.hitAxis(ndcX, ndcY);
+    const ax = STAGE_GIZMO_AXES.find(a => a.name === axisName);
+    if (!ax) return null;
+    const O = this._entityOrigin();
+    const { origin: ro, dir: rd } = this._ndcToRay(ndcX, ndcY);
+    let t0 = 0;
+    if (this.mode === 'rotate') {
+      const hit = stageRayPlaneHit(ro, rd, O, ax.dir);
+      if (hit) {
+        const p = v3Sub(hit, O);
+        t0 = Math.atan2(p[0] * ax.t2[0] + p[1] * ax.t2[1] + p[2] * ax.t2[2], p[0] * ax.t1[0] + p[1] * ax.t1[1] + p[2] * ax.t1[2]);
+      } else {
+        t0 = ndcX * Math.PI;
+      }
+    } else {
+      t0 = stageClosestAxisParam(ro, rd, O, ax.dir);
+    }
+    let parentInv = null;
+    if (ent.parent) {
+      const pEnt = this.stage._byId?.get(ent.parent);
+      if (pEnt?.matrix) parentInv = stageInvert3x3(pEnt.matrix);
+    }
+    this._drag = { ax, startOrigin: O, startAt: [...ent.at], startRotDeg: [...ent.rotDeg], startScale: [...ent.scale], t0, parentInv };
+    this._activeAxis = ax.name;
+    this.update();
+    return ax.name;
+  }
+
+  dragTo(ndcX, ndcY) {
+    if (this._disposed || !this._drag || !this.entityId) return null;
+    const ent = this.stage._byId?.get(this.entityId);
+    if (!ent) return null;
+    const d = this._drag, ax = d.ax;
+    const { origin: ro, dir: rd } = this._ndcToRay(ndcX, ndcY);
+    let delta = 0;
+    if (this.mode === 'rotate') {
+      const hit = stageRayPlaneHit(ro, rd, d.startOrigin, ax.dir);
+      let t1;
+      if (hit) {
+        const p = v3Sub(hit, d.startOrigin);
+        t1 = Math.atan2(p[0] * ax.t2[0] + p[1] * ax.t2[1] + p[2] * ax.t2[2], p[0] * ax.t1[0] + p[1] * ax.t1[1] + p[2] * ax.t1[2]);
+      } else {
+        t1 = ndcX * Math.PI;
+      }
+      delta = ctrlWrapDelta(t1 - d.t0) / DEG2RAD;
+      const nextRot = [...d.startRotDeg];
+      nextRot[ax.idx] += delta;
+      this.stage.move(this.entityId, { rotDeg: nextRot });
+    } else if (this.mode === 'scale') {
+      delta = stageClosestAxisParam(ro, rd, d.startOrigin, ax.dir) - d.t0;
+      const nextScale = [...d.startScale];
+      nextScale[ax.idx] = d.startScale[ax.idx] * Math.max(0.05, 1 + delta / Math.max(0.1, this.size));
+      this.stage.move(this.entityId, { scale: nextScale });
+    } else {
+      delta = stageClosestAxisParam(ro, rd, d.startOrigin, ax.dir) - d.t0;
+      const wx = ax.dir[0] * delta, wy = ax.dir[1] * delta, wz = ax.dir[2] * delta;
+      let lx = wx, ly = wy, lz = wz;
+      if (d.parentInv) {
+        const inv = d.parentInv;
+        lx = inv[0] * wx + inv[1] * wy + inv[2] * wz;
+        ly = inv[3] * wx + inv[4] * wy + inv[5] * wz;
+        lz = inv[6] * wx + inv[7] * wy + inv[8] * wz;
+      }
+      this.stage.move(this.entityId, { at: [d.startAt[0] + lx, d.startAt[1] + ly, d.startAt[2] + lz] });
+    }
+    this.update();
+    return { axis: ax.name, delta, at: [...ent.at], rotDeg: [...ent.rotDeg], scale: [...ent.scale] };
+  }
+
+  endDrag() {
+    this._drag = null;
+    this._activeAxis = null;
+    this.update();
+    return this;
+  }
+
+  update() {
+    if (this._disposed || typeof this.stage?.viewer?.setLineBatch !== 'function') return this;
+    const O = this._entityOrigin();
+    if (!O) {
+      try { this.stage.viewer.setLineBatch(this.slot, new Float32Array(0)); } catch { /* ignore */ }
+      return this;
+    }
+    const L = this.size;
+    const verts = [];
+    const pushSeg = (ax, ay, az, bx, by, bz, col) => {
+      verts.push(ax, ay, az, col[0], col[1], col[2], col[3], bx, by, bz, col[0], col[1], col[2], col[3]);
+    };
+    if (this.mode === 'rotate') {
+      const segs = 32, r = 0.85 * L, twoPi = Math.PI * 2;
+      for (const ax of STAGE_GIZMO_AXES) {
+        const col = this._activeAxis === ax.name ? STAGE_GIZMO_HILITE : ax.color;
+        for (let i = 0; i < segs; i++) {
+          const a0 = (i / segs) * twoPi, a1 = ((i + 1) / segs) * twoPi;
+          const c0 = Math.cos(a0) * r, s0 = Math.sin(a0) * r, c1 = Math.cos(a1) * r, s1 = Math.sin(a1) * r;
+          pushSeg(
+            O[0] + ax.t1[0] * c0 + ax.t2[0] * s0, O[1] + ax.t1[1] * c0 + ax.t2[1] * s0, O[2] + ax.t1[2] * c0 + ax.t2[2] * s0,
+            O[0] + ax.t1[0] * c1 + ax.t2[0] * s1, O[1] + ax.t1[1] * c1 + ax.t2[1] * s1, O[2] + ax.t1[2] * c1 + ax.t2[2] * s1,
+            col,
+          );
+        }
+      }
+    } else {
+      const thick = 0.012 * L;
+      for (const ax of STAGE_GIZMO_AXES) {
+        const col = this._activeAxis === ax.name ? STAGE_GIZMO_HILITE : ax.color;
+        const tipScale = this.mode === 'scale' ? 0.9 * L : L;
+        const tx = O[0] + ax.dir[0] * tipScale, ty = O[1] + ax.dir[1] * tipScale, tz = O[2] + ax.dir[2] * tipScale;
+        for (const [o1, o2] of [[0, 0], [thick, 0], [-thick, 0], [0, thick], [0, -thick]]) {
+          const ox = ax.t1[0] * o1 + ax.t2[0] * o2, oy = ax.t1[1] * o1 + ax.t2[1] * o2, oz = ax.t1[2] * o1 + ax.t2[2] * o2;
+          pushSeg(O[0] + ox, O[1] + oy, O[2] + oz, tx + ox, ty + oy, tz + oz, col);
+        }
+        if (this.mode === 'translate') {
+          const base = 0.8 * L, rad = 0.095 * L;
+          const bx0 = O[0] + ax.dir[0] * base, by0 = O[1] + ax.dir[1] * base, bz0 = O[2] + ax.dir[2] * base;
+          const fins = [
+            [bx0 + ax.t1[0] * rad, by0 + ax.t1[1] * rad, bz0 + ax.t1[2] * rad],
+            [bx0 - ax.t1[0] * rad, by0 - ax.t1[1] * rad, bz0 - ax.t1[2] * rad],
+            [bx0 + ax.t2[0] * rad, by0 + ax.t2[1] * rad, bz0 + ax.t2[2] * rad],
+            [bx0 - ax.t2[0] * rad, by0 - ax.t2[1] * rad, bz0 - ax.t2[2] * rad],
+          ];
+          for (const f of fins) pushSeg(f[0], f[1], f[2], tx, ty, tz, col);
+          pushSeg(fins[0][0], fins[0][1], fins[0][2], fins[2][0], fins[2][1], fins[2][2], col);
+          pushSeg(fins[2][0], fins[2][1], fins[2][2], fins[1][0], fins[1][1], fins[1][2], col);
+          pushSeg(fins[1][0], fins[1][1], fins[1][2], fins[3][0], fins[3][1], fins[3][2], col);
+          pushSeg(fins[3][0], fins[3][1], fins[3][2], fins[0][0], fins[0][1], fins[0][2], col);
+        } else {
+          const h = 0.075 * L, corners = [];
+          for (const s0 of [-h, h]) for (const s1 of [-h, h]) for (const s2 of [-h, h]) {
+            corners.push([
+              tx + ax.dir[0] * s0 + ax.t1[0] * s1 + ax.t2[0] * s2,
+              ty + ax.dir[1] * s0 + ax.t1[1] * s1 + ax.t2[1] * s2,
+              tz + ax.dir[2] * s0 + ax.t1[2] * s1 + ax.t2[2] * s2,
+            ]);
+          }
+          for (const [i, j] of [[0,1],[2,3],[4,5],[6,7],[0,2],[1,3],[4,6],[5,7],[0,4],[1,5],[2,6],[3,7]]) {
+            pushSeg(corners[i][0], corners[i][1], corners[i][2], corners[j][0], corners[j][1], corners[j][2], col);
+          }
+        }
+      }
+    }
+    this.stage.viewer.setLineBatch(this.slot, new Float32Array(verts));
+    return this;
+  }
+
+  dispose() {
+    if (this._disposed) return;
+    this.detach();
+    this._disposed = true;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Stage Class
 // ---------------------------------------------------------------------------
@@ -4768,6 +5518,17 @@ export class Stage {
     this._rayBuf6 = new Float32Array(6);
     this._rayBuf7 = new Float32Array(7);
     this._controls = null;
+    this._gizmo = null;
+    this._hdrState = null;
+    this._lineBatches = new Map();
+    this._spriteBatches = new Map();
+    this._labels = new Map();
+    this._labelNextSlot = 200;
+    this._dynamicTextures = new Map();
+    this._listeners = new Map();
+    this._hoveredEntity = null;
+    this._pointerDrag = null;
+    this._pointerBound = false;
     this._camera = {
       eye: [2.2, 1.5, 3.6],
       target: [0, 0, 0],
@@ -4900,7 +5661,115 @@ export class Stage {
   _syncEnvironment() {
     if (typeof this.viewer?.setEnvironment !== 'function') return;
     if (!this._envDirty && isLegacyDefaultEnvironment(this._environment)) return;
-    this.viewer.setEnvironment(JSON.stringify(this._environment));
+    const envToSend = cloneEnvironment(this._environment);
+    if (!this._hasContent && envToSend.hdr_env_texture !== null) {
+      envToSend.hdr_env_texture = null;
+    }
+    this.viewer.setEnvironment(JSON.stringify(envToSend));
+  }
+
+  _reattachHdr() {
+    if (!this._hdrState) return;
+    if (this._hdrState.kind === 'bytes' && typeof this.viewer?.loadHdrEnvironment === 'function') {
+      const texId = this.viewer.loadHdrEnvironment(this._hdrState.bytes, this._hdrState.intensity, this._hdrState.rotation);
+      this._environment.hdr_env_texture = texId;
+      this._environment.hdr_env_intensity = this._hdrState.intensity;
+      this._environment.hdr_env_rotation = this._hdrState.rotation;
+      this._envDirty = true;
+    } else if (this._hdrState.kind === 'studio' && typeof this.viewer?.setStudioHdr === 'function') {
+      const texId = this.viewer.setStudioHdr(this._hdrState.intensity, this._hdrState.rotation);
+      this._environment.hdr_env_texture = texId;
+      this._environment.hdr_env_intensity = this._hdrState.intensity;
+      this._environment.hdr_env_rotation = this._hdrState.rotation;
+      this._envDirty = true;
+    }
+  }
+
+  _reattachOverlays() {
+    if (this._dynamicTextures.size > 0 && typeof this.viewer?.addTexture === 'function') {
+      const remapped = new Map();
+      for (const [oldId, rec] of this._dynamicTextures) {
+        const newId = this.viewer.addTexture(rec.width, rec.height, rec.rgba, rec.samplerJson || undefined);
+        rec.texId = newId;
+        remapped.set(oldId, newId);
+      }
+      if (remapped.size > 0) {
+        const nextMap = new Map();
+        for (const [oldId, rec] of this._dynamicTextures) {
+          nextMap.set(remapped.get(oldId) ?? oldId, rec);
+        }
+        this._dynamicTextures = nextMap;
+        for (const [, batch] of this._spriteBatches) {
+          if (batch.texId !== null && batch.texId !== undefined && remapped.has(batch.texId)) {
+            batch.texId = remapped.get(batch.texId);
+          }
+        }
+      }
+    }
+    if (this._labels.size > 0 && typeof this.viewer?.addTexture === 'function' && typeof this.viewer?.setSpriteBatch === 'function') {
+      for (const [, lbl] of this._labels) {
+        const newTex = this.viewer.addTexture(
+          lbl.width,
+          lbl.height,
+          lbl.rgba,
+          '{"wrap_u":"clamp_to_edge","wrap_v":"clamp_to_edge","filter":"linear"}',
+        );
+        lbl.texId = newTex;
+        this.viewer.setSpriteBatch(lbl.slot, lbl.spriteData, newTex);
+      }
+    }
+    if (this._lineBatches.size > 0 && typeof this.viewer?.setLineBatch === 'function') {
+      for (const [slot, data] of this._lineBatches) {
+        this.viewer.setLineBatch(slot, data);
+      }
+    }
+    if (this._spriteBatches.size > 0 && typeof this.viewer?.setSpriteBatch === 'function') {
+      for (const [slot, batch] of this._spriteBatches) {
+        this.viewer.setSpriteBatch(slot, batch.data, batch.texId ?? undefined);
+      }
+    }
+    if (this._gizmo && this._gizmo.entityId) {
+      this._gizmo.update();
+    }
+  }
+
+  _ensureContentForOverlay() {
+    if (this._hasContent) return;
+    this._uploadEmptyHolder();
+    this._hasContent = true;
+    this._reattachHdr();
+    this._syncEnvironment();
+  }
+
+  _uploadEmptyHolder() {
+    const layout = {
+      geometries: [{ vertex_count: 3, index_count: 3 }],
+      materials: [{
+        name: '',
+        base_color: [0, 0, 0, 0],
+        metallic: 0,
+        roughness: 1,
+        emissive: [0, 0, 0],
+        normal_scale: 1,
+        alpha_cutoff: 0.5,
+        blend: false,
+        double_sided: false,
+        unlit: true,
+      }],
+      textures: [],
+      instances: [{ geometry: 0, material: 0 }],
+    };
+    const vertices = new Float32Array([
+      0, -1e6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+      1e-4, -1e6, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0,
+      0, -1e6, 1e-4, 0, 1, 0, 0, 1, 0, 0, 0, 0,
+    ]);
+    const indices = new Uint32Array([0, 1, 2]);
+    const matrices = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    this.viewer.upload(JSON.stringify(layout), vertices, indices, new Uint8Array(0), matrices);
+    this._matrices = matrices;
+    this._worldInstanceOwners = [];
+    this._mode = 'streams';
   }
 
   _reattachParticles() {
@@ -4953,6 +5822,18 @@ export class Stage {
     if (spec.shadowSoftness !== undefined || spec.shadow_softness !== undefined) {
       this.setShadowSoftness(spec.shadowSoftness ?? spec.shadow_softness);
     }
+    if (spec.clipPlanes !== undefined || spec.clip_planes !== undefined) {
+      this.setClipPlanes(spec.clipPlanes ?? spec.clip_planes);
+    }
+    if (spec.shadowMapSize !== undefined || spec.shadow_map_size !== undefined) {
+      this.setShadowMapSize(spec.shadowMapSize ?? spec.shadow_map_size);
+    }
+    if (spec.spotShadowIndex !== undefined || spec.spot_shadow_index !== undefined) {
+      this.setSpotShadow(spec.spotShadowIndex ?? spec.spot_shadow_index);
+    }
+    if (spec.hdrStudio || spec.hdr_studio) {
+      this._hdrState = { kind: 'studio', intensity: 1.0, rotation: 0.0 };
+    }
 
     const list = Array.isArray(spec.entities) ? spec.entities : [];
     for (let i = 0; i < list.length; i++) {
@@ -4972,7 +5853,10 @@ export class Stage {
       }
     }
     if (this._entities.length > 0) this._rebuildGpu();
-    else if (this._envDirty) this._syncEnvironment();
+    else if (this._envDirty || this._hdrState) {
+      if (this._hdrState) this._ensureContentForOverlay();
+      else this._syncEnvironment();
+    }
 
     if (spec.camera !== undefined) {
       this.camera(spec.camera);
@@ -5019,13 +5903,66 @@ export class Stage {
     return transformAABB(ent.localMin, ent.localMax, ent.matrix);
   }
 
+  _recomputeHierarchy() {
+    const state = new Map();
+    const visit = (ent) => {
+      const st = state.get(ent.id) || 0;
+      if (st === 2) return;
+      if (st === 1) {
+        fail('CYCLE_DETECTED', `Scene graph cycle detected involving entity "${ent.id}".`, 'hierarchy',
+          'Remove the circular parent link via stage.unparent(...).');
+      }
+      state.set(ent.id, 1);
+      if (!ent.localMatrix) {
+        ent.localMatrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
+      }
+      if (ent.parent !== null && ent.parent !== undefined) {
+        const pEnt = this._byId.get(ent.parent);
+        if (!pEnt) {
+          fail('UNKNOWN_ENTITY', `Entity "${ent.id}" references missing parent "${ent.parent}".`, 'parent',
+            `Available ids: ${this._entities.map(e => e.id).join(', ') || '(none)'}.`);
+        }
+        visit(pEnt);
+        ent._effectiveVisible = Boolean(ent.visible !== false) && Boolean(pEnt._effectiveVisible !== false);
+        ent.matrix = mat4Mul(pEnt.matrix, ent.localMatrix, new Float32Array(16));
+      } else {
+        ent._effectiveVisible = Boolean(ent.visible !== false);
+        ent.matrix = new Float32Array(ent.localMatrix);
+      }
+      state.set(ent.id, 2);
+    };
+    for (const ent of this._entities) visit(ent);
+  }
+
+  _syncTransformsToGpu() {
+    this._recomputeHierarchy();
+    if (!this._hasContent) return;
+    if (this._mode === 'streams') {
+      let any = false;
+      for (const ent of this._entities) {
+        if (ent.instanceIndex >= 0) {
+          this._matrices.set(ent.matrix, ent.instanceIndex * 16);
+          any = true;
+        }
+      }
+      if (any) this.viewer.setTransforms(this._matrices);
+    } else if (this._mode === 'world') {
+      for (const ent of this._entities) {
+        if (ent.actorId >= 0) this.viewer.moveActor(ent.actorId, ent.matrix);
+      }
+    }
+    if (this._gizmo && this._gizmo.entityId) this._gizmo.update();
+  }
+
   _sceneWorldBounds() {
     if (!this._entities.length) {
       return { min: [-0.5, -0.5, -0.5], max: [0.5, 0.5, 0.5], center: [0, 0, 0], half: [0.5, 0.5, 0.5] };
     }
+    const vis = this._entities.filter(e => e._effectiveVisible !== false);
+    const list = vis.length > 0 ? vis : this._entities;
     const min = [Infinity, Infinity, Infinity];
     const max = [-Infinity, -Infinity, -Infinity];
-    for (const ent of this._entities) {
+    for (const ent of list) {
       const b = this._entityWorldBounds(ent);
       for (let k = 0; k < 3; k++) {
         if (b.min[k] < min[k]) min[k] = b.min[k];
@@ -5108,7 +6045,19 @@ export class Stage {
   // -------------------------------------------------------------------------
 
   _rebuildGpu() {
+    this._recomputeHierarchy();
+    const hasOverlays = this._lineBatches.size > 0 || this._spriteBatches.size > 0 ||
+      this._labels.size > 0 || (this._gizmo && this._gizmo.entityId);
     if (this._entities.length === 0) {
+      if (hasOverlays || this._hdrState) {
+        this._uploadEmptyHolder();
+        this._hasContent = true;
+        this._reattachHdr();
+        this._syncEnvironment();
+        this._reattachOverlays();
+        this._reattachParticles();
+        return;
+      }
       this._mode = 'empty';
       this._hasContent = this._particles.length > 0;
       this._matrices = new Float32Array(0);
@@ -5117,15 +6066,33 @@ export class Stage {
       return;
     }
 
-    const hasGlb = this._entities.some(e => e.kind === 'glb');
-    if (!hasGlb) {
-      this._uploadStreams();
-    } else {
-      this._mountWorld();
+    const visibleEnts = this._entities.filter(e => e._effectiveVisible !== false);
+    if (visibleEnts.length === 0) {
+      for (const ent of this._entities) {
+        ent.materialIndex = -1;
+        ent.instanceIndex = -1;
+        ent.actorId = -1;
+      }
+      this._uploadEmptyHolder();
+      this._hasContent = true;
+      this._reattachHdr();
+      this._syncEnvironment();
+      this._reattachOverlays();
+      this._reattachParticles();
+      return;
     }
-    this._syncEnvironment();
-    this._reattachParticles();
+
+    const hasGlb = visibleEnts.some(e => e.kind === 'glb');
+    if (!hasGlb) {
+      this._uploadStreams(visibleEnts);
+    } else {
+      this._mountWorld(visibleEnts);
+    }
     this._hasContent = true;
+    this._reattachHdr();
+    this._syncEnvironment();
+    this._reattachOverlays();
+    this._reattachParticles();
   }
 
   _getProceduralTexture(kind, size = 256, seed = 1) {
@@ -5147,7 +6114,7 @@ export class Stage {
     return cached;
   }
 
-  _uploadStreams() {
+  _uploadStreams(visibleEnts = this._entities.filter(e => e._effectiveVisible !== false)) {
     const geomMap = new Map();
     const geomParts = [];
     const texMap = new Map();
@@ -5158,8 +6125,14 @@ export class Stage {
     let totalFloats = 0;
     let totalIndices = 0;
 
-    for (let i = 0; i < this._entities.length; i++) {
-      const ent = this._entities[i];
+    for (const ent of this._entities) {
+      ent.materialIndex = -1;
+      ent.instanceIndex = -1;
+      ent.actorId = -1;
+    }
+
+    for (let i = 0; i < visibleEnts.length; i++) {
+      const ent = visibleEnts[i];
       let gIdx = geomMap.get(ent.mesh.key);
       if (gIdx === undefined) {
         gIdx = layout.geometries.length;
@@ -5228,22 +6201,27 @@ export class Stage {
       rgba = new Uint8Array(0);
     }
 
-    const matrices = new Float32Array(this._entities.length * 16);
-    for (let i = 0; i < this._entities.length; i++) {
-      matrices.set(this._entities[i].matrix, i * 16);
+    const matrices = new Float32Array(visibleEnts.length * 16);
+    for (let i = 0; i < visibleEnts.length; i++) {
+      matrices.set(visibleEnts[i].matrix, i * 16);
     }
 
     this.viewer.upload(JSON.stringify(layout), vertices, indices, rgba, matrices);
     this._matrices = matrices;
-    this._worldInstanceOwners = this._entities.map(e => e.id);
+    this._worldInstanceOwners = visibleEnts.map(e => e.id);
     this._mode = 'streams';
   }
 
-  _mountWorld() {
+  _mountWorld(visibleEnts = this._entities.filter(e => e._effectiveVisible !== false)) {
     const world = new this._pkg.World();
     let materialCursor = 0;
-    const primitives = this._entities.filter(e => e.kind === 'primitive');
-    const glbs = this._entities.filter(e => e.kind === 'glb');
+    for (const ent of this._entities) {
+      ent.materialIndex = -1;
+      ent.instanceIndex = -1;
+      ent.actorId = -1;
+    }
+    const primitives = visibleEnts.filter(e => e.kind === 'primitive');
+    const glbs = visibleEnts.filter(e => e.kind === 'glb');
     const owners = [];
 
     // Mount primitives first so each primitive has a deterministic 1-to-1 material index.
@@ -5323,7 +6301,12 @@ export class Stage {
       : null;
     const material = normalizeMaterial(spec.material, null, `${path}.material`);
     const mesh = buildPrimitiveMesh(shape);
-    const matrix = composeTRS(at, rotDeg, scale, lookAt);
+    const localMatrix = composeTRS(at, rotDeg, scale, lookAt);
+    const parentId = spec.parent !== undefined && spec.parent !== null && String(spec.parent).length > 0
+      ? String(spec.parent)
+      : null;
+    const visible = spec.visible !== undefined ? Boolean(spec.visible) : true;
+    const rawLods = spec.lodDistances ?? spec.lod_distances ?? spec.lods;
 
     const ent = {
       id,
@@ -5337,7 +6320,15 @@ export class Stage {
       rotDeg,
       scale,
       lookAt,
-      matrix,
+      localMatrix,
+      matrix: new Float32Array(localMatrix),
+      parent: parentId,
+      visible,
+      _effectiveVisible: visible,
+      lodLevels: [],
+      _lodBaseMesh: null,
+      _lodMeshCache: null,
+      _activeLodRatio: 1,
       material,
       materialIndex: -1,
       instanceIndex: -1,
@@ -5345,9 +6336,22 @@ export class Stage {
     };
     this._entities.push(ent);
     this._byId.set(id, ent);
+    if (Array.isArray(rawLods) && rawLods.length > 0) {
+      ent.lodLevels = this._normalizeLodLevels(rawLods, `${path}.lodDistances`);
+      ent._lodBaseMesh = mesh;
+      ent._lodMeshCache = new Map();
+    }
     if (syncGpu) {
-      this._rebuildGpu();
+      try {
+        this._rebuildGpu();
+      } catch (err) {
+        this._entities.pop();
+        this._byId.delete(id);
+        throw err;
+      }
       if (this._camera.auto) this._applyCameraPreset(this._camera.preset || 'auto');
+    } else if (!parentId || this._byId.has(parentId)) {
+      this._recomputeHierarchy();
     }
     return this._makeEntityHandle(ent);
   }
@@ -5455,15 +6459,9 @@ export class Stage {
     const wb = this._entityWorldBounds(ent);
     const nextAt = [ent.at[0], ent.at[1] - wb.min[1], ent.at[2]];
     ent.at = nextAt;
-    ent.matrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
-    if (syncGpu) {
-      if (this._mode === 'streams') {
-        this._matrices.set(ent.matrix, ent.instanceIndex * 16);
-        this.viewer.setTransforms(this._matrices);
-      } else if (this._mode === 'world') {
-        this.viewer.moveActor(ent.actorId, ent.matrix);
-      }
-    }
+    ent.localMatrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
+    if (syncGpu) this._syncTransformsToGpu();
+    else this._recomputeHierarchy();
     return this;
   }
 
@@ -5495,15 +6493,9 @@ export class Stage {
           'Use "top", "bottom", "left", "right", "front", or "back".');
     }
     ent.at = nextAt;
-    ent.matrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
-    if (syncGpu) {
-      if (this._mode === 'streams') {
-        this._matrices.set(ent.matrix, ent.instanceIndex * 16);
-        this.viewer.setTransforms(this._matrices);
-      } else if (this._mode === 'world') {
-        this.viewer.moveActor(ent.actorId, ent.matrix);
-      }
-    }
+    ent.localMatrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
+    if (syncGpu) this._syncTransformsToGpu();
+    else this._recomputeHierarchy();
     return this;
   }
 
@@ -5529,14 +6521,160 @@ export class Stage {
       ent.at[1] + (tb.max[1] - eb.min[1]),
       ent.at[2] + (tb.center[2] - eb.center[2]),
     ];
-    ent.matrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
-    if (syncGpu) {
-      if (this._mode === 'streams') {
-        this._matrices.set(ent.matrix, ent.instanceIndex * 16);
-        this.viewer.setTransforms(this._matrices);
-      } else if (this._mode === 'world') {
-        this.viewer.moveActor(ent.actorId, ent.matrix);
+    ent.localMatrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
+    if (syncGpu) this._syncTransformsToGpu();
+    else this._recomputeHierarchy();
+    return this;
+  }
+
+  // -------------------------------------------------------------------------
+  // Scene Graph Hierarchy, Visibility & Auto-LOD
+  // -------------------------------------------------------------------------
+
+  parent(childId, parentId) {
+    this._assertAlive();
+    if (parentId === null || parentId === undefined || parentId === '') {
+      return this.unparent(childId);
+    }
+    const child = this._byId.get(childId);
+    if (!child) {
+      fail('UNKNOWN_ENTITY', `Entity "${childId}" not found.`, 'parent.childId',
+        `Available ids: ${this._entities.map(e => e.id).join(', ') || '(none)'}.`);
+    }
+    const par = this._byId.get(parentId);
+    if (!par) {
+      fail('UNKNOWN_ENTITY', `Parent entity "${parentId}" not found.`, 'parent.parentId',
+        `Available ids: ${this._entities.map(e => e.id).join(', ') || '(none)'}.`);
+    }
+    if (childId === parentId) {
+      fail('CYCLE_DETECTED', `Cannot parent entity "${childId}" to itself.`, 'parent');
+    }
+    let cur = par;
+    while (cur && cur.parent) {
+      if (cur.parent === childId) {
+        fail('CYCLE_DETECTED', `Parenting "${childId}" to "${parentId}" creates a cycle.`, 'parent');
       }
+      cur = this._byId.get(cur.parent);
+    }
+    const prevVis = child._effectiveVisible;
+    child.parent = parentId;
+    this._recomputeHierarchy();
+    if (child._effectiveVisible !== prevVis) {
+      this._rebuildGpu();
+    } else {
+      this._syncTransformsToGpu();
+    }
+    return this;
+  }
+
+  unparent(childId) {
+    this._assertAlive();
+    const child = this._byId.get(childId);
+    if (!child) {
+      fail('UNKNOWN_ENTITY', `Entity "${childId}" not found.`, 'unparent.childId',
+        `Available ids: ${this._entities.map(e => e.id).join(', ') || '(none)'}.`);
+    }
+    const prevVis = child._effectiveVisible;
+    child.parent = null;
+    this._recomputeHierarchy();
+    if (child._effectiveVisible !== prevVis) {
+      this._rebuildGpu();
+    } else {
+      this._syncTransformsToGpu();
+    }
+    return this;
+  }
+
+  setVisible(id, visible) {
+    this._assertAlive();
+    const ent = this._byId.get(id);
+    if (!ent) {
+      fail('UNKNOWN_ENTITY', `Entity "${id}" not found.`, 'setVisible.id',
+        `Available ids: ${this._entities.map(e => e.id).join(', ') || '(none)'}.`);
+    }
+    const next = Boolean(visible);
+    if (ent.visible === next) return this;
+    ent.visible = next;
+    this._rebuildGpu();
+    return this;
+  }
+
+  _normalizeLodLevels(levels, path = 'lod') {
+    if (!Array.isArray(levels)) {
+      fail('INVALID_LOD', 'LOD levels must be an array of [distance, ratio] pairs.', path);
+    }
+    const parsed = levels.map((item, idx) => {
+      let dist, ratio;
+      if (Array.isArray(item) && item.length === 2) {
+        [dist, ratio] = item;
+      } else if (item && typeof item === 'object') {
+        dist = item.distance ?? item.dist;
+        ratio = item.ratio;
+      } else {
+        fail('INVALID_LOD', `Invalid LOD level at index ${idx}.`, `${path}[${idx}]`);
+      }
+      if (!isFiniteNum(dist) || dist < 0) {
+        fail('INVALID_LOD', `LOD distance must be >= 0 at index ${idx}.`, `${path}[${idx}]`);
+      }
+      if (!isFiniteNum(ratio) || ratio < 0.05 || ratio > 1.0) {
+        fail('INVALID_LOD', `LOD simplify ratio must be in [0.05, 1.0] at index ${idx}.`, `${path}[${idx}]`);
+      }
+      return [dist, ratio];
+    });
+    parsed.sort((a, b) => a[0] - b[0]);
+    return parsed;
+  }
+
+  setLod(id, levels) {
+    this._assertAlive();
+    const ent = this._byId.get(id);
+    if (!ent) {
+      fail('UNKNOWN_ENTITY', `Entity "${id}" not found.`, 'setLod.id',
+        `Available ids: ${this._entities.map(e => e.id).join(', ') || '(none)'}.`);
+    }
+    if (!ent.mesh) {
+      fail('MESH_UNAVAILABLE', `Entity "${id}" has no editable mesh for Auto-LOD.`, 'setLod.id');
+    }
+    if (!ent._lodBaseMesh) ent._lodBaseMesh = ent.mesh;
+    if (!ent._lodMeshCache) ent._lodMeshCache = new Map();
+    ent.lodLevels = this._normalizeLodLevels(levels, 'setLod.levels');
+    this.updateLods({ syncGpu: true });
+    return this;
+  }
+
+  updateLods({ syncGpu = true } = {}) {
+    this._assertAlive();
+    let changed = false;
+    for (const ent of this._entities) {
+      if (!ent.lodLevels || ent.lodLevels.length === 0 || !ent._lodBaseMesh) continue;
+      const wb = this._entityWorldBounds(ent);
+      const dist = v3Len(v3Sub(wb.center, this._camera.eye));
+      let ratio = 1.0;
+      for (const [d, r] of ent.lodLevels) {
+        if (dist >= d) ratio = r;
+      }
+      if (Math.abs(ratio - (ent._activeLodRatio ?? 1.0)) > 1e-4) {
+        let nextMesh;
+        if (ratio >= 0.999) {
+          nextMesh = ent._lodBaseMesh;
+        } else {
+          const cacheKey = Math.round(ratio * 10000);
+          nextMesh = ent._lodMeshCache.get(cacheKey);
+          if (!nextMesh) {
+            nextMesh = this._runMeshOp({ op: 'simplify', ratio }, ent._lodBaseMesh, null, `lod:${cacheKey}`);
+            ent._lodMeshCache.set(cacheKey, nextMesh);
+          }
+        }
+        ent.mesh = nextMesh;
+        ent.localMin = [...nextMesh.localMin];
+        ent.localMax = [...nextMesh.localMax];
+        ent.triangles = nextMesh.triangles;
+        ent._activeLodRatio = ratio;
+        changed = true;
+      }
+    }
+    if (changed && syncGpu && this._hasContent) {
+      this._rebuildGpu();
     }
     return this;
   }
@@ -5858,7 +6996,11 @@ export class Stage {
     const lookAt = (opts.lookAt ?? opts.look_at) !== undefined && (opts.lookAt ?? opts.look_at) !== null
       ? parseVec3(opts.lookAt ?? opts.look_at, [0, 0, 0], `${path}.lookAt`)
       : null;
-    const matrix = composeTRS(at, rotDeg, scale, lookAt);
+    const localMatrix = composeTRS(at, rotDeg, scale, lookAt);
+    const parentId = opts.parent !== undefined && opts.parent !== null && String(opts.parent).length > 0
+      ? String(opts.parent)
+      : null;
+    const visible = opts.visible !== undefined ? Boolean(opts.visible) : true;
     const animated = opts.animated !== false;
     const probeClips = opts.clips !== false;
 
@@ -5881,7 +7023,15 @@ export class Stage {
       rotDeg,
       scale,
       lookAt,
-      matrix,
+      localMatrix,
+      matrix: new Float32Array(localMatrix),
+      parent: parentId,
+      visible,
+      _effectiveVisible: visible,
+      lodLevels: [],
+      _lodBaseMesh: null,
+      _lodMeshCache: null,
+      _activeLodRatio: 1,
       material: null,
       materialIndex: -1,
       instanceIndex: -1,
@@ -6094,6 +7244,10 @@ export class Stage {
       get kind() { return ent.kind; },
       move: patch => { this.move(ent.id, patch); return this; },
       material: patch => { this.material(ent.id, patch); return this; },
+      parent: parentId => { this.parent(ent.id, parentId); return this; },
+      unparent: () => { this.unparent(ent.id); return this; },
+      setVisible: visible => { this.setVisible(ent.id, visible); return this; },
+      setLod: levels => { this.setLod(ent.id, levels); return this; },
       focus: opts => { this.focus(ent.id, opts); return this; },
       remove: () => this.remove(ent.id),
     };
@@ -6159,20 +7313,15 @@ export class Stage {
       nextLookAt = null;
     }
 
-    const nextMatrix = composeTRS(nextAt, nextRot, nextScale, nextLookAt);
+    const nextLocal = composeTRS(nextAt, nextRot, nextScale, nextLookAt);
     ent.at = nextAt;
     ent.rotDeg = nextRot;
     ent.scale = nextScale;
     ent.lookAt = nextLookAt;
-    ent.matrix = nextMatrix;
+    ent.localMatrix = nextLocal;
 
-    // Fast path: update transforms on GPU without rebuilding buffers.
-    if (this._mode === 'streams') {
-      this._matrices.set(ent.matrix, ent.instanceIndex * 16);
-      this.viewer.setTransforms(this._matrices);
-    } else if (this._mode === 'world') {
-      this.viewer.moveActor(ent.actorId, ent.matrix);
-    }
+    // Fast path: propagate hierarchy and update transforms on GPU without rebuilding buffers.
+    this._syncTransformsToGpu();
     return this;
   }
 
@@ -6215,6 +7364,10 @@ export class Stage {
     this._freeEntityClips(ent);
     this._byId.delete(id);
     this._entities = this._entities.filter(e => e.id !== id);
+    for (const other of this._entities) {
+      if (other.parent === id) other.parent = null;
+    }
+    if (this._gizmo && this._gizmo.entityId === id) this._gizmo.detach();
     this._rebuildGpu();
     return this;
   }
@@ -6617,6 +7770,557 @@ export class Stage {
     return this;
   }
 
+  setShadowMapSize(size) {
+    this._assertAlive();
+    const val = (size && typeof size === 'object') ? (size.size ?? size.shadowMapSize ?? size.shadow_map_size) : size;
+    this._environment = normalizeEnvironment({ shadow_map_size: val }, this._environment, 'setShadowMapSize');
+    this._envDirty = true;
+    this._syncEnvironment();
+    return this;
+  }
+
+  setSpotShadow(index) {
+    this._assertAlive();
+    const val = (index === undefined || index === null) ? null : index;
+    this._environment = normalizeEnvironment({ spot_shadow_index: val }, this._environment, 'setSpotShadow');
+    this._envDirty = true;
+    this._syncEnvironment();
+    return this;
+  }
+
+  loadHdr(bytes, opts = {}) {
+    this._assertAlive();
+    if (typeof this.viewer?.loadHdrEnvironment !== 'function') {
+      fail('UNSUPPORTED', 'Current WASM build does not expose viewer.loadHdrEnvironment.', 'loadHdr');
+    }
+    const raw = toUint8Bytes(bytes, 'loadHdr.bytes');
+    const cfg = (typeof opts === 'number') ? { intensity: opts } : (opts || {});
+    const intensity = cfg.intensity ?? 1.0;
+    const rotation = cfg.rotation ?? cfg.rot ?? 0.0;
+    if (!isFiniteNum(intensity) || intensity < 0 || intensity > 10) {
+      fail('INVALID_ENVIRONMENT', 'HDR intensity must be in [0, 10].', 'loadHdr.intensity');
+    }
+    if (!isFiniteNum(rotation)) {
+      fail('INVALID_ENVIRONMENT', 'HDR rotation must be finite radians.', 'loadHdr.rotation');
+    }
+    this._ensureContentForOverlay();
+    this._hdrState = { kind: 'bytes', bytes: new Uint8Array(raw), intensity, rotation };
+    const texId = this.viewer.loadHdrEnvironment(this._hdrState.bytes, intensity, rotation);
+    this._environment.hdr_env_texture = texId;
+    this._environment.hdr_env_intensity = intensity;
+    this._environment.hdr_env_rotation = rotation;
+    this._envDirty = true;
+    return this;
+  }
+
+  setStudioHdr(opts = {}, rotationArg) {
+    this._assertAlive();
+    if (typeof this.viewer?.setStudioHdr !== 'function') {
+      fail('UNSUPPORTED', 'Current WASM build does not expose viewer.setStudioHdr.', 'setStudioHdr');
+    }
+    let intensity = 1.0;
+    let rotation = 0.0;
+    if (typeof opts === 'number') {
+      intensity = opts;
+      if (rotationArg !== undefined) rotation = rotationArg;
+    } else if (opts && typeof opts === 'object') {
+      intensity = opts.intensity ?? 1.0;
+      rotation = opts.rotation ?? opts.rot ?? 0.0;
+    }
+    if (!isFiniteNum(intensity) || intensity < 0 || intensity > 10) {
+      fail('INVALID_ENVIRONMENT', 'HDR intensity must be in [0, 10].', 'setStudioHdr.intensity');
+    }
+    if (!isFiniteNum(rotation)) {
+      fail('INVALID_ENVIRONMENT', 'HDR rotation must be finite radians.', 'setStudioHdr.rotation');
+    }
+    this._ensureContentForOverlay();
+    this._hdrState = { kind: 'studio', intensity, rotation };
+    const texId = this.viewer.setStudioHdr(intensity, rotation);
+    this._environment.hdr_env_texture = texId;
+    this._environment.hdr_env_intensity = intensity;
+    this._environment.hdr_env_rotation = rotation;
+    this._envDirty = true;
+    return this;
+  }
+
+  setClipPlanes(planes) {
+    this._assertAlive();
+    const norm = normalizeClipPlanes(planes, 'setClipPlanes');
+    this._environment.clip_planes = norm;
+    this._envDirty = true;
+    if (typeof this.viewer?.setClipPlanes === 'function') {
+      const f32 = new Float32Array(norm.length * 4);
+      for (let i = 0; i < norm.length; i++) {
+        f32[i * 4] = norm[i][0];
+        f32[i * 4 + 1] = norm[i][1];
+        f32[i * 4 + 2] = norm[i][2];
+        f32[i * 4 + 3] = norm[i][3];
+      }
+      this.viewer.setClipPlanes(f32);
+    } else {
+      this._syncEnvironment();
+    }
+    return this;
+  }
+
+  clearClipPlanes() {
+    return this.setClipPlanes([]);
+  }
+
+  addTexture(width, height, rgba, sampler = null) {
+    this._assertAlive();
+    if (typeof this.viewer?.addTexture !== 'function') {
+      fail('UNSUPPORTED', 'Current WASM build does not expose viewer.addTexture.', 'addTexture');
+    }
+    const w = Math.floor(width), h = Math.floor(height);
+    if (!Number.isInteger(w) || !Number.isInteger(h) || w < 1 || w > 4096 || h < 1 || h > 4096) {
+      fail('INVALID_TEXTURE', 'Texture dimensions must be integers in 1..=4096.', 'addTexture');
+    }
+    const raw = toUint8Bytes(rgba, 'addTexture.rgba');
+    if (raw.byteLength !== w * h * 4) {
+      fail('INVALID_TEXTURE', `Expected ${w * h * 4} RGBA bytes, got ${raw.byteLength}.`, 'addTexture.rgba');
+    }
+    this._ensureContentForOverlay();
+    const samplerJson = sampler ? (typeof sampler === 'string' ? sampler : JSON.stringify(sampler)) : undefined;
+    const texId = this.viewer.addTexture(w, h, raw, samplerJson);
+    this._dynamicTextures.set(texId, { texId, width: w, height: h, rgba: new Uint8Array(raw), samplerJson: samplerJson || null });
+    return texId;
+  }
+
+  updateTexture(texId, width, height, rgba) {
+    this._assertAlive();
+    if (typeof this.viewer?.updateTexture !== 'function') {
+      fail('UNSUPPORTED', 'Current WASM build does not expose viewer.updateTexture.', 'updateTexture');
+    }
+    const w = Math.floor(width), h = Math.floor(height);
+    const raw = toUint8Bytes(rgba, 'updateTexture.rgba');
+    this.viewer.updateTexture(texId, w, h, raw);
+    const tracked = this._dynamicTextures.get(texId);
+    if (tracked) {
+      tracked.width = w;
+      tracked.height = h;
+      tracked.rgba = new Uint8Array(raw);
+    }
+    for (const [, lbl] of this._labels) {
+      if (lbl.texId === texId) {
+        lbl.width = w;
+        lbl.height = h;
+        lbl.rgba = new Uint8Array(raw);
+      }
+    }
+    return this;
+  }
+
+  addLines(slotOrVertices, verticesArg) {
+    this._assertAlive();
+    if (typeof this.viewer?.setLineBatch !== 'function') {
+      fail('UNSUPPORTED', 'Current WASM build does not expose viewer.setLineBatch.', 'addLines');
+    }
+    let slot = 0;
+    let raw = verticesArg;
+    if (typeof slotOrVertices === 'number') {
+      slot = Math.floor(slotOrVertices);
+    } else {
+      raw = slotOrVertices;
+    }
+    if (!Number.isInteger(slot) || slot < 0 || slot >= 256) {
+      fail('INVALID_ARGUMENT', 'Line slot must be an integer in 0..255.', 'addLines.slot');
+    }
+    let f32;
+    if (raw instanceof Float32Array) {
+      f32 = raw;
+    } else if (Array.isArray(raw)) {
+      if (raw.length === 0) {
+        f32 = new Float32Array(0);
+      } else if (typeof raw[0] === 'number') {
+        f32 = Float32Array.from(raw);
+      } else {
+        f32 = new Float32Array(raw.length * 7);
+        for (let i = 0; i < raw.length; i++) {
+          const item = raw[i];
+          const o = i * 7;
+          if (Array.isArray(item) && item.length >= 7) {
+            for (let k = 0; k < 7; k++) f32[o + k] = item[k];
+          } else if (item && typeof item === 'object') {
+            const p = parseVec3(item.position ?? item.pos ?? item.at, [0, 0, 0], `addLines[${i}].position`);
+            const c = item.color !== undefined ? parseColor(item.color, `addLines[${i}].color`) : [1, 1, 1, 1];
+            f32[o] = p[0]; f32[o + 1] = p[1]; f32[o + 2] = p[2];
+            f32[o + 3] = c[0]; f32[o + 4] = c[1]; f32[o + 5] = c[2]; f32[o + 6] = c[3];
+          } else {
+            fail('INVALID_ARGUMENT', `Invalid line vertex at index ${i}.`, `addLines[${i}]`);
+          }
+        }
+      }
+    } else {
+      fail('INVALID_ARGUMENT', 'addLines expects a Float32Array (7 floats/vertex) or vertex array.', 'addLines.vertices');
+    }
+    if (f32.length % 7 !== 0) {
+      fail('INVALID_ARGUMENT', 'Line vertex data must be a multiple of 7 floats [x,y,z,r,g,b,a].', 'addLines.vertices');
+    }
+    this._ensureContentForOverlay();
+    this._lineBatches.set(slot, f32);
+    this.viewer.setLineBatch(slot, f32);
+    return this;
+  }
+
+  addAxes(size = 1.0, slot = 248) {
+    this._assertAlive();
+    const s = isFiniteNum(size) && size > 0 ? size : 1.0;
+    const verts = new Float32Array([
+      0, 0, 0, 1, 0.12, 0.12, 1,   s, 0, 0, 1, 0.12, 0.12, 1,
+      0, 0, 0, 0.12, 1, 0.22, 1,   0, s, 0, 0.12, 1, 0.22, 1,
+      0, 0, 0, 0.18, 0.5, 1, 1,    0, 0, s, 0.18, 0.5, 1, 1,
+    ]);
+    return this.addLines(slot, verts);
+  }
+
+  addGridLines(size = 10.0, divs = 10, slot = 249) {
+    this._assertAlive();
+    const s = isFiniteNum(size) && size > 0 ? size : 10.0;
+    const d = Math.max(1, Math.min(256, Math.floor(divs || 10)));
+    const half = s * 0.5;
+    const step = s / d;
+    const verts = new Float32Array((d + 1) * 2 * 14);
+    let o = 0;
+    for (let i = 0; i <= d; i++) {
+      const t = -half + i * step;
+      const isCenter = Math.abs(t) < 1e-5;
+      const cr = isCenter ? 0.6 : 0.35, cg = isCenter ? 0.65 : 0.38, cb = isCenter ? 0.74 : 0.44, ca = isCenter ? 1.0 : 0.85;
+      verts[o++] = -half; verts[o++] = 0; verts[o++] = t; verts[o++] = cr; verts[o++] = cg; verts[o++] = cb; verts[o++] = ca;
+      verts[o++] = half;  verts[o++] = 0; verts[o++] = t; verts[o++] = cr; verts[o++] = cg; verts[o++] = cb; verts[o++] = ca;
+      verts[o++] = t; verts[o++] = 0; verts[o++] = -half; verts[o++] = cr; verts[o++] = cg; verts[o++] = cb; verts[o++] = ca;
+      verts[o++] = t; verts[o++] = 0; verts[o++] = half;  verts[o++] = cr; verts[o++] = cg; verts[o++] = cb; verts[o++] = ca;
+    }
+    return this.addLines(slot, verts);
+  }
+
+  clearLines() {
+    this._assertAlive();
+    this._lineBatches.clear();
+    if (typeof this.viewer?.clearLineBatches === 'function') {
+      this.viewer.clearLineBatches();
+    }
+    if (this._gizmo && this._gizmo.entityId) this._gizmo.update();
+    return this;
+  }
+
+  addSprites(slotOrSprites, spritesArg, texIdArg) {
+    this._assertAlive();
+    if (typeof this.viewer?.setSpriteBatch !== 'function') {
+      fail('UNSUPPORTED', 'Current WASM build does not expose viewer.setSpriteBatch.', 'addSprites');
+    }
+    let slot = 0;
+    let raw = spritesArg;
+    let texId = texIdArg;
+    if (typeof slotOrSprites === 'number') {
+      slot = Math.floor(slotOrSprites);
+    } else {
+      raw = slotOrSprites;
+      texId = spritesArg;
+    }
+    if (!Number.isInteger(slot) || slot < 0 || slot >= 256) {
+      fail('INVALID_ARGUMENT', 'Sprite slot must be an integer in 0..255.', 'addSprites.slot');
+    }
+    let f32;
+    if (raw instanceof Float32Array) {
+      f32 = raw;
+    } else if (Array.isArray(raw)) {
+      if (raw.length === 0) {
+        f32 = new Float32Array(0);
+      } else if (typeof raw[0] === 'number') {
+        f32 = Float32Array.from(raw);
+      } else {
+        f32 = new Float32Array(raw.length * 12);
+        for (let i = 0; i < raw.length; i++) {
+          const item = raw[i];
+          const o = i * 12;
+          if (Array.isArray(item) && item.length >= 12) {
+            for (let k = 0; k < 12; k++) f32[o + k] = item[k];
+          } else if (item && typeof item === 'object') {
+            const p = parseVec3(item.position ?? item.pos ?? item.at, [0, 0, 0], `addSprites[${i}].position`);
+            const sz = isFiniteNum(item.size) && item.size > 0 ? item.size : 1.0;
+            const c = item.color !== undefined ? parseColor(item.color, `addSprites[${i}].color`) : [1, 1, 1, 1];
+            const uv = Array.isArray(item.uvRect ?? item.uv_rect) ? (item.uvRect ?? item.uv_rect) : [0, 0, 1, 1];
+            f32[o] = p[0]; f32[o + 1] = p[1]; f32[o + 2] = p[2]; f32[o + 3] = sz;
+            f32[o + 4] = c[0]; f32[o + 5] = c[1]; f32[o + 6] = c[2]; f32[o + 7] = c[3];
+            f32[o + 8] = uv[0]; f32[o + 9] = uv[1]; f32[o + 10] = uv[2]; f32[o + 11] = uv[3];
+          } else {
+            fail('INVALID_ARGUMENT', `Invalid sprite instance at index ${i}.`, `addSprites[${i}]`);
+          }
+        }
+      }
+    } else {
+      fail('INVALID_ARGUMENT', 'addSprites expects a Float32Array (12 floats/sprite) or sprite array.', 'addSprites.sprites');
+    }
+    if (f32.length % 12 !== 0) {
+      fail('INVALID_ARGUMENT', 'Sprite data must be a multiple of 12 floats [x,y,z,size,r,g,b,a,u0,v0,u1,v1].', 'addSprites.sprites');
+    }
+    const resolvedTex = (texId === undefined || texId === null) ? undefined : Math.floor(texId);
+    this._ensureContentForOverlay();
+    this._spriteBatches.set(slot, { data: f32, texId: resolvedTex ?? null });
+    this.viewer.setSpriteBatch(slot, f32, resolvedTex);
+    return this;
+  }
+
+  clearSprites() {
+    this._assertAlive();
+    this._spriteBatches.clear();
+    this._labels.clear();
+    if (typeof this.viewer?.clearSpriteBatches === 'function') {
+      this.viewer.clearSpriteBatches();
+    }
+    return this;
+  }
+
+  _rasterizeLabel(text, opts = {}) {
+    const fontSize = Math.max(12, Math.min(128, Math.floor(opts.fontSize ?? 44)));
+    const font = opts.font || `700 ${fontSize}px system-ui, -apple-system, sans-serif`;
+    const color = opts.color || '#ffffff';
+    const bg = opts.background ?? opts.bg ?? 'rgba(14, 20, 34, 0.88)';
+    const borderColor = opts.borderColor ?? 'rgba(255, 255, 255, 0.35)';
+    const width = Math.max(64, Math.min(1024, Math.floor(opts.width ?? 256)));
+    const height = Math.max(32, Math.min(512, Math.floor(opts.height ?? 128)));
+    const surface = typeof OffscreenCanvas === 'function'
+      ? new OffscreenCanvas(width, height)
+      : Object.assign(document.createElement('canvas'), { width, height });
+    const ctx = surface.getContext('2d');
+    ctx.clearRect(0, 0, width, height);
+    const pad = Math.min(10, Math.floor(height * 0.1));
+    ctx.fillStyle = bg;
+    ctx.fillRect(pad, pad, width - pad * 2, height - pad * 2);
+    if (borderColor) {
+      ctx.strokeStyle = borderColor;
+      ctx.lineWidth = Math.max(2, Math.round(height * 0.03));
+      ctx.strokeRect(pad, pad, width - pad * 2, height - pad * 2);
+    }
+    ctx.fillStyle = color;
+    ctx.font = font;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(text), width * 0.5, height * 0.52, width - pad * 4);
+    const imgData = ctx.getImageData(0, 0, width, height).data;
+    return { width, height, rgba: new Uint8Array(imgData.buffer, imgData.byteOffset, imgData.byteLength) };
+  }
+
+  addLabel(idOrText, textOrAt, atOrOpts, optsArg) {
+    this._assertAlive();
+    if (typeof this.viewer?.addTexture !== 'function' || typeof this.viewer?.setSpriteBatch !== 'function') {
+      fail('UNSUPPORTED', 'Current WASM build does not expose addTexture/setSpriteBatch for labels.', 'addLabel');
+    }
+    let id, text, at, opts;
+    if (Array.isArray(textOrAt)) {
+      text = String(idOrText);
+      id = `label_${text}`;
+      at = parseVec3(textOrAt, [0, 0, 0], 'addLabel.at');
+      opts = atOrOpts || {};
+    } else {
+      id = String(idOrText);
+      text = String(textOrAt ?? '');
+      at = parseVec3(atOrOpts, [0, 0, 0], 'addLabel.at');
+      opts = optsArg || {};
+    }
+    const size = isFiniteNum(opts.size) && opts.size > 0 ? opts.size : 0.9;
+    const { width, height, rgba } = this._rasterizeLabel(text, opts);
+    const spriteData = new Float32Array([
+      at[0], at[1], at[2], size,
+      1, 1, 1, 1,
+      0, 0, 1, 1,
+    ]);
+    this._ensureContentForOverlay();
+
+    let rec = this._labels.get(id);
+    if (rec) {
+      this.viewer.updateTexture(rec.texId, width, height, rgba);
+      rec.text = text;
+      rec.at = [...at];
+      rec.size = size;
+      rec.width = width;
+      rec.height = height;
+      rec.rgba = new Uint8Array(rgba);
+      rec.spriteData = spriteData;
+      this.viewer.setSpriteBatch(rec.slot, spriteData, rec.texId);
+    } else {
+      const slot = this._labelNextSlot < 256 ? this._labelNextSlot++ : 255;
+      const texId = this.viewer.addTexture(
+        width,
+        height,
+        rgba,
+        '{"wrap_u":"clamp_to_edge","wrap_v":"clamp_to_edge","filter":"linear"}',
+      );
+      rec = { id, text, at: [...at], size, slot, texId, width, height, rgba: new Uint8Array(rgba), spriteData };
+      this._labels.set(id, rec);
+      this.viewer.setSpriteBatch(slot, spriteData, texId);
+    }
+    const stage = this;
+    return {
+      id: rec.id,
+      get texId() { return rec.texId; },
+      slot: rec.slot,
+      get width() { return rec.width; },
+      get height() { return rec.height; },
+      update(nextText, nextAt = rec.at, nextOpts = opts) {
+        return stage.addLabel(rec.id, nextText, nextAt, nextOpts);
+      },
+    };
+  }
+
+  attachGizmo(entityId, opts = {}) {
+    this._assertAlive();
+    if (!this._gizmo) {
+      this._gizmo = new TransformGizmo(this, opts);
+    } else {
+      if (opts.mode) this._gizmo.setMode(opts.mode);
+      if (opts.size !== undefined) this._gizmo.setSize(opts.size);
+    }
+    this._gizmo.attach(entityId);
+    return this._gizmo;
+  }
+
+  detachGizmo() {
+    if (this._gizmo) {
+      this._gizmo.dispose();
+      this._gizmo = null;
+    }
+    return this;
+  }
+
+  // -------------------------------------------------------------------------
+  // Interactive Pointer Events (pointerenter, pointerleave, click, drag)
+  // -------------------------------------------------------------------------
+
+  _bindPointerEvents() {
+    if (this._pointerBound || !this.canvas || typeof this.canvas.addEventListener !== 'function') return;
+    this._pointerBound = true;
+    const el = this.canvas;
+    const onDown = e => { if (!this._disposed) this.dispatchPointer('pointerdown', e.clientX, e.clientY, { button: e.button, originalEvent: e }); };
+    const onMove = e => { if (!this._disposed) this.dispatchPointer('pointermove', e.clientX, e.clientY, { buttons: e.buttons, originalEvent: e }); };
+    const onUp = e => { if (!this._disposed) this.dispatchPointer('pointerup', e.clientX, e.clientY, { button: e.button, originalEvent: e }); };
+    const onClick = e => { if (!this._disposed) this.dispatchPointer('click', e.clientX, e.clientY, { button: e.button, originalEvent: e }); };
+    el.addEventListener('pointerdown', onDown);
+    el.addEventListener('pointermove', onMove);
+    el.addEventListener('pointerup', onUp);
+    el.addEventListener('click', onClick);
+    this._cleanups.push(() => {
+      el.removeEventListener('pointerdown', onDown);
+      el.removeEventListener('pointermove', onMove);
+      el.removeEventListener('pointerup', onUp);
+      el.removeEventListener('click', onClick);
+      this._pointerBound = false;
+    });
+  }
+
+  _emitEvent(event, payload) {
+    const set = this._listeners.get(event);
+    if (!set || set.size === 0) return;
+    for (const fn of [...set]) {
+      fn(payload);
+    }
+  }
+
+  on(event, handler) {
+    this._assertAlive();
+    const key = String(event || '').trim().toLowerCase();
+    if (typeof handler !== 'function') {
+      fail('INVALID_ARGUMENT', 'stage.on(event, handler) requires a callback function.', 'on.handler');
+    }
+    this._bindPointerEvents();
+    let set = this._listeners.get(key);
+    if (!set) {
+      set = new Set();
+      this._listeners.set(key, set);
+    }
+    set.add(handler);
+    return this;
+  }
+
+  off(event, handler) {
+    const key = String(event || '').trim().toLowerCase();
+    const set = this._listeners.get(key);
+    if (!set) return this;
+    if (handler) set.delete(handler);
+    else set.clear();
+    return this;
+  }
+
+  dispatchPointer(type, clientX, clientY, extra = {}) {
+    this._assertAlive();
+    const kind = String(type || '').trim().toLowerCase();
+    const w = Math.max(1, this.canvas?.width || 1);
+    const h = Math.max(1, this.canvas?.height || 1);
+    let px, py, ndcX, ndcY;
+    if (extra.ndc) {
+      ndcX = clientX;
+      ndcY = clientY;
+      px = (ndcX + 1) * 0.5 * w;
+      py = (1 - ndcY) * 0.5 * h;
+    } else {
+      const rect = (extra.canvasCoords !== true && typeof this.canvas?.getBoundingClientRect === 'function')
+        ? this.canvas.getBoundingClientRect()
+        : null;
+      if (rect && rect.width > 0 && rect.height > 0) {
+        px = ((clientX - rect.left) / rect.width) * w;
+        py = ((clientY - rect.top) / rect.height) * h;
+      } else {
+        px = clientX;
+        py = clientY;
+      }
+      ndcX = (px / w) * 2 - 1;
+      ndcY = 1 - (py / h) * 2;
+    }
+    const hit = this.pick(px, py);
+    const entity = hit?.entity ?? null;
+    const base = { type: kind, entity, hit, clientX, clientY, px, py, ndcX, ndcY, ...extra };
+
+    if (kind === 'pointermove' || kind === 'move') {
+      if (entity !== this._hoveredEntity) {
+        if (this._hoveredEntity !== null) {
+          this._emitEvent('pointerleave', { ...base, type: 'pointerleave', entity: this._hoveredEntity });
+        }
+        this._hoveredEntity = entity;
+        if (entity !== null) {
+          this._emitEvent('pointerenter', { ...base, type: 'pointerenter', entity });
+        }
+      }
+      if (this._pointerDrag) {
+        const dx = clientX - this._pointerDrag.lastClientX;
+        const dy = clientY - this._pointerDrag.lastClientY;
+        const totalDx = clientX - this._pointerDrag.startClientX;
+        const totalDy = clientY - this._pointerDrag.startClientY;
+        this._pointerDrag.lastClientX = clientX;
+        this._pointerDrag.lastClientY = clientY;
+        this._emitEvent('drag', { ...base, type: 'drag', entity: this._pointerDrag.entity, dx, dy, totalDx, totalDy });
+      }
+      this._emitEvent('pointermove', base);
+    } else if (kind === 'pointerdown' || kind === 'down') {
+      if (entity !== null) {
+        this._pointerDrag = {
+          entity,
+          startClientX: clientX,
+          startClientY: clientY,
+          lastClientX: clientX,
+          lastClientY: clientY,
+          hit,
+        };
+      }
+      this._emitEvent('pointerdown', base);
+    } else if (kind === 'pointerup' || kind === 'up') {
+      this._pointerDrag = null;
+      this._emitEvent('pointerup', base);
+    } else if (kind === 'click') {
+      this._emitEvent('click', base);
+    } else if (kind === 'drag') {
+      this._emitEvent('drag', {
+        ...base,
+        entity: entity ?? this._pointerDrag?.entity ?? null,
+        dx: extra.dx ?? 0,
+        dy: extra.dy ?? 0,
+      });
+    } else {
+      this._emitEvent(kind, base);
+    }
+    return base;
+  }
+
   _enrichRayHit(hit) {
     if (!hit) return null;
     const entity = (hit.instance >= 0 && hit.instance < this._worldInstanceOwners.length)
@@ -6837,7 +8541,8 @@ export class Stage {
           rec.initAt[1] + (pos[1] - rec.initCenter[1]),
           rec.initAt[2] + (pos[2] - rec.initCenter[2]),
         ];
-        rec.ent.matrix = composePosQuatScale(pos, quat, rec.ent.scale);
+        rec.ent.localMatrix = composePosQuatScale(pos, quat, rec.ent.scale);
+        rec.ent.matrix = new Float32Array(rec.ent.localMatrix);
         if (this._mode === 'streams' && rec.ent.instanceIndex >= 0) {
           this._matrices.set(rec.ent.matrix, rec.ent.instanceIndex * 16);
         }
@@ -6885,15 +8590,12 @@ export class Stage {
           rec.initAt[1] + (poses[off + 1] - rec.initCenter[1]),
           rec.initAt[2] + (poses[off + 2] - rec.initCenter[2]),
         ];
-        rec.ent.matrix = composeTRS(rec.ent.at, rec.ent.rotDeg, rec.ent.scale, rec.ent.lookAt);
+        rec.ent.localMatrix = composeTRS(rec.ent.at, rec.ent.rotDeg, rec.ent.scale, rec.ent.lookAt);
       }
       if (syncGpu) {
-        if (this._mode === 'streams') {
-          for (const ent of this._entities) this._matrices.set(ent.matrix, ent.instanceIndex * 16);
-          this.viewer.setTransforms(this._matrices);
-        } else if (this._mode === 'world') {
-          for (const ent of this._entities) this.viewer.moveActor(ent.actorId, ent.matrix);
-        }
+        this._syncTransformsToGpu();
+      } else {
+        this._recomputeHierarchy();
       }
       return stats;
     }
@@ -7355,6 +9057,71 @@ export class Stage {
             validated.push({ op: 'align_y0', id: op.id });
             break;
           }
+          case 'parent': {
+            if (!shadowEntities.has(op.id)) {
+              fail('UNKNOWN_ENTITY', `Cannot parent unknown entity "${op.id}".`, `${basePath}.id`, '', i);
+            }
+            const pid = (op.parent === null || op.parent === undefined || op.parent === '') ? null : String(op.parent);
+            if (pid !== null && !shadowEntities.has(pid)) {
+              fail('UNKNOWN_ENTITY', `Unknown parent entity "${pid}".`, `${basePath}.parent`, '', i);
+            }
+            validated.push({ op: 'parent', id: op.id, parent: pid });
+            break;
+          }
+          case 'unparent': {
+            if (!shadowEntities.has(op.id)) {
+              fail('UNKNOWN_ENTITY', `Cannot unparent unknown entity "${op.id}".`, `${basePath}.id`, '', i);
+            }
+            validated.push({ op: 'parent', id: op.id, parent: null });
+            break;
+          }
+          case 'visible':
+          case 'set_visible':
+          case 'setVisible': {
+            if (!shadowEntities.has(op.id)) {
+              fail('UNKNOWN_ENTITY', `Cannot toggle visibility of unknown entity "${op.id}".`, `${basePath}.id`, '', i);
+            }
+            validated.push({ op: 'visible', id: op.id, visible: Boolean(op.visible ?? op.value ?? true) });
+            break;
+          }
+          case 'clip_planes':
+          case 'set_clip_planes':
+          case 'clipPlanes': {
+            const planes = normalizeClipPlanes(op.planes ?? [], `${basePath}.planes`);
+            validated.push({ op: 'clip_planes', planes });
+            break;
+          }
+          case 'hdr_studio':
+          case 'hdrStudio': {
+            validated.push({ op: 'hdr_studio', intensity: op.intensity ?? 1.0, rotation: op.rotation ?? op.rot ?? 0.0 });
+            break;
+          }
+          case 'shadow_size':
+          case 'set_shadow_size':
+          case 'shadowSize': {
+            const size = op.size ?? op.shadow_map_size ?? op.shadowMapSize ?? 1024;
+            if (size !== 512 && size !== 1024 && size !== 2048) {
+              fail('INVALID_ENVIRONMENT', 'shadow_size must be 512, 1024, or 2048.', `${basePath}.size`, '', i);
+            }
+            validated.push({ op: 'shadow_size', size });
+            break;
+          }
+          case 'spot_shadow':
+          case 'set_spot_shadow':
+          case 'spotShadow': {
+            validated.push({ op: 'spot_shadow', index: op.index ?? op.spot_shadow_index ?? null });
+            break;
+          }
+          case 'lod':
+          case 'set_lod':
+          case 'setLod': {
+            if (!shadowEntities.has(op.id)) {
+              fail('UNKNOWN_ENTITY', `Cannot set LOD on unknown entity "${op.id}".`, `${basePath}.id`, '', i);
+            }
+            const levels = this._normalizeLodLevels(op.levels ?? [], `${basePath}.levels`);
+            validated.push({ op: 'lod', id: op.id, levels });
+            break;
+          }
           case 'snap_to':
           case 'snapTo': {
             if (!shadowEntities.has(op.id)) {
@@ -7435,7 +9202,7 @@ export class Stage {
             ent.rotDeg = act.rotDeg;
             ent.scale = act.scale;
             ent.lookAt = act.lookAt;
-            ent.matrix = composeTRS(act.at, act.rotDeg, act.scale, act.lookAt);
+            ent.localMatrix = composeTRS(act.at, act.rotDeg, act.scale, act.lookAt);
             needsTransformSync = true;
             break;
           }
@@ -7548,6 +9315,31 @@ export class Stage {
             this.alignY0(act.id, { syncGpu: false });
             needsTransformSync = true;
             break;
+          case 'parent':
+            if (act.parent === null) this.unparent(act.id);
+            else this.parent(act.id, act.parent);
+            needsTransformSync = true;
+            break;
+          case 'visible':
+            this._byId.get(act.id).visible = act.visible;
+            needsTopologyRebuild = true;
+            break;
+          case 'clip_planes':
+            this.setClipPlanes(act.planes);
+            break;
+          case 'hdr_studio':
+            this.setStudioHdr(act.intensity, act.rotation);
+            break;
+          case 'shadow_size':
+            this.setShadowMapSize(act.size);
+            break;
+          case 'spot_shadow':
+            this.setSpotShadow(act.index);
+            break;
+          case 'lod':
+            this.setLod(act.id, act.levels);
+            needsTopologyRebuild = true;
+            break;
           case 'snap_to':
             this.snapTo(act.id, act.target, act.side, { syncGpu: false });
             needsTransformSync = true;
@@ -7567,12 +9359,7 @@ export class Stage {
         this._rebuildGpu();
       } else {
         if (needsTransformSync && this._hasContent) {
-          if (this._mode === 'streams') {
-            for (const ent of this._entities) this._matrices.set(ent.matrix, ent.instanceIndex * 16);
-            this.viewer.setTransforms(this._matrices);
-          } else if (this._mode === 'world') {
-            for (const ent of this._entities) this.viewer.moveActor(ent.actorId, ent.matrix);
-          }
+          this._syncTransformsToGpu();
         }
         const supportsPhysical = typeof this.viewer?.setMaterialPhysical === 'function';
         for (const ent of materialUpdates) {
@@ -7617,7 +9404,12 @@ export class Stage {
         rotDeg: [...ent.rotDeg],
         scale: [...ent.scale],
         lookAt: ent.lookAt ? [...ent.lookAt] : null,
+        localMatrix: new Float32Array(ent.localMatrix || ent.matrix),
         matrix: new Float32Array(ent.matrix),
+        parent: ent.parent ?? null,
+        visible: ent.visible !== false,
+        lodLevels: (ent.lodLevels || []).map(l => [...l]),
+        _activeLodRatio: ent._activeLodRatio ?? 1,
         material: ent.material ? cloneMaterial(ent.material) : null,
         mesh: ent.mesh || null,
         localMin: [...ent.localMin],
@@ -7663,7 +9455,12 @@ export class Stage {
       ent.rotDeg = [...s.rotDeg];
       ent.scale = [...s.scale];
       ent.lookAt = s.lookAt ? [...s.lookAt] : null;
+      ent.localMatrix = new Float32Array(s.localMatrix || s.matrix);
       ent.matrix = new Float32Array(s.matrix);
+      ent.parent = s.parent ?? null;
+      ent.visible = s.visible !== false;
+      ent.lodLevels = (s.lodLevels || []).map(l => [...l]);
+      ent._activeLodRatio = s._activeLodRatio ?? 1;
       ent.material = s.material ? cloneMaterial(s.material) : null;
       if (s.mesh) ent.mesh = s.mesh;
       ent.localMin = [...s.localMin];
@@ -7701,6 +9498,8 @@ export class Stage {
         rotDeg: e.rotDeg.map(round4),
         scale: e.scale.map(round4),
         lookAt: e.lookAt ? e.lookAt.map(round4) : null,
+        parent: e.parent ?? null,
+        visible: e.visible !== false,
         material: e.material,
         pose: e.pose ? Array.from(e.pose, round4) : null,
       })),
@@ -8191,6 +9990,26 @@ export class Stage {
             if (iridescence !== undefined) patch.iridescence = iridescence;
             const occStr = getKw(call, ['occlusion_strength', 'occlusionStrength'], undefined);
             if (occStr !== undefined) patch.occlusionStrength = occStr;
+            const aniso = getKw(call, ['anisotropy', 'aniso'], undefined);
+            if (aniso !== undefined) patch.anisotropy = aniso;
+            const anisoRot = getKw(call, ['anisotropy_rotation', 'anisotropyRotation', 'aniso_rot', 'anisoRot'], undefined);
+            if (anisoRot !== undefined) patch.anisotropyRotation = anisoRot;
+            const specInt = getKw(call, ['specular', 'specular_intensity', 'specularIntensity'], undefined);
+            if (specInt !== undefined) patch.specularIntensity = specInt;
+            const specCol = getKw(call, ['specular_color', 'specularColor'], undefined);
+            if (specCol !== undefined) patch.specularColor = specCol;
+            const thick = getKw(call, 'thickness', undefined);
+            if (thick !== undefined) patch.thickness = thick;
+            const attCol = getKw(call, ['attenuation', 'attenuation_color', 'attenuationColor'], undefined);
+            if (attCol !== undefined) patch.attenuationColor = attCol;
+            const attDist = getKw(call, ['attenuation_dist', 'attenuation_distance', 'attenuationDist', 'attenuationDistance'], undefined);
+            if (attDist !== undefined) patch.attenuationDistance = attDist;
+            const style = getKw(call, ['style', 'stylized_mode', 'stylizedMode', 'stylized'], undefined);
+            if (style !== undefined) patch.stylizedMode = style;
+            const styleParam = getKw(call, ['style_param', 'stylized_param', 'styleParam', 'stylizedParam'], undefined);
+            if (styleParam !== undefined) patch.stylizedParam = styleParam;
+            const timePhase = getKw(call, ['time', 'time_phase', 'timePhase'], undefined);
+            if (timePhase !== undefined) patch.timePhase = timePhase;
             const tex = getKw(call, ['tex', 'texture'], undefined);
             if (tex !== undefined) patch.texture = tex;
             const texScale = getKw(call, ['tex_scale', 'texScale', 'texture_scale', 'textureScale', 'uv_scale', 'uvScale'], undefined);
@@ -8217,8 +10036,9 @@ export class Stage {
             for (const id of currentIds) {
               const ent = this._byId.get(id);
               ent.at = currentIds.length === 1 ? [...at] : v3Add(ent.at, delta);
-              ent.matrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
+              ent.localMatrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
             }
+            this._recomputeHierarchy();
             gpuSynced = false;
             continue;
           }
@@ -8233,8 +10053,9 @@ export class Stage {
               const ent = this._byId.get(id);
               ent.rotDeg = [...rotDeg];
               ent.lookAt = null;
-              ent.matrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
+              ent.localMatrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
             }
+            this._recomputeHierarchy();
             gpuSynced = false;
             continue;
           }
@@ -8248,7 +10069,49 @@ export class Stage {
             for (const id of currentIds) {
               const ent = this._byId.get(id);
               ent.scale = [...sc];
-              ent.matrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
+              ent.localMatrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
+            }
+            this._recomputeHierarchy();
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'parent') {
+            if (!currentIds.length) fail('PIPE_CHAIN', 'parent() must follow an entity.', locPath);
+            const targetId = getPos(call, 0, getKw(call, ['target', 'id', 'parent'], null));
+            const cleared = targetId === null || targetId === undefined || targetId === '' || targetId === 'none' || targetId === 'null';
+            for (const id of currentIds) {
+              const ent = this._byId.get(id);
+              ent.parent = cleared ? null : String(targetId);
+            }
+            this._recomputeHierarchy();
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'visible') {
+            if (!currentIds.length) fail('PIPE_CHAIN', 'visible() must follow an entity.', locPath);
+            const vis = Boolean(getPos(call, 0, getKw(call, ['visible', 'value'], true)));
+            for (const id of currentIds) {
+              this._byId.get(id).visible = vis;
+            }
+            this._recomputeHierarchy();
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'lod') {
+            if (!currentIds.length) fail('PIPE_CHAIN', 'lod() must follow an entity.', locPath);
+            const dist = getKw(call, ['dist', 'distance'], getPos(call, 0, 10));
+            const ratio = getKw(call, 'ratio', getPos(call, 1, 0.4));
+            for (const id of currentIds) {
+              const ent = this._byId.get(id);
+              if (ent.mesh) {
+                if (!ent._lodBaseMesh) ent._lodBaseMesh = ent.mesh;
+                if (!ent._lodMeshCache) ent._lodMeshCache = new Map();
+                const merged = [...(ent.lodLevels || []), [dist, ratio]];
+                ent.lodLevels = this._normalizeLodLevels(merged, locPath);
+              }
             }
             gpuSynced = false;
             continue;
@@ -8326,8 +10189,9 @@ export class Stage {
             for (const id of currentIds) {
               const ent = this._byId.get(id);
               ent.lookAt = [...targetPt];
-              ent.matrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
+              ent.localMatrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
             }
+            this._recomputeHierarchy();
             gpuSynced = false;
             continue;
           }
@@ -8513,6 +10377,42 @@ export class Stage {
           if (v === 'shadow_softness') {
             const softness = getKw(call, 'softness', getPos(call, 0, 1.5));
             this.setShadowSoftness(softness);
+            continue;
+          }
+
+          if (v === 'clip_plane') {
+            const nx = getKw(call, 'nx', getPos(call, 0, 0));
+            const ny = getKw(call, 'ny', getPos(call, 1, -1));
+            const nz = getKw(call, 'nz', getPos(call, 2, 0));
+            const d = getKw(call, 'd', getPos(call, 3, 0));
+            const next = [...(this._environment.clip_planes || []), [nx, ny, nz, d]];
+            this.setClipPlanes(next);
+            continue;
+          }
+
+          if (v === 'hdr_studio') {
+            const intensity = getKw(call, 'intensity', getPos(call, 0, 1.0));
+            const rot = getKw(call, ['rot', 'rotation'], getPos(call, 1, 0.0));
+            this.setStudioHdr(intensity, rot);
+            continue;
+          }
+
+          if (v === 'shadow_size') {
+            const size = getKw(call, 'size', getPos(call, 0, 1024));
+            this.setShadowMapSize(size);
+            continue;
+          }
+
+          if (v === 'axes') {
+            const size = getKw(call, 'size', getPos(call, 0, 1.0));
+            this.addAxes(size);
+            continue;
+          }
+
+          if (v === 'grid_lines') {
+            const size = getKw(call, 'size', getPos(call, 0, 10.0));
+            const divs = getKw(call, ['divs', 'divisions'], getPos(call, 1, 10));
+            this.addGridLines(size, divs);
             continue;
           }
 
@@ -8900,6 +10800,9 @@ export class Stage {
       const entry = {
         id: ent.id,
         kind: ent.kind,
+        parent: ent.parent ?? null,
+        visible: ent.visible !== false,
+        effectiveVisible: ent._effectiveVisible !== false,
         worldMin: wb.min.map(round4),
         worldMax: wb.max.map(round4),
         center: wb.center.map(round4),
@@ -9185,6 +11088,10 @@ export class Stage {
     }
     if (!this._hasContent) return;
 
+    if (this._entities.some(e => e.lodLevels && e.lodLevels.length > 0)) {
+      this.updateLods({ syncGpu: true });
+    }
+
     if (dt !== 0) {
       if (this._controls && this._rafId) {
         if (this._controls.update(Math.max(0, dt))) this._controls.applyToStage(this);
@@ -9262,6 +11169,18 @@ export class Stage {
   dispose() {
     if (this._disposed) return;
     this.stop();
+    if (this._gizmo) {
+      this._gizmo.dispose();
+      this._gizmo = null;
+    }
+    this._listeners.clear();
+    this._hoveredEntity = null;
+    this._pointerDrag = null;
+    this._lineBatches.clear();
+    this._spriteBatches.clear();
+    this._labels.clear();
+    this._dynamicTextures.clear();
+    this._hdrState = null;
     if (this._controls) {
       this._controls.dispose();
       this._controls = null;

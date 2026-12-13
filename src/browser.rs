@@ -1,7 +1,9 @@
 use crate::{
-    EnvironmentConfig, Geometry, Instance, Material, Scene, Texture, Vertex, World,
+    EnvironmentConfig, Geometry, Instance, LineVertex, MAX_CLIP_PLANES, Material, SamplerFilter,
+    SamplerWrap, Scene, SpriteInstance, Texture, TextureSampler, Vertex, World,
     bvh::SceneBvh,
     from_glb, from_streams,
+    hdr::{HdrImage, decode_rgbe_hdr, generate_studio_hdr},
     mesh_ops::CsgOp,
     particles::{ParticleEmitterConfig, ParticleInstance, ParticleSystem},
     pathtrace::PathTraceConfig,
@@ -270,6 +272,39 @@ struct PhysicalPatch {
     iridescence: Option<f32>,
     #[serde(alias = "occlusionStrength")]
     occlusion_strength: Option<f32>,
+    anisotropy: Option<f32>,
+    #[serde(alias = "anisotropyRotation")]
+    anisotropy_rotation: Option<f32>,
+    #[serde(alias = "specularIntensity")]
+    specular_intensity: Option<f32>,
+    #[serde(alias = "specularColor")]
+    specular_color: Option<[f32; 3]>,
+    thickness: Option<f32>,
+    #[serde(alias = "attenuationColor")]
+    attenuation_color: Option<[f32; 3]>,
+    #[serde(alias = "attenuationDistance")]
+    attenuation_distance: Option<f32>,
+    #[serde(alias = "stylizedMode")]
+    stylized_mode: Option<u8>,
+    #[serde(alias = "stylizedParam")]
+    stylized_param: Option<f32>,
+    #[serde(alias = "timePhase")]
+    time_phase: Option<f32>,
+}
+
+#[derive(Deserialize)]
+struct StreamSamplers {
+    #[serde(default)]
+    textures: Vec<StreamTextureSampler>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StreamTextureSampler {
+    wrap_u: Option<SamplerWrap>,
+    wrap_v: Option<SamplerWrap>,
+    filter: Option<SamplerFilter>,
+    is_hdr_rgbm: Option<bool>,
 }
 
 struct ParticleSlot {
@@ -534,6 +569,8 @@ impl Viewer {
         self.bvh = None;
         self.bvh_tlas_dirty = false;
         self.clear_particles();
+        self.clear_line_batches();
+        self.clear_sprite_batches();
         self.physics = None;
         Ok(())
     }
@@ -701,6 +738,8 @@ impl Viewer {
         self.bvh = None;
         self.bvh_tlas_dirty = false;
         self.clear_particles();
+        self.clear_line_batches();
+        self.clear_sprite_batches();
         self.physics = None;
         Ok(())
     }
@@ -712,8 +751,9 @@ impl Viewer {
         rgba: &[u8],
         matrices: &[f32],
     ) -> Result<(), JsValue> {
-        self.load_scene(from_streams(layout, vertices, indices, rgba, matrices).map_err(error)?)
-            .map_err(error)?;
+        let mut scene = from_streams(layout, vertices, indices, rgba, matrices).map_err(error)?;
+        apply_stream_samplers(layout, &mut scene).map_err(error)?;
+        self.load_scene(scene).map_err(error)?;
         if matrices.len() <= TRANSFORM_CACHE_MAX_FLOATS {
             self.prev_transforms.clear();
             self.prev_transforms.extend_from_slice(matrices);
@@ -788,67 +828,202 @@ impl Viewer {
             Backend::WebGl2(gpu) => gpu.set_environment(env).map_err(error),
         }
     }
-    /// Patch physical PBR fields (clearcoat, sheen, iridescence, transmission, IOR) on a material.
+    /// Patch physical `PBR-Next` and stylized fields on a material.
+    ///
+    /// # Errors
+    /// Rejects invalid JSON, unknown fields, out-of-range material indices, or invalid parameters.
     #[wasm_bindgen(js_name=setMaterialPhysical)]
     pub fn set_material_physical(&mut self, index: u32, json: &str) -> Result<(), JsValue> {
         let patch: PhysicalPatch = serde_json::from_str(json).map_err(error)?;
         let idx = index as usize;
-        let current = self
+        let mut updated = self
             .backend_scene()
             .materials
             .get(idx)
+            .cloned()
             .ok_or_else(|| error("material out of range"))?;
-        let clearcoat = patch.clearcoat.unwrap_or(current.clearcoat);
-        let clearcoat_roughness = patch
-            .clearcoat_roughness
-            .unwrap_or(current.clearcoat_roughness);
-        let sheen_color = patch.sheen_color.unwrap_or(current.sheen_color);
-        let sheen_roughness = patch.sheen_roughness.unwrap_or(current.sheen_roughness);
-        let transmission = patch.transmission.unwrap_or(current.transmission);
-        let ior = patch.ior.unwrap_or(current.ior);
-        let iridescence = patch.iridescence.unwrap_or(current.iridescence);
-        if let Some(occ_strength) = patch.occlusion_strength {
-            let mut updated = current.clone();
-            updated.clearcoat = clearcoat;
-            updated.clearcoat_roughness = clearcoat_roughness;
-            updated.sheen_color = sheen_color;
-            updated.sheen_roughness = sheen_roughness;
-            updated.transmission = transmission;
-            updated.ior = ior;
-            updated.iridescence = iridescence;
-            updated.occlusion_strength = occ_strength;
-            return match &mut self.backend {
-                Backend::WebGpu { gpu, .. } => gpu.set_material(idx, updated).map_err(error),
-                #[cfg(feature = "webgl")]
-                Backend::WebGl2(gpu) => gpu.set_material(idx, updated).map_err(error),
-            };
+        apply_physical_patch(&mut updated, &patch);
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.set_material(idx, updated).map_err(error),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.set_material(idx, updated).map_err(error),
         }
+    }
+    /// Decode a Radiance `.hdr` (`RGBE`) buffer, pack to `RGBM`, mount on GPU, and return its texture ID.
+    ///
+    /// # Errors
+    /// Rejects invalid `.hdr` bytes, out-of-range intensity, or non-finite rotation.
+    #[wasm_bindgen(js_name=loadHdrEnvironment)]
+    pub fn load_hdr_environment(
+        &mut self,
+        bytes: &[u8],
+        intensity: Option<f32>,
+        rotation: Option<f32>,
+    ) -> Result<u32, JsValue> {
+        let img = decode_rgbe_hdr(bytes).map_err(error)?;
+        self.mount_hdr_image(&img, intensity, rotation)
+    }
+    /// Generate and mount the built-in `128x64` studio `HDR` `RGBM` environment and return its texture ID.
+    ///
+    /// # Errors
+    /// Rejects out-of-range intensity or non-finite rotation.
+    #[wasm_bindgen(js_name=setStudioHdr)]
+    pub fn set_studio_hdr(
+        &mut self,
+        intensity: Option<f32>,
+        rotation: Option<f32>,
+    ) -> Result<u32, JsValue> {
+        let img = generate_studio_hdr(128, 64);
+        self.mount_hdr_image(&img, intensity, rotation)
+    }
+    /// Append a live `RGBA8` texture (with optional JSON `TextureSampler`) and return its texture ID.
+    ///
+    /// # Errors
+    /// Rejects invalid dimensions, mismatched `RGBA8` length, or malformed sampler JSON.
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name=addTexture)]
+    pub fn add_texture(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        sampler_json: Option<String>,
+    ) -> Result<u32, JsValue> {
+        let sampler = match sampler_json.as_deref() {
+            Some(s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(error)?,
+            _ => TextureSampler::default(),
+        };
+        let tex = Texture {
+            width,
+            height,
+            rgba: rgba.to_vec(),
+        };
+        let id = match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.add_texture(tex, sampler).map_err(error)?,
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.add_texture(tex, sampler).map_err(error)?,
+        };
+        u32::try_from(id).map_err(error)
+    }
+    /// Update an existing GPU texture in place (fast sub-image upload when size matches).
+    ///
+    /// # Errors
+    /// Rejects out-of-range texture IDs, invalid dimensions, or mismatched `RGBA8` lengths.
+    #[wasm_bindgen(js_name=updateTexture)]
+    pub fn update_texture(
+        &mut self,
+        tex_id: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), JsValue> {
+        let idx = tex_id as usize;
         match &mut self.backend {
             Backend::WebGpu { gpu, .. } => gpu
-                .set_material_physical(
-                    idx,
-                    clearcoat,
-                    clearcoat_roughness,
-                    sheen_color,
-                    sheen_roughness,
-                    transmission,
-                    ior,
-                    iridescence,
-                )
+                .update_texture(idx, width, height, rgba.to_vec())
                 .map_err(error),
             #[cfg(feature = "webgl")]
             Backend::WebGl2(gpu) => gpu
-                .set_material_physical(
-                    idx,
-                    clearcoat,
-                    clearcoat_roughness,
-                    sheen_color,
-                    sheen_roughness,
-                    transmission,
-                    ior,
-                    iridescence,
-                )
+                .update_texture(idx, width, height, rgba.to_vec())
                 .map_err(error),
+        }
+    }
+    /// Upload a native GPU line-list batch (`7` floats per vertex: `[x, y, z, r, g, b, a]`).
+    ///
+    /// # Errors
+    /// Rejects non-multiple-of-7 buffers, out-of-range slots, or oversized batches.
+    #[wasm_bindgen(js_name=setLineBatch)]
+    pub fn set_line_batch(
+        &mut self,
+        slot: u32,
+        vertices: &js_sys::Float32Array,
+    ) -> Result<(), JsValue> {
+        let idx = slot as usize;
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => {
+                let data = copy_f32(&mut self.scratch_f32, vertices);
+                if !data.len().is_multiple_of(7) {
+                    return Err(error("expected 7 floats per line vertex [x,y,z,r,g,b,a]"));
+                }
+                let verts: &[LineVertex] = bytemuck::cast_slice(data);
+                let even = &verts[..(verts.len() & !1)];
+                gpu.set_line_batch(idx, even).map_err(error)
+            }
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.set_line_batch_f32(idx, vertices).map_err(error),
+        }
+    }
+    /// Remove all native GPU line batches.
+    #[wasm_bindgen(js_name=clearLineBatches)]
+    pub fn clear_line_batches(&mut self) {
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.clear_line_batches(),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.clear_line_batches(),
+        }
+    }
+    /// Upload a native GPU billboard sprite batch (`12` floats per sprite:
+    /// `[x, y, z, size, r, g, b, a, u0, v0, u1, v1]`) with optional scene `texture_id`.
+    ///
+    /// # Errors
+    /// Rejects non-multiple-of-12 buffers, invalid slots, or out-of-range texture IDs.
+    #[wasm_bindgen(js_name=setSpriteBatch)]
+    pub fn set_sprite_batch(
+        &mut self,
+        slot: u32,
+        sprites: &js_sys::Float32Array,
+        texture_id: Option<u32>,
+    ) -> Result<(), JsValue> {
+        let idx = slot as usize;
+        let tex = texture_id.map(|id| id as usize);
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => {
+                let data = copy_f32(&mut self.scratch_f32, sprites);
+                if !data.len().is_multiple_of(12) {
+                    return Err(error(
+                        "expected 12 floats per sprite [x,y,z,size,r,g,b,a,u0,v0,u1,v1]",
+                    ));
+                }
+                let instances: &[SpriteInstance] = bytemuck::cast_slice(data);
+                gpu.set_sprite_batch(idx, instances, tex).map_err(error)
+            }
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.set_sprite_batch_f32(idx, sprites, tex).map_err(error),
+        }
+    }
+    /// Remove all native GPU billboard sprite batches.
+    #[wasm_bindgen(js_name=clearSpriteBatches)]
+    pub fn clear_sprite_batches(&mut self) {
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.clear_sprite_batches(),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.clear_sprite_batches(),
+        }
+    }
+    /// Set up to 4 world clipping planes (`4` floats per plane `[nx, ny, nz, d]`; empty clears).
+    ///
+    /// # Errors
+    /// Rejects non-multiple-of-4 buffers, more than 4 planes, or non-finite values.
+    #[wasm_bindgen(js_name=setClipPlanes)]
+    pub fn set_clip_planes(&mut self, planes: &js_sys::Float32Array) -> Result<(), JsValue> {
+        let data = copy_f32(&mut self.scratch_f32, planes);
+        if !data.len().is_multiple_of(4) {
+            return Err(error("expected 4 floats per clip plane [nx,ny,nz,d]"));
+        }
+        let count = data.len() / 4;
+        if count > MAX_CLIP_PLANES {
+            return Err(error("at most 4 clip planes are supported"));
+        }
+        let mut parsed = Vec::with_capacity(count);
+        for chunk in data.chunks_exact(4) {
+            parsed.push([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        let mut env = self.backend_scene().environment.clone();
+        env.clip_planes = parsed;
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.set_environment(env).map_err(error),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.set_environment(env).map_err(error),
         }
     }
     /// Raycast `[ox, oy, oz, dx, dy, dz]` (or optional 7th `max_t`) via lazy cached SAH-BVH.
@@ -1286,6 +1461,56 @@ impl Viewer {
     fn synced_scene_and_bvh(&mut self) -> (&Scene, &SceneBvh) {
         sync_scene_and_bvh(&mut self.backend, &mut self.bvh, &mut self.bvh_tlas_dirty)
     }
+    fn mount_hdr_image(
+        &mut self,
+        img: &HdrImage,
+        intensity: Option<f32>,
+        rotation: Option<f32>,
+    ) -> Result<u32, JsValue> {
+        let inten = intensity.unwrap_or(1.0);
+        let rot = rotation.unwrap_or(0.0);
+        if !inten.is_finite() || !(0.0..=10.0).contains(&inten) || !rot.is_finite() {
+            return Err(error("invalid HDR intensity or rotation"));
+        }
+        let (tex, sampler) = img.to_rgbm_texture_with_sampler();
+        let reuse = {
+            let scene = self.backend_scene();
+            scene
+                .environment
+                .hdr_env_texture
+                .filter(|&i| i < scene.textures.len() && scene.texture_sampler(i).is_hdr_rgbm)
+        };
+        let tex_id = if let Some(existing) = reuse {
+            match &mut self.backend {
+                Backend::WebGpu { gpu, .. } => {
+                    gpu.update_texture(existing, tex.width, tex.height, tex.rgba)
+                        .map_err(error)?;
+                }
+                #[cfg(feature = "webgl")]
+                Backend::WebGl2(gpu) => {
+                    gpu.update_texture(existing, tex.width, tex.height, tex.rgba)
+                        .map_err(error)?;
+                }
+            }
+            existing
+        } else {
+            match &mut self.backend {
+                Backend::WebGpu { gpu, .. } => gpu.add_texture(tex, sampler).map_err(error)?,
+                #[cfg(feature = "webgl")]
+                Backend::WebGl2(gpu) => gpu.add_texture(tex, sampler).map_err(error)?,
+            }
+        };
+        let mut env = self.backend_scene().environment.clone();
+        env.hdr_env_texture = Some(tex_id);
+        env.hdr_env_intensity = inten;
+        env.hdr_env_rotation = rot;
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.set_environment(env).map_err(error)?,
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.set_environment(env).map_err(error)?,
+        }
+        u32::try_from(tex_id).map_err(error)
+    }
     fn clear_particles(&mut self) {
         self.particles.clear();
         match &mut self.backend {
@@ -1394,6 +1619,8 @@ impl Viewer {
     pub(crate) fn load_scene(&mut self, scene: Scene) -> anyhow::Result<()> {
         self.load_scene_keep_particles(scene)?;
         self.clear_particles();
+        self.clear_line_batches();
+        self.clear_sprite_batches();
         self.physics = None;
         Ok(())
     }
@@ -1443,6 +1670,87 @@ impl Viewer {
             Backend::WebGl2(gpu) => gpu.render_from(camera, seconds, view).map_err(error),
         }
     }
+}
+
+fn apply_physical_patch(dst: &mut Material, patch: &PhysicalPatch) {
+    if let Some(v) = patch.clearcoat {
+        dst.clearcoat = v;
+    }
+    if let Some(v) = patch.clearcoat_roughness {
+        dst.clearcoat_roughness = v;
+    }
+    if let Some(v) = patch.sheen_color {
+        dst.sheen_color = v;
+    }
+    if let Some(v) = patch.sheen_roughness {
+        dst.sheen_roughness = v;
+    }
+    if let Some(v) = patch.transmission {
+        dst.transmission = v;
+    }
+    if let Some(v) = patch.ior {
+        dst.ior = v;
+    }
+    if let Some(v) = patch.iridescence {
+        dst.iridescence = v;
+    }
+    if let Some(v) = patch.occlusion_strength {
+        dst.occlusion_strength = v;
+    }
+    if let Some(v) = patch.anisotropy {
+        dst.anisotropy = v;
+    }
+    if let Some(v) = patch.anisotropy_rotation {
+        dst.anisotropy_rotation = v;
+    }
+    if let Some(v) = patch.specular_intensity {
+        dst.specular_intensity = v;
+    }
+    if let Some(v) = patch.specular_color {
+        dst.specular_color = v;
+    }
+    if let Some(v) = patch.thickness {
+        dst.thickness = v;
+    }
+    if let Some(v) = patch.attenuation_color {
+        dst.attenuation_color = v;
+    }
+    if let Some(v) = patch.attenuation_distance {
+        dst.attenuation_distance = v;
+    }
+    if let Some(v) = patch.stylized_mode {
+        dst.stylized_mode = v;
+    }
+    if let Some(v) = patch.stylized_param {
+        dst.stylized_param = v;
+    }
+    if let Some(v) = patch.time_phase {
+        dst.time_phase = v;
+    }
+}
+
+fn apply_stream_samplers(layout: &str, scene: &mut Scene) -> anyhow::Result<()> {
+    if !layout.contains("wrap_") && !layout.contains("filter") && !layout.contains("is_hdr_rgbm") {
+        return Ok(());
+    }
+    let parsed: StreamSamplers = serde_json::from_str(layout)?;
+    for (idx, item) in parsed.textures.into_iter().enumerate() {
+        if item.wrap_u.is_none()
+            && item.wrap_v.is_none()
+            && item.filter.is_none()
+            && item.is_hdr_rgbm.is_none()
+        {
+            continue;
+        }
+        let sampler = TextureSampler {
+            wrap_u: item.wrap_u.unwrap_or_default(),
+            wrap_v: item.wrap_v.unwrap_or_default(),
+            filter: item.filter.unwrap_or_default(),
+            is_hdr_rgbm: item.is_hdr_rgbm.unwrap_or(false),
+        };
+        scene.set_texture_sampler(idx, sampler)?;
+    }
+    Ok(())
 }
 
 fn backend_scene_ref(backend: &Backend) -> &Scene {

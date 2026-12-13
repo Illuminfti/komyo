@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::bvh::{RayHit, SceneBvh, TraversalScratch};
 use crate::{
-    EnvironmentConfig, IBL_NIGHT, IBL_SKY, IBL_SUNSET, LightKind, MAX_SCENE_LIGHTS, Scene,
-    SceneLight, SkyMode, TextureRef, TonemapMode, affine,
+    EnvironmentConfig, IBL_NIGHT, IBL_SKY, IBL_SUNSET, LightKind, MAX_CLIP_PLANES,
+    MAX_SCENE_LIGHTS, SamplerFilter, SamplerWrap, Scene, SceneLight, SkyMode, Texture, TextureRef,
+    TonemapMode, Vertex, affine,
 };
 
 /// Minimum rendered width/height in pixels.
@@ -34,8 +35,8 @@ pub const MAX_BOUNCES: u32 = 8;
 const DEFAULT_SEED: u64 = 0x00C0_FFEE_1234;
 const FIREFLY_MAX_LUMA: f32 = 24.0;
 const BOUNCE_WEIGHT_CAP: f32 = 8.0;
-const MAX_PASSTHROUGH_STEPS: u32 = 8;
-const MAX_SHADOW_STEPS: u32 = 4;
+const MAX_PASSTHROUGH_STEPS: u32 = 16;
+const MAX_SHADOW_STEPS: u32 = 16;
 
 /// Configuration for pure-Rust Monte Carlo global illumination rendering.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -264,11 +265,14 @@ impl Camera {
 }
 
 /// Shared read-only scene context passed through path tracing and shading.
+#[allow(clippy::struct_excessive_bools)]
 struct RenderCtx<'a> {
     scene: &'a Scene,
     bvh: &'a SceneBvh,
     srgb_lut: [f32; 256],
     has_transparent: bool,
+    has_clip_planes: bool,
+    has_hdr_env: bool,
     sun_dir: Vec3,
     has_dir_light: bool,
 }
@@ -288,6 +292,18 @@ impl<'a> RenderCtx<'a> {
             .materials
             .iter()
             .any(|m| m.transmission > 0.0 || m.alpha_cutoff > 0.0);
+        let has_clip_planes = !scene.environment.clip_planes.is_empty();
+        let has_hdr_env = scene
+            .environment
+            .hdr_env_texture
+            .and_then(|idx| scene.textures.get(idx))
+            .is_some_and(|tex| {
+                let tex_w = tex.width as usize;
+                let tex_h = tex.height as usize;
+                tex_w > 0
+                    && tex_h > 0
+                    && tex.rgba.len() >= tex_w.saturating_mul(tex_h).saturating_mul(4)
+            });
         let sun_dir = Vec3::from_array(scene.environment.normalized_sun_direction());
         let has_dir_light = scene
             .environment
@@ -300,6 +316,8 @@ impl<'a> RenderCtx<'a> {
             bvh,
             srgb_lut,
             has_transparent,
+            has_clip_planes,
+            has_hdr_env,
             sun_dir,
             has_dir_light,
         }
@@ -312,11 +330,19 @@ struct SurfaceHit {
     point: Vec3,
     geom_n: Vec3,
     shading_n: Vec3,
+    tangent: Vec3,
+    bitangent: Vec3,
     front_face: bool,
     base_color: Vec3,
     emissive: Vec3,
     roughness: f32,
     metallic: f32,
+    occlusion: f32,
+    anisotropy: f32,
+    specular_intensity: f32,
+    specular_color: Vec3,
+    attenuation_color: Vec3,
+    attenuation_distance: f32,
     clearcoat: f32,
     clearcoat_roughness: f32,
     sheen_color: Vec3,
@@ -368,11 +394,38 @@ fn f32_to_u8_clamped(v: f32) -> u8 {
 }
 
 #[inline]
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn wrap_texel_coord(coord: f32, dim: usize) -> usize {
-    let dim_f = u32_to_f32(u32::try_from(dim).unwrap_or(1));
-    let wrapped = coord.rem_euclid(dim_f);
-    (wrapped as usize).min(dim - 1)
+#[allow(clippy::cast_possible_truncation)]
+fn floor_to_i64(val: f32) -> i64 {
+    val.floor() as i64
+}
+
+#[inline]
+fn reduce_uv_axis(coord: f32, wrap: SamplerWrap) -> f32 {
+    let safe = if coord.is_finite() { coord } else { 0.0 };
+    match wrap {
+        SamplerWrap::Repeat => safe.rem_euclid(1.0),
+        SamplerWrap::ClampToEdge => safe.clamp(0.0, 1.0),
+        SamplerWrap::MirroredRepeat => safe.rem_euclid(2.0),
+    }
+}
+
+#[inline]
+fn wrap_texel_index(idx: i64, dim: usize, wrap: SamplerWrap) -> usize {
+    let dim_i = i64::try_from(dim).unwrap_or(1).max(1);
+    let mapped = match wrap {
+        SamplerWrap::Repeat => idx.rem_euclid(dim_i),
+        SamplerWrap::ClampToEdge => idx.clamp(0, dim_i - 1),
+        SamplerWrap::MirroredRepeat => {
+            let period = dim_i * 2;
+            let phase = idx.rem_euclid(period);
+            if phase < dim_i {
+                phase
+            } else {
+                period - 1 - phase
+            }
+        }
+    };
+    usize::try_from(mapped).unwrap_or(0).min(dim - 1)
 }
 
 #[inline]
@@ -407,8 +460,78 @@ fn pow5(x: f32) -> f32 {
 }
 
 #[inline]
-fn schlick_fresnel(f0: Vec3, cos_theta: f32) -> Vec3 {
-    f0 + (Vec3::ONE - f0) * pow5((1.0 - cos_theta).clamp(0.0, 1.0))
+fn schlick_fresnel_f90(f0: Vec3, f90: f32, cos_theta: f32) -> Vec3 {
+    f0 + (Vec3::splat(f90) - f0) * pow5((1.0 - cos_theta).clamp(0.0, 1.0))
+}
+
+#[inline]
+fn eval_f0_f90(surf: &SurfaceHit) -> (Vec3, f32) {
+    let ior_r = (surf.ior - 1.0) / (surf.ior + 1.0);
+    let base_f0 = (Vec3::splat(ior_r * ior_r) * surf.specular_color * surf.specular_intensity)
+        .clamp(Vec3::ZERO, Vec3::ONE);
+    let f0 = base_f0.lerp(surf.base_color, surf.metallic);
+    let grazing_f90 = surf.specular_intensity.clamp(0.0, 1.0);
+    let f90 = grazing_f90 + (1.0 - grazing_f90) * surf.metallic;
+    (f0, f90)
+}
+
+#[inline]
+fn compute_absorption_sigma(attenuation_color: Vec3, attenuation_distance: f32) -> Vec3 {
+    if !attenuation_distance.is_finite() || attenuation_distance <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let inv_dist = 1.0 / attenuation_distance.max(1e-4);
+    let clamped = attenuation_color.clamp(Vec3::splat(1e-4), Vec3::ONE);
+    Vec3::new(
+        -clamped.x.ln() * inv_dist,
+        -clamped.y.ln() * inv_dist,
+        -clamped.z.ln() * inv_dist,
+    )
+    .max(Vec3::ZERO)
+}
+
+#[inline]
+fn apply_beer_lambert(throughput: &mut Vec3, sigma: Vec3, dist: f32) {
+    if !dist.is_finite() || dist <= 0.0 {
+        return;
+    }
+    *throughput *= Vec3::new(
+        (-dist * sigma.x).exp(),
+        (-dist * sigma.y).exp(),
+        (-dist * sigma.z).exp(),
+    );
+}
+
+#[inline]
+fn attenuate_in_medium(throughput: &mut Vec3, sigma: Vec3, delta: Vec3) -> bool {
+    if sigma.max_element() <= 0.0 {
+        return true;
+    }
+    apply_beer_lambert(throughput, sigma, delta.length());
+    throughput.is_finite() && throughput.max_element() > 1e-5
+}
+
+#[inline]
+fn update_medium_sigma(medium_sigma: &mut Vec3, surf: &SurfaceHit, transmitted: bool) {
+    if !transmitted {
+        return;
+    }
+    if surf.front_face {
+        *medium_sigma = compute_absorption_sigma(surf.attenuation_color, surf.attenuation_distance);
+    } else {
+        *medium_sigma = Vec3::ZERO;
+    }
+}
+
+#[inline]
+fn is_point_clipped(clip_planes: &[[f32; 4]], point: Vec3) -> bool {
+    for plane in clip_planes.iter().take(MAX_CLIP_PLANES) {
+        let signed_dist = point.x * plane[0] + point.y * plane[1] + point.z * plane[2] + plane[3];
+        if signed_dist < 0.0 {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline]
@@ -494,6 +617,55 @@ fn smith_g1_ggx(cos_theta: f32, alpha: f32) -> f32 {
 }
 
 #[inline]
+fn aniso_alphas(roughness: f32, anisotropy: f32) -> (f32, f32) {
+    let alpha = (roughness * roughness).max(1e-3);
+    let aniso = anisotropy.clamp(0.0, 1.0);
+    let ax = (alpha + (1.0 - alpha) * aniso * aniso).clamp(1e-3, 1.0);
+    let ay = alpha.clamp(1e-3, 1.0);
+    (ax, ay)
+}
+
+#[inline]
+fn sample_ggx_half_aniso(surf: &SurfaceHit, ax: f32, ay: f32, u1: f32, u2: f32) -> Vec3 {
+    let phi = TAU * u1;
+    let (sin_p, cos_p) = phi.sin_cos();
+    let sin_t = u2.clamp(0.0, 1.0).sqrt();
+    let cos_t = (1.0 - u2).max(1e-7).sqrt();
+    let half = (surf.tangent * (ax * sin_t * cos_p)
+        + surf.bitangent * (ay * sin_t * sin_p)
+        + surf.shading_n * cos_t)
+        .normalize_or_zero();
+    if half.is_finite() && half.length_squared() > 1e-12 {
+        half
+    } else {
+        surf.shading_n
+    }
+}
+
+#[inline]
+fn ggx_d_aniso(surf: &SurfaceHit, half: Vec3, ax: f32, ay: f32) -> f32 {
+    let th = surf.tangent.dot(half) / ax;
+    let bh = surf.bitangent.dot(half) / ay;
+    let nh = surf.shading_n.dot(half).max(0.0);
+    let denom = th * th + bh * bh + nh * nh;
+    1.0 / (PI * ax * ay * denom * denom).max(1e-8)
+}
+
+#[inline]
+fn smith_g1_ggx_aniso(surf: &SurfaceHit, dir: Vec3, ax: f32, ay: f32) -> f32 {
+    let nw = surf.shading_n.dot(dir).clamp(1e-4, 1.0);
+    let tw = surf.tangent.dot(dir) * ax;
+    let bw = surf.bitangent.dot(dir) * ay;
+    let denom = nw + (tw * tw + bw * bw + nw * nw).max(0.0).sqrt();
+    (2.0 * nw) / denom.max(1e-6)
+}
+
+#[inline]
+fn smith_g2_ggx_aniso(surf: &SurfaceHit, wo: Vec3, wi: Vec3, ax: f32, ay: f32) -> f32 {
+    smith_g1_ggx_aniso(surf, wo, ax, ay) * smith_g1_ggx_aniso(surf, wi, ax, ay)
+}
+
+#[inline]
 fn smith_g2_ggx(nv: f32, nl: f32, alpha: f32) -> f32 {
     smith_g1_ggx(nv, alpha) * smith_g1_ggx(nl, alpha)
 }
@@ -516,8 +688,32 @@ fn offset_ray_origin(point: Vec3, normal: Vec3) -> Vec3 {
     point + normal * eps
 }
 
-/// Bilinear repeating texture fetch matching Komyo's UV transform rows and
-/// sRGB-to-linear decoding for color maps (`base_map`, `emissive_map`).
+#[inline]
+fn fetch_texel(ctx: &RenderCtx<'_>, tex: &Texture, px: usize, py: usize, srgb: bool) -> Vec4 {
+    let off = (py * (tex.width as usize) + px) * 4;
+    let r_b = tex.rgba[off];
+    let g_b = tex.rgba[off + 1];
+    let b_b = tex.rgba[off + 2];
+    let a_b = tex.rgba[off + 3];
+    if srgb {
+        Vec4::new(
+            ctx.srgb_lut[usize::from(r_b)],
+            ctx.srgb_lut[usize::from(g_b)],
+            ctx.srgb_lut[usize::from(b_b)],
+            f32::from(a_b) / 255.0,
+        )
+    } else {
+        Vec4::new(
+            f32::from(r_b) / 255.0,
+            f32::from(g_b) / 255.0,
+            f32::from(b_b) / 255.0,
+            f32::from(a_b) / 255.0,
+        )
+    }
+}
+
+/// Texture fetch matching Komyo's UV transform rows, per-texture [`SamplerWrap`] /
+/// [`SamplerFilter`] settings, and sRGB-to-linear decoding for color maps.
 #[inline]
 fn sample_texture(
     ctx: &RenderCtx<'_>,
@@ -537,59 +733,131 @@ fn sample_texture(
         return Vec4::ONE;
     }
 
+    let sampler = ctx.scene.texture_sampler(tr.texture);
     let (sin_r, cos_r) = tr.rotation.sin_cos();
     let tu = tr.scale[0] * cos_r * uv[0] - tr.scale[1] * sin_r * uv[1] + tr.offset[0];
     let tv = tr.scale[0] * sin_r * uv[0] + tr.scale[1] * cos_r * uv[1] + tr.offset[1];
-    let wrap_u = if tu.is_finite() {
-        tu.rem_euclid(1.0)
-    } else {
-        0.0
-    };
-    let wrap_v = if tv.is_finite() {
-        tv.rem_euclid(1.0)
-    } else {
-        0.0
-    };
+    let su = reduce_uv_axis(tu, sampler.wrap_u);
+    let sv = reduce_uv_axis(tv, sampler.wrap_v);
 
-    let fx = wrap_u * u32_to_f32(tex.width) - 0.5;
-    let fy = wrap_v * u32_to_f32(tex.height) - 0.5;
+    if sampler.filter == SamplerFilter::Nearest {
+        let px = wrap_texel_index(
+            floor_to_i64(su * u32_to_f32(tex.width)),
+            tex_w,
+            sampler.wrap_u,
+        );
+        let py = wrap_texel_index(
+            floor_to_i64(sv * u32_to_f32(tex.height)),
+            tex_h,
+            sampler.wrap_v,
+        );
+        return fetch_texel(ctx, tex, px, py, srgb);
+    }
+
+    let fx = su * u32_to_f32(tex.width) - 0.5;
+    let fy = sv * u32_to_f32(tex.height) - 0.5;
     let fl_x = fx.floor();
     let fl_y = fy.floor();
     let tx = fx - fl_x;
     let ty = fy - fl_y;
-    let x0 = wrap_texel_coord(fl_x, tex_w);
-    let y0 = wrap_texel_coord(fl_y, tex_h);
-    let x1 = (x0 + 1) % tex_w;
-    let y1 = (y0 + 1) % tex_h;
+    let ix = floor_to_i64(fl_x);
+    let iy = floor_to_i64(fl_y);
+    let x0 = wrap_texel_index(ix, tex_w, sampler.wrap_u);
+    let x1 = wrap_texel_index(ix + 1, tex_w, sampler.wrap_u);
+    let y0 = wrap_texel_index(iy, tex_h, sampler.wrap_v);
+    let y1 = wrap_texel_index(iy + 1, tex_h, sampler.wrap_v);
 
-    let fetch = |px: usize, py: usize| -> Vec4 {
-        let off = (py * tex_w + px) * 4;
-        let r_b = tex.rgba[off];
-        let g_b = tex.rgba[off + 1];
-        let b_b = tex.rgba[off + 2];
-        let a_b = tex.rgba[off + 3];
-        if srgb {
-            Vec4::new(
-                ctx.srgb_lut[usize::from(r_b)],
-                ctx.srgb_lut[usize::from(g_b)],
-                ctx.srgb_lut[usize::from(b_b)],
-                f32::from(a_b) / 255.0,
-            )
+    let c00 = fetch_texel(ctx, tex, x0, y0, srgb);
+    let c10 = fetch_texel(ctx, tex, x1, y0, srgb);
+    let c01 = fetch_texel(ctx, tex, x0, y1, srgb);
+    let c11 = fetch_texel(ctx, tex, x1, y1, srgb);
+    c00.lerp(c10, tx).lerp(c01.lerp(c11, tx), ty)
+}
+
+#[inline]
+fn compute_tangent_frame(
+    v0: &Vertex,
+    v1: &Vertex,
+    v2: &Vertex,
+    linear_xform: Mat3,
+    shading_n: Vec3,
+    rotation: f32,
+) -> (Vec3, Vec3) {
+    let p0 = Vec3::from_array(v0.position);
+    let edge1 = Vec3::from_array(v1.position) - p0;
+    let edge2 = Vec3::from_array(v2.position) - p0;
+    let uv1 = [v1.uv[0] - v0.uv[0], v1.uv[1] - v0.uv[1]];
+    let uv2 = [v2.uv[0] - v0.uv[0], v2.uv[1] - v0.uv[1]];
+    let det = uv1[0] * uv2[1] - uv1[1] * uv2[0];
+
+    let (tangent, bitangent) = if det.abs() > 1e-8 {
+        let local_tan = (edge1 * uv2[1] - edge2 * uv1[1]) / det;
+        let world_tan = linear_xform * local_tan;
+        let proj_tan = (world_tan - shading_n * world_tan.dot(shading_n)).normalize_or_zero();
+        if proj_tan.is_finite() && proj_tan.length_squared() > 1e-8 {
+            let perp = shading_n.cross(proj_tan).normalize_or_zero();
+            if perp.is_finite() && perp.length_squared() > 1e-8 {
+                (proj_tan, perp)
+            } else {
+                build_onb(shading_n)
+            }
         } else {
-            Vec4::new(
-                f32::from(r_b) / 255.0,
-                f32::from(g_b) / 255.0,
-                f32::from(b_b) / 255.0,
-                f32::from(a_b) / 255.0,
-            )
+            build_onb(shading_n)
         }
+    } else {
+        build_onb(shading_n)
     };
 
-    let c00 = fetch(x0, y0);
-    let c10 = fetch(x1, y0);
-    let c01 = fetch(x0, y1);
-    let c11 = fetch(x1, y1);
-    c00.lerp(c10, tx).lerp(c01.lerp(c11, tx), ty)
+    if rotation.is_finite() && rotation.abs() > 1e-6 {
+        let (rot_sin, rot_cos) = rotation.sin_cos();
+        (
+            (tangent * rot_cos + bitangent * rot_sin).normalize(),
+            (-tangent * rot_sin + bitangent * rot_cos).normalize(),
+        )
+    } else {
+        (tangent, bitangent)
+    }
+}
+
+#[inline]
+fn resolve_surface_normals(
+    v0: &Vertex,
+    v1: &Vertex,
+    v2: &Vertex,
+    transform: glam::Mat4,
+    raw_normal: [f32; 3],
+    wo: Vec3,
+) -> (Vec3, Vec3) {
+    let p0 = Vec3::from_array(v0.position);
+    let local_geo = (Vec3::from_array(v1.position) - p0).cross(Vec3::from_array(v2.position) - p0);
+    let normal_mat = Mat3::from_mat4(transform.inverse()).transpose();
+    let mut geom_n = (normal_mat * local_geo).normalize_or_zero();
+    if !geom_n.is_finite() || geom_n.length_squared() <= 1e-12 {
+        geom_n = Vec3::from_array(raw_normal).normalize_or_zero();
+        if !geom_n.is_finite() || geom_n.length_squared() <= 1e-12 {
+            geom_n = wo;
+        }
+    }
+    if geom_n.dot(wo) < 0.0 {
+        geom_n = -geom_n;
+    }
+
+    let raw_shading = Vec3::from_array(raw_normal);
+    let mut shading_n = if raw_shading.is_finite() && raw_shading.length_squared() > 1e-12 {
+        raw_shading.normalize()
+    } else {
+        geom_n
+    };
+    if shading_n.dot(geom_n) < 0.0 {
+        shading_n = -shading_n;
+    }
+    if shading_n.dot(wo) < 1e-3 {
+        shading_n = (shading_n + geom_n).normalize_or_zero();
+        if shading_n.dot(wo) < 1e-3 {
+            shading_n = geom_n;
+        }
+    }
+    (geom_n, shading_n)
 }
 
 #[inline]
@@ -609,39 +877,8 @@ fn evaluate_hit(ctx: &RenderCtx<'_>, hit: RayHit, ray_dir: Vec3) -> Option<Surfa
     let bary_u = hit.barycentric[0];
     let bary_v = hit.barycentric[1];
     let bary_w = (1.0 - bary_u - bary_v).max(0.0);
-    let wo = -ray_dir;
-
-    let p0 = Vec3::from_array(v0.position);
-    let p1 = Vec3::from_array(v1.position);
-    let p2 = Vec3::from_array(v2.position);
-    let local_geo = (p1 - p0).cross(p2 - p0);
-    let normal_mat = Mat3::from_mat4(inst.transform.inverse()).transpose();
-    let mut geom_n = (normal_mat * local_geo).normalize_or_zero();
-    if !geom_n.is_finite() || geom_n.length_squared() <= 1e-12 {
-        geom_n = Vec3::from_array(hit.normal).normalize_or_zero();
-        if !geom_n.is_finite() || geom_n.length_squared() <= 1e-12 {
-            geom_n = wo;
-        }
-    }
-    if geom_n.dot(wo) < 0.0 {
-        geom_n = -geom_n;
-    }
-
-    let raw_shading = Vec3::from_array(hit.normal);
-    let mut shading_n = if raw_shading.is_finite() && raw_shading.length_squared() > 1e-12 {
-        raw_shading.normalize()
-    } else {
-        geom_n
-    };
-    if shading_n.dot(geom_n) < 0.0 {
-        shading_n = -shading_n;
-    }
-    if shading_n.dot(wo) < 1e-3 {
-        shading_n = (shading_n + geom_n).normalize_or_zero();
-        if shading_n.dot(wo) < 1e-3 {
-            shading_n = geom_n;
-        }
-    }
+    let (geom_n, shading_n) =
+        resolve_surface_normals(v0, v1, v2, inst.transform, hit.normal, -ray_dir);
 
     let uv = [
         v0.uv[0] * bary_w + v1.uv[0] * bary_u + v2.uv[0] * bary_v,
@@ -655,6 +892,27 @@ fn evaluate_hit(ctx: &RenderCtx<'_>, hit: RayHit, ray_dir: Vec3) -> Option<Surfa
     let base_tex = sample_texture(ctx, mat.base_map, uv, true);
     let emissive_tex = sample_texture(ctx, mat.emissive_map, uv, true);
     let mr_tex = sample_texture(ctx, mat.mr_map, uv, false);
+    let occlusion = if mat.occlusion.is_some() {
+        let occ_sample = sample_texture(ctx, mat.occlusion, uv, false).x;
+        let occ_str = mat.occlusion_strength.clamp(0.0, 1.0);
+        (1.0 + occ_str * (occ_sample - 1.0)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    let anisotropy = mat.anisotropy.clamp(0.0, 1.0);
+    let (tangent, bitangent) = if anisotropy > 1e-4 {
+        compute_tangent_frame(
+            v0,
+            v1,
+            v2,
+            Mat3::from_mat4(inst.transform),
+            shading_n,
+            mat.anisotropy_rotation,
+        )
+    } else {
+        (Vec3::ZERO, Vec3::ZERO)
+    };
 
     let base_color = Vec3::new(
         mat.base_color[0] * base_tex.x * vcol.x,
@@ -674,11 +932,19 @@ fn evaluate_hit(ctx: &RenderCtx<'_>, hit: RayHit, ray_dir: Vec3) -> Option<Surfa
         point: Vec3::from_array(hit.point),
         geom_n,
         shading_n,
+        tangent,
+        bitangent,
         front_face: hit.front_face,
         base_color,
         emissive,
         roughness: (mat.roughness * mr_tex.y).clamp(0.04, 1.0),
         metallic: (mat.metallic * mr_tex.z).clamp(0.0, 1.0),
+        occlusion,
+        anisotropy,
+        specular_intensity: mat.specular_intensity.clamp(0.0, 2.0),
+        specular_color: Vec3::from_array(mat.specular_color).max(Vec3::ZERO),
+        attenuation_color: Vec3::from_array(mat.attenuation_color).clamp(Vec3::ZERO, Vec3::ONE),
+        attenuation_distance: mat.attenuation_distance.max(0.0),
         clearcoat: mat.clearcoat.clamp(0.0, 1.0),
         clearcoat_roughness: mat.clearcoat_roughness.clamp(0.04, 1.0),
         sheen_color: Vec3::from_array(mat.sheen_color).max(Vec3::ZERO),
@@ -708,15 +974,22 @@ fn eval_bsdf(surf: &SurfaceHit, wo: Vec3, wi: Vec3) -> Vec3 {
     let nh = normal.dot(half).max(0.0);
     let vh = wo.dot(half).max(0.0);
 
-    let ior_r = (surf.ior - 1.0) / (surf.ior + 1.0);
-    let f0 = Vec3::splat(ior_r * ior_r).lerp(surf.base_color, surf.metallic);
-    let alpha = (surf.roughness * surf.roughness).max(1e-3);
-    let ndf = ggx_d(nh, alpha);
-    let geom = smith_g2_ggx(nv, nl, alpha);
-    let fresnel = schlick_fresnel(f0, vh);
+    let (f0, f90) = eval_f0_f90(surf);
+    let (ndf, geom) = if surf.anisotropy > 1e-4 {
+        let (ax, ay) = aniso_alphas(surf.roughness, surf.anisotropy);
+        (
+            ggx_d_aniso(surf, half, ax, ay),
+            smith_g2_ggx_aniso(surf, wo, wi, ax, ay),
+        )
+    } else {
+        let alpha = (surf.roughness * surf.roughness).max(1e-3);
+        (ggx_d(nh, alpha), smith_g2_ggx(nv, nl, alpha))
+    };
+    let fresnel = schlick_fresnel_f90(f0, f90, vh);
     let spec = fresnel * (ndf * geom / (4.0 * nv * nl).max(1e-6));
 
-    let diffuse_base = surf.base_color * (1.0 - surf.metallic) * (1.0 - surf.transmission);
+    let diffuse_base =
+        surf.base_color * (1.0 - surf.metallic) * (1.0 - surf.transmission) * surf.occlusion;
     let diff = diffuse_base * (Vec3::ONE - fresnel) * FRAC_1_PI;
     let mut brdf = diff + spec;
 
@@ -778,8 +1051,52 @@ fn sample_dielectric_glass(surf: &SurfaceHit, wo: Vec3, rng: &mut Rng) -> BsdfSa
     }
 }
 
+#[inline]
+fn sample_glossy_lobe(
+    surf: &SurfaceHit,
+    wo: Vec3,
+    fresnel_terms: (Vec3, f32),
+    cc_atten: f32,
+    p_spec: f32,
+    rng: &mut Rng,
+) -> Option<BsdfSample> {
+    let (f0, f90) = fresnel_terms;
+    let normal = surf.shading_n;
+    let nv = normal.dot(wo).clamp(1e-4, 1.0);
+    let (half, wi, geom) = if surf.anisotropy > 1e-4 {
+        let (ax, ay) = aniso_alphas(surf.roughness, surf.anisotropy);
+        let half_vec = sample_ggx_half_aniso(surf, ax, ay, rng.next_f32(), rng.next_f32());
+        let out_dir = reflect(-wo, half_vec).normalize();
+        if normal.dot(out_dir) <= 0.0 {
+            return None;
+        }
+        let geom_term = smith_g2_ggx_aniso(surf, wo, out_dir, ax, ay);
+        (half_vec, out_dir, geom_term)
+    } else {
+        let alpha = (surf.roughness * surf.roughness).max(1e-3);
+        let half_vec = sample_ggx_half(normal, alpha, rng.next_f32(), rng.next_f32());
+        let out_dir = reflect(-wo, half_vec).normalize();
+        let nl = normal.dot(out_dir);
+        if nl <= 0.0 {
+            return None;
+        }
+        let geom_term = smith_g2_ggx(nv, nl, alpha);
+        (half_vec, out_dir, geom_term)
+    };
+    let nh = normal.dot(half).max(1e-5);
+    let vh = wo.dot(half).max(1e-5);
+    let fresnel = schlick_fresnel_f90(f0, f90, vh);
+    let weight = (fresnel * (cc_atten * geom * vh / (nv * nh).max(1e-5) / p_spec))
+        .clamp(Vec3::ZERO, Vec3::splat(BOUNCE_WEIGHT_CAP));
+    Some(BsdfSample {
+        wi,
+        weight,
+        transmitted: false,
+    })
+}
+
 /// Importance-sample one physical BSDF lobe (clearcoat, dielectric transmission,
-/// GGX metallic/dielectric specular, or cosine-weighted Lambertian diffuse).
+/// isotropic/anisotropic GGX metallic/dielectric specular, or cosine-weighted diffuse).
 #[inline]
 fn sample_bsdf(surf: &SurfaceHit, wo: Vec3, rng: &mut Rng) -> Option<BsdfSample> {
     let trans_w = surf.transmission * (1.0 - surf.metallic);
@@ -789,15 +1106,14 @@ fn sample_bsdf(surf: &SurfaceHit, wo: Vec3, rng: &mut Rng) -> Option<BsdfSample>
 
     let normal = surf.shading_n;
     let nv = normal.dot(wo).clamp(1e-4, 1.0);
-    let ior_r = (surf.ior - 1.0) / (surf.ior + 1.0);
-    let f0 = Vec3::splat(ior_r * ior_r).lerp(surf.base_color, surf.metallic);
-    let f_v = schlick_fresnel(f0, nv);
+    let (f0, f90) = eval_f0_f90(surf);
+    let f_v = schlick_fresnel_f90(f0, f90, nv);
     let cc_f_v = if surf.clearcoat > 0.0 {
         0.04 + 0.96 * pow5((1.0 - nv).clamp(0.0, 1.0))
     } else {
         0.0
     };
-    let diffuse_color = surf.base_color * (1.0 - surf.metallic);
+    let diffuse_color = surf.base_color * (1.0 - surf.metallic) * surf.occlusion;
 
     let p_cc = (surf.clearcoat * cc_f_v).clamp(0.0, 0.85);
     let rem = 1.0 - p_cc;
@@ -832,26 +1148,9 @@ fn sample_bsdf(surf: &SurfaceHit, wo: Vec3, rng: &mut Rng) -> Option<BsdfSample>
         });
     }
 
+    let cc_atten = 1.0 - surf.clearcoat * cc_f_v;
     if u_lobe < p_cc + p_spec && p_spec > 1e-5 {
-        let alpha = (surf.roughness * surf.roughness).max(1e-3);
-        let half = sample_ggx_half(normal, alpha, rng.next_f32(), rng.next_f32());
-        let wi = reflect(-wo, half).normalize();
-        let nl = normal.dot(wi);
-        if nl <= 0.0 {
-            return None;
-        }
-        let nh = normal.dot(half).max(1e-5);
-        let vh = wo.dot(half).max(1e-5);
-        let geom = smith_g2_ggx(nv, nl, alpha);
-        let fresnel = schlick_fresnel(f0, vh);
-        let cc_atten = 1.0 - surf.clearcoat * cc_f_v;
-        let weight = (fresnel * (cc_atten * geom * vh / (nv * nh).max(1e-5) / p_spec))
-            .clamp(Vec3::ZERO, Vec3::splat(BOUNCE_WEIGHT_CAP));
-        return Some(BsdfSample {
-            wi,
-            weight,
-            transmitted: false,
-        });
+        return sample_glossy_lobe(surf, wo, (f0, f90), cc_atten, p_spec, rng);
     }
 
     if p_diff <= 1e-5 {
@@ -860,8 +1159,7 @@ fn sample_bsdf(surf: &SurfaceHit, wo: Vec3, rng: &mut Rng) -> Option<BsdfSample>
     let wi = sample_cosine_hemisphere(normal, rng.next_f32(), rng.next_f32());
     let half = (wo + wi).normalize_or_zero();
     let vh = wo.dot(half).max(0.0);
-    let fresnel = schlick_fresnel(f0, vh);
-    let cc_atten = 1.0 - surf.clearcoat * cc_f_v;
+    let fresnel = schlick_fresnel_f90(f0, f90, vh);
     let weight = (diffuse_color * (Vec3::ONE - fresnel) * (cc_atten / p_diff))
         .clamp(Vec3::ZERO, Vec3::splat(BOUNCE_WEIGHT_CAP));
     Some(BsdfSample {
@@ -881,7 +1179,7 @@ fn trace_shadow_visibility(
     scratch: &mut TraversalScratch,
     rays_traced: &mut u64,
 ) -> Vec3 {
-    if !ctx.has_transparent {
+    if !ctx.has_transparent && !ctx.has_clip_planes {
         *rays_traced += 1;
         return if ctx
             .bvh
@@ -894,6 +1192,7 @@ fn trace_shadow_visibility(
     }
 
     let mut trans = Vec3::ONE;
+    let mut shadow_sigma = Vec3::ZERO;
     let mut cur_origin = origin;
     let mut traveled = 0.0_f32;
     for _ in 0..MAX_SHADOW_STEPS {
@@ -908,6 +1207,13 @@ fn trace_shadow_visibility(
         else {
             break;
         };
+        let hit_point = Vec3::from_array(hit.point);
+        if ctx.has_clip_planes && is_point_clipped(&ctx.scene.environment.clip_planes, hit_point) {
+            let eps = 1.5e-4 * (1.0 + hit_point.abs().max_element());
+            cur_origin = hit_point + dir * eps;
+            traveled += hit.distance + eps;
+            continue;
+        }
         let Some(surf) = evaluate_hit(ctx, hit, dir) else {
             return Vec3::ZERO;
         };
@@ -918,11 +1224,15 @@ fn trace_shadow_visibility(
             continue;
         }
         if surf.transmission > 0.05 && surf.metallic < 0.5 {
+            if shadow_sigma.max_element() > 0.0 {
+                apply_beer_lambert(&mut trans, shadow_sigma, hit.distance);
+            }
             let cos_i = surf.shading_n.dot(-dir).abs().clamp(0.0, 1.0);
             let fresnel = dielectric_fresnel(cos_i, 1.0 / surf.ior);
             let pass = (surf.transmission * (1.0 - fresnel)).clamp(0.0, 1.0).sqrt();
             let tint = surf.base_color.clamp(Vec3::splat(0.1), Vec3::ONE);
             trans *= Vec3::new(tint.x.sqrt(), tint.y.sqrt(), tint.z.sqrt()) * pass;
+            update_medium_sigma(&mut shadow_sigma, &surf, true);
             if trans.max_element() < 1e-3 {
                 return Vec3::ZERO;
             }
@@ -1056,6 +1366,9 @@ fn eval_direct_lighting(
         }
         return sum;
     }
+    if ctx.has_hdr_env {
+        return Vec3::ZERO;
+    }
 
     // Fallback studio key sun with soft penumbra disk when no explicit lights exist.
     let (tangent, bitangent) = build_onb(ctx.sun_dir);
@@ -1135,7 +1448,86 @@ fn eval_ibl_dome(dir: Vec3, preset: u8, sun_dir: Vec3) -> Vec3 {
     }
 }
 
-/// Evaluate procedural sky dome on ray miss, matching `post.wgsl::eval_sky_linear`.
+/// Bilinear equirectangular `HDR`/`RGBM` environment lookup with Y-axis rotation.
+#[inline]
+fn sample_hdr_env_map(
+    ctx: &RenderCtx<'_>,
+    tex_idx: usize,
+    dir: Vec3,
+    rotation: f32,
+    intensity: f32,
+) -> Option<Vec3> {
+    let tex = ctx.scene.textures.get(tex_idx)?;
+    let tex_w = tex.width as usize;
+    let tex_h = tex.height as usize;
+    if tex_w == 0 || tex_h == 0 || tex.rgba.len() < tex_w.saturating_mul(tex_h).saturating_mul(4) {
+        return None;
+    }
+
+    let unit = if dir.is_finite() && dir.length_squared() > 1e-12 {
+        dir.normalize()
+    } else {
+        Vec3::Y
+    };
+    let rot = if rotation.is_finite() { rotation } else { 0.0 };
+    let (sin_r, cos_r) = rot.sin_cos();
+    let rot_dir = Vec3::new(
+        unit.x * cos_r + unit.z * sin_r,
+        unit.y,
+        -unit.x * sin_r + unit.z * cos_r,
+    );
+
+    let azimuth_u = (rot_dir.z.atan2(rot_dir.x) / TAU + 0.5).rem_euclid(1.0);
+    let polar_v = (rot_dir.y.clamp(-1.0, 1.0).acos() / PI).clamp(0.0, 1.0);
+
+    let fx = azimuth_u * u32_to_f32(tex.width) - 0.5;
+    let fy = polar_v * u32_to_f32(tex.height) - 0.5;
+    let fl_x = fx.floor();
+    let fl_y = fy.floor();
+    let tx = fx - fl_x;
+    let ty = fy - fl_y;
+
+    let ix = floor_to_i64(fl_x);
+    let iy = floor_to_i64(fl_y);
+    let x0 = wrap_texel_index(ix, tex_w, SamplerWrap::Repeat);
+    let x1 = wrap_texel_index(ix + 1, tex_w, SamplerWrap::Repeat);
+    let y0 = wrap_texel_index(iy, tex_h, SamplerWrap::ClampToEdge);
+    let y1 = wrap_texel_index(iy + 1, tex_h, SamplerWrap::ClampToEdge);
+
+    let is_rgbm = ctx.scene.texture_sampler(tex_idx).is_hdr_rgbm;
+    let fetch = |px: usize, py: usize| -> Vec3 {
+        let off = (py * tex_w + px) * 4;
+        let bytes = [
+            tex.rgba[off],
+            tex.rgba[off + 1],
+            tex.rgba[off + 2],
+            tex.rgba[off + 3],
+        ];
+        if is_rgbm {
+            Vec3::from_array(crate::hdr::decode_rgbm_pixel(bytes))
+        } else {
+            Vec3::new(
+                ctx.srgb_lut[usize::from(bytes[0])],
+                ctx.srgb_lut[usize::from(bytes[1])],
+                ctx.srgb_lut[usize::from(bytes[2])],
+            )
+        }
+    };
+
+    let c00 = fetch(x0, y0);
+    let c10 = fetch(x1, y0);
+    let c01 = fetch(x0, y1);
+    let c11 = fetch(x1, y1);
+    let blended = c00.lerp(c10, tx).lerp(c01.lerp(c11, tx), ty);
+    let scale = if intensity.is_finite() {
+        intensity.max(0.0)
+    } else {
+        1.0
+    };
+    Some((blended * scale).max(Vec3::ZERO))
+}
+
+/// Evaluate equirectangular `HDR` environment or procedural sky dome on ray miss.
 #[inline]
 fn eval_sky_miss(
     ctx: &RenderCtx<'_>,
@@ -1145,6 +1537,11 @@ fn eval_sky_miss(
     is_primary: bool,
 ) -> Vec3 {
     let env: &EnvironmentConfig = &ctx.scene.environment;
+    if let Some(hdr_rad) = env.hdr_env_texture.and_then(|idx| {
+        sample_hdr_env_map(ctx, idx, dir, env.hdr_env_rotation, env.hdr_env_intensity)
+    }) {
+        return hdr_rad;
+    }
     match env.sky_mode {
         SkyMode::Solid => Vec3::from_array(env.sky_color).max(Vec3::ZERO),
         SkyMode::Backdrop => {
@@ -1225,8 +1622,8 @@ fn eval_sky_miss(
     }
 }
 
-/// Trace along `(origin, dir)` skipping alpha-cutout holes until an opaque or
-/// transmissive surface is encountered.
+/// Trace along `(origin, dir)` skipping clipped surfaces and alpha-cutout holes
+/// until an unclipped opaque or transmissive surface is encountered.
 #[inline]
 fn trace_first_surface(
     ctx: &RenderCtx<'_>,
@@ -1240,6 +1637,11 @@ fn trace_first_surface(
         let hit = ctx
             .bvh
             .raycast_pathtrace(ctx.scene, origin, dir, f32::INFINITY, scratch)?;
+        let hit_point = Vec3::from_array(hit.point);
+        if ctx.has_clip_planes && is_point_clipped(&ctx.scene.environment.clip_planes, hit_point) {
+            origin = offset_ray_origin(hit_point, dir);
+            continue;
+        }
         let surf = evaluate_hit(ctx, hit, dir)?;
         if surf.alpha_cutoff > 0.0 && surf.alpha < surf.alpha_cutoff {
             origin = offset_ray_origin(surf.point, dir);
@@ -1262,6 +1664,7 @@ fn trace_path(
 ) -> (Vec3, Vec3, Vec3, f32) {
     let (mut ray_origin, mut ray_dir) = cam.generate_ray(uv, rng);
     let mut throughput = Vec3::ONE;
+    let mut medium_sigma = Vec3::ZERO;
     let mut radiance = Vec3::ZERO;
     let mut first_albedo = Vec3::ZERO;
     let mut first_normal = Vec3::ZERO;
@@ -1278,11 +1681,15 @@ fn trace_path(
             break;
         };
 
+        if !attenuate_in_medium(&mut throughput, medium_sigma, surf.point - ray_origin) {
+            break;
+        }
+
         if !recorded_gbuf {
             first_albedo = if surf.unlit {
                 (surf.base_color + surf.emissive).clamp(Vec3::ZERO, Vec3::ONE)
             } else {
-                surf.base_color.clamp(Vec3::ZERO, Vec3::ONE)
+                (surf.base_color * surf.occlusion).clamp(Vec3::ZERO, Vec3::ONE)
             };
             first_normal = surf.shading_n;
             primary_hit = 1.0;
@@ -1296,7 +1703,6 @@ fn trace_path(
             );
             break;
         }
-
         if surf.emissive.max_element() > 0.0 {
             radiance += clamp_luminance(throughput * surf.emissive, FIREFLY_MAX_LUMA);
         }
@@ -1306,7 +1712,6 @@ fn trace_path(
         if direct.max_element() > 0.0 {
             radiance += clamp_luminance(throughput * direct, FIREFLY_MAX_LUMA);
         }
-
         if bounce + 1 >= max_bounces {
             break;
         }
@@ -1318,6 +1723,7 @@ fn trace_path(
         if !throughput.is_finite() || throughput.max_element() <= 1e-5 {
             break;
         }
+        update_medium_sigma(&mut medium_sigma, &surf, sample.transmitted);
 
         // Russian roulette termination after bounce 2.
         if bounce >= 2 {
@@ -1655,8 +2061,9 @@ mod tests {
     use glam::{Mat4, Vec3};
 
     use super::*;
+    use crate::hdr::HdrImage;
     use crate::primitives::{box_mesh, plane_mesh, sphere_mesh};
-    use crate::{Instance, Material, Texture};
+    use crate::{Instance, Material, TextureSampler};
 
     fn cornell_gi_scene() -> Scene {
         let white_mat = Material {
@@ -2027,6 +2434,459 @@ mod tests {
         assert!(
             raw_contrast > 30.0 && den_contrast >= raw_contrast * 0.85,
             "A-Trous must preserve silhouette contrast: raw={raw_contrast:.1}, den={den_contrast:.1}"
+        );
+    }
+
+    fn make_pole_hdr() -> (Texture, TextureSampler) {
+        let mut rgb = Vec::with_capacity(32 * 16);
+        for row in 0..16 {
+            let color = if row < 8 {
+                [5.0_f32, 0.1, 5.0]
+            } else {
+                [0.1_f32, 4.0, 4.5]
+            };
+            rgb.resize(rgb.len() + 32, color);
+        }
+        HdrImage {
+            width: 32,
+            height: 16,
+            rgb,
+        }
+        .to_rgbm_texture_with_sampler()
+    }
+
+    fn make_split_hdr() -> (Texture, TextureSampler) {
+        let mut rgb = Vec::with_capacity(16 * 8);
+        for _row in 0..8 {
+            for col in 0..16 {
+                let color = if col < 8 {
+                    [6.0_f32, 0.05, 0.05]
+                } else {
+                    [0.05_f32, 0.05, 6.0]
+                };
+                rgb.push(color);
+            }
+        }
+        HdrImage {
+            width: 16,
+            height: 8,
+            rgb,
+        }
+        .to_rgbm_texture_with_sampler()
+    }
+
+    #[test]
+    fn hdr_rgbm_equirectangular_environment_tints_sky_and_mirror_reflection() {
+        let (pole_tex, pole_sampler) = make_pole_hdr();
+        let (split_tex, split_sampler) = make_split_hdr();
+        let mirror_mat = Material {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            roughness: 0.04,
+            metallic: 1.0,
+            ..Material::default()
+        };
+        let mut scene = Scene {
+            geometries: vec![sphere_mesh(0.75, 24, 16)],
+            materials: vec![mirror_mat],
+            instances: vec![Instance {
+                geometry: 0,
+                material: 0,
+                transform: Mat4::IDENTITY,
+            }],
+            ..Scene::default()
+        };
+        let pole_idx = scene.push_texture_with_sampler(pole_tex, pole_sampler);
+        let split_idx = scene.push_texture_with_sampler(split_tex, split_sampler);
+        scene.environment.hdr_env_texture = Some(pole_idx);
+        scene.environment.hdr_env_intensity = 1.0;
+        scene.environment.hdr_env_rotation = 0.0;
+
+        let bvh = SceneBvh::build(&scene);
+        let cfg = PathTraceConfig {
+            width: 48,
+            height: 36,
+            samples_per_pixel: 8,
+            max_bounces: 4,
+            denoise: false,
+            seed: DEFAULT_SEED,
+            eye: [0.0, 0.0, 3.2],
+            target: [0.0, 0.0, 0.0],
+            fov_deg: 42.0,
+            aperture: 0.0,
+            focus_dist: 3.2,
+        };
+
+        let res = render_pathtraced(&scene, &bvh, &cfg).expect("HDR pole render should succeed");
+        let upper_sky = mean_rgb_patch(&res.rgba, 48, 1, 7, 1, 6);
+        let lower_sky = mean_rgb_patch(&res.rgba, 48, 1, 7, 30, 35);
+        let upper_mirror = mean_rgb_patch(&res.rgba, 48, 21, 27, 11, 15);
+        let lower_mirror = mean_rgb_patch(&res.rgba, 48, 21, 27, 21, 25);
+
+        assert!(
+            upper_sky[0] > upper_sky[1] + 80.0 && upper_sky[2] > upper_sky[1] + 80.0,
+            "upper HDR sky must be magenta, got {upper_sky:?}"
+        );
+        assert!(
+            lower_sky[1] > lower_sky[0] + 80.0 && lower_sky[2] > lower_sky[0] + 80.0,
+            "lower HDR sky must be cyan, got {lower_sky:?}"
+        );
+        assert!(
+            upper_mirror[0] > upper_mirror[1] + 80.0 && upper_mirror[2] > upper_mirror[1] + 80.0,
+            "upper mirror reflection must reflect magenta HDR dome, got {upper_mirror:?}"
+        );
+        assert!(
+            lower_mirror[1] > lower_mirror[0] + 80.0 && lower_mirror[2] > lower_mirror[0] + 80.0,
+            "lower mirror reflection must reflect cyan HDR dome, got {lower_mirror:?}"
+        );
+
+        // Verify Y-axis rotation and intensity scaling on the split-azimuth HDR map.
+        scene.environment.hdr_env_texture = Some(split_idx);
+        scene.environment.hdr_env_rotation = 0.0;
+        let rot0 = render_pathtraced(&scene, &bvh, &cfg).expect("HDR rot=0 render");
+        let sky0 = mean_rgb_patch(&rot0.rgba, 48, 1, 7, 1, 6);
+        assert!(
+            sky0[0] > sky0[2] + 80.0,
+            "unrotated -Z sky should hit red HDR half, got {sky0:?}"
+        );
+
+        scene.environment.hdr_env_rotation = PI;
+        let rot_pi = render_pathtraced(&scene, &bvh, &cfg).expect("HDR rot=PI render");
+        let sky_pi = mean_rgb_patch(&rot_pi.rgba, 48, 1, 7, 1, 6);
+        assert!(
+            sky_pi[2] > sky_pi[0] + 80.0,
+            "PI-rotated -Z sky should hit blue HDR half, got {sky_pi:?}"
+        );
+
+        scene.environment.hdr_env_intensity = 0.02;
+        let dim = render_pathtraced(&scene, &bvh, &cfg).expect("dim HDR render");
+        let sky_dim = mean_rgb_patch(&dim.rgba, 48, 1, 7, 1, 6);
+        assert!(
+            sky_dim[2] < sky_pi[2] - 80.0,
+            "hdr_env_intensity=0.02 must darken HDR sky: full={sky_pi:?}, dim={sky_dim:?}"
+        );
+    }
+
+    #[test]
+    fn world_clipping_plane_slices_box_open_revealing_interior_and_sky() {
+        let outer_red = Material {
+            base_color: [0.95, 0.08, 0.08, 1.0],
+            roughness: 0.85,
+            double_sided: true,
+            ..Material::default()
+        };
+        let inner_green = Material {
+            base_color: [0.05, 0.95, 0.05, 1.0],
+            emissive: [0.02, 1.5, 0.02],
+            roughness: 0.8,
+            double_sided: true,
+            ..Material::default()
+        };
+
+        let mut env = EnvironmentConfig {
+            sky_mode: SkyMode::Solid,
+            sky_color: [0.02, 0.15, 0.95],
+            ..EnvironmentConfig::default()
+        };
+        env.lights.push(SceneLight::directional(
+            [-0.2, -0.4, -0.9],
+            [1.0, 1.0, 1.0],
+            3.5,
+        ));
+
+        let mut scene = Scene {
+            geometries: vec![box_mesh([1.6, 1.6, 1.6]), box_mesh([0.7, 0.7, 0.7])],
+            materials: vec![outer_red, inner_green],
+            instances: vec![
+                Instance {
+                    geometry: 0,
+                    material: 0,
+                    transform: Mat4::IDENTITY,
+                },
+                Instance {
+                    geometry: 1,
+                    material: 1,
+                    transform: Mat4::from_translation(Vec3::new(0.0, 0.0, -0.1)),
+                },
+            ],
+            environment: env,
+            ..Scene::default()
+        };
+
+        let bvh = SceneBvh::build(&scene);
+        let cfg = PathTraceConfig {
+            width: 48,
+            height: 48,
+            samples_per_pixel: 4,
+            max_bounces: 3,
+            denoise: false,
+            seed: DEFAULT_SEED,
+            eye: [0.0, 0.0, 3.6],
+            target: [0.0, 0.0, 0.0],
+            fov_deg: 42.0,
+            aperture: 0.0,
+            focus_dist: 3.6,
+        };
+
+        // Baseline: intact outer red box covers upper and center patches.
+        let intact = render_pathtraced(&scene, &bvh, &cfg).expect("unclipped render");
+        let intact_top = mean_rgb_patch(&intact.rgba, 48, 18, 30, 10, 16);
+        let intact_mid = mean_rgb_patch(&intact.rgba, 48, 21, 27, 21, 27);
+        assert!(
+            intact_top[0] > intact_top[2] + 60.0 && intact_mid[0] > intact_mid[1] + 60.0,
+            "unclipped box should be solid red: top={intact_top:?}, mid={intact_mid:?}"
+        );
+
+        // Clip y > 0: top half reveals vivid blue sky while bottom half stays red.
+        scene.environment.clip_planes = vec![[0.0, -1.0, 0.0, 0.0]];
+        let horiz_cut = render_pathtraced(&scene, &bvh, &cfg).expect("Y-clipped render");
+        let cut_top = mean_rgb_patch(&horiz_cut.rgba, 48, 18, 30, 10, 16);
+        let cut_bot = mean_rgb_patch(&horiz_cut.rgba, 48, 18, 30, 32, 38);
+        assert!(
+            cut_top[2] > cut_top[0] + 80.0,
+            "Y clip plane must reveal blue sky in upper half, got {cut_top:?}"
+        );
+        assert!(
+            cut_bot[0] > cut_bot[2] + 60.0,
+            "Y clip plane must preserve unclipped red lower half, got {cut_bot:?}"
+        );
+
+        // Clip z > 0.35: slices front red wall open, revealing emissive green inner box.
+        scene.environment.clip_planes = vec![[0.0, 0.0, -1.0, 0.35]];
+        let front_cut = render_pathtraced(&scene, &bvh, &cfg).expect("Z-section render");
+        let revealed = mean_rgb_patch(&front_cut.rgba, 48, 21, 27, 21, 27);
+        assert!(
+            revealed[1] > revealed[0] + 60.0 && revealed[1] > revealed[2] + 60.0,
+            "Z section cut must reveal interior green core, got {revealed:?}"
+        );
+    }
+
+    #[test]
+    fn beer_lambert_volume_attenuation_tints_transmissive_glass() {
+        let mut env = EnvironmentConfig {
+            sky_mode: SkyMode::Solid,
+            sky_color: [1.8, 1.8, 1.8],
+            ..EnvironmentConfig::default()
+        };
+        env.lights.push(SceneLight::directional(
+            [0.0, -1.0, 0.0],
+            [1.0, 1.0, 1.0],
+            0.0,
+        ));
+
+        let clear_glass = Material {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            roughness: 0.04,
+            metallic: 0.0,
+            transmission: 1.0,
+            ior: 1.5,
+            attenuation_color: [1.0, 1.0, 1.0],
+            attenuation_distance: 0.0,
+            ..Material::default()
+        };
+        let mut scene = Scene {
+            geometries: vec![sphere_mesh(0.8, 24, 16)],
+            materials: vec![clear_glass],
+            instances: vec![Instance {
+                geometry: 0,
+                material: 0,
+                transform: Mat4::IDENTITY,
+            }],
+            environment: env,
+            ..Scene::default()
+        };
+
+        let bvh = SceneBvh::build(&scene);
+        let cfg = PathTraceConfig {
+            width: 48,
+            height: 48,
+            samples_per_pixel: 16,
+            max_bounces: 4,
+            denoise: false,
+            seed: DEFAULT_SEED,
+            eye: [0.0, 0.0, 3.0],
+            target: [0.0, 0.0, 0.0],
+            fov_deg: 40.0,
+            aperture: 0.0,
+            focus_dist: 3.0,
+        };
+
+        let clear_res = render_pathtraced(&scene, &bvh, &cfg).expect("clear glass render");
+        let clear_rgb = mean_rgb_patch(&clear_res.rgba, 48, 18, 30, 18, 30);
+        assert!(
+            (clear_rgb[0] - clear_rgb[1]).abs() < 12.0
+                && (clear_rgb[1] - clear_rgb[2]).abs() < 12.0
+                && clear_rgb[1] > 170.0,
+            "clear glass should transmit neutral bright white sky, got {clear_rgb:?}"
+        );
+
+        scene.materials[0].attenuation_color = [0.05, 0.98, 0.10];
+        scene.materials[0].attenuation_distance = 0.5;
+        let tinted_res = render_pathtraced(&scene, &bvh, &cfg).expect("emerald glass render");
+        let tinted_rgb = mean_rgb_patch(&tinted_res.rgba, 48, 18, 30, 18, 30);
+        assert!(
+            tinted_rgb[1] > tinted_rgb[0] + 80.0
+                && tinted_rgb[1] > tinted_rgb[2] + 80.0
+                && tinted_rgb[0] < clear_rgb[0] - 80.0,
+            "Beer-Lambert attenuation must tint glass emerald green: clear={clear_rgb:?}, tinted={tinted_rgb:?}"
+        );
+    }
+
+    #[test]
+    fn occlusion_map_darkens_diffuse_response() {
+        let mut env = EnvironmentConfig {
+            sky_mode: SkyMode::Solid,
+            sky_color: [0.0, 0.0, 0.0],
+            ..EnvironmentConfig::default()
+        };
+        env.lights.push(SceneLight::directional(
+            [0.0, 0.0, -1.0],
+            [1.0, 1.0, 1.0],
+            3.5,
+        ));
+        let mut scene = Scene {
+            geometries: vec![box_mesh([1.6, 1.6, 1.6])],
+            textures: vec![Texture {
+                width: 1,
+                height: 1,
+                rgba: vec![10, 10, 10, 255],
+            }],
+            materials: vec![Material {
+                base_color: [0.95, 0.95, 0.95, 1.0],
+                roughness: 0.9,
+                ..Material::default()
+            }],
+            instances: vec![Instance {
+                geometry: 0,
+                material: 0,
+                transform: Mat4::IDENTITY,
+            }],
+            environment: env,
+            ..Scene::default()
+        };
+        let bvh = SceneBvh::build(&scene);
+        let cfg = PathTraceConfig {
+            width: 32,
+            height: 32,
+            samples_per_pixel: 4,
+            max_bounces: 2,
+            denoise: false,
+            seed: DEFAULT_SEED,
+            eye: [0.0, 0.0, 3.6],
+            target: [0.0, 0.0, 0.0],
+            fov_deg: 42.0,
+            aperture: 0.0,
+            focus_dist: 3.6,
+        };
+        let unocc = render_pathtraced(&scene, &bvh, &cfg).expect("unoccluded render");
+        let unocc_rgb = mean_rgb_patch(&unocc.rgba, 32, 10, 22, 10, 22);
+        scene.materials[0].occlusion = Some(TextureRef::default());
+        scene.materials[0].occlusion_strength = 1.0;
+        let occ = render_pathtraced(&scene, &bvh, &cfg).expect("occluded render");
+        let occ_rgb = mean_rgb_patch(&occ.rgba, 32, 10, 22, 10, 22);
+        assert!(
+            occ_rgb[0] < unocc_rgb[0] * 0.45,
+            "occlusion map must darken diffuse response: unocc={unocc_rgb:?}, occ={occ_rgb:?}"
+        );
+    }
+
+    #[test]
+    fn texture_sampler_wrap_and_filter_modes() {
+        let make_sampler = |wrap: SamplerWrap, filter: SamplerFilter| TextureSampler {
+            wrap_u: wrap,
+            wrap_v: wrap,
+            filter,
+            is_hdr_rgbm: false,
+        };
+        let red_blue = Texture {
+            width: 2,
+            height: 1,
+            rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
+        };
+        let mut sampler_scene = Scene::default();
+        let lin_rep = sampler_scene.push_texture_with_sampler(
+            red_blue.clone(),
+            make_sampler(SamplerWrap::Repeat, SamplerFilter::Linear),
+        );
+        let near_rep = sampler_scene.push_texture_with_sampler(
+            red_blue.clone(),
+            make_sampler(SamplerWrap::Repeat, SamplerFilter::Nearest),
+        );
+        let near_clamp = sampler_scene.push_texture_with_sampler(
+            red_blue.clone(),
+            make_sampler(SamplerWrap::ClampToEdge, SamplerFilter::Nearest),
+        );
+        let near_mirror = sampler_scene.push_texture_with_sampler(
+            red_blue,
+            make_sampler(SamplerWrap::MirroredRepeat, SamplerFilter::Nearest),
+        );
+        let empty_bvh = SceneBvh::build(&sampler_scene);
+        let ctx = RenderCtx::new(&sampler_scene, &empty_bvh);
+        let tref = |idx| {
+            Some(TextureRef {
+                texture: idx,
+                ..TextureRef::default()
+            })
+        };
+        let lin_mid = sample_texture(&ctx, tref(lin_rep), [0.5, 0.5], false);
+        assert!((lin_mid.x - 0.5).abs() < 1e-4 && (lin_mid.z - 0.5).abs() < 1e-4);
+        let near_lo = sample_texture(&ctx, tref(near_rep), [0.49, 0.5], false);
+        assert!(near_lo.x > 0.99 && near_lo.z < 0.01);
+        let clamp_hi = sample_texture(&ctx, tref(near_clamp), [1.25, 0.5], false);
+        assert!(clamp_hi.z > 0.99 && clamp_hi.x < 0.01);
+        let rep_hi = sample_texture(&ctx, tref(near_rep), [1.25, 0.5], false);
+        assert!(rep_hi.x > 0.99 && rep_hi.z < 0.01);
+        let mir_far = sample_texture(&ctx, tref(near_mirror), [1.25, 0.5], false);
+        let mir_wrap = sample_texture(&ctx, tref(near_mirror), [1.75, 0.5], false);
+        assert!(mir_far.z > 0.99 && mir_wrap.x > 0.99);
+    }
+
+    #[test]
+    fn specular_f0_and_anisotropic_ggx_lobe_response() {
+        let mut hit = SurfaceHit {
+            point: Vec3::ZERO,
+            geom_n: Vec3::Y,
+            shading_n: Vec3::Y,
+            tangent: Vec3::X,
+            bitangent: Vec3::Z,
+            front_face: true,
+            base_color: Vec3::ZERO,
+            emissive: Vec3::ZERO,
+            roughness: 0.25,
+            metallic: 0.0,
+            occlusion: 1.0,
+            anisotropy: 0.0,
+            specular_intensity: 0.0,
+            specular_color: Vec3::ONE,
+            attenuation_color: Vec3::ONE,
+            attenuation_distance: 0.0,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.1,
+            sheen_color: Vec3::ZERO,
+            sheen_roughness: 0.5,
+            transmission: 0.0,
+            ior: 1.5,
+            unlit: false,
+            alpha: 1.0,
+            alpha_cutoff: 0.0,
+        };
+        assert!(eval_bsdf(&hit, Vec3::Y, Vec3::Y).max_element() < 1e-6);
+
+        hit.specular_intensity = 1.0;
+        hit.specular_color = Vec3::new(1.0, 0.2, 0.1);
+        let tinted_spec = eval_bsdf(&hit, Vec3::Y, Vec3::Y);
+        assert!(tinted_spec.x > tinted_spec.z * 5.0);
+
+        hit.metallic = 1.0;
+        hit.base_color = Vec3::ONE;
+        hit.roughness = 0.2;
+        hit.anisotropy = 0.85;
+        let tan_dir = Vec3::new(0.6, 0.8, 0.0).normalize();
+        let perp_dir = Vec3::new(0.0, 0.8, 0.6).normalize();
+        let tan_brdf = eval_bsdf(&hit, Vec3::Y, tan_dir);
+        let perp_brdf = eval_bsdf(&hit, Vec3::Y, perp_dir);
+        assert!(
+            tan_brdf.x > perp_brdf.x * 10.0,
+            "anisotropic GGX must elongate highlight along tangent: tan={tan_brdf:?}, perp={perp_brdf:?}"
         );
     }
 }

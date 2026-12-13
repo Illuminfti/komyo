@@ -29,12 +29,22 @@ use serde::{
     de::{self, SeqAccess, Visitor},
 };
 
-use crate::{Geometry, Instance, MorphTarget, MorphTargetMesh, Scene, Texture, Vertex};
+use crate::{
+    Geometry, Instance, MorphTarget, MorphTargetMesh, Scene, Texture, TextureSampler, Vertex,
+};
 use data::{Accessor, Buffer, Data, Elements, View};
 
 const SUPPORTED: &[&str] = &[
     "KHR_materials_unlit",
     "KHR_materials_emissive_strength",
+    "KHR_materials_clearcoat",
+    "KHR_materials_sheen",
+    "KHR_materials_transmission",
+    "KHR_materials_ior",
+    "KHR_materials_iridescence",
+    "KHR_materials_specular",
+    "KHR_materials_volume",
+    "KHR_materials_anisotropy",
     "KHR_texture_transform",
     "EXT_texture_webp",
     "KHR_mesh_quantization",
@@ -111,7 +121,9 @@ struct Document {
     #[serde(deserialize_with = "bounded::<_, _, 256>")]
     extensions_used: Vec<String>,
     animations: Option<serde::de::IgnoredAny>,
-    samplers: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    #[serde(deserialize_with = "bounded::<_, _, 8192>")]
+    samplers: Vec<material::Sampler>,
 }
 
 #[derive(Deserialize)]
@@ -230,7 +242,8 @@ struct Importer<'a> {
     retain_rig: bool,
     rig_vertices_left: usize,
     materials: HashMap<Option<usize>, usize>,
-    images: HashMap<usize, usize>,
+    images: HashMap<(usize, TextureSampler), usize>,
+    decoded_images: HashMap<usize, usize>,
     predecoded: Vec<Option<Texture>>,
     predecoded_sources: Vec<Option<usize>>,
     png_scratch: material::PngScratch,
@@ -412,6 +425,7 @@ fn import_with_images(
         rig_vertices_left: 500_000,
         materials: HashMap::new(),
         images: HashMap::new(),
+        decoded_images: HashMap::new(),
         predecoded,
         predecoded_sources: Vec::new(),
         png_scratch: material::PngScratch::default(),
@@ -426,9 +440,6 @@ fn import_with_images(
     };
     if doc.animations.is_some() {
         importer.warn("Animations are ignored. Using the default pose");
-    }
-    if doc.samplers.is_some() {
-        importer.warn("Texture samplers use renderer defaults");
     }
     importer.walk(rotations)?;
     let Importer {
@@ -718,7 +729,8 @@ impl Importer<'_> {
             && (m.base_map.is_some()
                 || m.normal_map.is_some()
                 || m.mr_map.is_some()
-                || m.emissive_map.is_some())
+                || m.emissive_map.is_some()
+                || m.occlusion.is_some())
         {
             self.warn("Missing TEXCOORD_0 on textured geometry. Using (0, 0)");
         }

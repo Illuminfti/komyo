@@ -88,6 +88,25 @@ export declare const LIGHT_PRESETS: Readonly<Record<'studio' | 'sunset' | 'moon'
 /** Named analytic IBL preset indices. */
 export declare const IBL_PRESETS: Readonly<Record<'studio' | 'sky' | 'sunset' | 'night', 0 | 1 | 2 | 3>>;
 
+/** Built-in stylized shading modes (`0..4`). */
+export type StylizedMode = 'pbr' | 'standard' | 'toon' | 'cel' | 'hologram' | 'holo' | 'water' | 'dissolve' | 0 | 1 | 2 | 3 | 4;
+
+/** Camera control mode (`orbit` or first-person `fly`). */
+export type CameraControlMode = 'orbit' | 'fly';
+
+/** 3D transform gizmo manipulation mode. */
+export type GizmoMode = 'translate' | 'rotate' | 'scale';
+
+/** Interactive pointer event name for `stage.on` / `stage.off`. */
+export type StagePointerEventType =
+  | 'pointerenter'
+  | 'pointerleave'
+  | 'pointerdown'
+  | 'pointermove'
+  | 'pointerup'
+  | 'click'
+  | 'drag';
+
 /** Resolved Komyo GPU material record (linear color channels). */
 export interface KomyoMaterial {
   name: string;
@@ -108,6 +127,16 @@ export interface KomyoMaterial {
   ior: number;
   iridescence: number;
   occlusion_strength: number;
+  anisotropy: number;
+  anisotropy_rotation: number;
+  specular_intensity: number;
+  specular_color: Vec3;
+  thickness: number;
+  attenuation_color: Vec3;
+  attenuation_distance: number;
+  stylized_mode: number;
+  stylized_param: number;
+  time_phase: number;
   texture: ProceduralTextureName | null;
   texture_scale: number;
   texture_size: number;
@@ -153,6 +182,36 @@ export interface MaterialPatch {
   iridescence?: number;
   occlusionStrength?: number;
   occlusion_strength?: number;
+  anisotropy?: number;
+  aniso?: number;
+  anisotropyRotation?: number;
+  anisotropy_rotation?: number;
+  anisoRot?: number;
+  aniso_rot?: number;
+  specularIntensity?: number;
+  specular_intensity?: number;
+  specular?: number;
+  specularColor?: string | number | Vec3;
+  specular_color?: string | number | Vec3;
+  thickness?: number;
+  attenuationColor?: string | number | Vec3;
+  attenuation_color?: string | number | Vec3;
+  attenuation?: string | number | Vec3;
+  attenuationDistance?: number;
+  attenuation_distance?: number;
+  attenuationDist?: number;
+  attenuation_dist?: number;
+  stylizedMode?: StylizedMode;
+  stylized_mode?: StylizedMode;
+  style?: StylizedMode;
+  stylized?: StylizedMode;
+  stylizedParam?: number;
+  stylized_param?: number;
+  styleParam?: number;
+  style_param?: number;
+  timePhase?: number;
+  time_phase?: number;
+  time?: number;
   tex?: ProceduralTextureName | string | null;
   texture?: ProceduralTextureName | string | null;
   texScale?: number;
@@ -367,11 +426,18 @@ export interface TransformSpec {
   lookAt?: Vec3 | null;
 }
 
+/** Auto-LOD distance/simplify-ratio entry. */
+export type LodLevelSpec = [number, number] | { distance?: number; dist?: number; ratio: number };
+
 /** Procedural entity creation spec. */
 export interface PrimitiveEntitySpec extends TransformSpec {
   id?: string;
   shape?: ShapeSpec;
   material?: MaterialInput;
+  parent?: string | null;
+  visible?: boolean;
+  lodDistances?: LodLevelSpec[];
+  lod_distances?: LodLevelSpec[];
 }
 
 /** GLB / VRM actor creation spec. */
@@ -383,6 +449,8 @@ export interface GlbEntitySpec extends TransformSpec {
   animated?: boolean;
   /** Probe embedded LINEAR rotation clips on load (default `true`). */
   clips?: boolean;
+  parent?: string | null;
+  visible?: boolean;
 }
 
 /** Declarative entity entry inside a `SceneSpec`. */
@@ -478,6 +546,12 @@ export interface EnvironmentConfig {
   contrast: number;
   temperature: number;
   fxaa: boolean;
+  clip_planes: Vec4[];
+  hdr_env_texture: number | null;
+  hdr_env_intensity: number;
+  hdr_env_rotation: number;
+  shadow_map_size: 512 | 1024 | 2048;
+  spot_shadow_index: number | null;
 }
 
 /** Partial camelCase or snake_case patch accepted by `stage.setEnvironment`. */
@@ -539,6 +613,18 @@ export interface EnvironmentPatch {
   contrast?: number;
   temperature?: number;
   fxaa?: boolean;
+  clipPlanes?: Vec4[] | Float32Array;
+  clip_planes?: Vec4[] | Float32Array;
+  hdrEnvTexture?: number | null;
+  hdr_env_texture?: number | null;
+  hdrEnvIntensity?: number;
+  hdr_env_intensity?: number;
+  hdrEnvRotation?: number;
+  hdr_env_rotation?: number;
+  shadowMapSize?: 512 | 1024 | 2048;
+  shadow_map_size?: 512 | 1024 | 2048;
+  spotShadowIndex?: number | null;
+  spot_shadow_index?: number | null;
 }
 
 export interface SsaoOptions {
@@ -743,6 +829,14 @@ export interface SceneSpec {
   fxaa?: boolean;
   shadowSoftness?: number;
   shadow_softness?: number;
+  clipPlanes?: Vec4[];
+  clip_planes?: Vec4[];
+  shadowMapSize?: 512 | 1024 | 2048;
+  shadow_map_size?: 512 | 1024 | 2048;
+  spotShadowIndex?: number | null;
+  spot_shadow_index?: number | null;
+  hdrStudio?: boolean;
+  hdr_studio?: boolean;
   entities?: EntitySpec[];
 }
 
@@ -772,6 +866,7 @@ export interface CameraPathOptions {
 }
 
 export interface CameraControlsState {
+  mode: CameraControlMode;
   eye: Vec3;
   target: Vec3;
   distance: number;
@@ -786,6 +881,7 @@ export interface CameraControlsState {
 
 /** Interactive camera control options (`CameraControls` / `stage.attachControls`). */
 export interface ControlsOptions {
+  mode?: CameraControlMode;
   enabled?: boolean;
   orbit?: boolean;
   pan?: boolean;
@@ -798,6 +894,7 @@ export interface ControlsOptions {
   damping?: number;
   spring?: boolean;
   orbitSpeed?: number;
+  lookSpeed?: number;
   panSpeed?: number;
   zoomSpeed?: number;
   flySpeed?: number;
@@ -825,6 +922,7 @@ export interface ControlsOptions {
 /** Zero-dependency damped camera controller + centripetal Catmull-Rom cinematic rail. */
 export declare class CameraControls {
   canvas: HTMLCanvasElement | null;
+  mode: CameraControlMode;
   enabled: boolean;
   orbit: boolean;
   pan: boolean;
@@ -844,6 +942,9 @@ export declare class CameraControls {
   readonly pathProgress: number;
   readonly isTweening: boolean;
   constructor(canvasOrStage?: HTMLCanvasElement | Stage | null, options?: ControlsOptions);
+  setMode(mode: CameraControlMode): this;
+  getMode(): CameraControlMode;
+  setKey(code: string, pressed?: boolean): this;
   setEnabled(enabled: boolean): this;
   saveHome(): this;
   reset(duration?: number): this;
@@ -856,6 +957,8 @@ export declare class CameraControls {
   pausePath(): this;
   resumePath(): this;
   stopPath(): this;
+  lookBy(deltaYaw: number, deltaPitch: number): this;
+  moveFly(forward?: number, right?: number, up?: number, dt?: number, boost?: boolean): this;
   orbitBy(deltaYaw: number, deltaPitch: number): this;
   panBy(rightUnits: number, upUnits: number): this;
   zoomBy(factor: number): this;
@@ -863,6 +966,95 @@ export declare class CameraControls {
   applyToStage(stage?: Stage): this;
   writeCameraView(out19?: Float32Array, aspect?: number): Float32Array;
   dispose(): void;
+}
+
+/** First-person WASD/QE + mouse-look camera controls (`CameraControls` with `mode: 'fly'`). */
+export declare class FlyControls extends CameraControls {
+  constructor(canvasOrStage?: HTMLCanvasElement | Stage | null, options?: ControlsOptions);
+}
+
+/** Options for `TransformGizmo` / `stage.attachGizmo`. */
+export interface TransformGizmoOptions {
+  mode?: GizmoMode;
+  size?: number;
+  slot?: number;
+}
+
+/** Result returned by `TransformGizmo.dragTo`. */
+export interface GizmoDragResult {
+  axis: 'x' | 'y' | 'z';
+  delta: number;
+  at: Vec3;
+  rotDeg: Vec3;
+  scale: Vec3;
+}
+
+/** Interactive 3D RGB axis transform gizmo rendered via native GPU lines. */
+export declare class TransformGizmo {
+  readonly stage: Stage;
+  mode: GizmoMode;
+  size: number;
+  slot: number;
+  entityId: string | null;
+  constructor(stage: Stage, options?: TransformGizmoOptions);
+  attach(entityId: string): this;
+  detach(): this;
+  setMode(mode: GizmoMode): this;
+  setSize(size: number): this;
+  hitAxis(ndcX: number, ndcY: number): 'x' | 'y' | 'z' | null;
+  beginDrag(ndcX: number, ndcY: number, axisOverride?: 'x' | 'y' | 'z' | null): 'x' | 'y' | 'z' | null;
+  dragTo(ndcX: number, ndcY: number): GizmoDragResult | null;
+  endDrag(): this;
+  update(): this;
+  dispose(): void;
+}
+
+/** Options for `stage.loadHdr` and `stage.setStudioHdr`. */
+export interface HdrOptions {
+  intensity?: number;
+  rotation?: number;
+  rot?: number;
+}
+
+/** Options for `stage.addLabel`. */
+export interface LabelOptions {
+  fontSize?: number;
+  font?: string;
+  color?: string;
+  background?: string;
+  bg?: string;
+  borderColor?: string;
+  size?: number;
+  width?: number;
+  height?: number;
+}
+
+/** Handle returned by `stage.addLabel`. */
+export interface LabelHandle {
+  readonly id: string;
+  readonly texId: number;
+  readonly slot: number;
+  readonly width: number;
+  readonly height: number;
+  update(nextText: string, nextAt?: Vec3, nextOpts?: LabelOptions): LabelHandle;
+}
+
+/** Event payload delivered to `stage.on(...)` pointer listeners and returned by `stage.dispatchPointer`. */
+export interface StagePointerEvent {
+  type: StagePointerEventType | string;
+  entity: string | null;
+  hit: RayHit | null;
+  clientX: number;
+  clientY: number;
+  px: number;
+  py: number;
+  ndcX: number;
+  ndcY: number;
+  dx?: number;
+  dy?: number;
+  totalDx?: number;
+  totalDy?: number;
+  [key: string]: unknown;
 }
 
 /** Minimal Komyo WASM module interface accepted via `BootOptions.pkg`. */
@@ -954,6 +1146,14 @@ export type StageOp =
   | { op: 'smooth'; id: string; iterations?: number; iters?: number; lambda?: number }
   | { op: 'csg'; id: string; mode?: CsgOpName; csgOp?: CsgOpName; csg_op?: CsgOpName; a: string; b: string; resolution?: number; res?: number }
   | { op: 'settle_physics' | 'settlePhysics'; steps?: number; dt?: number }
+  | { op: 'parent'; id: string; parent: string | null }
+  | { op: 'unparent'; id: string }
+  | { op: 'visible' | 'set_visible' | 'setVisible'; id: string; visible: boolean }
+  | { op: 'clip_planes' | 'set_clip_planes' | 'clipPlanes'; planes: Vec4[] }
+  | { op: 'hdr_studio' | 'hdrStudio'; intensity?: number; rotation?: number; rot?: number }
+  | { op: 'shadow_size' | 'set_shadow_size' | 'shadowSize'; size: 512 | 1024 | 2048 }
+  | { op: 'spot_shadow' | 'set_spot_shadow' | 'spotShadow'; index: number | null }
+  | { op: 'lod' | 'set_lod' | 'setLod'; id: string; levels: LodLevelSpec[] }
   | { op: 'remove'; id: string };
 
 /** Result of transactional `stage.apply(ops)`. */
@@ -988,6 +1188,10 @@ export interface EntityHandle {
   readonly kind: 'primitive';
   move(patch: TransformSpec): Stage;
   material(patch: MaterialInput): Stage;
+  parent(parentId: string | null): Stage;
+  unparent(): Stage;
+  setVisible(visible: boolean): Stage;
+  setLod(levels: LodLevelSpec[]): Stage;
   focus(options?: FocusOptions): Stage;
   remove(): Stage;
 }
@@ -1022,6 +1226,9 @@ export interface ActorHandle {
 export interface EntityReport {
   id: string;
   kind: 'primitive' | 'glb';
+  parent: string | null;
+  visible: boolean;
+  effectiveVisible: boolean;
   worldMin: Vec3;
   worldMax: Vec3;
   center: Vec3;
@@ -1356,6 +1563,21 @@ export declare class Stage {
   /** Place entity bottom (`min.y`) flush on target top (`max.y`), centered on target XZ. */
   placeOn(id: string, targetId: string, options?: { syncGpu?: boolean }): Stage;
 
+  /** Attach `childId` under `parentId` in the scene graph (with cycle rejection). */
+  parent(childId: string, parentId: string | null): Stage;
+
+  /** Detach `childId` back to the scene root. */
+  unparent(childId: string): Stage;
+
+  /** Show or hide an entity and its entire descendant subtree. */
+  setVisible(id: string, visible: boolean): Stage;
+
+  /** Configure distance-driven QEM Auto-LOD levels (`[[distance, simplifyRatio], ...]`) for an entity. */
+  setLod(id: string, levels: LodLevelSpec[]): Stage;
+
+  /** Evaluate camera distances and swap cached QEM LOD meshes when thresholds cross. */
+  updateLods(options?: { syncGpu?: boolean }): Stage;
+
   /** Loop triangle subdivision (`levels` in `1..=3`, strict watertightness preserved) via Rust WASM. */
   subdivide(id: string, levels?: number, options?: { syncGpu?: boolean }): Stage;
 
@@ -1482,6 +1704,69 @@ export declare class Stage {
 
   /** Configure 12-tap IGN-rotated Vogel Disk soft shadow radius (`0` = legacy 4-tap PCF, up to `4.0`). */
   setShadowSoftness(softness: number | { softness?: number }): Stage;
+
+  /** Configure directional/spot shadow map resolution (`512`, `1024`, or `2048`). */
+  setShadowMapSize(size: 512 | 1024 | 2048): Stage;
+
+  /** Select a `spot` light index (`0..15`) to cast perspective shadows, or `null` for directional sun shadow. */
+  setSpotShadow(index: number | null): Stage;
+
+  /** Decode and mount a Radiance `.hdr` (`RGBE`) equirectangular environment map for skybox and IBL. */
+  loadHdr(bytes: Uint8Array | ArrayBuffer | ArrayBufferView, options?: HdrOptions | number): Stage;
+
+  /** Generate and mount the built-in `128x64` studio `HDR` `RGBM` environment map. */
+  setStudioHdr(options?: HdrOptions | number, rotation?: number): Stage;
+
+  /** Set up to 4 world-space clipping planes (`[nx, ny, nz, d]` where `dot(p, n) + d < 0` is discarded). */
+  setClipPlanes(planes: Vec4[] | Float32Array): Stage;
+
+  /** Clear all active world clipping planes. */
+  clearClipPlanes(): Stage;
+
+  /** Append a live `RGBA8` GPU texture and return its texture ID. */
+  addTexture(width: number, height: number, rgba: Uint8Array | Uint8ClampedArray, sampler?: Record<string, unknown> | string | null): number;
+
+  /** Live in-place GPU texture update (`texSubImage2D` / `write_texture` when size matches). */
+  updateTexture(texId: number, width: number, height: number, rgba: Uint8Array | Uint8ClampedArray): Stage;
+
+  /** Upload a native GPU line-list batch (`7` floats/vertex `[x,y,z,r,g,b,a]`). */
+  addLines(slot: number, vertices: Float32Array | number[] | Array<{ position?: Vec3; pos?: Vec3; at?: Vec3; color?: ColorInput }>): Stage;
+  addLines(vertices: Float32Array | number[] | Array<{ position?: Vec3; pos?: Vec3; at?: Vec3; color?: ColorInput }>): Stage;
+
+  /** Draw native GPU RGB coordinate axes at the origin. */
+  addAxes(size?: number, slot?: number): Stage;
+
+  /** Draw native GPU XZ ground grid lines at `y = 0`. */
+  addGridLines(size?: number, divs?: number, slot?: number): Stage;
+
+  /** Remove all native GPU line batches. */
+  clearLines(): Stage;
+
+  /** Upload a native GPU billboard sprite batch (`12` floats/sprite `[x,y,z,size,r,g,b,a,u0,v0,u1,v1]`). */
+  addSprites(slot: number, sprites: Float32Array | number[] | Array<{ position?: Vec3; at?: Vec3; size?: number; color?: ColorInput; uvRect?: Vec4 }>, texId?: number | null): Stage;
+  addSprites(sprites: Float32Array | number[] | Array<{ position?: Vec3; at?: Vec3; size?: number; color?: ColorInput; uvRect?: Vec4 }>, texId?: number | null): Stage;
+
+  /** Remove all native GPU billboard sprite batches and 3D labels. */
+  clearSprites(): Stage;
+
+  /** Rasterize crisp 2D text onto a GPU texture and draw it as a 3D billboard sprite (re-calling with same `id` updates live). */
+  addLabel(id: string, text: string, at: Vec3, options?: LabelOptions): LabelHandle;
+  addLabel(text: string, at: Vec3, options?: LabelOptions): LabelHandle;
+
+  /** Attach an interactive 3D RGB `TransformGizmo` to an entity. */
+  attachGizmo(entityId: string, options?: TransformGizmoOptions): TransformGizmo;
+
+  /** Detach and dispose the active `TransformGizmo`. */
+  detachGizmo(): Stage;
+
+  /** Register an interactive pointer event listener (`pointerenter`, `pointerleave`, `click`, `drag`, `pointerdown`, `pointermove`, `pointerup`). */
+  on(event: StagePointerEventType, handler: (event: StagePointerEvent) => void): Stage;
+
+  /** Remove one or all pointer event listeners for `event`. */
+  off(event: StagePointerEventType, handler?: (event: StagePointerEvent) => void): Stage;
+
+  /** Dispatch a deterministic pointer event picked via Rust SAH-BVH (usable from headless tests or real canvases). */
+  dispatchPointer(type: StagePointerEventType | string, clientX: number, clientY: number, extra?: Record<string, unknown>): StagePointerEvent;
 
   /** Sub-10-us WASM SAH-BVH raycast in world space. Returns `RayHit` (with `entity` ID) or `null`. */
   raycast(origin: Vec3, dir: Vec3, maxT?: number): RayHit | null;

@@ -1,4 +1,5 @@
-use super::{from_glb, from_glb_with_pose, from_glb_with_texture_limit};
+use super::{extract_glb_image_slices, from_glb, from_glb_with_pose, from_glb_with_texture_limit};
+use crate::{SamplerFilter, SamplerWrap, TextureSampler};
 use glam::{Mat4, Quat, Vec3};
 use serde_json::{Value, json};
 use std::io::Cursor;
@@ -409,4 +410,237 @@ fn live_rigid_hierarchy_updates_only_instance_transforms() {
     angles[4..].copy_from_slice(&turn);
     assert!(rig.pose(&mut scene, &angles).is_err());
     assert_eq!(scene.instances[0].transform, world);
+}
+
+fn textured_triangle() -> (Value, Vec<u8>) {
+    let (mut doc, mut bin) = triangle();
+    let uv_off = bin.len();
+    for uv in [[0.0_f32, 0.0], [1.0, 0.0], [0.0, 1.0]] {
+        for c in uv {
+            bin.extend(c.to_le_bytes());
+        }
+    }
+    let mut png = Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 150, 100, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png_bytes = png.into_inner();
+    let img_off = bin.len();
+    bin.extend_from_slice(&png_bytes);
+
+    let views = doc["bufferViews"].as_array_mut().unwrap();
+    views.push(json!({"buffer": 0, "byteOffset": uv_off, "byteLength": 24}));
+    views.push(json!({"buffer": 0, "byteOffset": img_off, "byteLength": png_bytes.len()}));
+    doc["accessors"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"}));
+    doc["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"] = json!(3);
+    doc["images"] = json!([{"mimeType": "image/png", "bufferView": 3}]);
+    (doc, bin)
+}
+
+fn pbr_next_glb() -> Vec<u8> {
+    let (mut doc, bin) = textured_triangle();
+    let supported_exts = json!([
+        "KHR_materials_clearcoat",
+        "KHR_materials_sheen",
+        "KHR_materials_transmission",
+        "KHR_materials_ior",
+        "KHR_materials_iridescence",
+        "KHR_materials_specular",
+        "KHR_materials_volume",
+        "KHR_materials_anisotropy",
+        "KHR_texture_transform"
+    ]);
+    doc["extensionsUsed"] = supported_exts.clone();
+    doc["extensionsRequired"] = supported_exts;
+    doc["textures"] = json!([{"source": 0}]);
+    doc["materials"] = json!([
+        {
+            "occlusionTexture": {
+                "index": 0,
+                "texCoord": 0,
+                "strength": 0.45,
+                "extensions": {
+                    "KHR_texture_transform": {
+                        "offset": [0.125, 0.25],
+                        "scale": [2.0, 0.5],
+                        "rotation": 0.3
+                    }
+                }
+            },
+            "extensions": {
+                "KHR_materials_clearcoat": {
+                    "clearcoatFactor": 0.9,
+                    "clearcoatRoughnessFactor": 0.15
+                },
+                "KHR_materials_sheen": {
+                    "sheenColorFactor": [0.8, 0.4, 0.2],
+                    "sheenRoughnessFactor": 0.35
+                },
+                "KHR_materials_transmission": {"transmissionFactor": 0.85},
+                "KHR_materials_ior": {"ior": 1.45},
+                "KHR_materials_iridescence": {"iridescenceFactor": 0.55},
+                "KHR_materials_specular": {
+                    "specularFactor": 0.7,
+                    "specularColorFactor": [0.9, 0.8, 0.6]
+                },
+                "KHR_materials_volume": {
+                    "thicknessFactor": 0.75,
+                    "attenuationColor": [0.3, 0.7, 0.5],
+                    "attenuationDistance": 1.8
+                },
+                "KHR_materials_anisotropy": {
+                    "anisotropyStrength": 0.65,
+                    "anisotropyRotation": 0.75
+                }
+            }
+        },
+        {
+            "extensions": {
+                "KHR_materials_clearcoat": {"clearcoatFactor": 1.0},
+                "KHR_materials_sheen": {"sheenColorFactor": [0.5, 0.5, 0.5]},
+                "KHR_materials_ior": {"ior": 0.0},
+                "KHR_materials_volume": {"thicknessFactor": 0.3}
+            }
+        }
+    ]);
+    doc["meshes"][0]["primitives"][0]["material"] = json!(0);
+    doc["meshes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 3}, "indices": 2, "material": 1}]}));
+    doc["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"mesh": 1}));
+    doc["scenes"][0]["nodes"] = json!([0, 1]);
+    pack(doc, bin)
+}
+
+#[test]
+fn imports_pbr_next_extensions_and_occlusion_without_warnings() {
+    let bytes = pbr_next_glb();
+    let slices = extract_glb_image_slices(&bytes).unwrap();
+    assert!(
+        slices[0].is_some(),
+        "occlusion-only image must be extracted"
+    );
+
+    let scene = from_glb(&bytes).unwrap();
+    assert!(
+        scene.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        scene.warnings
+    );
+
+    let full = &scene.materials[0];
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+    let occ = full.occlusion.expect("occlusion map populated");
+    assert_eq!(occ.texture, 0);
+    assert!(near(occ.offset[0], 0.125) && near(occ.offset[1], 0.25));
+    assert!(near(occ.scale[0], 2.0) && near(occ.scale[1], 0.5));
+    assert!(near(occ.rotation, 0.3));
+    assert!(near(full.occlusion_strength, 0.45));
+    assert!(near(full.clearcoat, 0.9) && near(full.clearcoat_roughness, 0.15));
+    assert!(near(full.sheen_color[0], 0.8) && near(full.sheen_roughness, 0.35));
+    assert!(near(full.transmission, 0.85) && near(full.ior, 1.45));
+    assert!(near(full.iridescence, 0.55));
+    assert!(near(full.specular_intensity, 0.7) && near(full.specular_color[2], 0.6));
+    assert!(
+        near(full.thickness, 0.75)
+            && near(full.attenuation_color[1], 0.7)
+            && near(full.attenuation_distance, 1.8)
+    );
+    assert!(near(full.anisotropy, 0.65) && near(full.anisotropy_rotation, 0.75));
+
+    let defaults = &scene.materials[1];
+    assert!(near(defaults.clearcoat, 1.0) && near(defaults.clearcoat_roughness, 0.04));
+    assert!(near(defaults.sheen_roughness, 0.04));
+    assert!(near(defaults.ior, 1.0));
+    assert!(near(defaults.thickness, 0.3) && defaults.attenuation_distance.abs() < 1e-5);
+}
+
+#[test]
+fn imports_gltf_samplers_and_separates_shared_image_by_sampler() {
+    let (mut doc, bin) = textured_triangle();
+    doc["samplers"] = json!([
+        {"wrapS": 33071, "wrapT": 33648, "magFilter": 9728, "minFilter": 9728},
+        {"wrapS": 33648, "wrapT": 10497, "minFilter": 9984},
+        {"wrapS": 10497, "wrapT": 33071, "minFilter": 9986},
+        {"wrapS": 10497, "wrapT": 10497, "magFilter": 9729, "minFilter": 9985}
+    ]);
+    doc["textures"] = json!([
+        {"source": 0, "sampler": 0},
+        {"source": 0, "sampler": 1},
+        {"source": 0, "sampler": 2},
+        {"source": 0, "sampler": 3}
+    ]);
+    doc["materials"] = json!([{
+        "pbrMetallicRoughness": {
+            "baseColorTexture": {"index": 0},
+            "metallicRoughnessTexture": {"index": 2}
+        },
+        "normalTexture": {"index": 1},
+        "occlusionTexture": {"index": 3}
+    }]);
+    doc["meshes"][0]["primitives"][0]["material"] = json!(0);
+
+    let scene = from_glb(&pack(doc.clone(), bin.clone())).unwrap();
+    assert!(
+        scene.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        scene.warnings
+    );
+    assert_eq!(scene.textures.len(), 4);
+    let mat = &scene.materials[0];
+    assert_eq!(
+        scene.texture_sampler(mat.base_map.unwrap().texture),
+        TextureSampler {
+            wrap_u: SamplerWrap::ClampToEdge,
+            wrap_v: SamplerWrap::MirroredRepeat,
+            filter: SamplerFilter::Nearest,
+            is_hdr_rgbm: false,
+        }
+    );
+    assert_eq!(
+        scene.texture_sampler(mat.normal_map.unwrap().texture),
+        TextureSampler {
+            wrap_u: SamplerWrap::MirroredRepeat,
+            wrap_v: SamplerWrap::Repeat,
+            filter: SamplerFilter::Nearest,
+            is_hdr_rgbm: false,
+        }
+    );
+    assert_eq!(
+        scene.texture_sampler(mat.mr_map.unwrap().texture),
+        TextureSampler {
+            wrap_u: SamplerWrap::Repeat,
+            wrap_v: SamplerWrap::ClampToEdge,
+            filter: SamplerFilter::Nearest,
+            is_hdr_rgbm: false,
+        }
+    );
+    assert_eq!(
+        scene.texture_sampler(mat.occlusion.unwrap().texture),
+        TextureSampler::default()
+    );
+
+    for bad_sampler in [
+        json!([{"wrapS": 99999}]),
+        json!([{"magFilter": 9984}]),
+        json!([{"minFilter": 12345}]),
+    ] {
+        let mut bad = doc.clone();
+        bad["samplers"] = bad_sampler;
+        bad["textures"] = json!([{"source": 0, "sampler": 0}]);
+        bad["materials"] = json!([{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}]);
+        assert!(from_glb(&pack(bad, bin.clone())).is_err());
+    }
+
+    let mut bad_idx = doc;
+    bad_idx["textures"] = json!([{"source": 0, "sampler": 99}]);
+    bad_idx["materials"] = json!([{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}]);
+    assert!(from_glb(&pack(bad_idx, bin)).is_err());
 }
