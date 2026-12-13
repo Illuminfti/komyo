@@ -9,6 +9,7 @@ mod glb;
 pub use glb::{Rig, from_glb, from_glb_with_pose, from_glb_with_texture_limit, rigged_glb};
 mod showcase;
 pub use showcase::{Armillary, showcase, showcase_with_motion};
+pub mod clip;
 pub mod effects;
 pub mod hoshi;
 pub mod motion;

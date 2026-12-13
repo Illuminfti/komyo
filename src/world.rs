@@ -1,6 +1,6 @@
 //! Combine independently posed characters and scenery into a single render pass.
 //! The world owns the data. A mounted world moves its buffers into the renderer.
-use crate::{Instance, Rig, Scene, affine, from_glb, rigged_glb};
+use crate::{Instance, Rig, Scene, affine, from_glb, glb::Skinning, rigged_glb};
 use anyhow::{Context, Result, ensure};
 use glam::Mat4;
 use std::ops::Range;
@@ -23,6 +23,10 @@ pub(crate) struct Actor {
 }
 
 impl Actor {
+    pub(crate) fn placement(&self) -> Mat4 {
+        self.root * self.facing
+    }
+
     pub fn place(&mut self, scene: &mut Scene, root: Mat4) -> Result<()> {
         let matrix = root * self.facing;
         ensure!(
@@ -30,23 +34,52 @@ impl Actor {
             "invalid actor placement"
         );
         self.root = root;
+        self.write_placement(scene, matrix);
+        Ok(())
+    }
+
+    fn write_placement(&self, scene: &mut Scene, matrix: Mat4) {
         for (out, local) in scene.instances[self.instances.clone()]
             .iter_mut()
             .zip(&self.local)
         {
             out.transform = matrix * local.transform;
         }
-        Ok(())
     }
+
     pub fn pose(&mut self, scene: &mut Scene, rotations: &[f32]) -> Result<()> {
+        self.apply_pose(scene, rotations, Skinning::Cpu)
+    }
+
+    pub(crate) fn pose_gpu(&mut self, scene: &mut Scene, rotations: &[f32]) -> Result<()> {
+        self.apply_pose(scene, rotations, Skinning::Gpu)
+    }
+
+    fn apply_pose(
+        &mut self,
+        scene: &mut Scene,
+        rotations: &[f32],
+        skinning: Skinning,
+    ) -> Result<()> {
+        let matrix = self.root * self.facing;
         let rig = self.rig.as_mut().context("actor has no rig")?;
+        ensure!(
+            self.instances.end <= scene.instances.len(),
+            "rig instance count mismatch"
+        );
         rig.pose_parts(
             &mut self.local,
-            &mut scene.geometries[self.geometry.clone()],
+            scene
+                .geometries
+                .get_mut(self.geometry.clone())
+                .context("rig geometry mismatch")?,
             rotations,
-            self.root * self.facing,
+            matrix,
+            skinning,
         )?;
-        self.place(scene, self.root)
+        // Placement is unchanged and pose_parts validated every moved rigid node.
+        self.write_placement(scene, matrix);
+        Ok(())
     }
 }
 impl World {

@@ -191,7 +191,7 @@ impl Viewer {
     }
     pub fn stats(&self) -> String {
         let scene = self.gpu.scene();
-        serde_json::json!({"backend":self.backend,"instances":scene.instances.len(),"geometries":scene.geometries.len(),
+        serde_json::json!({"backend":self.backend,"paletteBytes":self.gpu.palette_bytes(),"instances":scene.instances.len(),"geometries":scene.geometries.len(),
             "triangles":self.gpu.triangles(),"materials":scene.materials.len(),"draws":self.gpu.draws(),"warnings":scene.warnings}).to_string()
     }
 }

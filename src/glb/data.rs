@@ -155,11 +155,24 @@ impl<'a> Data<'a> {
         ensure!(
             a.count > 0
                 && (a.shape == shape
+                    || (shape == "TIME" && a.shape == "SCALAR")
+                    || (shape == "ROTATION" && a.shape == "VEC4")
                     || (shape == "COLOR" && matches!(dimensions, 3 | 4))
                     || (shape == "JOINTS" && dimensions == 4)),
             "unexpected {shape} accessor"
         );
-        if shape == "SCALAR" {
+        if matches!(shape, "TIME" | "ROTATION") {
+            let float = a.component_type == 5126 && !a.normalized;
+            let packed =
+                shape == "ROTATION" && matches!(a.component_type, 5120..=5123) && a.normalized;
+            ensure!(
+                (float || packed)
+                    && view.byte_stride.is_none()
+                    && view.byte_offset.is_multiple_of(width)
+                    && a.byte_offset.is_multiple_of(width),
+                "invalid animation {shape} accessor"
+            );
+        } else if shape == "SCALAR" {
             ensure!(
                 matches!(a.component_type, 5121 | 5123 | 5125)
                     && !a.normalized

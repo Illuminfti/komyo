@@ -3,11 +3,13 @@
 //! Only the selected scene is traversed. Two nodes that reference a mesh share
 //! its geometry, and the same authored material always has one editable handle.
 //! No external resources are fetched. Required extensions without support fail.
+mod animation;
 mod data;
 mod humanoid;
 mod material;
 mod rig;
 
+pub(crate) use rig::Skinning;
 use rig::{Binding, Palette};
 pub use rig::{Rig, rigged_glb};
 
@@ -394,7 +396,7 @@ impl Importer<'_> {
                     self.rig.palettes.entry(index)
             {
                 let source = doc.skins.get(index).context("invalid skin index")?;
-                slot.insert(Palette::new(source, &worlds, &self.data)?);
+                slot.insert(Palette::new(source, &worlds, &self.data, self.retain_rig)?);
             }
             let mesh = doc.meshes.get(mesh).context("invalid mesh index")?;
             for primitive in &mesh.primitives {
@@ -403,7 +405,7 @@ impl Importer<'_> {
             }
         }
         if self.retain_rig {
-            self.rig.worlds = worlds;
+            self.rig.staged_worlds = worlds;
         }
         ensure!(!self.scene.instances.is_empty(), "scene has no triangles");
         Ok(())

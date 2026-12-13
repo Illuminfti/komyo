@@ -2,7 +2,7 @@
 
 A Rust 3D framework for games and interactive models. Write the simulation in Rust, render through wgpu, and ship the same scene to a native texture or a browser canvas. The browser build uses WebAssembly, WebGPU and a WebGL 2 fallback. Three.js is optional.
 
-**0.1.0 preview** · [Download the viewer](https://github.com/Illuminfti/komyo/releases/download/v0.1.0/komyo.html) · [Play Hoshi offline](https://github.com/Illuminfti/komyo/releases/download/v0.1.0/hoshi.html) · [Browser SDK](https://github.com/Illuminfti/komyo/releases/download/v0.1.0/komyo-web.zip)
+**0.2.0 preview** · [Download the viewer](https://github.com/Illuminfti/komyo/releases/download/v0.2.0/komyo.html) · [Play Hoshi offline](https://github.com/Illuminfti/komyo/releases/download/v0.2.0/hoshi.html) · [Browser SDK](https://github.com/Illuminfti/komyo/releases/download/v0.2.0/komyo-web.zip)
 
 ![The armillary, a red and gold kinetic sculpture rendered in Kōmyō](docs/armillary.png)
 
@@ -11,7 +11,7 @@ Download either HTML file and open it locally in a graphics-enabled browser. Eac
 ## What runs today
 
 - **Rendering.** Repeated opaque parts sharing geometry and material are instanced automatically. The renderer culls bounds against the camera frustum, sorts blended instances back to front and reuses GPU buffers. It supports textured metallic/roughness materials, cutouts, directional shadows, 4× MSAA, tone mapping and an Ink preset. WebGPU uses a floating-point intermediate for highlights. WebGL 2 uses an 8-bit intermediate.
-- **Animation.** Load a skeleton once and stream local quaternions. A world can hold several independently posed characters and static scenery. The CPU skinning path supports four influences per vertex. A separate Rust deformation API combines explicit morph deltas with skinning.
+- **Animation.** Load a skeleton once and stream local quaternions. A world can hold several independently posed characters and static scenery. Eligible mounted rigs stream joint matrices to the GPU. Flat geometry, zero-weight vertices or a skin larger than 256 joints select the CPU path for that actor. Both paths support four influences per vertex. Use rotation clips for looping and crossfades. A separate Rust deformation API combines explicit morph deltas with skinning.
 - **Game loop.** Use fixed simulation steps, joint interpolation, short feedback envelopes and a bounded pool of seeded sparks. [Hoshi](src/hoshi.rs) uses one simulation for keyboard, touch and terminal play. Its [browser host](web/hoshi.js) owns audio, input and the HUD.
 - **Migration.** Import supported Three.js meshes and camera transforms with an optional [adapter](web/three-adapter.js). The core, offline viewer and game have no Three.js runtime dependency.
 
@@ -28,7 +28,7 @@ cargo run --locked --example gameplay -- --play
 cargo doc --no-deps --open
 ```
 
-Add the repository as a Git dependency at tag `v0.1.0`, or use a local path. To make a still with two models and a shared camera, write the following in a Rust application with `anyhow` and `komyo` dependencies.
+Add the repository as a Git dependency at tag `v0.2.0`, or use a local path. To make a still with two models and a shared camera, write the following in a Rust application with `anyhow` and `komyo` dependencies.
 
 ```rust
 use komyo::{World, glam::{Mat4, Vec3}, render::{Camera, save_png}};
@@ -58,7 +58,8 @@ const model = async url => new Uint8Array(await (await fetch(url)).arrayBuffer()
 const root = x => new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, x,0,0,1]);
 const world = new World();
 world.addGlb(await model('stage.glb'), root(0), false);
-const actor = world.addGlb(await model('actor.glb'), root(0.7), true);
+const actorBytes = await model('actor.glb');
+const actor = world.addGlb(actorBytes, root(0.7), true);
 const rig = JSON.parse(world.rigInfo(actor));
 const local = Float32Array.from(rig.rotations);
 viewer.mount(world); // consumes the builder
@@ -68,6 +69,35 @@ console.log(JSON.parse(viewer.stats()));
 ```
 
 The pose buffer holds absolute local XYZW quaternions in glTF node order. Use `rig.humanoid.head` when present. Compose edits with the authored rest rotation. Keep the root placement independent with `viewer.moveActor(actor, root(x))`. The built-in orbit camera fits the initial scene bounds. A moving game camera should call `drawCamera` with 16 column-major view-projection floats, depth in [0, 1], followed by world-space eye XYZ. Call `viewer.free()` on teardown.
+
+## Play a rotation clip
+
+Use a self-contained GLB with an embedded animation consisting entirely of LINEAR local rotation channels. The decoder rejects unsupported channels so a clip with root translation, scale or morph animation cannot silently lose part of its motion. Static scene loading keeps the default pose. Playback is explicit.
+
+```js
+import { RotationClip, RotationInterpolation } from './pkg/komyo.js';
+
+// Reuse the actor's original GLB bytes from world.addGlb.
+const loop = RotationClip.fromGlb(actorBytes, 0, true);
+const pose = new Float32Array(loop.nodeCount * 4);
+function animate(seconds) {
+  loop.sample(seconds, pose);
+  viewer.poseActor(actor, pose);
+  viewer.draw(0.2, 0.12, 1, seconds, 0, false);
+}
+animate(0); // Call from your game loop with elapsed seconds.
+// To transition to a second clip on this skeleton, replace sample with
+// loop.crossfade(seconds, nextClip, nextSeconds, weight, pose).
+// Call loop.free() when finished.
+```
+
+For custom animation, create `new RotationClip(rig.rotations, duration, looping)` and call `addTrack(nodeIndex, times, xyzw, RotationInterpolation.Slerp)` for each animated node. The Rust equivalents live in [komyo::clip](src/clip.rs). Crossfade inputs must use the same node order. Time is in seconds and weight ranges from zero to one.
+
+### What changes on a GPU rig
+
+`viewer.stats()` reports `paletteBytes`, the total bytes of joint matrices for one pose of every GPU-skinned actor. It excludes camera and instance data. Vertex and weight streams are uploaded on mount. The renderer uses per-joint bounds to cull moving limbs conservatively. Unlit textures with white vertex colors and zero emission use a shorter path when the instance transforms permit it. Ink, wireframe and lit materials still use the posed geometry.
+
+A mounted renderer's CPU scene keeps mount-time vertices for GPU skins. Use `World::pose` or `Rig::pose` when you need deformed CPU geometry. Replacing the complete vertex stream with `setVertices` returns the mounted scene to CPU skinning until the next mount. The Three.js adapter's live pose baking is separate.
 
 ## Bring an existing Three.js project
 
@@ -89,7 +119,7 @@ The adapter reads live Three.js objects. Keep Three.js installed while those obj
 | --- | --- |
 | Meshes and cameras | Triangle BufferGeometry, indexed or non-indexed, groups, parent transforms, InstancedMesh, perspective and orthographic cameras |
 | Materials | Shared handles, independent clones, basic and standard fields, UV0, base color, normal, packed roughness/metallic and emissive maps. Lighting uses Kōmyō presets |
-| Animation | Live Three.js skin and morph positions through CPU baking with flat normals. Rust GLB rigs accept local rotations. Embedded clip playback and automatic GLB morph import are pending |
+| Animation | Live Three.js skin and morph positions through CPU baking with flat normals. Rust GLB rigs accept local rotations. Embedded LINEAR rotation clips, looping, shortest-arc interpolation and crossfades are available. GLB morph import is pending |
 | Binary glTF | Embedded PNG, JPEG and WebP, mesh quantization, selected texture transforms, unlit and emissive strength. No external files, Draco or sparse accessors |
 | VRM 0.x and 1.0 | Humanoid bone tables, orientation and compatible glTF skins. MToon, expression bindings, spring bones and VRMA playback need separate work |
 | Custom rendering | Existing GLSL, TSL, node materials, post stacks, fog, scene lights, environments and arbitrary plugins require ports. No automatic React Three Fiber integration |
@@ -110,7 +140,7 @@ The preparation tool is for trusted, embedded Meshopt and KTX2 inputs. KTX2 conv
 
 ## Build and verify
 
-Use Node.js 22, Python 3, Rust and the pinned wasm-bindgen CLI. Playwright can use its own Chromium or the binary named by `CHROMIUM_PATH`.
+Use Node.js 22, Python 3, Rust and the pinned wasm-bindgen CLI. The supplied browser builds use WebAssembly SIMD. To build for older hosts, set `KOMYO_SIMD=0` when running the build script. Playwright can use its own Chromium or the binary named by `CHROMIUM_PATH`.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -126,15 +156,16 @@ node tests/browser.mjs
 for backend in webgpu webgl2; do
   node tests/bridge.mjs "$backend"
   node tests/hoshi.mjs "$backend"
+  node tests/skin.mjs "$backend"
 done
 bash scripts/package.sh
 ```
 
-For an optional local character test, run `node tests/rig.mjs webgpu first.glb second.glb` with two prepared humanoids. It checks actor independence, pose rejection and exact return to rest. The models and screenshots stay in memory.
+The synthetic `tests/skin.mjs` fixture checks GLB playback, crossfades, CPU fallback, a scaled skeleton, the 16-bit index boundary and the visible results of seven material and rendering modes. For an optional local character test, run `node tests/rig.mjs webgpu first.glb second.glb` with two prepared humanoids. It checks actor independence, pose rejection and exact return to rest. The models and screenshots stay in memory.
 
 ## Performance
 
-`node tools/compare.mjs` draws 400 visible unlit cubes with 4,800 triangles. [One recorded run](docs/benchmark.json) used Chromium 156, SwiftShader WebGL 2, 320 × 320 pixels, eight warmups and 24 samples per path. Timings cover CPU submission. Setup, GPU completion and readback are excluded.
+`node tools/compare.mjs` draws 400 visible unlit cubes with 4,800 triangles. [The 0.1.0 baseline](docs/benchmark.json) used Chromium 156, SwiftShader WebGL 2, 320 × 320 pixels, eight warmups and 24 samples per path. Timings cover CPU submission. Setup, GPU completion and readback are excluded.
 
 | Path | Color draws | Total WebGL draws | Median | p95 |
 | --- | ---: | ---: | ---: | ---: |

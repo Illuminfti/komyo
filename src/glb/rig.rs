@@ -14,10 +14,16 @@ use crate::{
 pub(super) struct Palette {
     binds: Vec<(usize, Mat4)>,
     pub matrices: Vec<Mat4>,
+    staged: Vec<Mat4>,
 }
 
 impl Palette {
-    pub fn new(source: &Skin, worlds: &[Option<Mat4>], data: &Data<'_>) -> Result<Self> {
+    pub fn new(
+        source: &Skin,
+        worlds: &[Option<Mat4>],
+        data: &Data<'_>,
+        live: bool,
+    ) -> Result<Self> {
         ensure!(!source.joints.is_empty(), "empty skin");
         let matrices = source
             .inverse_bind_matrices
@@ -39,15 +45,22 @@ impl Palette {
             binds.push((id, bind));
         }
         let mut palette = Self {
-            matrices: vec![Mat4::IDENTITY; binds.len()],
+            // Only a live rig needs a second buffer after the first commit.
+            matrices: if live {
+                vec![Mat4::IDENTITY; binds.len()]
+            } else {
+                Vec::new()
+            },
+            staged: vec![Mat4::IDENTITY; binds.len()],
             binds,
         };
-        palette.update(worlds)?;
+        palette.stage(worlds)?;
+        palette.commit();
         Ok(palette)
     }
 
-    fn update(&mut self, worlds: &[Option<Mat4>]) -> Result<()> {
-        for (&(id, bind), matrix) in self.binds.iter().zip(&mut self.matrices) {
+    fn stage(&mut self, worlds: &[Option<Mat4>]) -> Result<()> {
+        for (&(id, bind), matrix) in self.binds.iter().zip(&mut self.staged) {
             let world = worlds
                 .get(id)
                 .copied()
@@ -58,12 +71,17 @@ impl Palette {
         }
         Ok(())
     }
+
+    fn commit(&mut self) {
+        std::mem::swap(&mut self.matrices, &mut self.staged);
+    }
 }
 
 pub(super) struct Binding {
     geometry: usize,
     skin: usize,
     flat: bool,
+    weighted: bool,
     rest: Vec<Vertex>,
     influences: Vec<Influence>,
     scratch: Vec<Vertex>,
@@ -75,16 +93,44 @@ impl Binding {
             geometry,
             skin,
             flat,
+            weighted: true,
             rest: Vec::with_capacity(len),
             influences: Vec::with_capacity(len),
-            scratch: vec![Vertex::default(); len],
+            scratch: Vec::new(),
         }
     }
 
     pub fn push(&mut self, rest: Vertex, influence: Influence) {
+        // Import validates finite attributes, joint indices and nonnegative
+        // weights via skin_vertex. Zero weights have special CPU semantics.
+        self.weighted &= influence.weights.iter().any(|&weight| weight > 0.0);
         self.rest.push(rest);
         self.influences.push(influence);
     }
+
+    fn stage(&mut self, palette: &[Mat4]) -> Result<()> {
+        // GPU-only actors never need a second CPU pose buffer.
+        self.scratch.resize(self.rest.len(), Vertex::default());
+        motion::deform(
+            &self.rest,
+            &self.influences,
+            palette,
+            &[],
+            &mut self.scratch,
+        )?;
+        if self.flat {
+            for triangle in self.scratch.chunks_exact_mut(3) {
+                flat_normal(triangle);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Skinning {
+    Cpu,
+    Gpu,
 }
 
 /// A reusable rotation rig for the original scene layout returned by [`rigged_glb`].
@@ -95,7 +141,8 @@ pub struct Rig {
     pub(super) humanoid: std::collections::BTreeMap<String, usize>,
     pub(super) nodes: Vec<Node>,
     pub(super) order: Vec<(usize, Option<usize>)>,
-    pub(super) worlds: Vec<Option<Mat4>>,
+    // Scratch only. Every reachable node is overwritten in parent-first order.
+    pub(super) staged_worlds: Vec<Option<Mat4>>,
     pub(super) palettes: HashMap<usize, Palette>,
     pub(super) bindings: Vec<Binding>,
     // Each draw points at a geometry and, for rigid meshes, a transform node.
@@ -141,6 +188,38 @@ impl Rig {
         self.bindings.iter().map(|binding| binding.geometry)
     }
 
+    // A 16 KiB uniform buffer can hold this many 4x4 matrices.
+    pub(crate) const GPU_MAX_JOINTS: usize = 256;
+
+    pub(crate) fn gpu_compatible(&self) -> bool {
+        !self.bindings.is_empty()
+            && self.bindings.iter().all(|b| !b.flat && b.weighted)
+            && self
+                .palettes
+                .values()
+                .all(|p| (1..=Self::GPU_MAX_JOINTS).contains(&p.matrices.len()))
+    }
+
+    /// Actor-local geometry, source skin ID, unposed vertices and raw weights.
+    /// As in CPU skinning, divide each weight by the vertex sum before use.
+    pub(crate) fn gpu_bindings(
+        &self,
+    ) -> impl Iterator<Item = (usize, usize, &[Vertex], &[Influence])> {
+        self.bindings.iter().map(|b| {
+            (
+                b.geometry,
+                b.skin,
+                b.rest.as_slice(),
+                b.influences.as_slice(),
+            )
+        })
+    }
+
+    /// Last committed pose for a skin ID from `gpu_bindings`, before actor placement.
+    pub(crate) fn palette(&self, skin: usize) -> &[Mat4] {
+        &self.palettes[&skin].matrices
+    }
+
     /// Apply absolute local rotations in [`Self::rotations`] order. The normal
     /// path reuses all buffers. It never reloads images or compounds a prior pose.
     /// Rigid nodes update their instance transforms. Skinned geometry is baked in
@@ -155,6 +234,7 @@ impl Rig {
             &mut scene.geometries,
             local_rotations,
             Mat4::IDENTITY,
+            Skinning::Cpu,
         )
     }
     pub(crate) fn pose_parts(
@@ -163,7 +243,12 @@ impl Rig {
         geometries: &mut [crate::Geometry],
         local_rotations: &[f32],
         root: Mat4,
+        skinning: Skinning,
     ) -> Result<()> {
+        ensure!(
+            skinning == Skinning::Cpu || self.gpu_compatible(),
+            "rig requires CPU skinning"
+        );
         ensure!(
             local_rotations.len() == 4 * self.nodes.len(),
             "expected one quaternion per node"
@@ -182,11 +267,11 @@ impl Rig {
                 Some(rotation)
             };
             let base = parent
-                .and_then(|i| self.worlds[i])
+                .and_then(|i| self.staged_worlds[i])
                 .unwrap_or(Mat4::IDENTITY);
             let world = base * node.local(override_rotation)?;
             ensure!(world.is_finite(), "non-finite node transform");
-            self.worlds[id] = Some(world);
+            self.staged_worlds[id] = Some(world);
         }
         for (&(geometry, node), instance) in self.draws.iter().zip(instances.iter()) {
             ensure!(
@@ -195,7 +280,7 @@ impl Rig {
             );
             if let Some(id) = node {
                 ensure!(
-                    self.worlds[id]
+                    self.staged_worlds[id]
                         .is_some_and(|world| crate::scene::affine(world)
                             && crate::scene::affine(root * world)),
                     "invalid rigid transform"
@@ -203,7 +288,7 @@ impl Rig {
             }
         }
         for palette in self.palettes.values_mut() {
-            palette.update(&self.worlds)?;
+            palette.stage(&self.staged_worlds)?;
         }
         for binding in &mut self.bindings {
             let target = &geometries[binding.geometry];
@@ -211,31 +296,26 @@ impl Rig {
                 target.vertices.len() == binding.rest.len(),
                 "rig vertex count mismatch"
             );
-            let palette = &self.palettes[&binding.skin].matrices;
-            motion::deform(
-                &binding.rest,
-                &binding.influences,
-                palette,
-                &[],
-                &mut binding.scratch,
-            )?;
-            if binding.flat {
-                for triangle in binding.scratch.chunks_exact_mut(3) {
-                    flat_normal(triangle);
-                }
+            if skinning == Skinning::Cpu {
+                binding.stage(&self.palettes[&binding.skin].staged)?;
             }
         }
 
         // All fallible work precedes the commit. Keep user-owned UVs and colors.
-        for binding in &self.bindings {
-            let vertices = &mut geometries[binding.geometry].vertices;
-            for (dest, src) in vertices.iter_mut().zip(&binding.scratch) {
-                dest.position = src.position;
-                dest.normal = src.normal;
+        for palette in self.palettes.values_mut() {
+            palette.commit();
+        }
+        if skinning == Skinning::Cpu {
+            for binding in &self.bindings {
+                let vertices = &mut geometries[binding.geometry].vertices;
+                for (dest, src) in vertices.iter_mut().zip(&binding.scratch) {
+                    dest.position = src.position;
+                    dest.normal = src.normal;
+                }
             }
         }
         for (&(_, node), instance) in self.draws.iter().zip(instances.iter_mut()) {
-            if let Some(world) = node.and_then(|id| self.worlds[id]) {
+            if let Some(world) = node.and_then(|id| self.staged_worlds[id]) {
                 instance.transform = world;
             }
         }

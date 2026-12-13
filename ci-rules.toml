@@ -80,7 +80,7 @@ timeout_secs = 90
 id = "webgl2-viewer-and-bridge"
 kind = "e2e"
 stage = "pr"
-command = "node tests/browser.mjs webgl2 && node tests/bridge.mjs webgl2 && node tests/hoshi.mjs webgl2"
+command = "node tests/browser.mjs webgl2 && node tests/bridge.mjs webgl2 && node tests/hoshi.mjs webgl2 && node tests/skin.mjs webgl2"
 timeout_secs = 600
 
 [[checks]]
@@ -94,7 +94,7 @@ timeout_secs = 600
 id = "webgpu-viewer-and-bridge"
 kind = "e2e"
 stage = "overnight"
-command = "node tests/browser.mjs webgpu && node tests/bridge.mjs webgpu && node tests/hoshi.mjs webgpu"
+command = "node tests/browser.mjs webgpu && node tests/bridge.mjs webgpu && node tests/hoshi.mjs webgpu && node tests/skin.mjs webgpu"
 timeout_secs = 600
 
 [[budgets.size]]

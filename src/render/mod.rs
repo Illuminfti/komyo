@@ -3,8 +3,11 @@
 mod native;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{save_frame, save_png};
+mod pipelines;
 mod plan;
+use pipelines::{Kind, Pipelines};
 mod resources;
+mod skin;
 use crate::{Armillary, Bounds, Material, Scene, Vertex};
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
@@ -151,6 +154,7 @@ impl Targets {
 struct Resident {
     previous: Option<Frame>,
     actors: Vec<crate::world::Actor>,
+    skins: skin::Skins,
     scene: Scene,
     meshes: Vec<Mesh>,
     surfaces: Surfaces,
@@ -163,7 +167,7 @@ impl Resident {
     fn new(
         d: &gpu::Device,
         q: &gpu::Queue,
-        layout: &gpu::BindGroupLayout,
+        layout: &resources::MaterialLayout,
         scene: Scene,
     ) -> Result<Self> {
         scene.validate()?;
@@ -195,6 +199,7 @@ impl Resident {
             surfaces,
             animation: None,
             actors: Vec::new(),
+            skins: skin::Skins::default(),
             previous: None,
         })
     }
@@ -206,14 +211,13 @@ pub struct Renderer {
     queue: gpu::Queue,
     frame: gpu::Buffer,
     camera: gpu::BindGroup,
-    mat_layout: gpu::BindGroupLayout,
+    mat_layout: resources::MaterialLayout,
     post_layout: gpu::BindGroupLayout,
     shadow_map: gpu::TextureView,
     shadow_group: gpu::BindGroup,
-    shadow: gpu::RenderPipeline,
-    solid: gpu::RenderPipeline,
-    blend: gpu::RenderPipeline,
-    wire: gpu::RenderPipeline,
+    skinned_globals: gpu::BindGroupLayout,
+    regular: Pipelines,
+    skinned: Pipelines,
     post: gpu::RenderPipeline,
     color: Format,
     srgb: bool,
@@ -221,95 +225,6 @@ pub struct Renderer {
     content: Resident,
 }
 
-fn pipeline(
-    d: &gpu::Device,
-    layout: &gpu::PipelineLayout,
-    shader: &gpu::ShaderModule,
-    kind: &str,
-    color: Format,
-) -> gpu::RenderPipeline {
-    let shadow = kind == "shadow";
-    let wire = kind == "wire";
-    let blend = kind == "blend";
-    let post = kind == "post";
-    let buffers = [
-        gpu::VertexBufferLayout {
-            array_stride: size_of::<Vertex>() as u64,
-            step_mode: gpu::VertexStepMode::Vertex,
-            attributes: &gpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4],
-        },
-        gpu::VertexBufferLayout {
-            array_stride: size_of::<Pose>() as u64,
-            step_mode: gpu::VertexStepMode::Instance,
-            attributes: &gpu::vertex_attr_array![4=>Float32x4,5=>Float32x4,6=>Float32x4,7=>Float32x4,8=>Float32x4,9=>Float32x4,10=>Float32x4],
-        },
-    ];
-    let buffers = buffers.map(Some);
-    let targets = [Some(gpu::ColorTargetState {
-        format: color,
-        blend: blend.then_some(gpu::BlendState::ALPHA_BLENDING),
-        write_mask: gpu::ColorWrites::ALL,
-    })];
-    d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
-        label: Some(kind),
-        layout: Some(layout),
-        vertex: gpu::VertexState {
-            module: shader,
-            entry_point: Some(if shadow {
-                "vs_shadow"
-            } else if post {
-                "vs_post"
-            } else {
-                "vs_main"
-            }),
-            buffers: if post { &[] } else { &buffers },
-            compilation_options: gpu::PipelineCompilationOptions::default(),
-        },
-        primitive: gpu::PrimitiveState {
-            topology: if wire {
-                gpu::PrimitiveTopology::LineList
-            } else {
-                gpu::PrimitiveTopology::TriangleList
-            },
-            ..Default::default()
-        },
-        depth_stencil: (!post).then_some(gpu::DepthStencilState {
-            format: DEPTH,
-            depth_write_enabled: Some(!blend),
-            depth_compare: Some(gpu::CompareFunction::LessEqual),
-            stencil: gpu::StencilState::default(),
-            bias: if shadow {
-                gpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 2.,
-                    clamp: 0.,
-                }
-            } else {
-                gpu::DepthBiasState::default()
-            },
-        }),
-        multisample: gpu::MultisampleState {
-            count: if shadow || post { 1 } else { 4 },
-            ..Default::default()
-        },
-        fragment: Some(gpu::FragmentState {
-            module: shader,
-            entry_point: Some(if shadow {
-                "fs_shadow"
-            } else if post {
-                "fs_post"
-            } else if wire {
-                "fs_wire"
-            } else {
-                "fs_main"
-            }),
-            targets: if shadow { &[] } else { &targets },
-            compilation_options: gpu::PipelineCompilationOptions::default(),
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
-}
 impl Renderer {
     /// # Errors
     /// The scene and target dimensions must pass validation.
@@ -325,17 +240,7 @@ impl Renderer {
         let frame = uniform(d, size_of::<Frame>());
         let globals = layout(d, &[uniform_entry()]);
         let camera = bind(d, &globals, &[frame.as_entire_binding()]);
-        let mat_layout = layout(
-            d,
-            &[
-                uniform_entry(),
-                sampler_entry(1, false),
-                texture_entry(2, false),
-                texture_entry(3, false),
-                texture_entry(4, false),
-                texture_entry(5, false),
-            ],
-        );
+        let mat_layout = resources::material_layout(d);
         let content = Resident::new(d, &queue, &mat_layout, scene)?;
         let shadow_layout = layout(d, &[texture_entry(0, true), sampler_entry(1, true)]);
         let shadow_map = image_view(d, [SHADOW; 2], DEPTH, 1, true);
@@ -354,39 +259,33 @@ impl Renderer {
             ],
         );
         let post_layout = layout(d, &[texture_entry(0, false), sampler_entry(1, false)]);
-        let make_layout = |groups: &[Option<&gpu::BindGroupLayout>]| {
-            d.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: groups,
-                immediate_size: 0,
-            })
-        };
-        let main_layout = make_layout(&[Some(&globals), Some(&mat_layout), Some(&shadow_layout)]);
+        let skinned_globals = resources::skin_layout(d);
         let shader = d.create_shader_module(gpu::include_wgsl!("scene.wgsl"));
-        let post_shader = d.create_shader_module(gpu::include_wgsl!("post.wgsl"));
         // Float render targets require an optional extension on WebGL 2.
         let color = if d.adapter_info().backend == gpu::Backend::Gl {
             Format::Rgba8Unorm
         } else {
             Format::Rgba16Float
         };
-        let solid = pipeline(d, &main_layout, &shader, "solid", color);
-        let blend = pipeline(d, &main_layout, &shader, "blend", color);
-        let wire = pipeline(d, &main_layout, &shader, "wire", color);
-        let shadow = pipeline(
+        let regular = Pipelines::new(
             d,
-            &make_layout(&[Some(&globals), Some(&mat_layout)]),
+            &globals,
+            &mat_layout,
+            &shadow_layout,
             &shader,
-            "shadow",
             color,
+            false,
         );
-        let post = pipeline(
+        let skinned = Pipelines::new(
             d,
-            &make_layout(&[Some(&globals), Some(&post_layout)]),
-            &post_shader,
-            "post",
-            format,
+            &skinned_globals,
+            &mat_layout,
+            &shadow_layout,
+            &shader,
+            color,
+            true,
         );
+        let post = pipelines::post(d, &globals, &post_layout, format, color);
         let targets = Targets::new(d, size, color, &post_layout);
         Ok(Self {
             device,
@@ -397,10 +296,9 @@ impl Renderer {
             post_layout,
             shadow_map,
             shadow_group,
-            shadow,
-            solid,
-            blend,
-            wire,
+            skinned_globals,
+            regular,
+            skinned,
             post,
             color,
             srgb: format.is_srgb(),
@@ -416,6 +314,13 @@ impl Renderer {
     pub fn queue(&self) -> &gpu::Queue {
         &self.queue
     }
+    /// Number of joint bytes written by posing every GPU-skinned actor once.
+    #[must_use]
+    pub fn palette_bytes(&self) -> usize {
+        self.content.skins.bytes
+    }
+    /// Resident CPU scene. Mounted GPU skins retain their mount-time vertices
+    /// here. Use `World::pose` before mounting for CPU geometry access.
     #[must_use]
     pub fn scene(&self) -> &Scene {
         &self.content.scene
@@ -435,7 +340,20 @@ impl Renderer {
     /// Invalid or empty scenes leave the current world mounted.
     pub fn mount(&mut self, world: crate::World) -> Result<()> {
         self.load(world.scene)?;
-        self.content.actors = world.actors;
+        let c = &mut self.content;
+        c.actors = world.actors;
+        c.skins = skin::Skins::new(
+            &self.device,
+            &self.queue,
+            &self.skinned_globals,
+            &self.frame,
+            &c.actors,
+            &c.meshes,
+            &c.scene,
+        );
+        for (id, actor) in c.actors.iter().enumerate() {
+            c.skins.update(&self.queue, id, actor, &mut c.plan);
+        }
         Ok(())
     }
     /// # Errors
@@ -453,6 +371,12 @@ impl Renderer {
     pub fn pose_actor(&mut self, id: usize, rotations: &[f32]) -> Result<()> {
         let c = &mut self.content;
         let actor = c.actors.get_mut(id).context("unknown actor")?;
+        if c.skins.active(id) {
+            actor.pose_gpu(&mut c.scene, rotations)?;
+            c.skins.update(&self.queue, id, actor, &mut c.plan);
+            c.previous = None;
+            return Ok(());
+        }
         actor.pose(&mut c.scene, rotations)?;
         c.previous = None;
         let offset = actor.geometry.start;
@@ -509,6 +433,9 @@ impl Renderer {
                     .map(crate::Geometry::bounds)
                     .collect(),
             );
+            for (id, actor) in c.actors.iter().enumerate() {
+                c.skins.update(&self.queue, id, actor, &mut c.plan);
+            }
         }
         Ok(())
     }
@@ -534,6 +461,7 @@ impl Renderer {
             return Ok(());
         }
         c.previous = None;
+        c.skins.independent = true;
         for (i, m) in c.scene.instances.iter_mut().zip(matrices.chunks_exact(16)) {
             i.transform = Mat4::from_cols_slice(m);
         }
@@ -555,9 +483,14 @@ impl Renderer {
                 && values.iter().all(|x| x.is_finite()),
             "invalid vertex stream"
         );
-        for (g, m) in c.scene.geometries.iter_mut().zip(&c.meshes) {
+        // An explicit CPU stream supersedes the rest vertices on the GPU.
+        c.skins = skin::Skins::default();
+        for (g, m) in c.scene.geometries.iter_mut().zip(&mut c.meshes) {
             let (new, rest) = vertices.split_at(g.vertices.len());
             vertices = rest;
+            m.white = new
+                .iter()
+                .all(|v| v.color.map(f32::to_bits) == [1f32.to_bits(); 4]);
             g.vertices.copy_from_slice(new);
             self.queue
                 .write_buffer(&m.vertices, 0, bytemuck::cast_slice(new));
@@ -572,6 +505,7 @@ impl Renderer {
     /// The rig must match the resident scene. See [`crate::Rig::pose`].
     pub fn pose(&mut self, rig: &mut crate::Rig, rotations: &[f32]) -> Result<()> {
         let c = &mut self.content;
+        ensure!(c.skins.bytes == 0, "use pose_actor for a mounted GPU rig");
         rig.pose(&mut c.scene, rotations)?;
         for id in rig.skinned_geometries() {
             self.queue.write_buffer(
@@ -623,6 +557,11 @@ impl Renderer {
         if changed {
             self.queue
                 .write_buffer(&self.frame, 0, bytemuck::bytes_of(&frame));
+            c.skins.project(
+                &self.queue,
+                &c.actors,
+                Mat4::from_cols_array_2d(&frame.view_proj),
+            );
             c.plan.collect(
                 &c.scene,
                 Mat4::from_cols_array_2d(&frame.view_proj),
@@ -674,38 +613,68 @@ impl Renderer {
                 }),
                 ..Default::default()
             });
-            pass.set_bind_group(0, &self.camera, &[]);
             if !shadow {
                 pass.set_bind_group(2, &self.shadow_group, &[]);
             }
+            let mut bound_actor = None;
             for batch in &c.plan.batches {
                 let blend = c.scene.materials[batch.material].blend;
                 if shadow && blend {
                     continue;
                 }
                 let mesh = &c.meshes[batch.geometry];
-                pass.set_pipeline(if shadow {
-                    &self.shadow
-                } else if camera.wireframe {
-                    &self.wire
-                } else if blend {
-                    &self.blend
+                let stream = c.skins.get(batch.geometry);
+                let pipelines = if stream.is_some() {
+                    &self.skinned
                 } else {
-                    &self.solid
-                });
-                pass.set_bind_group(1, &c.surfaces.groups[batch.material], &[]);
+                    &self.regular
+                };
+                let m = &c.scene.materials[batch.material];
+                let kind = Kind::choose(
+                    m,
+                    camera,
+                    shadow,
+                    mesh,
+                    batch.front,
+                    stream.is_some() && !c.skins.independent,
+                );
+                let project = kind.projected();
+                pass.set_pipeline(pipelines.get(&self.device, kind));
+                let groups = &c.surfaces.groups[batch.material];
+                pass.set_bind_group(1, groups.select(project), &[]);
+                if let Some(stream) = stream {
+                    pass.set_bind_group(0, &stream.group, &[]);
+                    let packed = c.skins.mesh(stream);
+                    if project {
+                        if bound_actor != Some(stream.actor) {
+                            pass.set_vertex_buffer(0, packed.vertices.slice(..));
+                            pass.set_index_buffer(packed.indices.slice(..), packed.format);
+                            bound_actor = Some(stream.actor);
+                        }
+                        pass.draw_indexed(
+                            stream.start..stream.start + mesh.count,
+                            0,
+                            0..batch.range.end - batch.range.start,
+                        );
+                        continue;
+                    }
+                    pass.set_vertex_buffer(2, packed.vertices.slice(stream.offset..));
+                } else {
+                    pass.set_bind_group(0, &self.camera, &[]);
+                }
+                bound_actor = None;
                 pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                 pass.set_vertex_buffer(
                     1,
                     c.poses
                         .slice(u64::from(batch.range.start) * size_of::<Pose>() as u64..),
                 );
-                let (indices, count) = if camera.wireframe {
-                    (&mesh.wire, mesh.count * 2)
+                let (indices, count, format) = if camera.wireframe {
+                    (&mesh.wire, mesh.count * 2, gpu::IndexFormat::Uint32)
                 } else {
-                    (&mesh.solid, mesh.count)
+                    (&mesh.solid, mesh.count, mesh.format)
                 };
-                pass.set_index_buffer(indices.slice(..), gpu::IndexFormat::Uint32);
+                pass.set_index_buffer(indices.slice(..), format);
                 pass.draw_indexed(0..count, 0, 0..batch.range.end - batch.range.start);
             }
         }

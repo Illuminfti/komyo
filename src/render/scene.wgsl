@@ -131,3 +131,97 @@ fn linear_color(rgb:vec3f)->vec3f{
 @fragment fn fs_wire(v:Out)->@location(0) vec4f{
     return vec4f(sqrt(max(mat.base.rgb*v.color.rgb,vec3f(0.)))+vec3f(0.11,0.085,0.045),1.);
 }
+
+// Vertex-only uniforms fit the minimum 16 KiB WebGL 2 uniform block.
+@group(0) @binding(1) var<uniform> joints: array<mat4x4f,256>;
+struct Weights {
+    @location(11) index: vec4u,
+    @location(12) weight: vec4f,
+}
+fn skin(w: Weights) -> mat4x4f {
+    var m = joints[w.index.x]*w.weight.x;
+    if w.weight.y>0. { m += joints[w.index.y]*w.weight.y; }
+    if w.weight.z>0. { m += joints[w.index.z]*w.weight.z; }
+    if w.weight.w>0. { m += joints[w.index.w]*w.weight.w; }
+    return m;
+}
+fn posed(v: In, w: Weights) -> In {
+    var result = v;
+    let m = skin(w);
+    result.p = (m * vec4f(v.p,1.)).xyz;
+    // Remove uniform scale before taking cofactors to keep tiny assets'
+    // normal directions when the actor placement scales them back up.
+    let sizes = max(max(abs(m[0].xyz),abs(m[1].xyz)),abs(m[2].xyz));
+    let scale = max(max(sizes.x,sizes.y),sizes.z);
+    let divisor = select(1.,scale,scale>0.);
+    let a = m[0].xyz/divisor;
+    let b = m[1].xyz/divisor;
+    let c = m[2].xyz/divisor;
+    // Inverse transpose up to a positive scalar, removed by normalization.
+    let cof = mat3x3f(cross(b,c),cross(c,a),cross(a,b));
+    let det = dot(a,cof[0]);
+    let n = select(mat3x3f(a,b,c)*v.n, (cof*v.n)*sign(det), det != 0.);
+    let mag = max(max(abs(n.x),abs(n.y)),abs(n.z));
+    result.n = select(v.n, safe_unit(n/select(1.,mag,mag>0.)), mag>0.);
+    return result;
+}
+@vertex fn vs_skin(v: In, w: Weights) -> Out { return vertex(posed(v,w),frame.vp); }
+@vertex fn vs_skin_shadow(v: In, w: Weights) -> Out {
+    var p = v;
+    p.p = (skin(w) * vec4f(v.p,1.)).xyz;
+    return vertex(p,frame.light_vp);
+}
+
+// Unlit geometry has no normal, shadow, roughness or view-space work.
+struct ColorOut {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f, @location(1) color: vec4f, @location(2) handed: f32,
+}
+fn color_vertex(v: In, p: vec3f) -> ColorOut {
+    let model = mat4x4f(v.a,v.b,v.c,v.d);
+    return ColorOut(frame.vp*(model*vec4f(p,1.)),v.uv,v.color,sign(dot(cross(v.a.xyz,v.b.xyz),v.c.xyz)));
+}
+@vertex fn vs_color(v: In) -> ColorOut { return color_vertex(v,v.p); }
+@vertex fn vs_skin_color(v: In, w: Weights) -> ColorOut {
+    return color_vertex(v,(skin(w)*vec4f(v.p,1.)).xyz);
+}
+@fragment fn fs_color(v: ColorOut,@builtin(front_facing) front:bool) -> @location(0) vec4f {
+    let albedo = textureSample(base_map,linear_sampler,uv(v.uv,0u));
+    let alpha = mat.base.a*v.color.a*albedo.a;
+    let glow = mat.emission.xyz*linear_color(textureSample(emissive_map,linear_sampler,uv(v.uv,6u)).rgb);
+    if alpha<mat.options.z || (front != (v.handed > 0.) && mat.flags.z<0.5) { discard; }
+    return vec4f(linear_color(albedo.rgb)*mat.base.rgb*v.color.rgb + glow, select(1.,alpha,mat.flags.y>0.5));
+}
+// Opaque draws without emission can use early depth rejection. Mirrored
+// single-sided batches keep the general fragment-side orientation check.
+struct TexturedIn {
+    @location(0) p: vec3f, @location(2) uv: vec2f,
+    @location(4) a: vec4f, @location(5) b: vec4f, @location(6) c: vec4f, @location(7) d: vec4f,
+}
+struct TexturedOut {
+    @builtin(position) clip: vec4f, @location(0) uv: vec2f,
+}
+fn textured(v: TexturedIn, p: vec3f) -> TexturedOut {
+    let model = mat4x4f(v.a,v.b,v.c,v.d);
+    return TexturedOut(frame.vp*(model*vec4f(p,1.)),v.uv);
+}
+@vertex fn vs_opaque(v: TexturedIn) -> TexturedOut { return textured(v,v.p); }
+@vertex fn vs_skin_opaque(v: TexturedIn, w: Weights) -> TexturedOut {
+    return textured(v,(skin(w)*vec4f(v.p,1.)).xyz);
+}
+@fragment fn fs_opaque(v: TexturedOut) -> @location(0) vec4f {
+    let rgb = textureSample(base_map,linear_sampler,uv(v.uv,0u)).rgb;
+    return vec4f(linear_color(rgb)*mat.base.rgb,1.);
+}
+
+@group(0) @binding(2) var<uniform> actor_vp: mat4x4f;
+@vertex fn vs_projected(@location(0) p: vec3f, @location(2) coord: vec2f, w: Weights) -> TexturedOut {
+    let point = (skin(w)*vec4f(p,1.)).xyz;
+    return TexturedOut(actor_vp*vec4f(point,1.),coord);
+}
+@fragment fn fs_cutout(v: TexturedOut) -> @location(0) vec4f {
+    let c = textureSample(base_map,linear_sampler,uv(v.uv,0u));
+    let alpha = mat.base.a*c.a;
+    if alpha<mat.options.z { discard; }
+    return vec4f(linear_color(c.rgb)*mat.base.rgb,select(1.,alpha,mat.flags.y>0.5));
+}

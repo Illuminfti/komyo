@@ -3,7 +3,7 @@ use glam::{Mat4, Quat, Vec3};
 use serde_json::{Value, json};
 use std::io::Cursor;
 
-fn pack(mut doc: Value, mut bin: Vec<u8>) -> Vec<u8> {
+pub(super) fn pack(mut doc: Value, mut bin: Vec<u8>) -> Vec<u8> {
     doc["buffers"] = json!([{"byteLength":bin.len()}]);
     let mut json = serde_json::to_vec(&doc).unwrap();
     json.resize(json.len().next_multiple_of(4), b' ');
@@ -23,7 +23,7 @@ fn pack(mut doc: Value, mut bin: Vec<u8>) -> Vec<u8> {
 
 // Three little-endian positions interleaved with a normalized opaque RGB
 // attribute, a padding byte, and a separate index view. No external fixtures.
-fn triangle() -> (Value, Vec<u8>) {
+pub(super) fn triangle() -> (Value, Vec<u8>) {
     let mut bin = Vec::new();
     for p in [Vec3::ZERO, Vec3::X, Vec3::Y] {
         for x in p.to_array() {
@@ -153,6 +153,11 @@ fn one_embedded_image_can_back_two_independent_maps() {
 }
 
 fn skinned_triangle() -> Vec<u8> {
+    let (doc, bin) = skin_data();
+    pack(doc, bin)
+}
+
+fn skin_data() -> (Value, Vec<u8>) {
     let (mut doc, mut bin) = triangle();
     doc["nodes"] =
         json!([{"mesh":0,"skin":0,"translation":[9,0,0]}, {"name":"hinge","translation":[1,0,0]}]);
@@ -192,7 +197,127 @@ fn skinned_triangle() -> Vec<u8> {
     for x in Mat4::from_translation(-Vec3::X).to_cols_array() {
         bin.extend(x.to_le_bytes());
     }
-    pack(doc, bin)
+    (doc, bin)
+}
+
+// A smooth primitive with a rigid attachment on the hinge. The authored
+// position, initial baked position and rotated position are all different.
+fn smooth_actor() -> (Value, Vec<u8>) {
+    let (mut doc, mut bin) = skin_data();
+    doc["nodes"][1]["translation"] = json!([2, 0, 0]);
+    doc["nodes"][1]["children"] = json!([2]);
+    doc["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"mesh":0,"translation":[0,1,0]}));
+    doc["meshes"][0]["primitives"][0]["attributes"]["NORMAL"] = json!(1);
+    for i in 0..3 {
+        bin[16 * i + 12..16 * i + 15].copy_from_slice(&[0, 0, 255]);
+        bin[64 + 4 * i] = 128; // Positive non-unit sums are normalized during upload.
+    }
+    (doc, bin)
+}
+
+#[test]
+fn gpu_pose_matches_cpu_palette_and_moves_only_rigid_instances() {
+    let (doc, bin) = smooth_actor();
+    let bytes = pack(doc, bin);
+    let root = Mat4::from_translation(3.0 * Vec3::Z);
+    let mut world = crate::World::default();
+    world.add_glb(&bytes, Mat4::IDENTITY, false).unwrap();
+    let id = world.add_glb(&bytes, root, true).unwrap();
+    let rig = world.rig(id).unwrap();
+    assert!(rig.gpu_compatible());
+    let (geometry, skin, rest, influences) = rig.gpu_bindings().next().unwrap();
+    assert_eq!((geometry, skin, rest.len(), influences.len()), (0, 0, 3, 3));
+    assert_eq!(Vec3::from(rest[0].position), Vec3::ZERO);
+    assert_eq!(rig.palette(skin), &[Mat4::from_translation(Vec3::X)]);
+    let offset = world.actors[id].geometry.start;
+    let baked = &world.scene().geometries[offset].vertices;
+    assert_eq!(Vec3::from(baked[0].position), Vec3::X);
+    let original = bytemuck::cast_slice::<_, u8>(baked).to_vec();
+    let mut turn = rig.rotations();
+    turn[4..8].copy_from_slice(&Quat::from_rotation_z(1.0).to_array());
+    world.actors[id].pose_gpu(&mut world.scene, &turn).unwrap();
+    let rig = world.rig(id).unwrap();
+    let (mut cpu, mut reference) = super::rigged_glb(&bytes).unwrap();
+    reference.pose(&mut cpu, &turn).unwrap();
+    assert_eq!(rig.palette(skin), reference.palette(skin));
+    assert_eq!(world.scene().instances[2].transform, root);
+    assert_eq!(
+        world.scene().instances[3].transform,
+        root * cpu.instances[1].transform
+    );
+    let resident = &world.scene().geometries[offset].vertices;
+    assert_eq!(bytemuck::cast_slice::<_, u8>(resident), original);
+    let (_, _, rest, influences) = rig.gpu_bindings().next().unwrap();
+    let mut output = [crate::Vertex::default(); 3];
+    crate::motion::deform(rest, influences, rig.palette(skin), &[], &mut output).unwrap();
+    assert_eq!(
+        bytemuck::cast_slice::<_, u8>(&output),
+        bytemuck::cast_slice::<_, u8>(&cpu.geometries[0].vertices)
+    );
+}
+
+#[test]
+fn failed_joint_update_keeps_last_palette_and_rigid_attachment() {
+    let (mut doc, mut bin) = smooth_actor();
+    // Rotating joint 4 maps the doubled Y axis of its inverse bind onto
+    // the parent's large X scale. Only the second palette entry overflows.
+    doc["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .extend([json!({"scale":[2e38,1,1],"children":[4]}), json!({})]);
+    doc["scenes"][0]["nodes"] = json!([0, 1, 3]);
+    doc["skins"][0]["joints"] = json!([1, 4]);
+    doc["accessors"][5]["count"] = json!(2);
+    doc["bufferViews"][4]["byteLength"] = json!(128);
+    for x in Mat4::from_scale(Vec3::new(1., 2., 1.)).to_cols_array() {
+        bin.extend(x.to_le_bytes());
+    }
+    let mut world = crate::World::default();
+    let id = world
+        .add_glb(&pack(doc, bin), Mat4::IDENTITY, true)
+        .unwrap();
+    let rig = world.rig(id).unwrap();
+    let old = rig.palette(0).to_vec();
+    let attachment = world.scene().instances[1].transform;
+    let mut turn = rig.rotations();
+    let rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2).to_array();
+    turn[4..8].copy_from_slice(&rotation);
+    turn[16..20].copy_from_slice(&rotation);
+    let err = world.actors[id]
+        .pose_gpu(&mut world.scene, &turn)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "invalid skin transform");
+    assert_eq!(world.rig(id).unwrap().palette(0), old);
+    assert_eq!(world.scene().instances[1].transform, attachment);
+    turn[16..20].copy_from_slice(&Quat::IDENTITY.to_array());
+    world.actors[id].pose_gpu(&mut world.scene, &turn).unwrap();
+    assert_ne!(world.rig(id).unwrap().palette(0), old);
+    assert_ne!(world.scene().instances[1].transform, attachment);
+}
+
+#[test]
+fn gpu_eligibility_requires_smooth_weighted_geometry_and_bounded_palettes() {
+    assert!(!super::Rig::default().gpu_compatible());
+    assert!(
+        !super::rigged_glb(&skinned_triangle())
+            .unwrap()
+            .1
+            .gpu_compatible()
+    );
+    let (mut doc, mut bin) = smooth_actor();
+    bin[64] = 0;
+    let (mut scene, mut rig) = super::rigged_glb(&pack(doc.clone(), bin.clone())).unwrap();
+    assert!(!rig.gpu_compatible());
+    rig.pose(&mut scene, &rig.rotations()).unwrap();
+    bin[64] = 255;
+    for count in [256, 257] {
+        doc["skins"][0] = json!({"joints":vec![1; count]});
+        let (_, rig) = super::rigged_glb(&pack(doc.clone(), bin.clone())).unwrap();
+        assert_eq!(rig.gpu_compatible(), count == 256);
+    }
 }
 
 #[test]
@@ -252,7 +377,10 @@ fn live_skin_returns_to_rest_in_place_and_rejects_bad_poses() {
     assert_eq!(glam::Vec2::from(v.uv), glam::Vec2::new(0.25, 0.75));
     assert_eq!(vertices, scene.geometries[0].vertices.as_ptr());
     scene.geometries[0].vertices.pop();
-    assert!(rig.pose(&mut scene, &rest).is_err());
+    let palette = rig.palette(0).to_vec();
+    angles[4..8].copy_from_slice(&Quat::from_rotation_z(1.0).to_array());
+    assert!(rig.pose(&mut scene, &angles).is_err());
+    assert_eq!(rig.palette(0), palette);
 }
 
 #[test]

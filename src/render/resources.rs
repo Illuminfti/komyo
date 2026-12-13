@@ -12,8 +12,10 @@ use wgpu::{
 pub(super) struct Mesh {
     pub vertices: Buffer,
     pub solid: Buffer,
+    pub format: wgpu::IndexFormat,
     pub wire: Buffer,
     pub count: u32,
+    pub white: bool,
 }
 impl Mesh {
     pub fn new(d: &Device, g: &Geometry) -> Self {
@@ -22,20 +24,26 @@ impl Mesh {
             let [first, second, third] = [tri[0], tri[1], tri[2]];
             lines.extend_from_slice(&[first, second, second, third, third, first]);
         }
-        let buffer = |contents, usage| {
+        let buffer = |contents: &[u8], usage| {
             d.create_buffer_init(&util::BufferInitDescriptor {
                 label: None,
                 contents,
                 usage,
             })
         };
+        let (solid, format) = index_buffer(d, &g.indices, g.vertices.len());
         Self {
             vertices: buffer(
                 bytemuck::cast_slice(&g.vertices),
                 BufferUsages::VERTEX | BufferUsages::COPY_DST,
             ),
-            solid: buffer(bytemuck::cast_slice(&g.indices), BufferUsages::INDEX),
+            solid,
+            format,
             wire: buffer(bytemuck::cast_slice(&lines), BufferUsages::INDEX),
+            white: g
+                .vertices
+                .iter()
+                .all(|v| v.color.map(f32::to_bits) == [1f32.to_bits(); 4]),
             count: u32::try_from(g.indices.len()).expect("validated index budget"),
         }
     }
@@ -210,13 +218,27 @@ impl From<&Material> for SurfaceParams {
         }
     }
 }
+pub(super) struct SurfaceGroups {
+    pub full: BindGroup,
+    pub base: Option<BindGroup>,
+}
+
+impl SurfaceGroups {
+    pub fn select(&self, projected: bool) -> &BindGroup {
+        if projected {
+            self.base.as_ref().expect("projected material is unlit")
+        } else {
+            &self.full
+        }
+    }
+}
 pub(super) struct Surfaces {
     textures: Vec<TextureView>,
     sampler: Sampler,
-    pub groups: Vec<BindGroup>,
+    pub groups: Vec<SurfaceGroups>,
 }
 impl Surfaces {
-    pub fn new(d: &Device, q: &Queue, layout: &BindGroupLayout, scene: &Scene) -> Self {
+    pub fn new(d: &Device, q: &Queue, layout: &MaterialLayout, scene: &Scene) -> Self {
         let mut textures: Vec<_> = scene
             .textures
             .iter()
@@ -248,7 +270,7 @@ impl Surfaces {
         }
         s
     }
-    pub fn make(&self, d: &Device, layout: &BindGroupLayout, m: &Material) -> BindGroup {
+    pub fn make(&self, d: &Device, layout: &MaterialLayout, m: &Material) -> SurfaceGroups {
         let params = SurfaceParams::from(m);
         let b = d.create_buffer_init(&util::BufferInitDescriptor {
             label: None,
@@ -260,17 +282,87 @@ impl Surfaces {
                 &self.textures[v.map_or(self.textures.len() - 1, |t| t.texture)],
             )
         });
-        bind(
-            d,
-            layout,
-            &[
-                b.as_entire_binding(),
-                BindingResource::Sampler(&self.sampler),
-                color,
-                normal,
-                packed,
-                emissive,
-            ],
+        let entries = [
+            b.as_entire_binding(),
+            BindingResource::Sampler(&self.sampler),
+            color,
+            normal,
+            packed,
+            emissive,
+        ];
+        SurfaceGroups {
+            full: bind(d, &layout.full, &entries),
+            base: m.unlit.then(|| bind(d, &layout.base, &entries[..3])),
+        }
+    }
+}
+
+pub(super) struct MaterialLayout {
+    pub full: BindGroupLayout,
+    pub base: BindGroupLayout,
+}
+
+pub(super) fn material_layout(d: &Device) -> MaterialLayout {
+    let entries = [
+        uniform_entry(),
+        sampler_entry(1, false),
+        texture_entry(2, false),
+        texture_entry(3, false),
+        texture_entry(4, false),
+        texture_entry(5, false),
+    ];
+    MaterialLayout {
+        full: layout(d, &entries),
+        base: layout(d, &entries[..3]),
+    }
+}
+
+pub(super) fn skin_layout(d: &Device) -> BindGroupLayout {
+    let vertex_only = |binding| BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::VERTEX,
+        ..uniform_entry()
+    };
+    layout(d, &[uniform_entry(), vertex_only(1), vertex_only(2)])
+}
+
+pub(super) fn index_buffer(
+    d: &Device,
+    indices: &[u32],
+    count: usize,
+) -> (Buffer, wgpu::IndexFormat) {
+    let upload = |contents: &[u8]| {
+        d.create_buffer_init(&util::BufferInitDescriptor {
+            label: None,
+            contents,
+            usage: BufferUsages::INDEX,
+        })
+    };
+    if compact_indices(count) {
+        let compact: Vec<_> = indices
+            .iter()
+            .map(|&i| u16::try_from(i).expect("validated index"))
+            .collect();
+        (
+            upload(bytemuck::cast_slice(&compact)),
+            wgpu::IndexFormat::Uint16,
+        )
+    } else {
+        (
+            upload(bytemuck::cast_slice(indices)),
+            wgpu::IndexFormat::Uint32,
         )
     }
+}
+
+// WebGL 2 reserves 0xffff for primitive restart, even for triangle lists.
+// Keep the highest possible vertex index strictly below that sentinel.
+fn compact_indices(vertex_count: usize) -> bool {
+    u16::try_from(vertex_count).is_ok()
+}
+
+#[test]
+fn webgl_restart_index_uses_a_wider_buffer() {
+    assert!(compact_indices(65_535));
+    assert!(!compact_indices(65_536));
 }

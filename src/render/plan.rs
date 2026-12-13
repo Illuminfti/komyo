@@ -28,6 +28,7 @@ pub(super) struct Batch {
     pub geometry: usize,
     pub material: usize,
     pub range: Range<u32>,
+    pub front: bool,
 }
 pub(super) struct Plan {
     opaque: Vec<usize>,
@@ -43,7 +44,16 @@ impl Plan {
             .partition(|i| !scene.materials[scene.instances[*i].material].blend);
         opaque.sort_unstable_by_key(|i| {
             let x = scene.instances[*i];
-            (x.material, x.geometry)
+            let m = &scene.materials[x.material];
+            // Keep opaque shader and cull state together. Transparency keeps
+            // its camera-dependent order in collect().
+            (
+                m.unlit,
+                m.double_sided,
+                m.alpha_cutoff > 0.,
+                x.material,
+                x.geometry,
+            )
         });
         Self {
             opaque,
@@ -89,6 +99,7 @@ impl Plan {
                 continue;
             }
             let n = u32::try_from(self.poses.len()).expect("validated instance budget");
+            let front = Mat3::from_mat4(i.transform).determinant() > 0.;
             self.poses.push(Pose::from(i.transform));
             self.triangles += scene.geometries[i.geometry].indices.len() / 3;
             if let Some(last) = self.batches.last_mut()
@@ -96,12 +107,14 @@ impl Plan {
                 && last.material == i.material
                 && !scene.materials[i.material].blend
             {
+                last.front &= front;
                 last.range.end += 1;
             } else {
                 self.batches.push(Batch {
                     geometry: i.geometry,
                     material: i.material,
                     range: n..n + 1,
+                    front,
                 });
             }
         }
