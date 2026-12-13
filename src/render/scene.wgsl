@@ -1,0 +1,133 @@
+struct Frame {
+    vp: mat4x4f, light_vp: mat4x4f, eye: vec4f, sun: vec4f, options: vec4f,
+}
+struct Material {
+    base: vec4f, emission: vec4f, options: vec4f, flags: vec4f, rows: array<vec4f, 8>,
+}
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(1) @binding(0) var<uniform> mat: Material;
+@group(1) @binding(1) var linear_sampler: sampler;
+@group(1) @binding(2) var base_map: texture_2d<f32>;
+@group(1) @binding(3) var normal_map: texture_2d<f32>;
+@group(1) @binding(4) var mr_map: texture_2d<f32>;
+@group(1) @binding(5) var emissive_map: texture_2d<f32>;
+@group(2) @binding(0) var shadow_map: texture_depth_2d;
+@group(2) @binding(1) var comparison: sampler_comparison;
+struct In {
+    @location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) color: vec4f,
+    @location(4) a: vec4f, @location(5) b: vec4f, @location(6) c: vec4f, @location(7) d: vec4f,
+    @location(8) nx: vec4f, @location(9) ny: vec4f, @location(10) nz: vec4f,
+}
+struct Out {
+    @builtin(position) clip: vec4f, @location(0) world: vec3f, @location(1) normal: vec3f,
+    @location(2) uv: vec2f, @location(3) color: vec4f, @location(4) handed: f32,
+}
+fn vertex(v: In, vp: mat4x4f) -> Out {
+    let model = mat4x4f(v.a,v.b,v.c,v.d);
+    let p = model * vec4f(v.p,1.);
+    let n = mat3x3f(v.nx.xyz,v.ny.xyz,v.nz.xyz) * v.n;
+    return Out(vp*p,p.xyz,n,v.uv,v.color,sign(dot(cross(v.a.xyz,v.b.xyz),v.c.xyz)));
+}
+@vertex fn vs_main(v: In) -> Out { return vertex(v,frame.vp); }
+@vertex fn vs_shadow(v: In) -> Out { return vertex(v,frame.light_vp); }
+
+fn uv(p:vec2f, i:u32) -> vec2f {
+    let q = vec3f(p,1.);
+    return vec2f(dot(mat.rows[i].xyz,q),dot(mat.rows[i+1u].xyz,q));
+}
+@fragment fn fs_shadow(v: Out) {
+    let alpha = textureSample(base_map,linear_sampler,uv(v.uv,0u)).a;
+    if alpha * mat.base.a * v.color.a < mat.options.z { discard; }
+}
+fn visibility(p:vec3f) -> f32 {
+    let q = (frame.light_vp*vec4f(p,1.)).xyz;
+    let coord = q.xy*vec2f(0.5,-0.5)+0.5;
+    var value = 0.;
+    for(var i=0;i<4;i++){
+        let delta = (vec2f(f32(i%2),f32(i/2))-0.5)/1024.;
+        value += textureSampleCompareLevel(shadow_map,comparison,coord+delta,q.z-0.00055);
+    }
+    return select(1.,value*0.25,all(abs(q.xy)<vec2f(0.998)) && q.z<1. && q.z>0.);
+}
+fn studio(r:vec3f, blur:f32) -> vec3f {
+    // Smooth-edged softboxes give curved metal a readable profile in motion.
+    let top = smoothstep(0.68-blur,0.78+blur,r.y);
+    let strip = smoothstep(0.86-blur,0.93+blur,-r.x)*smoothstep(-0.65,-0.44,r.y);
+    let rim = smoothstep(0.72-blur,0.79+blur,r.x)*smoothstep(-0.15,0.08,-r.z);
+    let horizon = exp(-abs(r.y+0.38)/(0.042+blur))*0.72;
+    let env = vec3f(0.042,0.048,0.065)+vec3f(0.18)*max(r.y,0.);
+    return env + (vec3f(1.45,1.52,1.7)*top + vec3f(3.5,2.7,1.9)*strip +
+        vec3f(2.2,2.9,3.8)*rim + vec3f(1.,0.6,0.38)*horizon)*(1.-blur*1.6);
+}
+
+fn safe_unit(v:vec3f)->vec3f { return v*inverseSqrt(max(1e-22,dot(v,v))); }
+fn linear_color(rgb:vec3f)->vec3f{
+    return select(rgb/12.92,pow((rgb+0.055)/1.055,vec3f(2.4)),rgb>vec3f(0.04045));
+}
+@fragment fn fs_main(v: Out,@builtin(front_facing) front:bool) -> @location(0) vec4f {
+    let albedo = textureSample(base_map,linear_sampler,uv(v.uv,0u));
+    let color = linear_color(albedo.rgb)*mat.base.rgb*v.color.rgb;
+    let alpha = mat.base.a*v.color.a*albedo.a;
+    let normal_uv = uv(v.uv,2u);
+    let bump = textureSample(normal_map,linear_sampler,normal_uv).xyz*2.-1.;
+    let mr = textureSample(mr_map,linear_sampler,uv(v.uv,4u));
+    let glow = mat.emission.xyz*linear_color(textureSample(emissive_map,linear_sampler,uv(v.uv,6u)).rgb);
+    let px = dpdx(v.world);
+    let py = dpdy(v.world);
+    let tx = dpdx(normal_uv);
+    let ty = dpdy(normal_uv);
+    let view = safe_unit(frame.eye.xyz-v.world);
+    let faceted = dot(v.normal,v.normal)<1e-16;
+    var n = safe_unit(select(v.normal,cross(py,px),faceted));
+    let facing = front == (v.handed > 0.);
+    if alpha<mat.options.z || (!facing && mat.flags.z<0.5) { discard; }
+    if mat.flags.x>0.5 && frame.eye.w!=3. {
+        return vec4f(color+glow,select(1.,alpha,mat.flags.y>0.5));
+    }
+    if dot(n,view)<0. { n = -n; }
+    if mat.options.w>0. {
+        let q = cross(py,n);
+        let r = cross(n,px);
+        let tangent = q*tx.x+r*ty.x;
+        let bitangent = q*tx.y+r*ty.y;
+        let strength = mat.emission.w * inverseSqrt(max(1e-20,max(dot(tangent,tangent),dot(bitangent,bitangent))));
+        n = safe_unit(n*bump.z + strength*(tangent*bump.x+bitangent*bump.y));
+    }
+    let rough = clamp(mr.g*mat.options.y,0.065,1.);
+    let metal = clamp(mr.b*mat.options.x,0.,1.);
+    let l = frame.sun.xyz;
+    let h = safe_unit(view+l);
+    let nl = saturate(dot(n,l));
+    let nv = max(0.001,saturate(dot(n,view)));
+    let nh = saturate(dot(n,h));
+    let vh = saturate(dot(view,h));
+    let shadow = visibility(v.world);
+    let a = rough*rough;
+    let den = nh*nh*(a*a-1.)+1.;
+    let distribution = a*a/(3.141593*den*den+0.000001);
+    let k = (rough+1.)*(rough+1.)*0.125;
+    let vis = 0.25/(mix(nl,1.,k)*mix(nv,1.,k));
+    let f0 = mix(vec3f(0.04),color,metal);
+    let fresnel = f0+(1.-f0)*pow(1.-vh,5.);
+    let spec = distribution*vis*fresnel;
+    let mode = frame.eye.w;
+    let warm = mode==1.;
+    let cold = mode==2.;
+    let key = select(select(vec3f(1.,0.9,0.78),vec3f(1.4,0.5,0.2),warm),vec3f(0.45,0.68,1.28),cold);
+    let sky = select(vec3f(0.54,0.62,0.79),vec3f(0.22,0.38,0.72),cold);
+    let fill = mix(vec3f(0.17,0.113,0.105),sky,n.y*0.5+0.5);
+    let indirect = studio(reflect(-view,n),a*0.38)*mix(f0,vec3f(1.),pow(1.-nv,5.));
+    let rim = pow(1.-nv,3.)*saturate(dot(n,normalize(vec3f(1.,1.,-0.6))));
+    let diffuse = color*(1.-metal);
+    var result = (diffuse*(1.-fresnel)/3.141593+spec)*nl*shadow*key*4.25 + fill*diffuse + indirect + sky*rim*0.6;
+    if mode==3. {
+        let level = smoothstep(0.34,0.38,nl*shadow);
+        let ink = smoothstep(0.08,0.15,nv);
+        result = mix(vec3f(0.008,0.006,0.016), color*mix(vec3f(0.45,0.35,0.55),vec3f(1.2,1.13,0.97),level)+
+            vec3f(0.4)*smoothstep(0.955,0.97,nh)*shadow + vec3f(0.85,0.43,0.29)*rim,ink);
+    }
+    return vec4f(result+glow,select(1.,alpha,mat.flags.y>0.5));
+}
+@fragment fn fs_wire(v:Out)->@location(0) vec4f{
+    return vec4f(sqrt(max(mat.base.rgb*v.color.rgb,vec3f(0.)))+vec3f(0.11,0.085,0.045),1.);
+}

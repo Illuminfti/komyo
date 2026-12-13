@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0c10">
+  <title>Kōmyō · 3D viewer</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%23f34c30'/%3E%3Cpath d='M16 5v10M6 15h20M6 8l5 4M26 8l-5 4M13 15Q13 24 6 26M19 15v9q0 2 2 2h5v-4' fill='none' stroke='%23101014' stroke-width='2.4'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body data-state="loading">
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-open" viewBox="0 0 24 24"><path d="M3 16v4h18v-4M12 16V4m-6 6 6-6 6 6"/></symbol>
+    <symbol id="i-camera" viewBox="0 0 24 24"><path d="M3 7h4l2-3h6l2 3h4a1 1 0 0 1 1 1v11H2V8a1 1 0 0 1 1-1Z"/><circle cx="12" cy="12.5" r="4"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4v16l13-8Z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="3"/></symbol>
+    <symbol id="i-light" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+    <symbol id="i-wire" viewBox="0 0 24 24"><path d="M12 2 21 7v10l-9 5-9-5V7ZM3 7l9 5 9-5M12 22V12m0-10v10m-9 5 9-5 9 5"/></symbol>
+    <symbol id="i-reset" viewBox="0 0 24 24"><path d="M4 4v6h6M4 10a8.4 8.4 0 1 1 1.1 7"/></symbol>
+    <symbol id="i-clean" viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m6 0h5v-5"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M4 12h16M11 5l-7 7 7 7"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  </svg>
+
+  <canvas id="canvas" tabindex="0" aria-label="3D model" aria-describedby="gestures"></canvas>
+  <p id="gestures" class="sr">Drag or use arrow keys to orbit. Scroll, pinch or use plus and minus to zoom. H hides or restores controls.</p>
+
+  <header>
+    <h1>
+      <svg class="seal" viewBox="0 0 28 48" role="img" aria-label="光明">
+        <path fill="currentColor" d="M1 0H27L28 1V47L27 48H1L0 47V1Z"/>
+        <g fill="none" stroke="#181213" stroke-width="2.1" stroke-linecap="square">
+          <path d="M14 4v8M6 6l3 3m13-3-3 3M5 13h18m-12 0q0 7-6 8m12-8v7q0 1 1 1h5v-3"/>
+          <path d="M5 27h6v13H5Zm0 6h6m3 10q2-3 2-7v-9h7v16h-3m-4-11h7m-7 5h7"/>
+        </g>
+      </svg>
+      Kōmyō
+    </h1>
+    <nav id="files" aria-label="Model and export" inert>
+      <button id="restore" title="Return to Armillary" aria-label="Return to Armillary" hidden><svg><use href="#i-back"/></svg><span>Armillary</span></button>
+      <button id="save" title="Save PNG (S)" aria-label="Save PNG" aria-keyshortcuts="s"><svg><use href="#i-camera"/></svg></button>
+      <button id="open" title="Open a local GLB (O)" aria-keyshortcuts="o"><svg><use href="#i-open"/></svg>Open GLB</button>
+      <input id="file" type="file" accept=".glb,model/gltf-binary" hidden>
+    </nav>
+  </header>
+
+  <footer hidden>
+    <div class="caption">
+      <small id="kind">Kinetic sculpture</small>
+      <h2 id="name">Armillary</h2>
+    </div>
+    <div class="tools" role="group" aria-label="View controls">
+      <button id="play" aria-label="Pause motion" title="Pause motion (Space)" aria-keyshortcuts="Space"><svg><use href="#i-pause"/></svg></button>
+      <div class="lights">
+        <button id="lighting" aria-expanded="false" aria-controls="presets" title="Lighting (L)" aria-keyshortcuts="l">
+          <svg><use href="#i-light"/></svg><span id="light-name">Studio</span><svg class="caret"><use href="#i-up"/></svg>
+        </button>
+        <div class="panel" id="presets" role="group" aria-label="Lighting" hidden>
+          <button data-light="0" aria-pressed="true">Studio</button>
+          <button data-light="1" aria-pressed="false">Sunset</button>
+          <button data-light="2" aria-pressed="false">Moon</button>
+          <button data-light="3" aria-pressed="false">Ink</button>
+        </div>
+      </div>
+      <button id="wire" aria-pressed="false" aria-label="Wireframe" title="Wireframe (W)" aria-keyshortcuts="w"><svg><use href="#i-wire"/></svg></button>
+      <button id="reset" aria-label="Reset camera" title="Reset camera (R)" aria-keyshortcuts="r"><svg><use href="#i-reset"/></svg></button>
+      <button id="clean" aria-label="Hide controls" title="Hide controls (H)" aria-keyshortcuts="h"><svg><use href="#i-clean"/></svg></button>
+    </div>
+    <details id="info">
+      <summary title="Scene details and controls">
+        <span id="backend"></span><span class="summary-metrics"></span><svg class="caret"><use href="#i-up"/></svg>
+      </summary>
+      <div class="panel">
+        <dl>
+          <dt>Instances</dt><dd id="instances"></dd>
+          <dt>Triangles</dt><dd id="triangles"></dd>
+          <dt>Draw calls</dt><dd id="draws"></dd>
+          <dt>Geometries</dt><dd id="geometries"></dd>
+          <dt>Materials</dt><dd id="materials"></dd>
+          <dt>Resolution</dt><dd id="resolution"></dd>
+        </dl>
+        <dl>
+          <dt>Orbit</dt><dd>Drag / arrows</dd>
+          <dt>Zoom</dt><dd>Pinch / scroll / ±</dd>
+          <dt>Motion</dt><dd>Space</dd>
+          <dt>Hide controls</dt><dd>H</dd>
+        </dl>
+        <p id="warnings" hidden></p>
+      </div>
+    </details>
+  </footer>
+
+  <div id="startup" role="status">Preparing the studio</div>
+  <div id="notice" hidden><span role="status"></span><button aria-label="Dismiss"><svg><use href="#i-close"/></svg></button></div>
+  <div id="drop" hidden>Drop a GLB to open</div>
+  <noscript>Enable JavaScript to run the 3D viewer.</noscript>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

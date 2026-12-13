@@ -1,0 +1,122 @@
+# The pre-push hook and GitHub Actions share these commands and artifact limits.
+[project]
+name = "komyo"
+stack = "mixed"
+strict = true
+platforms = ["linux"]
+
+[boundaries]
+rust_workspace_dag = true
+
+[hygiene]
+forbid_em_dash = true
+forbid_conflict_markers = true
+forbid_tracked_credentials = true
+max_agents_md_bytes = 24000
+
+[[checks]]
+id = "source-boundaries"
+kind = "boundaries"
+stage = "all"
+command = "bash scripts/check-source.sh"
+timeout_secs = 30
+
+[[checks]]
+id = "secret-scan"
+kind = "secrets"
+stage = "all"
+command = """
+set -eu
+gitleaks git --staged --redact --no-banner .
+if git rev-parse --verify --quiet HEAD >/dev/null; then
+  gitleaks git --log-opts=--all --redact --no-banner .
+fi
+"""
+timeout_secs = 120
+
+[[checks]]
+id = "rust-lint"
+kind = "lint"
+stage = "pr"
+command = """
+set -eu
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --lib --features webgl --target wasm32-unknown-unknown -- -D warnings
+"""
+timeout_secs = 900
+
+[[checks]]
+id = "unit-docs-and-invariants"
+kind = "unit"
+stage = "pr"
+# Includes hierarchy, normalized weights, fixed-tick and mesh winding invariants.
+command = "cargo test --locked && cargo test --locked --example gameplay"
+timeout_secs = 900
+
+[[checks]]
+id = "adapter"
+kind = "unit"
+stage = "pr"
+command = "npm test"
+timeout_secs = 90
+
+[[checks]]
+id = "web-build"
+kind = "build"
+stage = "all"
+command = "bash scripts/build-web.sh"
+timeout_secs = 1200
+
+[[checks]]
+id = "glb-corpus"
+kind = "corpus"
+stage = "pr"
+# build-web also builds the native pack/inspect CLI.
+command = "node scripts/check-glb.mjs"
+timeout_secs = 90
+
+[[checks]]
+id = "webgl2-viewer-and-bridge"
+kind = "e2e"
+stage = "pr"
+command = "node tests/browser.mjs webgl2 && node tests/bridge.mjs webgl2 && node tests/hoshi.mjs webgl2"
+timeout_secs = 600
+
+[[checks]]
+id = "glb-mutation-soak"
+kind = "fuzz"
+stage = "overnight"
+command = "node scripts/check-glb.mjs --soak"
+timeout_secs = 600
+
+[[checks]]
+id = "webgpu-viewer-and-bridge"
+kind = "e2e"
+stage = "overnight"
+command = "node tests/browser.mjs webgpu && node tests/bridge.mjs webgpu && node tests/hoshi.mjs webgpu"
+timeout_secs = 600
+
+[[budgets.size]]
+id = "wasm"
+glob = "web/pkg/komyo_bg.wasm"
+max_bytes = 4194304
+stage = "all"
+
+[[budgets.size]]
+id = "bindings"
+glob = "web/pkg/komyo.js"
+max_bytes = 196608
+stage = "all"
+
+[[budgets.size]]
+id = "standalone-viewer"
+glob = "dist/komyo.html"
+max_bytes = 6291456
+stage = "all"
+
+[[budgets.size]]
+id = "standalone-game"
+glob = "dist/hoshi.html"
+max_bytes = 6291456
+stage = "all"

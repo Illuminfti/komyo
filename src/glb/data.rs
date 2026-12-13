@@ -1,0 +1,270 @@
+//! Checked GLB byte ranges. No network, filesystem or host-endian casts.
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+
+const MAX_FILE: usize = 256 << 20;
+const MAX_JSON: usize = 8 << 20;
+
+fn take<'a>(input: &mut &'a [u8], count: usize) -> Result<&'a [u8]> {
+    let (bytes, rest) = input.split_at_checked(count).context("truncated GLB")?;
+    *input = rest;
+    Ok(bytes)
+}
+
+fn word(input: &mut &[u8]) -> Result<u32> {
+    Ok(u32::from_le_bytes(take(input, 4)?.try_into()?))
+}
+
+fn chunk<'a>(input: &mut &'a [u8]) -> Result<([u8; 4], &'a [u8])> {
+    let len = word(input)? as usize;
+    ensure!(len.is_multiple_of(4), "unaligned GLB chunk");
+    Ok((take(input, 4)?.try_into()?, take(input, len)?))
+}
+
+pub(super) fn split(mut input: &[u8]) -> Result<(&[u8], &[u8])> {
+    let len = input.len();
+    ensure!(len <= MAX_FILE, "GLB exceeds 256 MiB");
+    ensure!(take(&mut input, 4)? == b"glTF", "expected a binary GLB");
+    ensure!(word(&mut input)? == 2, "expected GLB version 2");
+    ensure!(word(&mut input)? as usize == len, "incorrect GLB length");
+
+    let (kind, json) = chunk(&mut input)?;
+    ensure!(
+        &kind == b"JSON" && json.len() <= MAX_JSON,
+        "expected JSON chunk (max 8 MiB)"
+    );
+    let (kind, bin) = chunk(&mut input)?;
+    ensure!(&kind == b"BIN\0", "expected embedded binary chunk");
+    // GLB readers must skip extension chunks after the standard chunks.
+    while !input.is_empty() {
+        let (kind, _) = chunk(&mut input)?;
+        ensure!(
+            &kind != b"JSON" && &kind != b"BIN\0",
+            "duplicate standard GLB chunk"
+        );
+    }
+    Ok((json, bin))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Buffer {
+    byte_length: usize,
+    uri: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct View {
+    buffer: usize,
+    #[serde(default)]
+    byte_offset: usize,
+    byte_length: usize,
+    byte_stride: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Accessor {
+    buffer_view: Option<usize>,
+    #[serde(default)]
+    byte_offset: usize,
+    component_type: u32,
+    count: usize,
+    #[serde(rename = "type")]
+    shape: String,
+    #[serde(default)]
+    normalized: bool,
+    sparse: Option<serde::de::IgnoredAny>,
+}
+
+pub(super) struct Data<'a> {
+    bytes: &'a [u8],
+    views: &'a [View],
+    accessors: &'a [Accessor],
+}
+
+pub(super) struct Elements<'a> {
+    accessor: &'a Accessor,
+    src: &'a [u8],
+    stride: usize,
+    width: usize,
+    dimensions: usize,
+}
+
+impl<'a> Data<'a> {
+    pub fn new(
+        bin: &'a [u8],
+        buffers: &[Buffer],
+        views: &'a [View],
+        accessors: &'a [Accessor],
+    ) -> Result<Self> {
+        let [buffer] = buffers else {
+            bail!("expected a single embedded buffer")
+        };
+        ensure!(buffer.uri.is_none(), "external buffers are unsupported");
+        let bytes = bin
+            .get(..buffer.byte_length)
+            .context("truncated binary buffer")?;
+        ensure!(bin.len() - bytes.len() < 4, "invalid binary padding");
+        Ok(Self {
+            bytes,
+            views,
+            accessors,
+        })
+    }
+
+    fn view(&self, index: usize) -> Result<(&'a View, &'a [u8])> {
+        let view = self.views.get(index).context("invalid buffer view index")?;
+        ensure!(view.buffer == 0, "external buffer view");
+        let bytes = self
+            .bytes
+            .get(view.byte_offset..)
+            .and_then(|b| b.get(..view.byte_length))
+            .context("buffer view outside binary buffer")?;
+        Ok((view, bytes))
+    }
+
+    pub fn image(&self, index: usize) -> Result<&'a [u8]> {
+        let (view, bytes) = self.view(index)?;
+        ensure!(view.byte_stride.is_none(), "image must be contiguous");
+        Ok(bytes)
+    }
+
+    pub fn elements(&self, index: usize, shape: &str) -> Result<Elements<'a>> {
+        let a = self
+            .accessors
+            .get(index)
+            .context("invalid accessor index")?;
+        ensure!(a.sparse.is_none(), "sparse accessors are unsupported");
+        let (view, data) = self.view(a.buffer_view.context("missing buffer view")?)?;
+        let width = match a.component_type {
+            5120 | 5121 => 1,
+            5122 | 5123 => 2,
+            5125 | 5126 => 4,
+            _ => bail!("invalid component type"),
+        };
+        let dimensions = match a.shape.as_str() {
+            "SCALAR" => 1,
+            "VEC2" => 2,
+            "VEC3" => 3,
+            "VEC4" => 4,
+            "MAT4" => 16,
+            _ => bail!("unsupported accessor type"),
+        };
+        ensure!(
+            a.count > 0
+                && (a.shape == shape
+                    || (shape == "COLOR" && matches!(dimensions, 3 | 4))
+                    || (shape == "JOINTS" && dimensions == 4)),
+            "unexpected {shape} accessor"
+        );
+        if shape == "SCALAR" {
+            ensure!(
+                matches!(a.component_type, 5121 | 5123 | 5125)
+                    && !a.normalized
+                    && view.byte_stride.is_none(),
+                "invalid index accessor"
+            );
+        } else if shape == "MAT4" {
+            ensure!(
+                a.component_type == 5126 && !a.normalized,
+                "inverse binds must be floats"
+            );
+        } else if shape == "JOINTS" {
+            ensure!(
+                matches!(a.component_type, 5121 | 5123) && !a.normalized,
+                "invalid joint indices"
+            );
+        } else {
+            ensure!(
+                a.component_type != 5125 && !(a.normalized && a.component_type == 5126),
+                "invalid vertex accessor"
+            );
+        }
+
+        let bytes = width * dimensions;
+        let stride = view.byte_stride.unwrap_or(bytes);
+        if view.byte_stride.is_some() {
+            ensure!(
+                (bytes..=252).contains(&stride) && stride.is_multiple_of(4),
+                "invalid vertex stride"
+            );
+        }
+        let src = data.get(a.byte_offset..).context("accessor outside view")?;
+        // Limit the last element, including its whole width, to the *view*.
+        let end = (a.count - 1)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(bytes));
+        ensure!(end.is_some_and(|n| n <= src.len()), "truncated accessor");
+        Ok(Elements {
+            accessor: a,
+            src,
+            stride,
+            width,
+            dimensions,
+        })
+    }
+}
+
+impl Elements<'_> {
+    pub fn len(&self) -> usize {
+        self.accessor.count
+    }
+
+    fn at(&self, i: usize) -> &[u8] {
+        // The entire range was checked on construction. Only called for i < len().
+        let start = i * self.stride;
+        &self.src[start..start + self.dimensions * self.width]
+    }
+
+    pub fn joints(&self, i: usize) -> [u16; 4] {
+        let mut out = [0; 4];
+        for (v, b) in out.iter_mut().zip(self.at(i).chunks_exact(self.width)) {
+            *v = match b {
+                [lo, hi] => u16::from_le_bytes([*lo, *hi]),
+                _ => u16::from(b[0]),
+            };
+        }
+        out
+    }
+
+    pub fn indices(&self, vertices: usize) -> Result<Vec<u32>> {
+        (0..self.len())
+            .map(|i| {
+                let index = match self.at(i) {
+                    [a] => u32::from(*a),
+                    [a, b] => u32::from(u16::from_le_bytes([*a, *b])),
+                    bytes => u32::from_le_bytes(bytes.try_into()?),
+                };
+                ensure!((index as usize) < vertices, "index outside vertex array");
+                Ok(index)
+            })
+            .collect()
+    }
+
+    pub fn read<const N: usize>(&self, i: usize) -> Result<[f32; N]> {
+        let mut out = [1.0; N]; // COLOR_0 as VEC3 inherits opaque alpha.
+        let n = self.accessor.normalized;
+        for (v, b) in out.iter_mut().zip(self.at(i).chunks_exact(self.width)) {
+            *v = match self.accessor.component_type {
+                5120 => signed(f32::from(i8::from_le_bytes([b[0]])), 127., n),
+                5121 => f32::from(b[0]) / if n { 255. } else { 1. },
+                5122 => signed(f32::from(i16::from_le_bytes(b.try_into()?)), 32767., n),
+                5123 => f32::from(u16::from_le_bytes(b.try_into()?)) / if n { 65535. } else { 1. },
+                5126 => f32::from_le_bytes(b.try_into()?),
+                _ => bail!("invalid vertex component"),
+            };
+            ensure!(v.is_finite(), "non-finite vertex data");
+        }
+        Ok(out)
+    }
+}
+
+fn signed(value: f32, divisor: f32, normalized: bool) -> f32 {
+    if normalized {
+        (value / divisor).max(-1.)
+    } else {
+        value
+    }
+}

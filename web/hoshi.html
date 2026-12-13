@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#090c14">
+<title>Hoshi · Kōmyō</title>
+<style>
+:root {
+  color-scheme: dark;
+  --gold: #ffd684;
+  --dim: #bbc7dc;
+  --edge: clamp(18px, 4vw, 58px);
+  --serif: "Iowan Old Style", "Baskerville", "Palatino Linotype", Georgia, "Liberation Serif", serif;
+  font: 15px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #fff8eb;
+  background: #080b12;
+  font-variant-numeric: tabular-nums;
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+body { margin: 0; overflow: hidden; overscroll-behavior: none; user-select: none; }
+canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: manipulation; }
+header, footer {
+  position: fixed;
+  left: max(var(--edge), env(safe-area-inset-left));
+  right: max(var(--edge), env(safe-area-inset-right));
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+}
+header {
+  top: max(clamp(20px, 4.5vh, 60px), env(safe-area-inset-top));
+  justify-content: space-between;
+}
+.brand, .score, nav { display: flex; align-items: center; gap: 14px; }
+.brand svg { width: 38px; color: var(--gold); }
+h1, #count { font: 400 clamp(36px, 4.2vw, 58px)/1 var(--serif); margin: 0; letter-spacing: -.035em; }
+small { display: block; font-size: 10px; text-transform: uppercase; letter-spacing: .22em; font-weight: 600; color: var(--dim); }
+.brand small { color: var(--gold); margin-top: 5px; }
+.score { text-align: right; gap: 24px; }
+#count { font-size: 36px; letter-spacing: .015em; }
+#total { color: var(--dim); margin-left: 5px; }
+#beats { position: absolute; left: 50%; transform: translateX(-50%); display: flex; gap: 13px; }
+#beats i { width: 8px; height: 8px; transform: rotate(45deg); border: 1px solid #71829f; }
+#beats .hit { background: var(--gold); border-color: var(--gold); box-shadow: 0 0 12px #ffc56588; }
+#beats .miss { transform: none; height: 2px; margin-top: 3px; border: 0; background: #95a4be; }
+footer { bottom: max(clamp(16px, 3.8vh, 50px), env(safe-area-inset-bottom)); flex-direction: column; }
+#hint { text-align: center; color: var(--dim); margin: 0 0 14px; text-wrap: balance; text-shadow: 0 1px 5px #000; }
+button {
+  background: #121b2a; color: inherit; border: 1px solid #41506a; padding: 0; cursor: pointer;
+  height: 52px; width: 58px; border-radius: 50px; display: grid; place-items: center;
+  line-height: 1; font-family: inherit; font-size: 15px; font-weight: 600;
+  touch-action: manipulation; pointer-events: auto;
+}
+button svg { width: 23px; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
+button:focus-visible { outline: 2px solid #92ecff; outline-offset: 4px; }
+button:disabled { opacity: .5; cursor: wait; }
+button:enabled:active, button.down { background: #364d6b; }
+#action { width: 148px; color: #1b1721; background: var(--gold); border-color: var(--gold); }
+#action:active { background: #ecb354; }
+#sound { width: 46px; height: 46px; background: transparent; }
+#sound[aria-pressed=true] .muted, #sound[aria-pressed=false] .waves { display: none; }
+@media (hover:hover) { button:enabled:hover { border-color: var(--gold); } #action:enabled:hover { background: #ffe4ad; } }
+@media (max-width: 680px) {
+  .brand { gap: 9px; }
+  .brand svg { width: 26px; }
+  .score { gap: 14px; }
+  #count { font-size: 30px; }
+  #beats { top: calc(100% + 28px); gap: 11px; }
+  nav { gap: 10px; }
+  #action { width: 132px; }
+  #hint { font-size: 14px; }
+  footer { bottom: max(5.5vh, env(safe-area-inset-bottom)); }
+}
+@media (max-height: 570px) and (orientation: landscape) {
+  header { top: 10px; }
+  h1, #count { font-size: 26px; }
+  small, #beats, .brand svg { display: none; }
+  .score { gap: 10px; }
+  footer { bottom: 10px; }
+  #hint { margin-bottom: 6px; font-size: 13px; }
+  button { height: 44px; }
+}
+</style>
+</head>
+<body data-state="loading">
+<canvas id="canvas" role="img" aria-label="Five lanes of falling gold stars and a blue origami bird"></canvas>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 40 56" fill="currentColor" aria-hidden="true">
+      <path d="M20 0 24 22 40 28 24 34 20 56 16 34 0 28 16 22Z"/>
+      <path d="M5 8 15 18 13 21ZM35 8 25 18 27 21ZM5 48 15 38 13 35ZM35 48 25 38 27 35Z"/>
+    </svg>
+    <div><h1>Hoshi</h1><small>Kōmyō</small></div>
+  </div>
+  <div id="beats" aria-hidden="true"></div>
+  <div class="score">
+    <div><span id="count">00</span><span id="total"></span><small>Caught</small></div>
+    <button id="sound" aria-label="Sound" aria-pressed="true" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M3 9H7L12 5V19L7 15H3Z"/>
+        <path class="waves" d="M16 9Q19 12 16 15M19 6Q25 12 19 18"/>
+        <path class="muted" d="M16 10L21 15M21 10L16 15"/>
+      </svg>
+    </button>
+  </div>
+</header>
+<footer>
+  <p id="hint" role="status">Preparing the night sky…</p>
+  <nav aria-label="Flight controls">
+    <button id="left" aria-label="Move left" aria-keyshortcuts="ArrowLeft A" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12H4M11 5L4 12L11 19"/></svg>
+    </button>
+    <button id="action" aria-keyshortcuts="Space" disabled>Loading</button>
+    <button id="right" aria-label="Move right" aria-keyshortcuts="ArrowRight D" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12H20M13 5L20 12L13 19"/></svg>
+    </button>
+  </nav>
+</footer>
+<script type="module" src="./hoshi.js"></script>
+</body>
+</html>

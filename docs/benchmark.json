@@ -1,0 +1,89 @@
+{
+  "chromium": "156.0.8078.79",
+  "threeRevision": "170",
+  "backend": "WebGL 2",
+  "devices": [
+    "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
+    "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)"
+  ],
+  "size": 320,
+  "count": 400,
+  "warmup": 8,
+  "samples": 24,
+  "threeSamples": 4,
+  "highResolutionTimer": true,
+  "draws": [
+    {
+      "name": "Three Mesh",
+      "visible": 400,
+      "triangles": 4800,
+      "sceneDraws": 400,
+      "allWebGLDraws": 400,
+      "calls": {
+        "drawElements": 400
+      }
+    },
+    {
+      "name": "Three InstancedMesh",
+      "visible": 400,
+      "triangles": 4800,
+      "sceneDraws": 1,
+      "allWebGLDraws": 1,
+      "calls": {
+        "drawElementsInstanced": 1
+      }
+    },
+    {
+      "name": "Kōmyō resident",
+      "visible": 400,
+      "triangles": 4800,
+      "sceneDraws": 1,
+      "allWebGLDraws": 3,
+      "calls": {
+        "drawElementsInstanced": 1,
+        "drawArraysInstanced": 1,
+        "drawArrays": 1
+      }
+    },
+    {
+      "name": "Kōmyō full sync",
+      "visible": 400,
+      "triangles": 4800,
+      "sceneDraws": 1,
+      "allWebGLDraws": 3,
+      "calls": {
+        "drawElementsInstanced": 1,
+        "drawArraysInstanced": 1,
+        "drawArrays": 1
+      }
+    }
+  ],
+  "cpuSubmitMs": [
+    {
+      "name": "Three Mesh",
+      "p50": 0.965,
+      "p95": 1.285
+    },
+    {
+      "name": "Three InstancedMesh",
+      "p50": 0.14,
+      "p95": 0.185
+    },
+    {
+      "name": "Kōmyō resident",
+      "p50": 0.47,
+      "p95": 0.625
+    },
+    {
+      "name": "Kōmyō full sync",
+      "p50": 0.615,
+      "p95": 1.29
+    }
+  ],
+  "notes": [
+    "Static shared unlit cubes, one orthographic camera. Scene draws exclude extra passes.",
+    "Three uses canvas AA without post. Kōmyō uses 4x scene MSAA, skips shadows on unlit scenes, reuses static draw lists and applies post.",
+    "Kōmyō resident includes cameraView and viewer.drawCamera. Full sync also runs bridge.sync on every submission.",
+    "CPU submission wall time only. Setup, initial import, warmup, draw instrumentation and readback are excluded. No GPU or FPS measurement."
+  ]
+}

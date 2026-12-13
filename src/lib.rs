@@ -1,0 +1,19 @@
+//! Kōmyō, a small Rust scene renderer.
+#![forbid(unsafe_code)]
+pub use glam;
+mod world;
+pub use world::World;
+mod scene;
+pub use scene::*;
+mod glb;
+pub use glb::{Rig, from_glb, from_glb_with_pose, from_glb_with_texture_limit, rigged_glb};
+mod showcase;
+pub use showcase::{Armillary, showcase, showcase_with_motion};
+pub mod effects;
+pub mod hoshi;
+pub mod motion;
+pub mod render;
+mod streams;
+pub use streams::from_streams;
+#[cfg(target_arch = "wasm32")]
+mod browser;

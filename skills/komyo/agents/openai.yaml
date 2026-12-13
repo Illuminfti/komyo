@@ -1,0 +1,4 @@
+interface:
+  display_name: "Kōmyō"
+  short_description: "Build Rust 3D scenes, games and Three.js migrations"
+  default_prompt: "Use $komyo to build and verify a Rust 3D scene that runs on the web."
