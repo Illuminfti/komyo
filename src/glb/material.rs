@@ -231,20 +231,161 @@ impl Importer<'_> {
             .pixel_budget
             .checked_sub(u64::from(w) * u64::from(h))
             .context("decoded image budget exceeded")?;
-        let mut pixels = DynamicImage::from_decoder(decoder)?;
-        if w.max(h) > self.edge {
+        let rgba = DynamicImage::from_decoder(decoder)?.into_rgba8();
+        let (mut width, mut height) = (rgba.width(), rgba.height());
+        let mut raw = rgba.into_raw();
+        if width.max(height) > self.edge {
             self.warn("Large textures were downsampled to the configured size limit");
-            pixels = pixels.thumbnail(self.edge, self.edge);
+            (raw, width, height) = downsample_rgba(raw, width, height, self.edge);
         }
-        let rgba = pixels.into_rgba8();
         self.held_bytes = self
             .held_bytes
-            .checked_sub(rgba.len())
+            .checked_sub(raw.len())
             .context("texture memory budget exceeded")?;
         Ok(Texture {
-            width: rgba.width(),
-            height: rgba.height(),
-            rgba: rgba.into_raw(),
+            width,
+            height,
+            rgba: raw,
         })
+    }
+}
+
+fn fit_dimensions(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let wratio = f64::from(max_edge) / f64::from(width);
+    let hratio = f64::from(max_edge) / f64::from(height);
+    let ratio = wratio.min(hratio);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let target_w = ((f64::from(width) * ratio).round() as u32).clamp(1, max_edge);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let target_h = ((f64::from(height) * ratio).round() as u32).clamp(1, max_edge);
+    (target_w, target_h)
+}
+
+fn downsample_2x2_rgba(src: &[u8], src_w: u32, src_h: u32) -> Vec<u8> {
+    let dst_w = (src_w / 2) as usize;
+    let dst_h = (src_h / 2) as usize;
+    let row_bytes = (src_w as usize) * 4;
+    let mut dst = vec![0u8; dst_w * dst_h * 4];
+    for (row_idx, dst_row) in dst.chunks_exact_mut(dst_w * 4).enumerate() {
+        let r0 = &src[(2 * row_idx) * row_bytes..(2 * row_idx + 1) * row_bytes];
+        let r1 = &src[(2 * row_idx + 1) * row_bytes..(2 * row_idx + 2) * row_bytes];
+        for ((out, p0), p1) in dst_row
+            .chunks_exact_mut(4)
+            .zip(r0.chunks_exact(8))
+            .zip(r1.chunks_exact(8))
+        {
+            for chan in 0..4 {
+                let sum = u16::from(p0[chan])
+                    + u16::from(p0[chan + 4])
+                    + u16::from(p1[chan])
+                    + u16::from(p1[chan + 4])
+                    + 2;
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    out[chan] = (sum >> 2) as u8;
+                }
+            }
+        }
+    }
+    dst
+}
+
+#[inline]
+fn bilinear_tap(dst_coord: u32, src_len: u32, dst_len: u32) -> (usize, usize, u32) {
+    let num = (2 * u64::from(dst_coord) + 1) * u64::from(src_len) * 256;
+    let den = 2 * u64::from(dst_len);
+    let max_pos = u64::from(src_len.saturating_sub(1)) * 256;
+    let pos = (num / den).saturating_sub(128).min(max_pos);
+    let idx0 = usize::try_from(pos >> 8).expect("image dimension <= 4096");
+    let idx1 = (idx0 + 1).min((src_len - 1) as usize);
+    #[allow(clippy::cast_possible_truncation)]
+    let frac = (pos & 255) as u32;
+    (idx0, idx1, frac)
+}
+
+fn downsample_bilinear_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let row_bytes = (src_w as usize) * 4;
+    let x_taps: Vec<(usize, usize, u32)> = (0..dst_w)
+        .map(|dx| {
+            let (x0, x1, wx) = bilinear_tap(dx, src_w, dst_w);
+            (x0 * 4, x1 * 4, wx)
+        })
+        .collect();
+    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    for (dy, dst_row) in dst.chunks_exact_mut((dst_w as usize) * 4).enumerate() {
+        let dy_u32 = u32::try_from(dy).expect("image dimension <= 4096");
+        let (y0, y1, row_weight) = bilinear_tap(dy_u32, src_h, dst_h);
+        let row_inv = 256 - row_weight;
+        let r0 = &src[y0 * row_bytes..(y0 + 1) * row_bytes];
+        let r1 = &src[y1 * row_bytes..(y1 + 1) * row_bytes];
+        for (out, &(x0, x1, col_weight)) in dst_row.chunks_exact_mut(4).zip(&x_taps) {
+            let col_inv = 256 - col_weight;
+            for chan in 0..4 {
+                let top =
+                    u32::from(r0[x0 + chan]) * col_inv + u32::from(r0[x1 + chan]) * col_weight;
+                let bot =
+                    u32::from(r1[x0 + chan]) * col_inv + u32::from(r1[x1 + chan]) * col_weight;
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    out[chan] = ((top * row_inv + bot * row_weight + 32_768) >> 16) as u8;
+                }
+            }
+        }
+    }
+    dst
+}
+
+fn downsample_rgba(
+    mut raw: Vec<u8>,
+    mut width: u32,
+    mut height: u32,
+    max_edge: u32,
+) -> (Vec<u8>, u32, u32) {
+    let (target_w, target_h) = fit_dimensions(width, height, max_edge);
+    while width >= target_w * 2
+        && height >= target_h * 2
+        && width.is_multiple_of(2)
+        && height.is_multiple_of(2)
+    {
+        raw = downsample_2x2_rgba(&raw, width, height);
+        width /= 2;
+        height /= 2;
+    }
+    if width != target_w || height != target_h {
+        raw = downsample_bilinear_rgba(&raw, width, height, target_w, target_h);
+        width = target_w;
+        height = target_h;
+    }
+    (raw, width, height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downsample_2x2_and_bilinear_are_exact_and_bounded() {
+        // 4x4 checkerboard of 0 and 200 -> 2x2 averages to exact 100 in every channel.
+        let mut src = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let val = if (x + y) % 2 == 0 { 0u8 } else { 200u8 };
+                let off = (y * 4 + x) * 4;
+                src[off..off + 4].copy_from_slice(&[val, val, val, 255]);
+            }
+        }
+        let (out2, w2, h2) = downsample_rgba(src.clone(), 4, 4, 2);
+        assert_eq!((w2, h2, out2.len()), (2, 2, 16));
+        for px in out2.chunks_exact(4) {
+            assert_eq!(px, [100, 100, 100, 255]);
+        }
+
+        // Non-power-of-two bilinear downscale 6x4 -> 3x2 (exact 2x2) and 5x4 -> 3x2 (bilinear).
+        let flat = [42u8, 128, 255, 200].repeat(5 * 4);
+        let (out3, w3, h3) = downsample_rgba(flat, 5, 4, 3);
+        assert_eq!((w3, h3, out3.len()), (3, 2, 24));
+        for px in out3.chunks_exact(4) {
+            assert_eq!(px, [42, 128, 255, 200]);
+        }
     }
 }

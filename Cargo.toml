@@ -12,7 +12,7 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = []
-webgl = ["wgpu/webgl"]
+webgl = []
 
 [dependencies]
 anyhow = "1"
@@ -32,7 +32,23 @@ base64 = "0.22"
 wgpu = { version = "=30.0.2", default-features = false, features = ["std", "webgpu", "wgsl"] }
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["HtmlCanvasElement", "console"] }
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "HtmlCanvasElement",
+    "Navigator",
+    "WebGl2RenderingContext",
+    "WebGlBuffer",
+    "WebGlFramebuffer",
+    "WebGlProgram",
+    "WebGlRenderbuffer",
+    "WebGlSampler",
+    "WebGlShader",
+    "WebGlTexture",
+    "WebGlUniformLocation",
+    "WebGlVertexArrayObject",
+    "Window",
+    "console",
+] }
 
 [profile.dev]
 debug = 0
@@ -46,7 +62,7 @@ strip = "symbols"
 
 [profile.web]
 inherits = "release"
-opt-level = "s"
+opt-level = 3
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

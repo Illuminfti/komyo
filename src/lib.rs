@@ -13,7 +13,9 @@ pub mod clip;
 pub mod effects;
 pub mod hoshi;
 pub mod motion;
+pub mod primitives;
 pub mod render;
+pub mod stage;
 mod streams;
 pub use streams::from_streams;
 #[cfg(target_arch = "wasm32")]

@@ -1,5 +1,6 @@
-use crate::{Geometry, Material, Scene, Texture};
+use crate::{Geometry, Material, Scene, Texture, TextureRef, Vertex};
 use bytemuck::{Pod, Zeroable};
+use std::sync::OnceLock;
 use wgpu::{
     AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
     BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, Buffer,
@@ -13,40 +14,83 @@ pub(super) struct Mesh {
     pub vertices: Buffer,
     pub solid: Buffer,
     pub format: wgpu::IndexFormat,
-    pub wire: Buffer,
+    wire: OnceLock<Buffer>,
+    reordered_indices: Option<Vec<u32>>,
     pub count: u32,
     pub white: bool,
+    pub reordered: bool,
 }
 impl Mesh {
     pub fn new(d: &Device, g: &Geometry) -> Self {
-        let mut lines = Vec::with_capacity(g.indices.len() * 2);
-        for tri in g.indices.chunks_exact(3) {
-            let [first, second, third] = [tri[0], tri[1], tri[2]];
-            lines.extend_from_slice(&[first, second, second, third, third, first]);
-        }
-        let buffer = |contents: &[u8], usage| {
-            d.create_buffer_init(&util::BufferInitDescriptor {
-                label: None,
-                contents,
-                usage,
-            })
-        };
         let (solid, format) = index_buffer(d, &g.indices, g.vertices.len());
         Self {
-            vertices: buffer(
-                bytemuck::cast_slice(&g.vertices),
-                BufferUsages::VERTEX | BufferUsages::COPY_DST,
-            ),
+            vertices: d.create_buffer_init(&util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(&g.vertices),
+                usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            }),
             solid,
             format,
-            wire: buffer(bytemuck::cast_slice(&lines), BufferUsages::INDEX),
+            wire: OnceLock::new(),
+            reordered_indices: None,
             white: g
                 .vertices
                 .iter()
                 .all(|v| v.color.map(f32::to_bits) == [1f32.to_bits(); 4]),
             count: u32::try_from(g.indices.len()).expect("validated index budget"),
+            reordered: false,
         }
     }
+
+    pub fn wire(&self, d: &Device, fallback_indices: &[u32]) -> &Buffer {
+        self.wire.get_or_init(|| {
+            let src = self
+                .reordered_indices
+                .as_deref()
+                .unwrap_or(fallback_indices);
+            build_wire_buffer(d, src)
+        })
+    }
+
+    pub fn replace_reordered(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        vertices: &[Vertex],
+        indices: &[u32],
+    ) {
+        q.write_buffer(&self.vertices, 0, bytemuck::cast_slice(vertices));
+        let (solid, format) = index_buffer(d, indices, vertices.len());
+        self.solid = solid;
+        self.format = format;
+        self.wire = OnceLock::new();
+        self.reordered_indices = Some(indices.to_vec());
+        self.reordered = true;
+    }
+
+    pub fn restore_indices(&mut self, d: &Device, g: &Geometry) {
+        if self.reordered {
+            let (solid, format) = index_buffer(d, &g.indices, g.vertices.len());
+            self.solid = solid;
+            self.format = format;
+            self.wire = OnceLock::new();
+            self.reordered_indices = None;
+            self.reordered = false;
+        }
+    }
+}
+
+fn build_wire_buffer(d: &Device, indices: &[u32]) -> Buffer {
+    let mut lines = Vec::with_capacity(indices.len() * 2);
+    for tri in indices.chunks_exact(3) {
+        let [first, second, third] = [tri[0], tri[1], tri[2]];
+        lines.extend_from_slice(&[first, second, second, third, third, first]);
+    }
+    d.create_buffer_init(&util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::cast_slice(&lines),
+        usage: BufferUsages::INDEX,
+    })
 }
 
 pub(super) fn uniform(d: &Device, size: usize) -> Buffer {
@@ -153,7 +197,7 @@ pub(super) fn image_view(
     })
     .create_view(&TextureViewDescriptor::default())
 }
-fn upload_texture(d: &Device, q: &Queue, t: &Texture) -> TextureView {
+fn upload_texture(d: &Device, q: &Queue, t: &Texture, format: TextureFormat) -> TextureView {
     let size = Extent3d {
         width: t.width,
         height: t.height,
@@ -165,7 +209,7 @@ fn upload_texture(d: &Device, q: &Queue, t: &Texture) -> TextureView {
         mip_level_count: 1,
         sample_count: 1,
         dimension: TextureDimension::D2,
-        format: TextureFormat::Rgba8Unorm,
+        format,
         usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
@@ -232,27 +276,30 @@ impl SurfaceGroups {
         }
     }
 }
+#[derive(Default)]
+struct TextureSlot {
+    srgb: Option<TextureView>,
+    linear: Option<TextureView>,
+}
+
 pub(super) struct Surfaces {
-    textures: Vec<TextureView>,
+    slots: Vec<TextureSlot>,
+    white_srgb: TextureView,
+    white_linear: TextureView,
     sampler: Sampler,
     pub groups: Vec<SurfaceGroups>,
 }
 impl Surfaces {
     pub fn new(d: &Device, q: &Queue, layout: &MaterialLayout, scene: &Scene) -> Self {
-        let mut textures: Vec<_> = scene
-            .textures
-            .iter()
-            .map(|t| upload_texture(d, q, t))
-            .collect();
-        textures.push(upload_texture(
-            d,
-            q,
-            &Texture {
-                width: 1,
-                height: 1,
-                rgba: vec![255; 4],
-            },
-        ));
+        let white = Texture {
+            width: 1,
+            height: 1,
+            rgba: vec![255; 4],
+        };
+        let white_srgb = upload_texture(d, q, &white, TextureFormat::Rgba8UnormSrgb);
+        let white_linear = upload_texture(d, q, &white, TextureFormat::Rgba8Unorm);
+        let mut slots = Vec::with_capacity(scene.textures.len());
+        slots.resize_with(scene.textures.len(), TextureSlot::default);
         let sampler = d.create_sampler(&SamplerDescriptor {
             address_mode_u: AddressMode::Repeat,
             address_mode_v: AddressMode::Repeat,
@@ -261,38 +308,90 @@ impl Surfaces {
             ..Default::default()
         });
         let mut s = Self {
-            textures,
+            slots,
+            white_srgb,
+            white_linear,
             sampler,
             groups: Vec::with_capacity(scene.materials.len()),
         };
         for m in &scene.materials {
-            s.groups.push(s.make(d, layout, m));
+            let group = s.make(d, q, layout, &scene.textures, m);
+            s.groups.push(group);
         }
         s
     }
-    pub fn make(&self, d: &Device, layout: &MaterialLayout, m: &Material) -> SurfaceGroups {
-        let params = SurfaceParams::from(m);
-        let b = d.create_buffer_init(&util::BufferInitDescriptor {
+    pub fn make(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        layout: &MaterialLayout,
+        textures: &[Texture],
+        material: &Material,
+    ) -> SurfaceGroups {
+        let params = SurfaceParams::from(material);
+        let buf = device.create_buffer_init(&util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::bytes_of(&params),
             usage: BufferUsages::UNIFORM,
         });
-        let [color, normal, packed, emissive] = m.maps().map(|v| {
-            BindingResource::TextureView(
-                &self.textures[v.map_or(self.textures.len() - 1, |t| t.texture)],
-            )
-        });
+        for (idx, map) in material.maps().into_iter().enumerate() {
+            if let Some(tex_ref) = map {
+                let srgb = matches!(idx, 0 | 3);
+                let slot = &mut self.slots[tex_ref.texture];
+                let entry = if srgb {
+                    &mut slot.srgb
+                } else {
+                    &mut slot.linear
+                };
+                if entry.is_none() {
+                    let format = if srgb {
+                        TextureFormat::Rgba8UnormSrgb
+                    } else {
+                        TextureFormat::Rgba8Unorm
+                    };
+                    *entry = Some(upload_texture(
+                        device,
+                        queue,
+                        &textures[tex_ref.texture],
+                        format,
+                    ));
+                }
+            }
+        }
+        let view = |map: Option<TextureRef>, srgb: bool| {
+            let tex_view = match map {
+                Some(tex_ref) => {
+                    let slot = &self.slots[tex_ref.texture];
+                    if srgb {
+                        slot.srgb.as_ref()
+                    } else {
+                        slot.linear.as_ref()
+                    }
+                    .expect("uploaded texture slot")
+                }
+                None => {
+                    if srgb {
+                        &self.white_srgb
+                    } else {
+                        &self.white_linear
+                    }
+                }
+            };
+            BindingResource::TextureView(tex_view)
+        };
         let entries = [
-            b.as_entire_binding(),
+            buf.as_entire_binding(),
             BindingResource::Sampler(&self.sampler),
-            color,
-            normal,
-            packed,
-            emissive,
+            view(material.base_map, true),
+            view(material.normal_map, false),
+            view(material.mr_map, false),
+            view(material.emissive_map, true),
         ];
         SurfaceGroups {
-            full: bind(d, &layout.full, &entries),
-            base: m.unlit.then(|| bind(d, &layout.base, &entries[..3])),
+            full: bind(device, &layout.full, &entries),
+            base: material
+                .unlit
+                .then(|| bind(device, &layout.base, &entries[..3])),
         }
     }
 }

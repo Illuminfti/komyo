@@ -175,29 +175,76 @@ function primitive(mesh, start, count, colors, animated, warn) {
   return { vertices, indices, source };
 }
 
-function transformWriter(mesh, matricesStart, count) {
-  const scratch = mesh.isInstancedMesh ? mesh.matrixWorld.clone() : null;
-  return matrices => {
-    if (!scratch) {
-      matrices.set(mesh.matrixWorld.elements, matricesStart);
-      return;
-    }
-    if (mesh.count !== count) throw Error('Instance count changed. Import the scene again.');
-    for (let i = 0; i < count; i++) {
-      mesh.getMatrixAt(i, scratch);
-      scratch.premultiply(mesh.matrixWorld).toArray(matrices, matricesStart + i * 16);
-    }
-  };
+function isIdentityMatrix(e) {
+  return e[0] === 1 && e[5] === 1 && e[10] === 1 && e[15] === 1 &&
+    e[1] === 0 && e[2] === 0 && e[3] === 0 && e[4] === 0 &&
+    e[6] === 0 && e[7] === 0 && e[8] === 0 && e[9] === 0 &&
+    e[11] === 0 && e[12] === 0 && e[13] === 0 && e[14] === 0;
 }
 
-function poseWriter(mesh, source, start) {
-  const p = mesh.position.clone();
-  return vertices => {
-    for (let i = 0; i < source.length; i++) {
-      mesh.getVertexPosition(source[i], p);
-      p.toArray(vertices, start + i * STRIDE);
+function copyMatrix(src, dst, offset) {
+  dst[offset] = src[0]; dst[offset + 1] = src[1]; dst[offset + 2] = src[2]; dst[offset + 3] = src[3];
+  dst[offset + 4] = src[4]; dst[offset + 5] = src[5]; dst[offset + 6] = src[6]; dst[offset + 7] = src[7];
+  dst[offset + 8] = src[8]; dst[offset + 9] = src[9]; dst[offset + 10] = src[10]; dst[offset + 11] = src[11];
+  dst[offset + 12] = src[12]; dst[offset + 13] = src[13]; dst[offset + 14] = src[14]; dst[offset + 15] = src[15];
+}
+
+function findFirstDirtyFlat(scene, meshes, trs, count) {
+  for (let i = 0, c = 10; i < count; i++, c += 10) {
+    const m = meshes[i];
+    if (m.parent !== scene || !m.matrixAutoUpdate || m.matrixWorldNeedsUpdate || !m.matrixWorldAutoUpdate) {
+      return -1;
     }
-  };
+    const p = m.position, q = m.quaternion, s = m.scale;
+    if (p.x !== trs[c] || p.y !== trs[c + 1] || p.z !== trs[c + 2] ||
+        q._x !== trs[c + 3] || q._y !== trs[c + 4] || q._z !== trs[c + 5] || q._w !== trs[c + 6] ||
+        s.x !== trs[c + 7] || s.y !== trs[c + 8] || s.z !== trs[c + 9]) {
+      return i;
+    }
+  }
+  return count;
+}
+
+function updateFlatFrom(start, scene, meshes, trs, matrices, count) {
+  for (let i = start, c = (start + 1) * 10; i < count; i++, c += 10) {
+    const m = meshes[i];
+    if (m.parent !== scene || !m.matrixAutoUpdate || m.matrixWorldNeedsUpdate || !m.matrixWorldAutoUpdate) {
+      return false;
+    }
+    const p = m.position, q = m.quaternion, s = m.scale;
+    const px = p.x, py = p.y, pz = p.z;
+    const qx = q._x, qy = q._y, qz = q._z, qw = q._w;
+    const sx = s.x, sy = s.y, sz = s.z;
+    if (px !== trs[c] || py !== trs[c + 1] || pz !== trs[c + 2] ||
+        qx !== trs[c + 3] || qy !== trs[c + 4] || qz !== trs[c + 5] || qw !== trs[c + 6] ||
+        sx !== trs[c + 7] || sy !== trs[c + 8] || sz !== trs[c + 9]) {
+      trs[c] = px; trs[c + 1] = py; trs[c + 2] = pz;
+      trs[c + 3] = qx; trs[c + 4] = qy; trs[c + 5] = qz; trs[c + 6] = qw;
+      trs[c + 7] = sx; trs[c + 8] = sy; trs[c + 9] = sz;
+      const x2 = qx + qx, y2 = qy + qy, z2 = qz + qz;
+      const xx = qx * x2, xy = qx * y2, xz = qx * z2;
+      const yy = qy * y2, yz = qy * z2, zz = qz * z2;
+      const wx = qw * x2, wy = qw * y2, wz = qw * z2;
+      const me = m.matrix.elements, we = m.matrixWorld.elements, o = i * 16;
+      matrices[o] = we[0] = me[0] = (1 - (yy + zz)) * sx;
+      matrices[o + 1] = we[1] = me[1] = (xy + wz) * sx;
+      matrices[o + 2] = we[2] = me[2] = (xz - wy) * sx;
+      matrices[o + 3] = we[3] = me[3] = 0;
+      matrices[o + 4] = we[4] = me[4] = (xy - wz) * sy;
+      matrices[o + 5] = we[5] = me[5] = (1 - (xx + zz)) * sy;
+      matrices[o + 6] = we[6] = me[6] = (yz + wx) * sy;
+      matrices[o + 7] = we[7] = me[7] = 0;
+      matrices[o + 8] = we[8] = me[8] = (xz + wy) * sz;
+      matrices[o + 9] = we[9] = me[9] = (yz - wx) * sz;
+      matrices[o + 10] = we[10] = me[10] = (1 - (xx + yy)) * sz;
+      matrices[o + 11] = we[11] = me[11] = 0;
+      matrices[o + 12] = we[12] = me[12] = px;
+      matrices[o + 13] = we[13] = me[13] = py;
+      matrices[o + 14] = we[14] = me[14] = pz;
+      matrices[o + 15] = we[15] = me[15] = 1;
+    }
+  }
+  return true;
 }
 
 export function importThree(viewer, scene) {
@@ -205,7 +252,10 @@ export function importThree(viewer, scene) {
   const description = { geometries: [], materials: [], textures: [], instances: [] };
   const images = maps(description, warn);
   const material = materials(description, images.reference, warn);
-  const geometry = new Map(), parts = [], transforms = [], poses = [];
+  const geometry = new Map(), parts = [];
+  const simpleMeshes = [], simpleOffsets = [];
+  const instancedMeshes = [], instancedOffsets = [], instancedCounts = [];
+  const poseMeshes = [], poseSources = [], poseStarts = [];
   let numFloats = 0, numIndices = 0;
   if (scene.fog || scene.background || scene.environment || scene.overrideMaterial) {
     warn('Scene background, environment, fog and override material are ignored.');
@@ -246,7 +296,11 @@ export function importThree(viewer, scene) {
       const key = [start, length, !!colors].join('/');
       if (!variants.has(key)) {
         const part = primitive(mesh, start, length, colors, animated, warn);
-        if (animated) poses.push(poseWriter(mesh, part.source, numFloats));
+        if (animated) {
+          poseMeshes.push(mesh);
+          poseSources.push(part.source);
+          poseStarts.push(numFloats);
+        }
         parts.push(part);
         numFloats += part.vertices.length;
         numIndices += length;
@@ -255,7 +309,15 @@ export function importThree(viewer, scene) {
         }) - 1);
       }
       if (description.instances.length + count > 1_000_000) throw Error('Too many instances.');
-      transforms.push(transformWriter(mesh, description.instances.length * 16, count));
+      const offset = description.instances.length * 16;
+      if (mesh.isInstancedMesh) {
+        instancedMeshes.push(mesh);
+        instancedOffsets.push(offset);
+        instancedCounts.push(count);
+      } else {
+        simpleMeshes.push(mesh);
+        simpleOffsets.push(offset);
+      }
       const id = variants.get(key);
       const shared = mesh.instanceColor ? null : material(m);
       for (let i = 0; i < count; i++) {
@@ -274,21 +336,300 @@ export function importThree(viewer, scene) {
     j += part.indices.length;
   }
   const matrices = new Float32Array(description.instances.length * 16);
+  const simpleCount = simpleMeshes.length;
+  const instancedCount = instancedMeshes.length;
+  const poseCount = poseMeshes.length;
+  const simpleOffsetArr = Uint32Array.from(simpleOffsets);
+  const instancedOffsetArr = Uint32Array.from(instancedOffsets);
+  const instancedCountArr = Uint32Array.from(instancedCounts);
+  const posePoint = poseCount > 0 ? poseMeshes[0].position.clone() : null;
+
+  // Track unique ancestor-to-mesh nodes in parent-before-child order so static
+  // subtrees skip redundant matrix compositions and multiplications on sync().
+  const nodes = [];
+  const nodeExpectedParent = [];
+  let nodeParents = null, trs = null, dirty = null, identity = null, hasChild = null, simpleNodeIdx = null;
+  let hasPrivateQuat = false, isFlatDirect = false;
+  if (poseCount === 0) {
+    const nodeIndex = new Map();
+    const parentIdxList = [];
+    const registerNode = obj => {
+      const existing = nodeIndex.get(obj);
+      if (existing !== undefined) return existing;
+      const pIdx = obj !== scene && obj.parent ? registerNode(obj.parent) : -1;
+      const idx = nodes.length;
+      nodeIndex.set(obj, idx);
+      nodes.push(obj);
+      parentIdxList.push(pIdx);
+      nodeExpectedParent.push(obj.parent);
+      return idx;
+    };
+    registerNode(scene);
+    simpleNodeIdx = new Int32Array(simpleCount);
+    for (let i = 0; i < simpleCount; i++) simpleNodeIdx[i] = registerNode(simpleMeshes[i]);
+    for (let i = 0; i < instancedCount; i++) registerNode(instancedMeshes[i]);
+    const nodeCount = nodes.length;
+    nodeParents = Int32Array.from(parentIdxList);
+    hasChild = new Uint8Array(nodeCount);
+    hasPrivateQuat = true;
+    for (let k = 0; k < nodeCount; k++) {
+      if (typeof nodes[k].quaternion?._x !== 'number') hasPrivateQuat = false;
+      if (k > 0 && nodeParents[k] >= 0) hasChild[nodeParents[k]] = 1;
+    }
+    if (instancedCount === 0 && simpleCount === nodeCount - 1 && hasPrivateQuat) {
+      isFlatDirect = true;
+      for (let i = 0; i < simpleCount; i++) {
+        if (simpleMeshes[i] !== nodes[i + 1] || simpleMeshes[i].parent !== scene || simpleOffsetArr[i] !== i * 16) {
+          isFlatDirect = false;
+          break;
+        }
+      }
+    }
+    trs = new Float64Array(nodeCount * 10);
+    trs.fill(NaN);
+    dirty = new Uint8Array(nodeCount);
+    identity = new Uint8Array(nodeCount);
+  }
+
+  const parentWorld = new Float64Array(16);
+  parentWorld.fill(NaN);
+  let hadParent = false;
+  let initialized = false;
+
+  function checkSceneParent() {
+    const p = scene.parent;
+    if (!p) {
+      if (hadParent) {
+        hadParent = false;
+        parentWorld.fill(NaN);
+        return true;
+      }
+      return false;
+    }
+    p.updateWorldMatrix(true, false);
+    const e = p.matrixWorld.elements;
+    let changed = !hadParent;
+    for (let i = 0; i < 16; i++) {
+      if (e[i] !== parentWorld[i]) {
+        parentWorld[i] = e[i];
+        changed = true;
+      }
+    }
+    hadParent = true;
+    return changed;
+  }
+
+  function writeInstanced() {
+    for (let k = 0; k < instancedCount; k++) {
+      const mesh = instancedMeshes[k];
+      const count = instancedCountArr[k];
+      if (mesh.count !== count) throw Error('Instance count changed. Import the scene again.');
+      const base = instancedOffsetArr[k];
+      const src = mesh.instanceMatrix.array;
+      const w = mesh.matrixWorld.elements;
+      if (isIdentityMatrix(w)) {
+        matrices.set(src.subarray(0, count * 16), base);
+      } else {
+        const w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+        const w4 = w[4], w5 = w[5], w6 = w[6], w7 = w[7];
+        const w8 = w[8], w9 = w[9], w10 = w[10], w11 = w[11];
+        const w12 = w[12], w13 = w[13], w14 = w[14], w15 = w[15];
+        for (let i = 0; i < count; i++) {
+          const s = i * 16, o = base + s;
+          const b0 = src[s], b1 = src[s + 1], b2 = src[s + 2], b3 = src[s + 3];
+          const b4 = src[s + 4], b5 = src[s + 5], b6 = src[s + 6], b7 = src[s + 7];
+          const b8 = src[s + 8], b9 = src[s + 9], b10 = src[s + 10], b11 = src[s + 11];
+          const b12 = src[s + 12], b13 = src[s + 13], b14 = src[s + 14], b15 = src[s + 15];
+          matrices[o] = w0 * b0 + w4 * b1 + w8 * b2 + w12 * b3;
+          matrices[o + 1] = w1 * b0 + w5 * b1 + w9 * b2 + w13 * b3;
+          matrices[o + 2] = w2 * b0 + w6 * b1 + w10 * b2 + w14 * b3;
+          matrices[o + 3] = w3 * b0 + w7 * b1 + w11 * b2 + w15 * b3;
+          matrices[o + 4] = w0 * b4 + w4 * b5 + w8 * b6 + w12 * b7;
+          matrices[o + 5] = w1 * b4 + w5 * b5 + w9 * b6 + w13 * b7;
+          matrices[o + 6] = w2 * b4 + w6 * b5 + w10 * b6 + w14 * b7;
+          matrices[o + 7] = w3 * b4 + w7 * b5 + w11 * b6 + w15 * b7;
+          matrices[o + 8] = w0 * b8 + w4 * b9 + w8 * b10 + w12 * b11;
+          matrices[o + 9] = w1 * b8 + w5 * b9 + w9 * b10 + w13 * b11;
+          matrices[o + 10] = w2 * b8 + w6 * b9 + w10 * b10 + w14 * b11;
+          matrices[o + 11] = w3 * b8 + w7 * b9 + w11 * b10 + w15 * b11;
+          matrices[o + 12] = w0 * b12 + w4 * b13 + w8 * b14 + w12 * b15;
+          matrices[o + 13] = w1 * b12 + w5 * b13 + w9 * b14 + w13 * b15;
+          matrices[o + 14] = w2 * b12 + w6 * b13 + w10 * b14 + w14 * b15;
+          matrices[o + 15] = w3 * b12 + w7 * b13 + w11 * b14 + w15 * b15;
+        }
+      }
+    }
+  }
+
   function update() {
-    scene.parent?.updateWorldMatrix(true, false);
-    scene.updateMatrixWorld(true);
-    for (const write of transforms) write(matrices);
-    for (const bake of poses) bake(vertices);
+    const rootForce = scene.parent === null && !hadParent ? false : checkSceneParent();
+    if (poseCount === 0) {
+      let reparented = false;
+      let anyDirty = false;
+      const nodeCount = nodes.length;
+      // Peel root (k = 0) so the child loop stays monomorphic for flat Mesh scenes.
+      {
+        let localDirty = false;
+        if (scene.matrixAutoUpdate) {
+          const p = scene.position, q = scene.quaternion, s = scene.scale;
+          const px = p.x, py = p.y, pz = p.z;
+          const qx = hasPrivateQuat ? q._x : q.x;
+          const qy = hasPrivateQuat ? q._y : q.y;
+          const qz = hasPrivateQuat ? q._z : q.z;
+          const qw = hasPrivateQuat ? q._w : q.w;
+          const sx = s.x, sy = s.y, sz = s.z;
+          if (px !== trs[0] || py !== trs[1] || pz !== trs[2] ||
+              qx !== trs[3] || qy !== trs[4] || qz !== trs[5] || qw !== trs[6] ||
+              sx !== trs[7] || sy !== trs[8] || sz !== trs[9]) {
+            trs[0] = px; trs[1] = py; trs[2] = pz;
+            trs[3] = qx; trs[4] = qy; trs[5] = qz; trs[6] = qw;
+            trs[7] = sx; trs[8] = sy; trs[9] = sz;
+            scene.updateMatrix();
+            localDirty = true;
+          }
+        } else {
+          trs[0] = NaN;
+        }
+        if (localDirty || scene.matrixWorldNeedsUpdate || rootForce || !initialized) {
+          if (scene.matrixWorldAutoUpdate === true) {
+            if (scene.parent === null) {
+              scene.matrixWorld.copy(scene.matrix);
+            } else {
+              scene.matrixWorld.multiplyMatrices(scene.parent.matrixWorld, scene.matrix);
+            }
+          }
+          scene.matrixWorldNeedsUpdate = false;
+          if (hasChild[0] === 1) identity[0] = isIdentityMatrix(scene.matrixWorld.elements) ? 1 : 0;
+          dirty[0] = 1;
+          anyDirty = true;
+        } else if (scene.matrixWorldAutoUpdate !== true) {
+          identity[0] = 0;
+          dirty[0] = 1;
+          anyDirty = true;
+        } else {
+          dirty[0] = 0;
+        }
+      }
+      if (isFlatDirect && initialized && dirty[0] === 0 && identity[0] === 1) {
+        const first = findFirstDirtyFlat(scene, simpleMeshes, trs, simpleCount);
+        if (first === simpleCount) return;
+        if (first >= 0 && updateFlatFrom(first, scene, simpleMeshes, trs, matrices, simpleCount)) return;
+      }
+      for (let k = 1, c = 10; k < nodeCount; k++, c += 10) {
+        const node = nodes[k];
+        const pIdx = nodeParents[k];
+        if (node.parent !== nodeExpectedParent[k]) {
+          reparented = true;
+          break;
+        }
+        const parentDirty = pIdx < 0 ? rootForce : dirty[pIdx] === 1;
+        let localDirty = false;
+        if (node.matrixAutoUpdate) {
+          const p = node.position, q = node.quaternion, s = node.scale;
+          const px = p.x, py = p.y, pz = p.z;
+          const qx = hasPrivateQuat ? q._x : q.x;
+          const qy = hasPrivateQuat ? q._y : q.y;
+          const qz = hasPrivateQuat ? q._z : q.z;
+          const qw = hasPrivateQuat ? q._w : q.w;
+          const sx = s.x, sy = s.y, sz = s.z;
+          if (px !== trs[c] || py !== trs[c + 1] || pz !== trs[c + 2] ||
+              qx !== trs[c + 3] || qy !== trs[c + 4] || qz !== trs[c + 5] || qw !== trs[c + 6] ||
+              sx !== trs[c + 7] || sy !== trs[c + 8] || sz !== trs[c + 9]) {
+            trs[c] = px; trs[c + 1] = py; trs[c + 2] = pz;
+            trs[c + 3] = qx; trs[c + 4] = qy; trs[c + 5] = qz; trs[c + 6] = qw;
+            trs[c + 7] = sx; trs[c + 8] = sy; trs[c + 9] = sz;
+            node.updateMatrix();
+            localDirty = true;
+          }
+        } else {
+          trs[c] = NaN;
+        }
+        if (localDirty || node.matrixWorldNeedsUpdate || parentDirty || !initialized) {
+          if (node.matrixWorldAutoUpdate === true) {
+            if (node.parent === null || (pIdx >= 0 && identity[pIdx] === 1)) {
+              node.matrixWorld.copy(node.matrix);
+            } else {
+              node.matrixWorld.multiplyMatrices(node.parent.matrixWorld, node.matrix);
+            }
+          }
+          node.matrixWorldNeedsUpdate = false;
+          if (hasChild[k] === 1) identity[k] = isIdentityMatrix(node.matrixWorld.elements) ? 1 : 0;
+          dirty[k] = 1;
+          anyDirty = true;
+        } else if (node.matrixWorldAutoUpdate !== true) {
+          identity[k] = 0;
+          dirty[k] = 1;
+          anyDirty = true;
+        } else {
+          dirty[k] = 0;
+        }
+      }
+      if (reparented) {
+        scene.updateMatrixWorld(true);
+        for (let i = 0; i < simpleCount; i++) {
+          copyMatrix(simpleMeshes[i].matrixWorld.elements, matrices, simpleOffsetArr[i]);
+        }
+      } else if (anyDirty || !initialized) {
+        const copyAll = !initialized;
+        for (let i = 0; i < simpleCount; i++) {
+          if (copyAll || dirty[simpleNodeIdx[i]] === 1) {
+            copyMatrix(simpleMeshes[i].matrixWorld.elements, matrices, simpleOffsetArr[i]);
+          }
+        }
+      }
+      if (instancedCount > 0) writeInstanced();
+      initialized = true;
+      return;
+    }
+
+    scene.updateMatrixWorld(rootForce);
+    for (let i = 0; i < simpleCount; i++) {
+      copyMatrix(simpleMeshes[i].matrixWorld.elements, matrices, simpleOffsetArr[i]);
+    }
+    if (instancedCount > 0) writeInstanced();
+    for (let k = 0; k < poseCount; k++) {
+      const mesh = poseMeshes[k], source = poseSources[k], start = poseStarts[k];
+      for (let i = 0; i < source.length; i++) {
+        mesh.getVertexPosition(source[i], posePoint);
+        const o = start + i * STRIDE;
+        vertices[o] = posePoint.x;
+        vertices[o + 1] = posePoint.y;
+        vertices[o + 2] = posePoint.z;
+      }
+    }
+    initialized = true;
   }
   update();
   viewer.upload(JSON.stringify(description), vertices, indices, images.pack(), matrices);
+  function syncGeneral() {
+    update();
+    viewer.setTransforms(matrices);
+    if (poseCount > 0) viewer.setVertices(vertices);
+  }
+  function syncFlat() {
+    if (scene.parent === null && !hadParent && scene.matrixAutoUpdate &&
+        !scene.matrixWorldNeedsUpdate && scene.matrixWorldAutoUpdate && identity[0] === 1) {
+      const p = scene.position, q = scene.quaternion, s = scene.scale;
+      if (p.x === trs[0] && p.y === trs[1] && p.z === trs[2] &&
+          q._x === trs[3] && q._y === trs[4] && q._z === trs[5] && q._w === trs[6] &&
+          s.x === trs[7] && s.y === trs[8] && s.z === trs[9]) {
+        const first = findFirstDirtyFlat(scene, simpleMeshes, trs, simpleCount);
+        if (first === simpleCount) {
+          viewer.setTransforms(matrices);
+          return;
+        }
+        if (first >= 0 && updateFlatFrom(first, scene, simpleMeshes, trs, matrices, simpleCount)) {
+          viewer.setTransforms(matrices);
+          return;
+        }
+      }
+    }
+    update();
+    viewer.setTransforms(matrices);
+  }
   return {
     warnings: [...warnings],
-    sync() {
-      update();
-      viewer.setTransforms(matrices);
-      if (poses.length) viewer.setVertices(vertices);
-    },
+    sync: isFlatDirect ? syncFlat : syncGeneral,
   };
 }
 
@@ -299,15 +640,47 @@ export function cameraView(camera, target = new Float32Array(19)) {
   camera.updateWorldMatrix(true, false);
   const a = camera.projectionMatrix.elements;
   const b = camera.matrixWorldInverse.elements;
-  for (let col = 0; col < 16; col += 4) {
-    for (let row = 0; row < 4; row++) {
-      target[col + row] = a[row] * b[col] + a[row + 4] * b[col + 1]
-        + a[row + 8] * b[col + 2] + a[row + 12] * b[col + 3];
-    }
-    if (camera.coordinateSystem !== 2001) { // WebGPUCoordinateSystem
-      target[col + 2] = (target[col + 2] + target[col + 3]) / 2;
-    }
+  const w = camera.matrixWorld.elements;
+  const a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3];
+  const a4 = a[4], a5 = a[5], a6 = a[6], a7 = a[7];
+  const a8 = a[8], a9 = a[9], a10 = a[10], a11 = a[11];
+  const a12 = a[12], a13 = a[13], a14 = a[14], a15 = a[15];
+  const b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3];
+  const b4 = b[4], b5 = b[5], b6 = b[6], b7 = b[7];
+  const b8 = b[8], b9 = b[9], b10 = b[10], b11 = b[11];
+  const b12 = b[12], b13 = b[13], b14 = b[14], b15 = b[15];
+  let c2 = a2 * b0 + a6 * b1 + a10 * b2 + a14 * b3;
+  const c3 = a3 * b0 + a7 * b1 + a11 * b2 + a15 * b3;
+  let c6 = a2 * b4 + a6 * b5 + a10 * b6 + a14 * b7;
+  const c7 = a3 * b4 + a7 * b5 + a11 * b6 + a15 * b7;
+  let c10 = a2 * b8 + a6 * b9 + a10 * b10 + a14 * b11;
+  const c11 = a3 * b8 + a7 * b9 + a11 * b10 + a15 * b11;
+  let c14 = a2 * b12 + a6 * b13 + a10 * b14 + a14 * b15;
+  const c15 = a3 * b12 + a7 * b13 + a11 * b14 + a15 * b15;
+  if (camera.coordinateSystem !== 2001) { // WebGPUCoordinateSystem
+    c2 = (c2 + c3) * 0.5;
+    c6 = (c6 + c7) * 0.5;
+    c10 = (c10 + c11) * 0.5;
+    c14 = (c14 + c15) * 0.5;
   }
-  for (let i = 0; i < 3; i++) target[16 + i] = camera.matrixWorld.elements[12 + i];
+  target[0] = a0 * b0 + a4 * b1 + a8 * b2 + a12 * b3;
+  target[1] = a1 * b0 + a5 * b1 + a9 * b2 + a13 * b3;
+  target[2] = c2;
+  target[3] = c3;
+  target[4] = a0 * b4 + a4 * b5 + a8 * b6 + a12 * b7;
+  target[5] = a1 * b4 + a5 * b5 + a9 * b6 + a13 * b7;
+  target[6] = c6;
+  target[7] = c7;
+  target[8] = a0 * b8 + a4 * b9 + a8 * b10 + a12 * b11;
+  target[9] = a1 * b8 + a5 * b9 + a9 * b10 + a13 * b11;
+  target[10] = c10;
+  target[11] = c11;
+  target[12] = a0 * b12 + a4 * b13 + a8 * b14 + a12 * b15;
+  target[13] = a1 * b12 + a5 * b13 + a9 * b14 + a13 * b15;
+  target[14] = c14;
+  target[15] = c15;
+  target[16] = w[12];
+  target[17] = w[13];
+  target[18] = w[14];
   return target;
 }

@@ -3,8 +3,13 @@
 mod native;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{save_frame, save_png};
+pub(crate) mod meshopt;
 mod pipelines;
-mod plan;
+pub(crate) mod plan;
+#[cfg(all(target_arch = "wasm32", feature = "webgl"))]
+pub(crate) mod webgl;
+#[cfg(all(target_arch = "wasm32", feature = "webgl"))]
+mod webgl_shaders;
 use pipelines::{Kind, Pipelines};
 mod resources;
 mod skin;
@@ -62,21 +67,31 @@ impl View {
             eye,
         })
     }
+
+    #[must_use]
+    pub(crate) fn view_projection(&self) -> Mat4 {
+        self.view_projection
+    }
+
+    #[must_use]
+    pub(crate) fn eye(&self) -> Vec3 {
+        self.eye
+    }
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, PartialEq)]
-struct Frame {
-    view_proj: [[f32; 4]; 4],
-    light_proj: [[f32; 4]; 4],
-    eye: [f32; 4],
-    sun: [f32; 4],
-    options: [f32; 4],
+pub(crate) struct Frame {
+    pub(crate) view_proj: [[f32; 4]; 4],
+    pub(crate) light_proj: [[f32; 4]; 4],
+    pub(crate) eye: [f32; 4],
+    pub(crate) sun: [f32; 4],
+    pub(crate) options: [f32; 4],
 }
 impl Frame {
     // Viewport edges are limited to 8192 and the preset is in 0..4.
     #[allow(clippy::cast_precision_loss)]
-    fn new(camera: Camera, b: Bounds, size: [u32; 2], srgb: bool) -> Self {
+    pub(crate) fn new(camera: Camera, b: Bounds, size: [u32; 2], srgb: bool) -> Self {
         let aspect = size[0] as f32 / size[1] as f32;
         let fov = 0.66_f32;
         let pitch = camera.pitch.clamp(-1.55, 1.55);
@@ -155,6 +170,7 @@ struct Resident {
     previous: Option<Frame>,
     actors: Vec<crate::world::Actor>,
     skins: skin::Skins,
+    projected_geoms: Vec<bool>,
     scene: Scene,
     meshes: Vec<Mesh>,
     surfaces: Surfaces,
@@ -171,6 +187,16 @@ impl Resident {
         scene: Scene,
     ) -> Result<Self> {
         scene.validate()?;
+        Self::new_validated(d, q, layout, scene)
+    }
+
+    fn new_validated(
+        d: &gpu::Device,
+        q: &gpu::Queue,
+        layout: &resources::MaterialLayout,
+        scene: Scene,
+    ) -> Result<Self> {
+        ensure!(!scene.instances.is_empty(), "scene has no mesh instances");
         let bounds = scene
             .geometries
             .iter()
@@ -190,6 +216,7 @@ impl Resident {
         });
         let meshes = scene.geometries.iter().map(|g| Mesh::new(d, g)).collect();
         let surfaces = Surfaces::new(d, q, layout, &scene);
+        let projected_geoms = vec![false; scene.geometries.len()];
         Ok(Self {
             scene,
             plan,
@@ -200,6 +227,7 @@ impl Resident {
             animation: None,
             actors: Vec::new(),
             skins: skin::Skins::default(),
+            projected_geoms,
             previous: None,
         })
     }
@@ -236,7 +264,7 @@ impl Renderer {
         scene: Scene,
     ) -> Result<Self> {
         let d = &device;
-        check_size(d, size)?;
+        check_size(d.limits().max_texture_dimension_2d, size)?;
         let frame = uniform(d, size_of::<Frame>());
         let globals = layout(d, &[uniform_entry()]);
         let camera = bind(d, &globals, &[frame.as_entire_binding()]);
@@ -339,7 +367,8 @@ impl Renderer {
     /// # Errors
     /// Invalid or empty scenes leave the current world mounted.
     pub fn mount(&mut self, world: crate::World) -> Result<()> {
-        self.load(world.scene)?;
+        self.content =
+            Resident::new_validated(&self.device, &self.queue, &self.mat_layout, world.scene)?;
         let c = &mut self.content;
         c.actors = world.actors;
         c.skins = skin::Skins::new(
@@ -348,23 +377,30 @@ impl Renderer {
             &self.skinned_globals,
             &self.frame,
             &c.actors,
-            &c.meshes,
+            &mut c.meshes,
             &c.scene,
         );
-        for (id, actor) in c.actors.iter().enumerate() {
-            c.skins.update(&self.queue, id, actor, &mut c.plan);
-        }
+        c.projected_geoms = c
+            .meshes
+            .iter()
+            .enumerate()
+            .map(|(g, m)| m.white && c.skins.get(g).is_some())
+            .collect();
+        c.skins
+            .flush_poses(&mut c.actors, &mut c.scene, &mut c.plan);
         Ok(())
     }
     /// # Errors
     /// Rejects unknown actor indices and invalid transforms.
     pub fn move_actor(&mut self, id: usize, root: Mat4) -> Result<()> {
         let c = &mut self.content;
-        c.previous = None;
         c.actors
             .get_mut(id)
             .context("unknown actor")?
-            .place(&mut c.scene, root)
+            .place(&mut c.scene, root)?;
+        c.skins.mark_moved(id);
+        c.previous = None;
+        Ok(())
     }
     /// # Errors
     /// Requires a mounted character and valid local rotations.
@@ -372,8 +408,8 @@ impl Renderer {
         let c = &mut self.content;
         let actor = c.actors.get_mut(id).context("unknown actor")?;
         if c.skins.active(id) {
-            actor.pose_gpu(&mut c.scene, rotations)?;
-            c.skins.update(&self.queue, id, actor, &mut c.plan);
+            actor.stage_pose_gpu(&mut c.scene, rotations)?;
+            c.skins.mark_pose_dirty(id);
             c.previous = None;
             return Ok(());
         }
@@ -400,7 +436,7 @@ impl Renderer {
     /// # Errors
     /// Rejects empty or oversized targets.
     pub fn resize(&mut self, size: [u32; 2]) -> Result<()> {
-        check_size(&self.device, size)?;
+        check_size(self.device.limits().max_texture_dimension_2d, size)?;
         if size != self.targets.size {
             self.targets = Targets::new(&self.device, size, self.color, &self.post_layout);
         }
@@ -421,7 +457,14 @@ impl Renderer {
         ensure!(index < c.scene.materials.len(), "material out of range");
         material.validate(c.scene.textures.len())?;
         let changed = material.blend != c.scene.materials[index].blend;
-        c.surfaces.groups[index] = c.surfaces.make(&self.device, &self.mat_layout, &material);
+        let group = c.surfaces.make(
+            &self.device,
+            &self.queue,
+            &self.mat_layout,
+            &c.scene.textures,
+            &material,
+        );
+        c.surfaces.groups[index] = group;
         c.scene.materials[index] = material;
         c.previous = None;
         if changed {
@@ -433,9 +476,9 @@ impl Renderer {
                     .map(crate::Geometry::bounds)
                     .collect(),
             );
-            for (id, actor) in c.actors.iter().enumerate() {
-                c.skins.update(&self.queue, id, actor, &mut c.plan);
-            }
+            c.skins
+                .flush_poses(&mut c.actors, &mut c.scene, &mut c.plan);
+            c.skins.refresh_all_bounds(&c.actors, &mut c.plan);
         }
         Ok(())
     }
@@ -448,21 +491,32 @@ impl Renderer {
             matrices.len() == c.scene.instances.len() * 16,
             "invalid matrix count"
         );
-        let mut changed = false;
-        for (instance, values) in c.scene.instances.iter().zip(matrices.chunks_exact(16)) {
-            let matrix = Mat4::from_cols_slice(values);
-            if matrix != instance.transform {
+        let mut first_diff = None;
+        for (idx, (instance, values)) in c
+            .scene
+            .instances
+            .iter()
+            .zip(matrices.chunks_exact(16))
+            .enumerate()
+        {
+            if instance.transform.to_cols_array().as_slice() != values {
+                let matrix = Mat4::from_cols_slice(values);
                 ensure!(crate::affine(matrix), "invalid matrix stream");
-                changed = true;
+                if first_diff.is_none() {
+                    first_diff = Some(idx);
+                }
             }
         }
         c.animation = None;
-        if !changed {
+        let Some(start) = first_diff else {
             return Ok(());
-        }
+        };
         c.previous = None;
         c.skins.independent = true;
-        for (i, m) in c.scene.instances.iter_mut().zip(matrices.chunks_exact(16)) {
+        for (i, m) in c.scene.instances[start..]
+            .iter_mut()
+            .zip(matrices[start * 16..].chunks_exact(16))
+        {
             i.transform = Mat4::from_cols_slice(m);
         }
         Ok(())
@@ -485,9 +539,11 @@ impl Renderer {
         );
         // An explicit CPU stream supersedes the rest vertices on the GPU.
         c.skins = skin::Skins::default();
+        c.projected_geoms.fill(false);
         for (g, m) in c.scene.geometries.iter_mut().zip(&mut c.meshes) {
             let (new, rest) = vertices.split_at(g.vertices.len());
             vertices = rest;
+            m.restore_indices(&self.device, g);
             m.white = new
                 .iter()
                 .all(|v| v.color.map(f32::to_bits) == [1f32.to_bits(); 4]);
@@ -548,29 +604,42 @@ impl Renderer {
             self.srgb,
         );
         if let Some(view) = view {
-            frame.view_proj = view.view_projection.to_cols_array_2d();
-            frame.eye[..3].copy_from_slice(&view.eye.to_array());
+            frame.view_proj = view.view_projection().to_cols_array_2d();
+            frame.eye[..3].copy_from_slice(&view.eye().to_array());
         }
         // A static view can reuse the previous draw list, uniforms and shadow map.
         // The color pass still runs for every new surface texture.
         let changed = c.previous != Some(frame);
+        let mut need_shadow = false;
         if changed {
+            c.skins
+                .flush_poses(&mut c.actors, &mut c.scene, &mut c.plan);
+            let vp = Mat4::from_cols_array_2d(&frame.view_proj);
+            let eye = Vec3::new(frame.eye[0], frame.eye[1], frame.eye[2]);
+            let skip_poses = if !camera.wireframe && camera.light != 3 && !c.skins.independent {
+                c.projected_geoms.as_slice()
+            } else {
+                &[]
+            };
+            c.plan
+                .collect_with_options(&c.scene, vp, eye, skip_poses, camera.light == 3);
+            need_shadow = !camera.wireframe && (camera.light == 3 || c.plan.has_lit);
             self.queue
                 .write_buffer(&self.frame, 0, bytemuck::bytes_of(&frame));
-            c.skins.project(
-                &self.queue,
-                &c.actors,
-                Mat4::from_cols_array_2d(&frame.view_proj),
-            );
-            c.plan.collect(
-                &c.scene,
-                Mat4::from_cols_array_2d(&frame.view_proj),
-                Vec3::new(frame.eye[0], frame.eye[1], frame.eye[2]),
-            );
-            if !c.plan.poses.is_empty() {
+            if c.plan.need_poses {
                 self.queue
                     .write_buffer(&c.poses, 0, bytemuck::cast_slice(&c.plan.poses));
             }
+            c.skins.upload_visible(
+                &self.queue,
+                &c.actors,
+                &c.scene,
+                &c.meshes,
+                &c.plan,
+                camera,
+                vp,
+                need_shadow,
+            );
             c.previous = Some(frame);
         }
         let mut encoder = self
@@ -585,13 +654,6 @@ impl Renderer {
                 store: gpu::StoreOp::Discard,
             },
         })];
-        let need_shadow = changed
-            && !camera.wireframe
-            && (camera.light == 3
-                || c.plan
-                    .batches
-                    .iter()
-                    .any(|b| !c.scene.materials[b.material].unlit));
         for shadow in [true, false] {
             if shadow && !need_shadow {
                 continue;
@@ -617,33 +679,49 @@ impl Renderer {
                 pass.set_bind_group(2, &self.shadow_group, &[]);
             }
             let mut bound_actor = None;
+            let mut bound_pipeline = None;
+            let mut bound_group0 = None;
+            let mut bound_mat = None;
             for batch in &c.plan.batches {
-                let blend = c.scene.materials[batch.material].blend;
-                if shadow && blend {
+                let m = &c.scene.materials[batch.material];
+                if shadow && m.blend {
                     continue;
                 }
                 let mesh = &c.meshes[batch.geometry];
                 let stream = c.skins.get(batch.geometry);
-                let pipelines = if stream.is_some() {
+                let is_skinned = stream.is_some();
+                let pipelines = if is_skinned {
                     &self.skinned
                 } else {
                     &self.regular
                 };
-                let m = &c.scene.materials[batch.material];
                 let kind = Kind::choose(
                     m,
                     camera,
                     shadow,
                     mesh,
                     batch.front,
-                    stream.is_some() && !c.skins.independent,
+                    is_skinned && !c.skins.independent,
                 );
                 let project = kind.projected();
-                pass.set_pipeline(pipelines.get(&self.device, kind));
-                let groups = &c.surfaces.groups[batch.material];
-                pass.set_bind_group(1, groups.select(project), &[]);
+                if bound_pipeline != Some((is_skinned, kind)) {
+                    pass.set_pipeline(pipelines.get(&self.device, kind));
+                    bound_pipeline = Some((is_skinned, kind));
+                }
+                if kind != Kind::ShadowOpaque {
+                    let mat_key = (batch.material, project);
+                    if bound_mat != Some(mat_key) {
+                        let groups = &c.surfaces.groups[batch.material];
+                        pass.set_bind_group(1, groups.select(project), &[]);
+                        bound_mat = Some(mat_key);
+                    }
+                }
                 if let Some(stream) = stream {
-                    pass.set_bind_group(0, &stream.group, &[]);
+                    let g0 = Group0::Skin(stream.actor, stream.palette);
+                    if bound_group0 != Some(g0) {
+                        pass.set_bind_group(0, &stream.group, &[]);
+                        bound_group0 = Some(g0);
+                    }
                     let packed = c.skins.mesh(stream);
                     if project {
                         if bound_actor != Some(stream.actor) {
@@ -659,8 +737,9 @@ impl Renderer {
                         continue;
                     }
                     pass.set_vertex_buffer(2, packed.vertices.slice(stream.offset..));
-                } else {
+                } else if bound_group0 != Some(Group0::Camera) {
                     pass.set_bind_group(0, &self.camera, &[]);
+                    bound_group0 = Some(Group0::Camera);
                 }
                 bound_actor = None;
                 pass.set_vertex_buffer(0, mesh.vertices.slice(..));
@@ -670,7 +749,11 @@ impl Renderer {
                         .slice(u64::from(batch.range.start) * size_of::<Pose>() as u64..),
                 );
                 let (indices, count, format) = if camera.wireframe {
-                    (&mesh.wire, mesh.count * 2, gpu::IndexFormat::Uint32)
+                    (
+                        mesh.wire(&self.device, &c.scene.geometries[batch.geometry].indices),
+                        mesh.count * 2,
+                        gpu::IndexFormat::Uint32,
+                    )
                 } else {
                     (&mesh.solid, mesh.count, mesh.format)
                 };
@@ -700,8 +783,14 @@ impl Renderer {
         self.queue.submit([encoder.finish()]);
     }
 }
-fn check_size(d: &gpu::Device, size: [u32; 2]) -> Result<()> {
-    let cap = d.limits().max_texture_dimension_2d.min(8192);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group0 {
+    Camera,
+    Skin(usize, usize),
+}
+
+pub(crate) fn check_size(max_texture_size: u32, size: [u32; 2]) -> Result<()> {
+    let cap = max_texture_size.min(8192);
     ensure!(
         size.into_iter().all(|n| (1..=cap).contains(&n)) && size[0] * size[1] <= 16_777_216,
         "viewport exceeds device or area limit"

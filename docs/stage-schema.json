@@ -1,0 +1,422 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://komyo.dev/schemas/stage-schema.json",
+  "title": "Komyo Stage SceneSpec and Transactional StageOp Protocol",
+  "description": "JSON Schema (Draft 2020-12) for Komyo declarative SceneSpec documents and StageOp[] transactional patch arrays.",
+  "oneOf": [
+    { "$ref": "#/$defs/SceneSpec" },
+    { "$ref": "#/$defs/StageOpList" }
+  ],
+  "$defs": {
+    "Vec2": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "Vec3": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "Vec4": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 4,
+      "maxItems": 4
+    },
+    "ScaleSpec": {
+      "description": "Uniform non-zero scale scalar or per-axis [sx, sy, sz].",
+      "oneOf": [
+        { "type": "number", "not": { "const": 0 } },
+        {
+          "type": "array",
+          "items": { "type": "number", "not": { "const": 0 } },
+          "minItems": 3,
+          "maxItems": 3
+        }
+      ]
+    },
+    "LightPreset": {
+      "description": "Lighting preset name or numeric index (0=studio, 1=sunset, 2=moon, 3=ink).",
+      "oneOf": [
+        { "type": "string", "enum": ["studio", "sunset", "moon", "ink"] },
+        { "type": "integer", "minimum": 0, "maximum": 3 }
+      ]
+    },
+    "MaterialPreset": {
+      "type": "string",
+      "enum": ["matte", "metal", "gold", "chrome", "clay", "unlit", "glass", "emissive"]
+    },
+    "ColorInput": {
+      "description": "sRGB hex string (#rgb, #rgba, #rrggbb, #rrggbbaa), 24-bit integer, or [r,g,b(,a)] array.",
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"
+        },
+        { "type": "integer", "minimum": 0, "maximum": 16777215 },
+        {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0 },
+          "minItems": 3,
+          "maxItems": 4
+        }
+      ]
+    },
+    "MaterialObject": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "preset": { "$ref": "#/$defs/MaterialPreset" },
+        "name": { "type": "string" },
+        "color": { "$ref": "#/$defs/ColorInput" },
+        "base_color": { "$ref": "#/$defs/Vec4" },
+        "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "metallic": { "type": "number", "minimum": 0, "maximum": 1 },
+        "roughness": { "type": "number", "minimum": 0, "maximum": 1 },
+        "emissive": {
+          "oneOf": [
+            { "$ref": "#/$defs/ColorInput" },
+            {
+              "type": "array",
+              "items": { "type": "number", "minimum": 0 },
+              "minItems": 3,
+              "maxItems": 3
+            }
+          ]
+        },
+        "emissiveIntensity": { "type": "number", "minimum": 0 },
+        "alphaCutoff": { "type": "number", "minimum": 0, "maximum": 1 },
+        "alpha_cutoff": { "type": "number", "minimum": 0, "maximum": 1 },
+        "blend": { "type": "boolean" },
+        "doubleSided": { "type": "boolean" },
+        "double_sided": { "type": "boolean" },
+        "unlit": { "type": "boolean" },
+        "normalScale": { "type": "number" },
+        "normal_scale": { "type": "number" }
+      }
+    },
+    "MaterialSpec": {
+      "oneOf": [
+        { "$ref": "#/$defs/MaterialPreset" },
+        { "$ref": "#/$defs/ColorInput" },
+        { "$ref": "#/$defs/MaterialObject" }
+      ]
+    },
+    "ShapeSpec": {
+      "oneOf": [
+        { "type": "string", "enum": ["box", "plane", "sphere", "cylinder", "capsule", "torus"] },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "box" },
+            "size": {
+              "oneOf": [
+                { "type": "number", "exclusiveMinimum": 0 },
+                {
+                  "type": "array",
+                  "items": { "type": "number", "exclusiveMinimum": 0 },
+                  "minItems": 3,
+                  "maxItems": 3
+                }
+              ]
+            },
+            "width": { "type": "number", "exclusiveMinimum": 0 },
+            "height": { "type": "number", "exclusiveMinimum": 0 },
+            "depth": { "type": "number", "exclusiveMinimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "plane" },
+            "size": {
+              "oneOf": [
+                { "type": "number", "exclusiveMinimum": 0 },
+                {
+                  "type": "array",
+                  "items": { "type": "number", "exclusiveMinimum": 0 },
+                  "minItems": 2,
+                  "maxItems": 2
+                }
+              ]
+            },
+            "width": { "type": "number", "exclusiveMinimum": 0 },
+            "depth": { "type": "number", "exclusiveMinimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "sphere" },
+            "radius": { "type": "number", "exclusiveMinimum": 0 },
+            "segments": { "type": "integer", "minimum": 3, "maximum": 256 },
+            "rings": { "type": "integer", "minimum": 2, "maximum": 256 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "cylinder" },
+            "radius": { "type": "number", "minimum": 0 },
+            "radiusTop": { "type": "number", "minimum": 0 },
+            "radius_top": { "type": "number", "minimum": 0 },
+            "radiusBottom": { "type": "number", "minimum": 0 },
+            "radius_bottom": { "type": "number", "minimum": 0 },
+            "height": { "type": "number", "exclusiveMinimum": 0 },
+            "segments": { "type": "integer", "minimum": 3, "maximum": 256 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "capsule" },
+            "radius": { "type": "number", "exclusiveMinimum": 0 },
+            "height": { "type": "number", "minimum": 0 },
+            "segments": { "type": "integer", "minimum": 4, "maximum": 256 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "torus" },
+            "majorRadius": { "type": "number", "exclusiveMinimum": 0 },
+            "major_radius": { "type": "number", "exclusiveMinimum": 0 },
+            "minorRadius": { "type": "number", "exclusiveMinimum": 0 },
+            "minor_radius": { "type": "number", "exclusiveMinimum": 0 },
+            "majorSegments": { "type": "integer", "minimum": 3, "maximum": 256 },
+            "major_segments": { "type": "integer", "minimum": 3, "maximum": 256 },
+            "minorSegments": { "type": "integer", "minimum": 3, "maximum": 256 },
+            "minor_segments": { "type": "integer", "minimum": 3, "maximum": 256 }
+          }
+        }
+      ]
+    },
+    "CameraPreset": {
+      "type": "string",
+      "enum": ["auto", "hero", "iso", "front", "side", "top"]
+    },
+    "CameraSpec": {
+      "oneOf": [
+        { "$ref": "#/$defs/CameraPreset" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "preset": { "$ref": "#/$defs/CameraPreset" },
+            "mode": { "type": "string", "enum": ["auto_frame", "orbit", "look_at"] },
+            "eye": { "$ref": "#/$defs/Vec3" },
+            "target": { "$ref": "#/$defs/Vec3" },
+            "fovDeg": { "type": "number", "minimum": 1, "maximum": 175 },
+            "fov_deg": { "type": "number", "minimum": 1, "maximum": 175 },
+            "yawDeg": { "type": "number" },
+            "yaw_deg": { "type": "number" },
+            "pitchDeg": { "type": "number", "minimum": -89, "maximum": 89 },
+            "pitch_deg": { "type": "number", "minimum": -89, "maximum": 89 },
+            "distance": { "type": "number", "exclusiveMinimum": 0 },
+            "fill": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1 }
+          }
+        }
+      ]
+    },
+    "EntitySpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "shape": { "$ref": "#/$defs/ShapeSpec" },
+        "glb": { "type": "string", "minLength": 1 },
+        "at": { "$ref": "#/$defs/Vec3" },
+        "rotDeg": { "$ref": "#/$defs/Vec3" },
+        "rot_deg": { "$ref": "#/$defs/Vec3" },
+        "scale": { "$ref": "#/$defs/ScaleSpec" },
+        "lookAt": {
+          "oneOf": [
+            { "$ref": "#/$defs/Vec3" },
+            { "type": "null" }
+          ]
+        },
+        "look_at": {
+          "oneOf": [
+            { "$ref": "#/$defs/Vec3" },
+            { "type": "null" }
+          ]
+        },
+        "material": { "$ref": "#/$defs/MaterialSpec" },
+        "animated": { "type": "boolean" },
+        "clips": { "type": "boolean" }
+      }
+    },
+    "SceneSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "light": { "$ref": "#/$defs/LightPreset" },
+        "wireframe": { "type": "boolean" },
+        "camera": { "$ref": "#/$defs/CameraSpec" },
+        "entities": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/EntitySpec" }
+        }
+      }
+    },
+    "StageOp": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["op", "id"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "spawn" },
+            "id": { "type": "string", "minLength": 1 },
+            "shape": { "$ref": "#/$defs/ShapeSpec" },
+            "at": { "$ref": "#/$defs/Vec3" },
+            "rotDeg": { "$ref": "#/$defs/Vec3" },
+            "scale": { "$ref": "#/$defs/ScaleSpec" },
+            "lookAt": { "oneOf": [{ "$ref": "#/$defs/Vec3" }, { "type": "null" }] },
+            "material": { "$ref": "#/$defs/MaterialSpec" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "id"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["move", "rotate_deg", "scale", "look_at"] },
+            "id": { "type": "string", "minLength": 1 },
+            "at": { "$ref": "#/$defs/Vec3" },
+            "rotDeg": { "$ref": "#/$defs/Vec3" },
+            "rot_deg": { "$ref": "#/$defs/Vec3" },
+            "scale": { "$ref": "#/$defs/ScaleSpec" },
+            "target": { "$ref": "#/$defs/Vec3" },
+            "lookAt": { "oneOf": [{ "$ref": "#/$defs/Vec3" }, { "type": "null" }] },
+            "look_at": { "oneOf": [{ "$ref": "#/$defs/Vec3" }, { "type": "null" }] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "id"],
+          "properties": {
+            "op": { "enum": ["material", "set_material"] },
+            "id": { "type": "string", "minLength": 1 },
+            "material": { "$ref": "#/$defs/MaterialSpec" },
+            "patch": { "$ref": "#/$defs/MaterialSpec" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["camera", "set_camera"] },
+            "camera": { "$ref": "#/$defs/CameraSpec" },
+            "preset": { "$ref": "#/$defs/CameraPreset" },
+            "mode": { "type": "string", "enum": ["auto_frame", "orbit", "look_at"] },
+            "eye": { "$ref": "#/$defs/Vec3" },
+            "target": { "$ref": "#/$defs/Vec3" },
+            "fovDeg": { "type": "number", "minimum": 1, "maximum": 175 },
+            "fov_deg": { "type": "number", "minimum": 1, "maximum": 175 },
+            "yawDeg": { "type": "number" },
+            "yaw_deg": { "type": "number" },
+            "pitchDeg": { "type": "number", "minimum": -89, "maximum": 89 },
+            "pitch_deg": { "type": "number", "minimum": -89, "maximum": 89 },
+            "distance": { "type": "number", "exclusiveMinimum": 0 },
+            "fill": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "focus" },
+            "id": { "oneOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] },
+            "fill": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1 },
+            "yawDeg": { "type": "number" },
+            "yaw_deg": { "type": "number" },
+            "pitchDeg": { "type": "number", "minimum": -89, "maximum": 89 },
+            "pitch_deg": { "type": "number", "minimum": -89, "maximum": 89 },
+            "fovDeg": { "type": "number", "minimum": 1, "maximum": 175 },
+            "fov_deg": { "type": "number", "minimum": 1, "maximum": 175 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["light", "set_light"] },
+            "preset": { "$ref": "#/$defs/LightPreset" },
+            "light": { "$ref": "#/$defs/LightPreset" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "wireframe" },
+            "enabled": { "type": "boolean" },
+            "value": { "type": "boolean" },
+            "wireframe": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "id"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "play" },
+            "id": { "type": "string", "minLength": 1 },
+            "clip": { "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "string", "minLength": 1 }] },
+            "loop": { "type": "boolean" },
+            "speed": { "type": "number" },
+            "time": { "type": "number" },
+            "crossfade": { "type": "number", "exclusiveMinimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "id"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "setBone" },
+            "id": { "type": "string", "minLength": 1 },
+            "bone": { "oneOf": [{ "type": "string", "minLength": 1 }, { "type": "integer", "minimum": 0 }] },
+            "pitchDeg": { "type": "number" },
+            "yawDeg": { "type": "number" },
+            "rollDeg": { "type": "number" },
+            "reset": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "id"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "remove" },
+            "id": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "StageOpList": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/StageOp" }
+    }
+  }
+}

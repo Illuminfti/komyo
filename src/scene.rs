@@ -157,8 +157,25 @@ impl Geometry {
     }
 }
 
+#[inline]
 pub(crate) fn affine(m: Mat4) -> bool {
-    m.is_finite() && m.row(3) == glam::Vec4::W && m.inverse().is_finite()
+    if !m.is_finite() || m.row(3) != glam::Vec4::W {
+        return false;
+    }
+    let abs_det = glam::Mat3::from_mat4(m).determinant().abs();
+    if abs_det > 1e-12 && abs_det < 1e12 {
+        let max_entry = m
+            .x_axis
+            .abs()
+            .max(m.y_axis.abs())
+            .max(m.z_axis.abs())
+            .max(m.w_axis.abs())
+            .max_element();
+        if max_entry < 1e7 {
+            return true;
+        }
+    }
+    m.inverse().is_finite()
 }
 
 impl Scene {
@@ -279,5 +296,32 @@ mod tests {
         scene.validate().unwrap();
         scene.instances[0].transform = Mat4::ZERO;
         assert!(scene.validate().is_err());
+    }
+
+    #[test]
+    fn affine_fast_path_matches_exact_inverse_on_all_edge_cases() {
+        let reference =
+            |m: Mat4| m.is_finite() && m.row(3) == glam::Vec4::W && m.inverse().is_finite();
+        let mut bad_row = Mat4::IDENTITY;
+        bad_row.x_axis.w = 0.5;
+        let mut huge_overflow = Mat4::from_scale(Vec3::new(1e30, 1e-30, 1.0));
+        huge_overflow.w_axis = glam::Vec4::new(1e30, 0.0, 0.0, 1.0);
+        let cases = [
+            Mat4::IDENTITY,
+            Mat4::ZERO,
+            Mat4::from_translation(Vec3::new(100.0, -50.0, 25.0)),
+            Mat4::from_scale(Vec3::new(-1.0, 2.5, 0.25)),
+            Mat4::from_scale(Vec3::splat(1e-6)),
+            Mat4::from_scale(Vec3::splat(1e6)),
+            Mat4::from_scale(Vec3::new(1.0, 0.0, 1.0)),
+            Mat4::from_scale(Vec3::new(2e38, 1.0, 1.0)),
+            bad_row,
+            huge_overflow,
+            Mat4::from_translation(Vec3::new(f32::NAN, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(f32::INFINITY, 0.0, 0.0)),
+        ];
+        for m in cases {
+            assert_eq!(affine(m), reference(m), "mismatch on {m:?}");
+        }
     }
 }

@@ -325,7 +325,7 @@ mod browser {
         #[wasm_bindgen(constructor)]
         pub fn attach(viewer: &mut Viewer) -> Result<Hoshi, JsValue> {
             let game = Hoshi::new().map_err(error)?;
-            viewer.renderer().load(game.scene.clone()).map_err(error)?;
+            viewer.load_scene(game.scene.clone()).map_err(error)?;
             Ok(game)
         }
 
@@ -349,8 +349,7 @@ mod browser {
                 *matrix = instance.transform;
             }
             viewer
-                .renderer()
-                .set_transforms(bytemuck::cast_slice(&transforms))
+                .apply_transforms(bytemuck::cast_slice(&transforms))
                 .map_err(error)
         }
 

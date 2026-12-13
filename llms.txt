@@ -1,0 +1,114 @@
+# Komyo (光明) Agent Quickstart
+
+> Rust + WebAssembly 3D engine (WebGPU + direct WebGL 2 fallback). Zero Three.js runtime dependency.
+> Browser SDK: `web/stage.js` (`web/stage.d.ts`) | Schema: `docs/stage-schema.json` | Rust core: `komyo::stage` + `komyo::primitives`.
+
+## 1. 10-Line Browser Quickstart (`Stage.boot`)
+
+```js
+import { Stage } from './web/stage.js';
+
+const stage = await Stage.boot('#canvas', {
+  light: 'studio', // studio | sunset | moon | ink
+  entities: [
+    { id: 'floor', shape: { type: 'plane', width: 6, depth: 6 }, material: 'clay' },
+    { id: 'hero', shape: { type: 'box', size: [1, 1.4, 1] }, at: [0, 0.7, 0], material: { preset: 'gold', color: '#f5b83d' } },
+  ],
+}, { controls: true }); // controls default false (deterministic for agents)
+// stage.dispose() frees Viewer, RotationClips, ResizeObserver, and listeners.
+```
+
+## 2. Procedural + GLB/VRM + Humanoid Animation
+
+```js
+const stage = await Stage.boot('canvas');
+stage.plane({ id: 'ground', width: 8, depth: 8, material: 'clay' });
+stage.torus({ id: 'ring', majorRadius: 0.9, minorRadius: 0.08, at: [0, 1.2, 0], material: 'chrome' });
+
+const actor = await stage.addGlb('/models/hero.glb', { id: 'hero', at: [0, 0, 0], animated: true, clips: true });
+if (actor.clips.length) actor.play(0, { loop: true });      // embedded LINEAR rotation clip
+actor.setBone('head', { yawDeg: 18, pitchDeg: -8 });        // composes onto authored rest pose
+actor.crossfade(1, 0.3);                                    // shortest-arc clip blend
+stage.focus('hero', { fill: 0.72, yawDeg: 25, pitchDeg: 18 });
+stage.render(0.5);                                          // deterministic single-frame draw
+const pngBlob = await stage.snapshot();                     // race-free PNG capture
+```
+
+- Shapes: `box`, `plane`, `sphere`, `cylinder`, `capsule`, `torus`.
+- Material presets: `matte`, `metal`, `gold`, `chrome`, `clay`, `unlit`, `glass`, `emissive`.
+- Colors: `"#ff6633"`, `0xff6633`, or `[r, g, b, a?]` auto-converted sRGB to linear (alpha stays linear).
+- Fast live updates (no GPU buffer rebuild): `stage.move(id, { at, rotDeg, scale, lookAt })` and `stage.material(id, patch)`.
+
+## 3. Transactional Patch + Spatial Oracle Self-Check Loop
+
+```js
+const res = stage.apply([
+  { op: 'spawn', id: 'orb', shape: { type: 'sphere', radius: 0.35 }, at: [1.2, 0.8, 0], material: { preset: 'emissive', color: '#38e8ff' } },
+  { op: 'move', id: 'hero', rotDeg: [0, 35, 0] },
+  { op: 'material', id: 'hero', color: '#ff6633', roughness: 0.25 },
+  { op: 'focus', id: 'hero', fill: 0.7 },
+  { op: 'light', preset: 'sunset' },
+]);
+// Atomic: any invalid op rolls back all state and returns { ok: false, error: { code, index, path, message, hint } }.
+if (!res.ok) throw new Error(`${res.error.code} @ ${res.error.path}: ${res.error.hint}`);
+
+const report = stage.inspect(); // backend, viewport, draws, triangles, paletteBytes, camera, entities[], diagnostics[]
+const check = stage.verify({ expectVisible: ['hero', 'orb'], minCoverage: 2, maxClipped: 0, nonBlank: true });
+if (!check.pass) console.error(check.checks, check.diagnostics);
+```
+
+- Supported ops: `spawn`, `move`, `material`, `camera`, `focus`, `light`, `wireframe`, `play`, `setBone`, `remove` (plus Rust aliases `rotate_deg`, `scale`, `look_at`, `set_material`, `set_light`, `set_camera`).
+- Automated diagnostics: `OFFSCREEN_ENTITY`, `CLIPPED_SUBJECT`, `TINY_SUBJECT`, `OVERSIZED_SUBJECT`, `CAMERA_INSIDE_BOUNDS`, `CPU_SKINNING_FALLBACK`, `EMPTY_STAGE`.
+- Validate specs and op lists against `docs/stage-schema.json` (JSON Schema Draft 2020-12).
+
+## 4. Rust `komyo::stage::Stage` + Native PNG / Offline HTML Export
+
+```rust
+use komyo::{render::{Camera, save_png}, stage::Stage};
+
+let mut stage = Stage::from_json(scene_json)?;          // zero GPU/browser deps
+stage.apply_ops_json(ops_json)?;                        // atomic rollback + StageError
+let report = stage.inspect([1280, 720])?;               // CPU spatial oracle
+assert!(!report.has_errors());
+let scene = stage.to_scene()?;                          // or stage.to_world()?
+save_png(scene, Camera { light: stage.spec().light.as_u32(), ..Default::default() }, [1280, 720], "out.png".as_ref())?;
+```
+
+CLI native render, inspect, and single-file offline HTML export (never overwrites existing output):
+
+```sh
+cargo run --locked -- inspect model.glb
+cargo run --locked -- render model.glb frame.png 1280 720 0 0
+cargo run --locked -- pack model.glb viewer.html web
+```
+
+## 5. Optional Three.js Migration Adapter
+
+```js
+import init, { Viewer } from './web/pkg/komyo.js';
+import { importThree, cameraView } from './web/three-adapter.js';
+
+await init();
+const viewer = await Viewer.create(canvas);
+const bridge = importThree(viewer, threeScene);         // inspect bridge.warnings
+const view = new Float32Array(19);
+function frame(sec, dt) {
+  mixer.update(dt);
+  bridge.sync();                                        // fast transform + pose sync
+  viewer.drawCamera(cameraView(threeCamera, view), sec, 0, false);
+}
+```
+
+Re-call `importThree` only when topology, material handles, instance counts, or visibility change.
+
+## 6. Conventions, Presets & Performance Rules
+
+- **Coordinates**: Right-handed, `+Y` up, `+Z` toward viewer, CCW front faces, YXZ Euler degrees (`[pitch, yaw, roll]`).
+- **Clip Depth**: WebGPU `[0, 1]` clip-space depth (`z_ndc in [0, 1]`); column-major 4x4 matrices. `drawCamera` takes 16 VP floats + 3 world eye floats.
+- **Lighting Presets**: `studio` (0), `sunset` (1), `moon` (2), `ink` (3, cel outline).
+- **VRM Orientation**: Legacy VRM 0.x is rotated `PI` around `+Y` automatically; VRM 1.0 (`VRMC_vrm`) keeps authored facing.
+- **GPU Skinning Fast Path**: Keep skinned meshes smooth-normal, non-zero-weight, and `<= 256` active joints (`paletteBytes > 0`). Flat normals or zero weights trigger CPU fallback.
+- **Zero-Rebuild Hot Path**: Upload/mount once; update motion via `stage.move`, `stage.material`, `viewer.setTransforms`, `viewer.moveActor`, and `viewer.poseActor`. Reuse pose `Float32Array`s.
+- **Instancing**: Repeated opaque primitives sharing geometry and material are batched automatically by the renderer.
+- **Static Frames**: Unchanged camera and scene state skips frustum culling, shadow map rendering, and buffer uploads.
+- **Limits**: Textures `<= 4096px` (default GLB import caps at `1024px`, 512 textures max), instances `<= 1,000,000`, `4x MSAA`.

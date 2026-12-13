@@ -16,6 +16,7 @@ def main():
              'These notices cover dependencies, including build tools. '
              'Each license applies to its respective package.', '']
     apache = None
+    missing_apache = []
     for package in sorted(packages, key=lambda p: (p['name'], p['version'])):
         if not package['source']:
             continue
@@ -27,13 +28,18 @@ def main():
         if not files:
             if package['name'] not in {'profiling', 'spirv'} or 'Apache-2.0' not in package['license']:
                 raise ValueError(f'Check upstream licensing for {label}')
-            assert apache is not None
-            terms[apache].append(label)
+            missing_apache.append(label)
         for file in files:
             text = file.read_text(encoding='utf-8').strip()
-            if package['name'] == 'codespan-reporting' and file.name == 'LICENSE':
+            if apache is None and (
+                file.name.lower().startswith(('license-apache', 'licence-apache'))
+                or (package['name'] == 'codespan-reporting' and file.name == 'LICENSE')
+            ):
                 apache = text
             terms[text].append(label)
+    if missing_apache:
+        assert apache is not None
+        terms[apache].extend(missing_apache)
     for text, labels in terms.items():
         index.extend(['', '=' * 72, ', '.join(labels), '', text])
     Path('web/pkg/THIRD_PARTY.txt').write_text('\n'.join(index) + '\n', encoding='utf-8')

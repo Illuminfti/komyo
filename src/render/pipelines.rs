@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Shadow,
+    ShadowOpaque,
     Wire,
     Solid,
     Blend,
@@ -22,7 +23,7 @@ pub(super) enum Kind {
 }
 use Kind::{
     Blend, Color, Ldr, OpaqueBoth, OpaqueFront, Post, ProjectBlend, ProjectBoth, ProjectFront,
-    ProjectMask, Shadow, Solid, Translucent, Wire,
+    ProjectMask, Shadow, ShadowOpaque, Solid, Translucent, Wire,
 };
 
 impl Kind {
@@ -35,7 +36,11 @@ impl Kind {
         shared_root: bool,
     ) -> Self {
         if shadow {
-            return Shadow;
+            return if m.alpha_cutoff > 0. {
+                Shadow
+            } else {
+                ShadowOpaque
+            };
         }
         if camera.wireframe {
             return Wire;
@@ -76,6 +81,8 @@ impl Kind {
     fn vertex(self, skinned: bool) -> &'static str {
         match (self, skinned) {
             (Post | Ldr, _) => "vs_post",
+            (ShadowOpaque, true) => "vs_skin_shadow_opaque",
+            (ShadowOpaque, false) => "vs_shadow_opaque",
             (Shadow, true) => "vs_skin_shadow",
             (Shadow, false) => "vs_shadow",
             (ProjectFront | ProjectBoth | ProjectMask | ProjectBlend, _) => "vs_projected",
@@ -87,16 +94,17 @@ impl Kind {
             (_, false) => "vs_main",
         }
     }
-    fn fragment(self) -> &'static str {
+    fn fragment(self) -> Option<&'static str> {
         match self {
-            Post => "fs_post",
-            Ldr => "fs_ldr",
-            Shadow => "fs_shadow",
-            Wire => "fs_wire",
-            ProjectMask | ProjectBlend => "fs_cutout",
-            ProjectFront | ProjectBoth | OpaqueFront | OpaqueBoth => "fs_opaque",
-            Color | Translucent => "fs_color",
-            Solid | Blend => "fs_main",
+            ShadowOpaque => None,
+            Post => Some("fs_post"),
+            Ldr => Some("fs_ldr"),
+            Shadow => Some("fs_shadow"),
+            Wire => Some("fs_wire"),
+            ProjectMask | ProjectBlend => Some("fs_cutout"),
+            ProjectFront | ProjectBoth | OpaqueFront | OpaqueBoth => Some("fs_opaque"),
+            Color | Translucent => Some("fs_color"),
+            Solid | Blend => Some("fs_main"),
         }
     }
 }
@@ -112,6 +120,7 @@ fn layout(d: &gpu::Device, groups: &[Option<&gpu::BindGroupLayout>]) -> gpu::Pip
 pub(super) struct Pipelines {
     main: gpu::PipelineLayout,
     shadow: gpu::PipelineLayout,
+    shadow_opaque: gpu::PipelineLayout,
     projected: gpu::PipelineLayout,
     shader: gpu::ShaderModule,
     color: Format,
@@ -131,6 +140,7 @@ impl Pipelines {
         Self {
             main: layout(d, &[Some(globals), Some(&mat.full), Some(shadow)]),
             shadow: layout(d, &[Some(globals), Some(&mat.full)]),
+            shadow_opaque: layout(d, &[Some(globals)]),
             projected: layout(d, &[Some(globals), Some(&mat.base), Some(shadow)]),
             shader: shader.clone(),
             color,
@@ -140,7 +150,9 @@ impl Pipelines {
     }
     pub fn get(&self, d: &gpu::Device, kind: Kind) -> &gpu::RenderPipeline {
         self.cache[kind as usize].get_or_init(|| {
-            let group = if kind == Shadow {
+            let group = if kind == ShadowOpaque {
+                &self.shadow_opaque
+            } else if kind == Shadow {
                 &self.shadow
             } else if kind.projected() {
                 &self.projected
@@ -174,6 +186,24 @@ pub(super) fn post(
     )
 }
 
+fn depth_state(shadow: bool, blend: bool) -> gpu::DepthStencilState {
+    gpu::DepthStencilState {
+        format: DEPTH,
+        depth_write_enabled: Some(!blend),
+        depth_compare: Some(gpu::CompareFunction::LessEqual),
+        stencil: gpu::StencilState::default(),
+        bias: if shadow {
+            gpu::DepthBiasState {
+                constant: 2,
+                slope_scale: 2.,
+                clamp: 0.,
+            }
+        } else {
+            gpu::DepthBiasState::default()
+        },
+    }
+}
+
 fn pipeline(
     d: &gpu::Device,
     layout: &gpu::PipelineLayout,
@@ -182,26 +212,37 @@ fn pipeline(
     color: Format,
     skinned: bool,
 ) -> gpu::RenderPipeline {
-    let shadow = kind == Shadow;
-    let wire = kind == Wire;
+    let shadow_opaque = kind == ShadowOpaque;
+    let shadow = matches!(kind, Shadow | ShadowOpaque);
     let blend = matches!(kind, Blend | Translucent | ProjectBlend);
     let projected = kind.projected();
     let opaque = kind.textured();
     let post = matches!(kind, Post | Ldr);
     let vertex = gpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4];
+    let pos_only = [vertex[0]];
     let textured = [vertex[0], vertex[2]];
+    let colored = [vertex[0], vertex[2], vertex[3]];
     let transforms = gpu::vertex_attr_array![4=>Float32x4,5=>Float32x4,6=>Float32x4,7=>Float32x4,8=>Float32x4,9=>Float32x4,10=>Float32x4];
-    let packed = gpu::vertex_attr_array![0=>Float32x3,2=>Float32x2,11=>Uint8x4,12=>Float32x4];
+    let packed = gpu::vertex_attr_array![0=>Float32x3,2=>Float32x2,11=>Uint8x4,12=>Unorm16x4];
+    let no_normal = opaque || shadow || matches!(kind, Color | Translucent);
     let buffers = [
         gpu::VertexBufferLayout {
             array_stride: size_of::<Vertex>() as u64,
             step_mode: gpu::VertexStepMode::Vertex,
-            attributes: if opaque { &textured } else { &vertex },
+            attributes: if shadow_opaque {
+                &pos_only
+            } else if opaque {
+                &textured
+            } else if no_normal {
+                &colored
+            } else {
+                &vertex
+            },
         },
         gpu::VertexBufferLayout {
             array_stride: size_of::<Pose>() as u64,
             step_mode: gpu::VertexStepMode::Instance,
-            attributes: if opaque {
+            attributes: if no_normal {
                 &transforms[..4]
             } else {
                 &transforms
@@ -212,8 +253,8 @@ fn pipeline(
             step_mode: gpu::VertexStepMode::Vertex,
             attributes: if projected { &packed } else { &packed[2..] },
         },
-    ];
-    let buffers = buffers.map(Some);
+    ]
+    .map(Some);
     let targets = [Some(gpu::ColorTargetState {
         format: color,
         blend: blend.then_some(gpu::BlendState::ALPHA_BLENDING),
@@ -242,35 +283,21 @@ fn pipeline(
                 OpaqueFront | ProjectFront | ProjectMask | ProjectBlend
             )
             .then_some(gpu::Face::Back),
-            topology: if wire {
+            topology: if kind == Wire {
                 gpu::PrimitiveTopology::LineList
             } else {
                 gpu::PrimitiveTopology::TriangleList
             },
             ..Default::default()
         },
-        depth_stencil: (!post).then_some(gpu::DepthStencilState {
-            format: DEPTH,
-            depth_write_enabled: Some(!blend),
-            depth_compare: Some(gpu::CompareFunction::LessEqual),
-            stencil: gpu::StencilState::default(),
-            bias: if shadow {
-                gpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 2.,
-                    clamp: 0.,
-                }
-            } else {
-                gpu::DepthBiasState::default()
-            },
-        }),
+        depth_stencil: (!post).then(|| depth_state(shadow, blend)),
         multisample: gpu::MultisampleState {
             count: if shadow || post { 1 } else { 4 },
             ..Default::default()
         },
-        fragment: Some(gpu::FragmentState {
+        fragment: kind.fragment().map(|entry| gpu::FragmentState {
             module: shader,
-            entry_point: Some(kind.fragment()),
+            entry_point: Some(entry),
             targets: if shadow { &[] } else { &targets },
             compilation_options: gpu::PipelineCompilationOptions::default(),
         }),
