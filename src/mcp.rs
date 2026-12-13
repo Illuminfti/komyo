@@ -15,9 +15,11 @@ use serde_json::{Value, json};
 
 use crate::cas::{CasStore, Revision};
 use crate::export_glb::export_scene_glb;
+use crate::ksl::{KslGraph, KslKind, preset_graph};
 use crate::mesh_ops::check_manifold;
 use crate::oracle::{OracleConfig, evaluate_oracle};
 use crate::pipe::eval_pipe;
+use crate::splat::{MAX_SPLATS, SplatCloud};
 use crate::stage::{Stage, StageOp};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -120,7 +122,7 @@ pub fn tools_list_value() -> Value {
                     "type": "object",
                     "properties": {
                         "script": { "type": "string", "description": "Komyo-Pipe DSL source." },
-                        "ops": { "type": "array", "description": "Atomic StageOp JSON array (spawn, move, rotate_deg, scale, look_at, set_material, set_light, set_environment, add_light, clear_lights, set_camera, focus, remove, parent, visible, clip_planes, hdr_studio, shadow_size)." },
+                        "ops": { "type": "array", "description": "Atomic StageOp JSON array (spawn, move, rotate_deg, scale, look_at, set_material, set_light, set_environment, add_light, clear_lights, area_light, shadow_cascades, point_shadow, ssr, oit, bloom_mip_levels, set_custom_shader, clear_custom_shader, set_post_shader, set_camera, focus, remove, parent, visible, clip_planes, hdr_studio, shadow_size)." },
                         "strict": { "type": "boolean", "description": "Evaluate 9-invariant oracle after apply." },
                         "label": { "type": "string", "description": "CAS revision label." }
                     }
@@ -128,7 +130,7 @@ pub fn tools_list_value() -> Value {
             },
             {
                 "name": "inspect",
-                "description": "Inspect stage stats, AABBs, screen projections, SAH-BVH raycast, WT/B/NM topology, CAS history, and/or strict oracle.",
+                "description": "Inspect stage stats, AABBs, screen projections, SAH-BVH raycast, WT/B/NM topology, CAS history, KSL shader compile, 3DGS splat_info, and/or strict oracle.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -144,6 +146,14 @@ pub fn tools_list_value() -> Value {
                                 "dir": { "type": "array", "items": { "type": "number" } }
                             },
                             "required": ["origin", "dir"]
+                        },
+                        "ksl_compile": {
+                            "type": "object",
+                            "description": "Validate and compile a KSL shader graph JSON (or { preset: \"plasma\"|\"energy_shield\"|\"lava\"|\"retro_crt\" }) to GLSL 300 es + WGSL."
+                        },
+                        "splat_info": {
+                            "type": "object",
+                            "description": "Inspect a 3DGS .splat/.ply file ({ path }) or procedural cloud ({ procedural: { count, seed } })."
                         }
                     }
                 }
@@ -158,7 +168,7 @@ pub fn tools_list_value() -> Value {
                         "rev": { "type": "string", "description": "Target or base revision ID." },
                         "other_rev": { "type": "string", "description": "Second revision ID for diff (default: head)." },
                         "label": { "type": "string", "description": "Optional commit label." },
-                        "ops": { "type": "array", "description": "Optional atomic StageOp array (parent, visible, clip_planes, hdr_studio, shadow_size, etc.) applied before commit." }
+                        "ops": { "type": "array", "description": "Optional atomic StageOp array (parent, visible, clip_planes, hdr_studio, shadow_size, area_light, shadow_cascades, point_shadow, ssr, oit, bloom_mip_levels, set_custom_shader, clear_custom_shader, set_post_shader, etc.) applied before commit." }
                     },
                     "required": ["action"]
                 }
@@ -319,6 +329,8 @@ fn handle_tools_call(session: &mut McpSession, id: &Value, params: &Value) -> St
         "inspect" => call_inspect(session, &args),
         "tx" => call_tx(session, &args),
         "export" => call_export(session, &args),
+        "ksl_compile" => call_ksl_compile(&args),
+        "splat_info" => call_splat_info(&args),
         unknown => {
             return jsonrpc_err(
                 id,
@@ -508,10 +520,249 @@ fn eval_inspect_raycast(stage: &Stage, ray_val: &Value) -> Result<Value, Value> 
     }
 }
 
+fn eval_ksl_compile_value(raw: &Value) -> Result<Value, Value> {
+    let graph = if let Some(s) = raw.as_str() {
+        let trimmed = s.trim();
+        if trimmed.starts_with('{') {
+            KslGraph::from_json(trimmed).map_err(|err| {
+                tool_result(
+                    &json!({
+                        "error": err.message,
+                        "code": err.code,
+                        "node_id": err.node_id,
+                        "hint": err.hint,
+                    }),
+                    true,
+                )
+            })?
+        } else {
+            preset_graph(&trimmed.to_ascii_lowercase()).ok_or_else(|| {
+                tool_error(
+                    format!("unknown KSL preset '{trimmed}'"),
+                    "pass preset \"plasma\", \"energy_shield\", \"lava\", \"retro_crt\", or a KslGraph JSON object",
+                )
+            })?
+        }
+    } else if let Some(preset_name) = raw.get("preset").and_then(Value::as_str) {
+        preset_graph(&preset_name.trim().to_ascii_lowercase()).ok_or_else(|| {
+            tool_error(
+                format!("unknown KSL preset '{preset_name}'"),
+                "use one of: \"plasma\", \"energy_shield\", \"lava\", \"retro_crt\"",
+            )
+        })?
+    } else {
+        let target = raw.get("graph").unwrap_or(raw);
+        if let Some(s) = target.as_str() {
+            KslGraph::from_json(s).map_err(|err| {
+                tool_result(
+                    &json!({
+                        "error": err.message,
+                        "code": err.code,
+                        "node_id": err.node_id,
+                        "hint": err.hint,
+                    }),
+                    true,
+                )
+            })?
+        } else {
+            serde_json::from_value::<KslGraph>(target.clone()).map_err(|err| {
+                tool_error(
+                    format!("invalid KSL graph JSON: {err}"),
+                    "provide { name, kind, nodes, outputs } or { preset: \"plasma\" }",
+                )
+            })?
+        }
+    };
+
+    match graph.kind {
+        KslKind::Material => {
+            let compiled = graph.compile_material().map_err(|err| {
+                tool_result(
+                    &json!({
+                        "error": err.message,
+                        "code": err.code,
+                        "node_id": err.node_id,
+                        "hint": err.hint,
+                    }),
+                    true,
+                )
+            })?;
+            Ok(json!({
+                "name": graph.name,
+                "kind": "material",
+                "hash": format!("{:016x}", compiled.hash),
+                "node_count": graph.nodes.len(),
+                "has_vertex_offset": compiled.has_vertex_offset,
+                "glsl_vertex_fn": compiled.glsl_vertex_fn,
+                "glsl_fragment_fn": compiled.glsl_fragment_fn,
+                "wgsl_vertex_fn": compiled.wgsl_vertex_fn,
+                "wgsl_fragment_fn": compiled.wgsl_fragment_fn,
+            }))
+        }
+        KslKind::Post => {
+            let compiled = graph.compile_post().map_err(|err| {
+                tool_result(
+                    &json!({
+                        "error": err.message,
+                        "code": err.code,
+                        "node_id": err.node_id,
+                        "hint": err.hint,
+                    }),
+                    true,
+                )
+            })?;
+            Ok(json!({
+                "name": graph.name,
+                "kind": "post",
+                "hash": format!("{:016x}", compiled.hash),
+                "node_count": graph.nodes.len(),
+                "glsl_post_fn": compiled.glsl_post_fn,
+                "wgsl_post_fn": compiled.wgsl_post_fn,
+            }))
+        }
+    }
+}
+
+fn call_ksl_compile(args: &Value) -> Value {
+    match eval_ksl_compile_value(args) {
+        Ok(payload) => tool_result(&payload, false),
+        Err(err_resp) => err_resp,
+    }
+}
+
+fn eval_splat_info_value(raw: &Value) -> Result<Value, Value> {
+    if let Some(proc_val) = raw
+        .get("procedural")
+        .or_else(|| raw.get("count").is_some().then_some(raw))
+    {
+        let count_u64 = proc_val
+            .get("count")
+            .and_then(Value::as_u64)
+            .unwrap_or(1000);
+        let count = usize::try_from(count_u64).unwrap_or(usize::MAX);
+        if count == 0 || count > MAX_SPLATS {
+            return Err(tool_error(
+                format!("procedural splat count must be in 1..={MAX_SPLATS}, got {count_u64}"),
+                "pass a count between 1 and 500000",
+            ));
+        }
+        let seed = proc_val.get("seed").and_then(Value::as_u64).unwrap_or(1);
+        let cloud = SplatCloud::generate_procedural(count, seed);
+        let info = cloud.info();
+        return Ok(json!({
+            "format": "procedural",
+            "count": info.count,
+            "bounds_min": info.bounds_min,
+            "bounds_max": info.bounds_max,
+            "has_sh1": info.has_sh1,
+            "memory_bytes": info.memory_bytes,
+        }));
+    }
+
+    let path = raw
+        .as_str()
+        .or_else(|| raw.get("path").and_then(Value::as_str))
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| {
+            tool_error(
+                "splat_info requires 'path' (.splat or .ply file) or 'procedural' ({ count, seed })",
+                "pass {\"path\": \"cloud.splat\"} or {\"procedural\": {\"count\": 1024, \"seed\": 42}}",
+            )
+        })?;
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        Err(tool_error(
+            "filesystem splat_info is unavailable on wasm32 targets",
+            "pass {\"procedural\": {\"count\": 1024, \"seed\": 42}} or inspect files on native komyo mcp",
+        ))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let bytes = fs::read(path).map_err(|err| {
+            tool_error(
+                format!("failed to read splat file '{path}': {err}"),
+                "verify the .splat or .ply path exists and is readable",
+            )
+        })?;
+        let fmt_hint = raw
+            .get("format")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+            .or_else(|| {
+                Path::new(path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+            });
+        let is_ply = match fmt_hint.as_deref() {
+            Some("ply") => true,
+            Some("splat") => false,
+            _ => bytes.starts_with(b"ply\n") || bytes.starts_with(b"ply\r\n"),
+        };
+        let (cloud, fmt_label) = if is_ply {
+            (
+                SplatCloud::from_ply_bytes(&bytes).map_err(|err| {
+                    tool_error(
+                        format!("failed to parse 3DGS PLY '{path}': {err}"),
+                        "provide a valid binary_little_endian Inria 3DGS .ply file",
+                    )
+                })?,
+                "ply",
+            )
+        } else {
+            (
+                SplatCloud::from_splat_bytes(&bytes).map_err(|err| {
+                    tool_error(
+                        format!("failed to parse .splat '{path}': {err}"),
+                        "provide a valid 32-byte-per-splat Antimatter15 .splat file",
+                    )
+                })?,
+                "splat",
+            )
+        };
+        let info = cloud.info();
+        Ok(json!({
+            "path": path,
+            "format": fmt_label,
+            "count": info.count,
+            "bounds_min": info.bounds_min,
+            "bounds_max": info.bounds_max,
+            "has_sh1": info.has_sh1,
+            "memory_bytes": info.memory_bytes,
+        }))
+    }
+}
+
+fn call_splat_info(args: &Value) -> Value {
+    match eval_splat_info_value(args) {
+        Ok(payload) => tool_result(&payload, false),
+        Err(err_resp) => err_resp,
+    }
+}
+
 fn call_inspect(session: &McpSession, args: &Value) -> Value {
     let entity_filter = args.get("entity").and_then(Value::as_str);
     let raycast_json = if let Some(ray_val) = args.get("raycast") {
         match eval_inspect_raycast(&session.stage, ray_val) {
+            Ok(val) => Some(val),
+            Err(err_resp) => return err_resp,
+        }
+    } else {
+        None
+    };
+    let ksl_json = if let Some(ksl_val) = args.get("ksl_compile") {
+        match eval_ksl_compile_value(ksl_val) {
+            Ok(val) => Some(val),
+            Err(err_resp) => return err_resp,
+        }
+    } else {
+        None
+    };
+    let splat_json = if let Some(splat_val) = args.get("splat_info") {
+        match eval_splat_info_value(splat_val) {
             Ok(val) => Some(val),
             Err(err_resp) => return err_resp,
         }
@@ -565,7 +816,15 @@ fn call_inspect(session: &McpSession, args: &Value) -> Value {
     });
 
     if let Some(map) = out.as_object_mut() {
-        attach_inspect_extras(map, session, entity_filter, raycast_json, args);
+        attach_inspect_extras(
+            map,
+            session,
+            entity_filter,
+            raycast_json,
+            ksl_json,
+            splat_json,
+            args,
+        );
     }
 
     tool_result(&out, false)
@@ -576,6 +835,8 @@ fn attach_inspect_extras(
     session: &McpSession,
     entity_filter: Option<&str>,
     raycast_json: Option<Value>,
+    ksl_json: Option<Value>,
+    splat_json: Option<Value>,
     args: &Value,
 ) {
     let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(false);
@@ -590,8 +851,21 @@ fn attach_inspect_extras(
     if !session.stage.environment().is_legacy_default() {
         map.insert("environment".to_owned(), json!(session.stage.environment()));
     }
+    if !session.stage.custom_shaders().is_empty() {
+        let slots: Vec<u32> = session.stage.custom_shaders().keys().copied().collect();
+        map.insert("custom_shaders".to_owned(), json!(slots));
+    }
+    if let Some(post) = session.stage.post_shader() {
+        map.insert("post_shader".to_owned(), json!(post.name));
+    }
     if let Some(ray_out) = raycast_json {
         map.insert("raycast".to_owned(), ray_out);
+    }
+    if let Some(ksl_out) = ksl_json {
+        map.insert("ksl_compile".to_owned(), ksl_out);
+    }
+    if let Some(splat_out) = splat_json {
+        map.insert("splat_info".to_owned(), splat_out);
     }
     if topology {
         map.insert(
@@ -1686,5 +1960,110 @@ mod tests {
         );
         assert_eq!(r_cycle["result"]["isError"], json!(true));
         assert_eq!(cycle_payload["code"], json!("CYCLE_DETECTED"));
+    }
+
+    #[test]
+    fn mcp_apex_v1_stage_ops_ksl_compile_and_splat_info_work() {
+        let mut session = McpSession::new();
+        let lava = preset_graph("lava").expect("lava");
+        let crt = preset_graph("retro_crt").expect("retro_crt");
+
+        let (r_ops, _) = call_tool(
+            &mut session,
+            1,
+            "eval",
+            &json!({
+                "ops": [
+                    { "op": "spawn", "id": "title", "shape": { "type": "text3d", "text": "KOMYO", "height": 1.0, "depth": 0.2, "bevel": 0.02 } },
+                    { "op": "area_light", "position": [0.0, 3.0, 2.0], "direction": [0.0, -1.0, 0.0], "width": 2.0, "height": 1.0, "color": [1.0, 1.0, 1.0], "intensity": 5.0 },
+                    { "op": "shadow_cascades", "count": 3 },
+                    { "op": "point_shadow", "index": 0 },
+                    { "op": "ssr", "intensity": 0.6, "max_steps": 32 },
+                    { "op": "oit", "enabled": true },
+                    { "op": "bloom_mip_levels", "levels": 4 },
+                    { "op": "set_custom_shader", "slot": 0, "graph": lava },
+                    { "op": "set_post_shader", "graph": crt },
+                    { "op": "set_material", "id": "title", "material": { "custom_shader": 0, "custom_params": [1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] } }
+                ]
+            }),
+        );
+        assert_eq!(r_ops["result"]["isError"], json!(false));
+        assert_eq!(session.stage().environment().shadow_cascades, 3);
+        assert_eq!(session.stage().environment().point_shadow_index, Some(0));
+        assert!(session.stage().environment().oit_enabled);
+
+        // Compile KSL presets via inspect and direct ksl_compile tool call.
+        let (r_insp, insp) = call_tool(
+            &mut session,
+            2,
+            "inspect",
+            &json!({
+                "ksl_compile": { "preset": "lava" },
+                "splat_info": { "procedural": { "count": 64, "seed": 7 } }
+            }),
+        );
+        assert_eq!(r_insp["result"]["isError"], json!(false));
+        assert_eq!(insp["ksl_compile"]["kind"], json!("material"));
+        assert_eq!(insp["ksl_compile"]["has_vertex_offset"], json!(true));
+        assert!(
+            insp["ksl_compile"]["glsl_vertex_fn"]
+                .as_str()
+                .expect("glsl")
+                .contains("ksl_vertex_offset")
+        );
+        assert!(
+            insp["ksl_compile"]["wgsl_fragment_fn"]
+                .as_str()
+                .expect("wgsl")
+                .contains("ksl_eval_surface")
+        );
+        assert_eq!(insp["splat_info"]["count"], json!(64));
+        assert!(insp["splat_info"]["memory_bytes"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(insp["custom_shaders"], json!([0]));
+        assert_eq!(insp["post_shader"], json!("retro_crt"));
+
+        // Direct ksl_compile on post shader preset + error on unknown preset.
+        let (r_post, post_out) = call_tool(
+            &mut session,
+            3,
+            "ksl_compile",
+            &json!({ "preset": "retro_crt" }),
+        );
+        assert_eq!(r_post["result"]["isError"], json!(false));
+        assert_eq!(post_out["kind"], json!("post"));
+        assert!(
+            post_out["wgsl_post_fn"]
+                .as_str()
+                .expect("wgsl post")
+                .contains("ksl_eval_post")
+        );
+
+        let (r_bad_ksl, _) = call_tool(
+            &mut session,
+            4,
+            "ksl_compile",
+            &json!({ "preset": "does_not_exist" }),
+        );
+        assert_eq!(r_bad_ksl["result"]["isError"], json!(true));
+
+        // Direct splat_info on a real .splat file on disk.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let tmp_splat =
+                std::env::temp_dir().join(format!("komyo_mcp_splat_{}.splat", std::process::id()));
+            let cloud = SplatCloud::generate_procedural(32, 9);
+            fs::write(&tmp_splat, cloud.to_splat_bytes()).expect("write splat");
+            let (r_sp, sp_out) = call_tool(
+                &mut session,
+                5,
+                "splat_info",
+                &json!({ "path": tmp_splat.to_string_lossy() }),
+            );
+            let _ = fs::remove_file(&tmp_splat);
+            assert_eq!(r_sp["result"]["isError"], json!(false));
+            assert_eq!(sp_out["format"], json!("splat"));
+            assert_eq!(sp_out["count"], json!(32));
+            assert_eq!(sp_out["has_sh1"], json!(false));
+        }
     }
 }

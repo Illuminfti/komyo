@@ -1,6 +1,7 @@
 //! Select render state per batch. Only shader variants used by the scene
 //! incur pipeline compilation. All variants share the same source modules.
 use super::{Camera, DEPTH, Format, Material, Pose, Vertex, gpu, resources, skin};
+use bytemuck::{Pod, Zeroable};
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10,6 +11,7 @@ pub(super) enum Kind {
     Wire,
     Solid,
     Blend,
+    Wboit,
     Color,
     Translucent,
     OpaqueFront,
@@ -18,6 +20,14 @@ pub(super) enum Kind {
     ProjectBoth,
     ProjectMask,
     ProjectBlend,
+    MorphSolid,
+    MorphBlend,
+    MorphWboit,
+    MorphShadow,
+    MorphShadowOpaque,
+    MegaSolid,
+    MegaShadow,
+    MegaShadowOpaque,
     ParticleAlpha,
     ParticleAdditive,
     Line,
@@ -27,11 +37,13 @@ pub(super) enum Kind {
     BloomExtract,
     BloomDown,
     BloomUp,
+    WboitCompose,
 }
 use Kind::{
-    Blend, BloomDown, BloomExtract, BloomUp, Color, Ldr, Line, OpaqueBoth, OpaqueFront,
-    ParticleAdditive, ParticleAlpha, Post, ProjectBlend, ProjectBoth, ProjectFront, ProjectMask,
-    Shadow, ShadowOpaque, Solid, Sprite, Translucent, Wire,
+    Blend, BloomDown, BloomExtract, BloomUp, Color, Ldr, Line, MegaShadow, MegaShadowOpaque,
+    MegaSolid, MorphBlend, MorphShadow, MorphShadowOpaque, MorphSolid, MorphWboit, OpaqueBoth,
+    OpaqueFront, ParticleAdditive, ParticleAlpha, Post, ProjectBlend, ProjectBoth, ProjectFront,
+    ProjectMask, Shadow, ShadowOpaque, Solid, Sprite, Translucent, Wboit, WboitCompose, Wire,
 };
 
 impl Kind {
@@ -47,7 +59,10 @@ impl Kind {
     ) -> Self {
         if !shadow
             && !camera.wireframe
-            && (has_fog || m.transmission > 0.01 || m.stylized_mode != 0)
+            && (has_fog
+                || m.transmission > 0.01
+                || m.stylized_mode != 0
+                || m.custom_shader.is_some())
         {
             return if m.blend { Blend } else { Solid };
         }
@@ -104,12 +119,30 @@ impl Kind {
     fn textured(self) -> bool {
         self.projected() || matches!(self, OpaqueFront | OpaqueBoth)
     }
+    fn is_morph(self) -> bool {
+        matches!(
+            self,
+            MorphSolid | MorphBlend | MorphWboit | MorphShadow | MorphShadowOpaque
+        )
+    }
+    fn is_mega(self) -> bool {
+        matches!(self, MegaSolid | MegaShadow | MegaShadowOpaque)
+    }
+    fn is_wboit(self) -> bool {
+        matches!(self, Wboit | MorphWboit)
+    }
     fn vertex(self, skinned: bool) -> &'static str {
         match (self, skinned) {
-            (Post | Ldr | BloomExtract | BloomDown | BloomUp, _) => "vs_post",
+            (Post | Ldr | BloomExtract | BloomDown | BloomUp | WboitCompose, _) => "vs_post",
             (ParticleAlpha | ParticleAdditive, _) => "vs_particle",
             (Line, _) => "vs_line",
             (Sprite, _) => "vs_sprite",
+            (MorphSolid | MorphBlend | MorphWboit, _) => "vs_morph",
+            (MorphShadow, _) => "vs_morph_shadow",
+            (MorphShadowOpaque, _) => "vs_morph_shadow_opaque",
+            (MegaSolid, _) => "vs_mega",
+            (MegaShadow, _) => "vs_mega_shadow",
+            (MegaShadowOpaque, _) => "vs_mega_shadow_opaque",
             (ShadowOpaque, true) => "vs_skin_shadow_opaque",
             (ShadowOpaque, false) => "vs_shadow_opaque",
             (Shadow, true) => "vs_skin_shadow",
@@ -125,7 +158,7 @@ impl Kind {
     }
     fn fragment(self) -> Option<&'static str> {
         match self {
-            ShadowOpaque => None,
+            ShadowOpaque | MorphShadowOpaque | MegaShadowOpaque => None,
             ParticleAlpha | ParticleAdditive => Some("fs_particle"),
             Line => Some("fs_line"),
             Sprite => Some("fs_sprite"),
@@ -134,12 +167,14 @@ impl Kind {
             BloomExtract => Some("fs_bloom_extract"),
             BloomDown => Some("fs_bloom_down"),
             BloomUp => Some("fs_bloom_up"),
-            Shadow => Some("fs_shadow"),
+            WboitCompose => Some("fs_wboit_compose"),
+            Shadow | MorphShadow | MegaShadow => Some("fs_shadow"),
             Wire => Some("fs_wire"),
             ProjectMask | ProjectBlend => Some("fs_cutout"),
             ProjectFront | ProjectBoth | OpaqueFront | OpaqueBoth => Some("fs_opaque"),
             Color | Translucent => Some("fs_color"),
-            Solid | Blend => Some("fs_main"),
+            Wboit | MorphWboit => Some("fs_wboit"),
+            Solid | Blend | MorphSolid | MorphBlend | MegaSolid => Some("fs_main"),
         }
     }
 }
@@ -161,6 +196,32 @@ const PARTICLE_ADDITIVE_BLEND: gpu::BlendState = gpu::BlendState {
     alpha: gpu::BlendComponent::OVER,
 };
 
+const WBOIT_ACCUM_BLEND: gpu::BlendState = gpu::BlendState {
+    color: gpu::BlendComponent {
+        src_factor: gpu::BlendFactor::One,
+        dst_factor: gpu::BlendFactor::One,
+        operation: gpu::BlendOperation::Add,
+    },
+    alpha: gpu::BlendComponent {
+        src_factor: gpu::BlendFactor::One,
+        dst_factor: gpu::BlendFactor::One,
+        operation: gpu::BlendOperation::Add,
+    },
+};
+
+const WBOIT_REVEAL_BLEND: gpu::BlendState = gpu::BlendState {
+    color: gpu::BlendComponent {
+        src_factor: gpu::BlendFactor::Zero,
+        dst_factor: gpu::BlendFactor::OneMinusSrc,
+        operation: gpu::BlendOperation::Add,
+    },
+    alpha: gpu::BlendComponent {
+        src_factor: gpu::BlendFactor::Zero,
+        dst_factor: gpu::BlendFactor::OneMinusSrc,
+        operation: gpu::BlendOperation::Add,
+    },
+};
+
 const DEPTH_RESOLVE_WGSL: &str = r"
 @group(0) @binding(0) var depth_msaa: texture_depth_multisampled_2d;
 
@@ -180,15 +241,626 @@ const DEPTH_RESOLVE_WGSL: &str = r"
 }
 ";
 
+const SPLAT_WGSL: &str = r"
+struct SplatGpuInstance {
+    pos_opacity: vec4f,
+    cov_a: vec4f,
+    cov_b: vec4f,
+    color_pad: vec4f,
+}
+struct SplatUniform {
+    view: mat4x4f,
+    proj: mat4x4f,
+    vp: mat4x4f,
+    viewport: vec4f,
+}
+@group(0) @binding(0) var<uniform> u_splat: SplatUniform;
+@group(0) @binding(1) var<storage, read> splats: array<SplatGpuInstance>;
+
+struct SplatOut {
+    @builtin(position) clip: vec4f,
+    @location(0) local: vec2f,
+    @location(1) color: vec4f,
+}
+
+@vertex fn vs_splat(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> SplatOut {
+    let inst = splats[iid];
+    let world_pos = inst.pos_opacity.xyz;
+    let opacity = inst.pos_opacity.w;
+    let clip_center = u_splat.vp * vec4f(world_pos, 1.0);
+    if clip_center.w <= 0.01 || opacity <= 0.004 {
+        return SplatOut(vec4f(0.0, 0.0, 2.0, 1.0), vec2f(0.0), vec4f(0.0));
+    }
+    let ndc_center = clip_center.xyz / clip_center.w;
+    if ndc_center.z < 0.0 || ndc_center.z > 1.0 {
+        return SplatOut(vec4f(0.0, 0.0, 2.0, 1.0), vec2f(0.0), vec4f(0.0));
+    }
+
+    let cam_p = (u_splat.view * vec4f(world_pos, 1.0)).xyz;
+    let tz = max(-cam_p.z, 0.05);
+    let fx = max(u_splat.viewport.z, 1.0);
+    let fy = max(u_splat.viewport.w, 1.0);
+    let lim_x = u_splat.viewport.x / (2.0 * fx);
+    let lim_y = u_splat.viewport.y / (2.0 * fy);
+    let tx = clamp(cam_p.x / tz, -1.3 * lim_x, 1.3 * lim_x) * tz;
+    let ty = clamp(cam_p.y / tz, -1.3 * lim_y, 1.3 * lim_y) * tz;
+
+    let inv_z = 1.0 / tz;
+    let inv_z2 = inv_z * inv_z;
+    let j_mat = mat3x3f(
+        vec3f(fx * inv_z, 0.0, 0.0),
+        vec3f(0.0, fy * inv_z, 0.0),
+        vec3f(fx * tx * inv_z2, fy * ty * inv_z2, 0.0),
+    );
+    let w_rot = mat3x3f(
+        u_splat.view[0].xyz,
+        u_splat.view[1].xyz,
+        u_splat.view[2].xyz,
+    );
+    let t_mat = j_mat * w_rot;
+    let vrk = mat3x3f(
+        vec3f(inst.cov_a.x, inst.cov_a.y, inst.cov_a.z),
+        vec3f(inst.cov_a.y, inst.cov_a.w, inst.cov_b.x),
+        vec3f(inst.cov_a.z, inst.cov_b.x, inst.cov_b.y),
+    );
+    let cov = t_mat * vrk * transpose(t_mat);
+    let a = cov[0][0] + 0.3;
+    let b = cov[0][1];
+    let c = cov[1][1] + 0.3;
+
+    let mid = 0.5 * (a + c);
+    let diff = 0.5 * (a - c);
+    let disc = sqrt(max(0.01, diff * diff + b * b));
+    let lambda1 = max(mid + disc, 0.1);
+    let lambda2 = max(mid - disc, 0.1);
+    let eig_raw = vec2f(b, lambda1 - a);
+    let eig_len = length(eig_raw);
+    let diag_vec = select(vec2f(1.0, 0.0), eig_raw / max(eig_len, 1e-6), eig_len > 1e-6);
+
+    let r1 = min(3.0 * sqrt(lambda1), 1024.0);
+    let r2 = min(3.0 * sqrt(lambda2), 1024.0);
+    let maj_axis = diag_vec * r1;
+    let min_axis = vec2f(-diag_vec.y, diag_vec.x) * r2;
+
+    var corners = array<vec2f, 4>(
+        vec2f(-1.0, -1.0),
+        vec2f( 1.0, -1.0),
+        vec2f(-1.0,  1.0),
+        vec2f( 1.0,  1.0),
+    );
+    let quad_pos = corners[vid & 3u];
+    let px_off = quad_pos.x * maj_axis + quad_pos.y * min_axis;
+    let ndc_off = px_off * (2.0 / max(u_splat.viewport.xy, vec2f(1.0)));
+    let clip = vec4f(ndc_center.xy + ndc_off, ndc_center.z, 1.0);
+    return SplatOut(clip, quad_pos * 3.0, vec4f(max(inst.color_pad.rgb, vec3f(0.0)), opacity));
+}
+
+@fragment fn fs_splat(v: SplatOut) -> @location(0) vec4f {
+    let r2 = dot(v.local, v.local);
+    if r2 > 9.0 {
+        discard;
+    }
+    let gauss = exp(-0.5 * r2);
+    let alpha = min(0.99, gauss * v.color.a);
+    if alpha < 0.004 {
+        discard;
+    }
+    return vec4f(v.color.rgb, alpha);
+}
+";
+
+const PROBE_PMREM_WGSL: &str = r"
+@group(0) @binding(0) var cube_faces: texture_2d_array<f32>;
+@group(0) @binding(1) var linear_sampler: sampler;
+
+struct ProbeFull {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f,
+}
+
+@vertex fn vs_probe(@builtin(vertex_index) i: u32) -> ProbeFull {
+    let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return ProbeFull(vec4f(p * 2.0 - 1.0, 0.0, 1.0), p * vec2f(1.0, -1.0) + vec2f(0.0, 1.0));
+}
+
+fn equirect_uv_to_dir(uv: vec2f) -> vec3f {
+    let phi = (uv.x - 0.5) * 6.2831853;
+    let theta = uv.y * 3.14159265;
+    let st = sin(theta);
+    return vec3f(st * cos(phi), cos(theta), st * sin(phi));
+}
+
+fn sample_cube_array(dir: vec3f) -> vec3f {
+    let ax = abs(dir.x);
+    let ay = abs(dir.y);
+    let az = abs(dir.z);
+    var cam_x = 0.0;
+    var cam_y = 0.0;
+    var cam_z = 1.0;
+    var layer = 0;
+    if ax >= ay && ax >= az {
+        if dir.x >= 0.0 {
+            cam_z = dir.x; cam_x = dir.z; cam_y = dir.y; layer = 0;
+        } else {
+            cam_z = -dir.x; cam_x = -dir.z; cam_y = dir.y; layer = 1;
+        }
+    } else if ay >= ax && ay >= az {
+        if dir.y >= 0.0 {
+            cam_z = dir.y; cam_x = dir.x; cam_y = dir.z; layer = 2;
+        } else {
+            cam_z = -dir.y; cam_x = dir.x; cam_y = -dir.z; layer = 3;
+        }
+    } else {
+        if dir.z >= 0.0 {
+            cam_z = dir.z; cam_x = -dir.x; cam_y = dir.y; layer = 4;
+        } else {
+            cam_z = -dir.z; cam_x = dir.x; cam_y = dir.y; layer = 5;
+        }
+    }
+    let inv_z = 1.0 / max(cam_z, 1e-5);
+    let u = clamp((cam_x * inv_z) * 0.5 + 0.5, 0.004, 0.996);
+    let v = clamp(0.5 - (cam_y * inv_z) * 0.5, 0.004, 0.996);
+    return max(textureSampleLevel(cube_faces, linear_sampler, vec2f(u, v), layer, 0.0).rgb, vec3f(0.0));
+}
+
+fn encode_rgbm(rgb_in: vec3f) -> vec4f {
+    let c = clamp(max(rgb_in, vec3f(0.0)) / 16.0, vec3f(0.0), vec3f(1.0));
+    let peak = max(c.r, max(c.g, c.b));
+    if peak <= 1e-6 {
+        return vec4f(0.0);
+    }
+    let m = clamp(ceil(peak * 255.0) / 255.0, 1.0 / 255.0, 1.0);
+    return vec4f(c / m, m);
+}
+
+fn vdc_radical(bits_in: u32) -> f32 {
+    var b = bits_in;
+    b = (b << 16u) | (b >> 16u);
+    b = ((b & 0x55555555u) << 1u) | ((b & 0xAAAAAAAAu) >> 1u);
+    b = ((b & 0x33333333u) << 2u) | ((b & 0xCCCCCCCCu) >> 2u);
+    b = ((b & 0x0F0F0F0Fu) << 4u) | ((b & 0xF0F0F0F0u) >> 4u);
+    b = ((b & 0x00FF00FFu) << 8u) | ((b & 0xFF00FF00u) >> 8u);
+    return f32(b) * 2.3283064e-10;
+}
+
+@fragment fn fs_cube_to_equirect(v: ProbeFull) -> @location(0) vec4f {
+    let dir = equirect_uv_to_dir(v.uv);
+    return encode_rgbm(sample_cube_array(dir));
+}
+
+@fragment fn fs_cube_to_pmrem(v: ProbeFull) -> @location(0) vec4f {
+    let mip_count = 5.0;
+    let scaled_v = v.uv.y * mip_count;
+    let band = clamp(floor(scaled_v), 0.0, mip_count - 1.0);
+    let local_v = fract(scaled_v);
+    let n = equirect_uv_to_dir(vec2f(v.uv.x, local_v));
+    if band < 0.5 {
+        return encode_rgbm(sample_cube_array(n));
+    }
+    let lin_t = band / (mip_count - 1.0);
+    let rough = max(lin_t * lin_t, 0.04);
+    let a = rough * rough;
+    let a2 = a * a;
+    let up_ref = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(n.y) > 0.92);
+    let t_vec = normalize(cross(up_ref, n));
+    let b_vec = cross(n, t_vec);
+    var acc = vec3f(0.0);
+    var w_sum = 0.0;
+    let samples = 32u;
+    for (var i = 0u; i < samples; i++) {
+        let xi1 = f32(i) / f32(samples);
+        let xi2 = vdc_radical(i);
+        let phi = 6.2831853 * xi1;
+        var l_dir = n;
+        var w = 1.0;
+        if band >= 3.5 {
+            // Broad cosine-weighted hemisphere lobe for rough/diffuse band.
+            let cos_t = sqrt(max(1.0 - xi2, 0.0));
+            let sin_t = sqrt(max(xi2, 0.0));
+            l_dir = normalize(t_vec * (cos(phi) * sin_t) + b_vec * (sin(phi) * sin_t) + n * cos_t);
+            w = max(dot(n, l_dir), 0.0);
+        } else {
+            let cos_t = sqrt(max((1.0 - xi2) / max(1.0 + (a2 - 1.0) * xi2, 1e-6), 0.0));
+            let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
+            let h = normalize(t_vec * (cos(phi) * sin_t) + b_vec * (sin(phi) * sin_t) + n * cos_t);
+            l_dir = normalize(2.0 * dot(n, h) * h - n);
+            w = max(dot(n, l_dir), 0.0);
+        }
+        if w > 1e-4 {
+            acc += sample_cube_array(l_dir) * w;
+            w_sum += w;
+        }
+    }
+    return encode_rgbm(acc / max(w_sum, 1e-5));
+}
+";
+
+const PARTICLE_COMPUTE_WGSL: &str = r"
+struct ParticleGpu {
+    pos_size: vec4f,
+    color: vec4f,
+}
+struct ParticleSimParams {
+    gravity_dt: vec4f,
+    floor_bounce_count: vec4f,
+}
+@group(0) @binding(0) var<uniform> sim: ParticleSimParams;
+@group(0) @binding(1) var<storage, read_write> instances: array<ParticleGpu>;
+@group(0) @binding(2) var<storage, read_write> velocities: array<vec4f>;
+
+@compute @workgroup_size(64)
+fn cs_step_particles(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let count = u32(sim.floor_bounce_count.z + 0.5);
+    if idx >= count {
+        return;
+    }
+    let dt = sim.gravity_dt.w;
+    var p = instances[idx];
+    var v = velocities[idx];
+    let damp = select(1.0, clamp(1.0 - v.w * dt, 0.0, 1.0), v.w > 0.0);
+    var vel = (v.xyz + sim.gravity_dt.xyz * dt) * damp;
+    var pos = p.pos_size.xyz + vel * dt;
+    let floor_y = sim.floor_bounce_count.x;
+    let bounce = sim.floor_bounce_count.y;
+    if pos.y < floor_y {
+        pos.y = floor_y;
+        vel.y = abs(vel.y) * bounce;
+        vel.x *= 0.92;
+        vel.z *= 0.92;
+    }
+    p.pos_size = vec4f(pos, p.pos_size.w);
+    instances[idx] = p;
+    velocities[idx] = vec4f(vel, v.w);
+}
+";
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct SplatUniform {
+    pub view: [[f32; 4]; 4],
+    pub proj: [[f32; 4]; 4],
+    pub vp: [[f32; 4]; 4],
+    pub viewport: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct ParticleSimParams {
+    pub gravity_dt: [f32; 4],
+    pub floor_bounce_count: [f32; 4],
+}
+
+pub(super) fn build_ksl_scene_wgsl(compiled: &crate::CompiledKslMaterial) -> String {
+    let base = include_str!("scene.wgsl");
+    let start_marker = "// __KSL_MATERIAL_HOOKS_START__";
+    let end_marker = "// __KSL_MATERIAL_HOOKS_END__";
+    let mut out = String::with_capacity(
+        base.len() + compiled.wgsl_vertex_fn.len() + compiled.wgsl_fragment_fn.len() + 64,
+    );
+    if let (Some(s_idx), Some(e_idx)) = (base.find(start_marker), base.find(end_marker)) {
+        let prefix = base[..s_idx].replace(
+            "const KSL_ENABLED: bool = false;",
+            "const KSL_ENABLED: bool = true;",
+        );
+        out.push_str(&prefix);
+        out.push_str(&compiled.wgsl_vertex_fn);
+        out.push('\n');
+        out.push_str(&compiled.wgsl_fragment_fn);
+        out.push('\n');
+        out.push_str(&base[e_idx + end_marker.len()..]);
+    } else {
+        out.push_str(base);
+    }
+    out
+}
+
+pub(super) fn build_ksl_post_wgsl(compiled: &crate::CompiledKslPost) -> String {
+    let base = include_str!("post.wgsl");
+    let start_marker = "// __KSL_POST_HOOK_START__";
+    let end_marker = "// __KSL_POST_HOOK_END__";
+    let mut out = String::with_capacity(base.len() + compiled.wgsl_post_fn.len() + 64);
+    if let (Some(s_idx), Some(e_idx)) = (base.find(start_marker), base.find(end_marker)) {
+        let prefix = base[..s_idx].replace(
+            "const KSL_POST_ENABLED: bool = false;",
+            "const KSL_POST_ENABLED: bool = true;",
+        );
+        out.push_str(&prefix);
+        out.push_str(&compiled.wgsl_post_fn);
+        out.push('\n');
+        out.push_str(&base[e_idx + end_marker.len()..]);
+    } else {
+        out.push_str(base);
+    }
+    out
+}
+
+pub(super) struct KslMaterialPipeline {
+    pub hash: u64,
+    pub has_vertex_offset: bool,
+    shader: gpu::ShaderModule,
+    solid: OnceLock<gpu::RenderPipeline>,
+    blend: OnceLock<gpu::RenderPipeline>,
+    wboit: OnceLock<gpu::RenderPipeline>,
+    shadow: OnceLock<gpu::RenderPipeline>,
+}
+
+impl KslMaterialPipeline {
+    pub fn new(d: &gpu::Device, compiled: &crate::CompiledKslMaterial) -> Self {
+        let wgsl = build_ksl_scene_wgsl(compiled);
+        let shader = d.create_shader_module(gpu::ShaderModuleDescriptor {
+            label: Some("ksl_material"),
+            source: gpu::ShaderSource::Wgsl(wgsl.into()),
+        });
+        Self {
+            hash: compiled.hash,
+            has_vertex_offset: compiled.has_vertex_offset,
+            shader,
+            solid: OnceLock::new(),
+            blend: OnceLock::new(),
+            wboit: OnceLock::new(),
+            shadow: OnceLock::new(),
+        }
+    }
+
+    pub fn solid(&self, d: &gpu::Device, regular: &Pipelines) -> &gpu::RenderPipeline {
+        self.solid
+            .get_or_init(|| pipeline(d, &regular.main, &self.shader, Solid, regular.color, false))
+    }
+
+    pub fn blend(&self, d: &gpu::Device, regular: &Pipelines) -> &gpu::RenderPipeline {
+        self.blend
+            .get_or_init(|| pipeline(d, &regular.main, &self.shader, Blend, regular.color, false))
+    }
+
+    pub fn wboit(&self, d: &gpu::Device, regular: &Pipelines) -> &gpu::RenderPipeline {
+        self.wboit
+            .get_or_init(|| pipeline(d, &regular.main, &self.shader, Wboit, regular.color, false))
+    }
+
+    pub fn shadow(&self, d: &gpu::Device, regular: &Pipelines) -> &gpu::RenderPipeline {
+        self.shadow
+            .get_or_init(|| ksl_shadow_pipeline(d, &regular.main, &self.shader))
+    }
+}
+
+pub(super) struct KslPostPipeline {
+    pub hash: u64,
+    shader: gpu::ShaderModule,
+    finish: gpu::RenderPipeline,
+    rtt_finish: OnceLock<gpu::RenderPipeline>,
+}
+
+impl KslPostPipeline {
+    pub fn new(d: &gpu::Device, post: &PostPipelines, compiled: &crate::CompiledKslPost) -> Self {
+        let wgsl = build_ksl_post_wgsl(compiled);
+        let shader = d.create_shader_module(gpu::ShaderModuleDescriptor {
+            label: Some("ksl_post"),
+            source: gpu::ShaderSource::Wgsl(wgsl.into()),
+        });
+        let kind = if post.color == Format::Rgba8Unorm {
+            Ldr
+        } else {
+            Post
+        };
+        let finish = pipeline(d, &post.layout, &shader, kind, post.format, false);
+        Self {
+            hash: compiled.hash,
+            shader,
+            finish,
+            rtt_finish: OnceLock::new(),
+        }
+    }
+
+    pub fn finish(&self) -> &gpu::RenderPipeline {
+        &self.finish
+    }
+
+    pub fn rtt_finish(&self, d: &gpu::Device, post: &PostPipelines) -> &gpu::RenderPipeline {
+        self.rtt_finish.get_or_init(|| {
+            let kind = if post.color == Format::Rgba8Unorm {
+                Ldr
+            } else {
+                Post
+            };
+            pipeline(
+                d,
+                &post.layout,
+                &self.shader,
+                kind,
+                Format::Rgba8UnormSrgb,
+                false,
+            )
+        })
+    }
+}
+
+pub(super) struct SplatPipeline {
+    pub bind_layout: gpu::BindGroupLayout,
+    pipeline: OnceLock<gpu::RenderPipeline>,
+    color: Format,
+}
+
+impl SplatPipeline {
+    pub fn new(d: &gpu::Device, color: Format) -> Self {
+        let bind_layout = resources::layout(
+            d,
+            &[
+                resources::uniform_entry_at(0, gpu::ShaderStages::VERTEX),
+                resources::storage_ro_entry(1, gpu::ShaderStages::VERTEX),
+            ],
+        );
+        Self {
+            bind_layout,
+            pipeline: OnceLock::new(),
+            color,
+        }
+    }
+
+    pub fn get(&self, d: &gpu::Device) -> &gpu::RenderPipeline {
+        self.pipeline.get_or_init(|| {
+            let shader = d.create_shader_module(gpu::ShaderModuleDescriptor {
+                label: Some("splat_ewa"),
+                source: gpu::ShaderSource::Wgsl(SPLAT_WGSL.into()),
+            });
+            let pipe_layout = layout(d, &[Some(&self.bind_layout)]);
+            let targets = [Some(gpu::ColorTargetState {
+                format: self.color,
+                blend: Some(gpu::BlendState::ALPHA_BLENDING),
+                write_mask: gpu::ColorWrites::ALL,
+            })];
+            d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                label: Some("splat_ewa"),
+                layout: Some(&pipe_layout),
+                vertex: gpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_splat"),
+                    buffers: &[],
+                    compilation_options: gpu::PipelineCompilationOptions::default(),
+                },
+                primitive: gpu::PrimitiveState {
+                    topology: gpu::PrimitiveTopology::TriangleStrip,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(depth_state(false, true)),
+                multisample: gpu::MultisampleState {
+                    count: 4,
+                    ..Default::default()
+                },
+                fragment: Some(gpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_splat"),
+                    targets: &targets,
+                    compilation_options: gpu::PipelineCompilationOptions::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+}
+
+pub(super) struct ProbePipelines {
+    pub bind_layout: gpu::BindGroupLayout,
+    equirect: OnceLock<gpu::RenderPipeline>,
+    pmrem: OnceLock<gpu::RenderPipeline>,
+}
+
+impl ProbePipelines {
+    pub fn new(d: &gpu::Device) -> Self {
+        let bind_layout = resources::layout(
+            d,
+            &[
+                resources::texture_array_entry(0),
+                resources::sampler_entry(1, false),
+            ],
+        );
+        Self {
+            bind_layout,
+            equirect: OnceLock::new(),
+            pmrem: OnceLock::new(),
+        }
+    }
+
+    fn build(&self, d: &gpu::Device, entry: &'static str) -> gpu::RenderPipeline {
+        let shader = d.create_shader_module(gpu::ShaderModuleDescriptor {
+            label: Some(entry),
+            source: gpu::ShaderSource::Wgsl(PROBE_PMREM_WGSL.into()),
+        });
+        let pipe_layout = layout(d, &[Some(&self.bind_layout)]);
+        let targets = [Some(gpu::ColorTargetState {
+            format: Format::Rgba8Unorm,
+            blend: None,
+            write_mask: gpu::ColorWrites::ALL,
+        })];
+        d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&pipe_layout),
+            vertex: gpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_probe"),
+                buffers: &[],
+                compilation_options: gpu::PipelineCompilationOptions::default(),
+            },
+            primitive: gpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: gpu::MultisampleState::default(),
+            fragment: Some(gpu::FragmentState {
+                module: &shader,
+                entry_point: Some(entry),
+                targets: &targets,
+                compilation_options: gpu::PipelineCompilationOptions::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    pub fn equirect(&self, d: &gpu::Device) -> &gpu::RenderPipeline {
+        self.equirect
+            .get_or_init(|| self.build(d, "fs_cube_to_equirect"))
+    }
+
+    pub fn pmrem(&self, d: &gpu::Device) -> &gpu::RenderPipeline {
+        self.pmrem.get_or_init(|| self.build(d, "fs_cube_to_pmrem"))
+    }
+}
+
+pub(super) struct ParticleCompute {
+    pub bind_layout: gpu::BindGroupLayout,
+    pipeline: OnceLock<gpu::ComputePipeline>,
+}
+
+impl ParticleCompute {
+    pub fn new(d: &gpu::Device) -> Self {
+        let bind_layout = resources::layout(
+            d,
+            &[
+                resources::uniform_entry_at(0, gpu::ShaderStages::COMPUTE),
+                resources::storage_rw_entry(1, gpu::ShaderStages::COMPUTE),
+                resources::storage_rw_entry(2, gpu::ShaderStages::COMPUTE),
+            ],
+        );
+        Self {
+            bind_layout,
+            pipeline: OnceLock::new(),
+        }
+    }
+
+    pub fn get(&self, d: &gpu::Device) -> &gpu::ComputePipeline {
+        self.pipeline.get_or_init(|| {
+            let shader = d.create_shader_module(gpu::ShaderModuleDescriptor {
+                label: Some("particle_compute"),
+                source: gpu::ShaderSource::Wgsl(PARTICLE_COMPUTE_WGSL.into()),
+            });
+            let pipe_layout = layout(d, &[Some(&self.bind_layout)]);
+            d.create_compute_pipeline(&gpu::ComputePipelineDescriptor {
+                label: Some("cs_step_particles"),
+                layout: Some(&pipe_layout),
+                module: &shader,
+                entry_point: Some("cs_step_particles"),
+                compilation_options: gpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        })
+    }
+}
+
 pub(super) struct Pipelines {
-    main: gpu::PipelineLayout,
+    pub(super) main: gpu::PipelineLayout,
     shadow: gpu::PipelineLayout,
     shadow_opaque: gpu::PipelineLayout,
     projected: gpu::PipelineLayout,
+    morph_main: gpu::PipelineLayout,
+    mega_main: gpu::PipelineLayout,
     particle: gpu::PipelineLayout,
     sprite: gpu::PipelineLayout,
     shader: gpu::ShaderModule,
-    color: Format,
+    pub(super) color: Format,
     skinned: bool,
     cache: [OnceLock<gpu::RenderPipeline>; Kind::Post as usize],
 }
@@ -200,6 +872,8 @@ impl Pipelines {
         mat: &resources::MaterialLayout,
         shadow: &gpu::BindGroupLayout,
         empty: &gpu::BindGroupLayout,
+        morph: &gpu::BindGroupLayout,
+        mega: &gpu::BindGroupLayout,
         shader: &gpu::ShaderModule,
         color: Format,
         skinned: bool,
@@ -209,6 +883,14 @@ impl Pipelines {
             shadow: layout(d, &[Some(globals), Some(&mat.full)]),
             shadow_opaque: layout(d, &[Some(globals)]),
             projected: layout(d, &[Some(globals), Some(&mat.base), Some(shadow)]),
+            morph_main: layout(
+                d,
+                &[Some(globals), Some(&mat.full), Some(shadow), Some(morph)],
+            ),
+            mega_main: layout(
+                d,
+                &[Some(globals), Some(&mat.full), Some(shadow), Some(mega)],
+            ),
             particle: layout(d, &[Some(globals), Some(empty), Some(shadow)]),
             sprite: layout(d, &[Some(globals), Some(&mat.sprite), Some(shadow)]),
             shader: shader.clone(),
@@ -234,28 +916,33 @@ impl Pipelines {
             if kind == Sprite {
                 return sprite_pipeline(d, &self.sprite, &self.shader, self.color);
             }
-            let group = if kind == ShadowOpaque {
-                &self.shadow_opaque
-            } else if kind == Shadow {
-                &self.shadow
-            } else if kind.projected() {
-                &self.projected
-            } else {
-                &self.main
+            let group = match kind {
+                ShadowOpaque => &self.shadow_opaque,
+                Shadow => &self.shadow,
+                MorphShadowOpaque | MorphShadow | MorphSolid | MorphBlend | MorphWboit => {
+                    &self.morph_main
+                }
+                MegaShadowOpaque | MegaShadow | MegaSolid => &self.mega_main,
+                _ if kind.projected() => &self.projected,
+                _ => &self.main,
             };
             pipeline(d, group, &self.shader, kind, self.color, self.skinned)
         })
     }
 }
+
 pub(super) struct PostPipelines {
     shader: gpu::ShaderModule,
-    layout: gpu::PipelineLayout,
+    pub(super) layout: gpu::PipelineLayout,
     depth_resolve_layout: gpu::PipelineLayout,
     finish: gpu::RenderPipeline,
-    color: Format,
+    rtt_finish: OnceLock<gpu::RenderPipeline>,
+    pub(super) format: Format,
+    pub(super) color: Format,
     bloom_extract: OnceLock<gpu::RenderPipeline>,
     bloom_down: OnceLock<gpu::RenderPipeline>,
     bloom_up: OnceLock<gpu::RenderPipeline>,
+    wboit_compose: OnceLock<gpu::RenderPipeline>,
     depth_resolve: OnceLock<gpu::RenderPipeline>,
 }
 
@@ -283,16 +970,37 @@ impl PostPipelines {
             layout: post_layout,
             depth_resolve_layout,
             finish,
+            rtt_finish: OnceLock::new(),
+            format,
             color,
             bloom_extract: OnceLock::new(),
             bloom_down: OnceLock::new(),
             bloom_up: OnceLock::new(),
+            wboit_compose: OnceLock::new(),
             depth_resolve: OnceLock::new(),
         }
     }
 
     pub fn finish(&self) -> &gpu::RenderPipeline {
         &self.finish
+    }
+
+    pub fn rtt_finish(&self, d: &gpu::Device) -> &gpu::RenderPipeline {
+        self.rtt_finish.get_or_init(|| {
+            let kind = if self.color == Format::Rgba8Unorm {
+                Ldr
+            } else {
+                Post
+            };
+            pipeline(
+                d,
+                &self.layout,
+                &self.shader,
+                kind,
+                Format::Rgba8UnormSrgb,
+                false,
+            )
+        })
     }
 
     pub fn bloom_extract(&self, d: &gpu::Device) -> &gpu::RenderPipeline {
@@ -316,6 +1024,19 @@ impl PostPipelines {
     pub fn bloom_up(&self, d: &gpu::Device) -> &gpu::RenderPipeline {
         self.bloom_up
             .get_or_init(|| pipeline(d, &self.layout, &self.shader, BloomUp, self.color, false))
+    }
+
+    pub fn wboit_compose(&self, d: &gpu::Device) -> &gpu::RenderPipeline {
+        self.wboit_compose.get_or_init(|| {
+            pipeline(
+                d,
+                &self.layout,
+                &self.shader,
+                WboitCompose,
+                self.color,
+                false,
+            )
+        })
     }
 
     pub fn depth_resolve(&self, d: &gpu::Device) -> &gpu::RenderPipeline {
@@ -370,6 +1091,54 @@ fn depth_state(shadow: bool, blend: bool) -> gpu::DepthStencilState {
             gpu::DepthBiasState::default()
         },
     }
+}
+
+fn ksl_shadow_pipeline(
+    d: &gpu::Device,
+    pipe_layout: &gpu::PipelineLayout,
+    shader: &gpu::ShaderModule,
+) -> gpu::RenderPipeline {
+    let vertex = gpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4];
+    let transforms = gpu::vertex_attr_array![4=>Float32x4,5=>Float32x4,6=>Float32x4,7=>Float32x4,8=>Float32x4,9=>Float32x4,10=>Float32x4];
+    let buffers = [
+        Some(gpu::VertexBufferLayout {
+            array_stride: size_of::<Vertex>() as u64,
+            step_mode: gpu::VertexStepMode::Vertex,
+            attributes: &vertex,
+        }),
+        Some(gpu::VertexBufferLayout {
+            array_stride: size_of::<Pose>() as u64,
+            step_mode: gpu::VertexStepMode::Instance,
+            attributes: &transforms,
+        }),
+    ];
+    d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+        label: Some("vs_ksl_shadow"),
+        layout: Some(pipe_layout),
+        vertex: gpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_ksl_shadow"),
+            buffers: &buffers,
+            compilation_options: gpu::PipelineCompilationOptions::default(),
+        },
+        primitive: gpu::PrimitiveState {
+            topology: gpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: Some(depth_state(true, false)),
+        multisample: gpu::MultisampleState {
+            count: 1,
+            ..Default::default()
+        },
+        fragment: Some(gpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_shadow"),
+            targets: &[],
+            compilation_options: gpu::PipelineCompilationOptions::default(),
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 fn line_pipeline(
@@ -523,6 +1292,7 @@ fn particle_pipeline(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn pipeline(
     d: &gpu::Device,
     layout: &gpu::PipelineLayout,
@@ -531,18 +1301,34 @@ fn pipeline(
     color: Format,
     skinned: bool,
 ) -> gpu::RenderPipeline {
-    let shadow_opaque = kind == ShadowOpaque;
-    let shadow = matches!(kind, Shadow | ShadowOpaque);
-    let blend = matches!(kind, Blend | Translucent | ProjectBlend);
+    let shadow_opaque = matches!(kind, ShadowOpaque | MorphShadowOpaque | MegaShadowOpaque);
+    let shadow = matches!(
+        kind,
+        Shadow | ShadowOpaque | MorphShadow | MorphShadowOpaque | MegaShadow | MegaShadowOpaque
+    );
+    let wboit = kind.is_wboit();
+    let blend = matches!(
+        kind,
+        Blend | Translucent | ProjectBlend | MorphBlend | WboitCompose
+    ) || wboit;
     let projected = kind.projected();
     let opaque = kind.textured();
-    let post = matches!(kind, Post | Ldr | BloomExtract | BloomDown | BloomUp);
+    let post = matches!(
+        kind,
+        Post | Ldr | BloomExtract | BloomDown | BloomUp | WboitCompose
+    );
+    let mega = kind.is_mega();
+    let _morph = kind.is_morph();
     let vertex = gpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4];
     let pos_only = [vertex[0]];
     let textured = [vertex[0], vertex[2]];
     let colored = [vertex[0], vertex[2], vertex[3]];
     let transforms = gpu::vertex_attr_array![4=>Float32x4,5=>Float32x4,6=>Float32x4,7=>Float32x4,8=>Float32x4,9=>Float32x4,10=>Float32x4];
     let packed = gpu::vertex_attr_array![0=>Float32x3,2=>Float32x2,11=>Uint8x4,12=>Unorm16x4];
+    let mega_full =
+        gpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4,4=>Uint32];
+    let mega_shadow_opaque = [mega_full[0], mega_full[4]];
+    let mega_shadow = [mega_full[0], mega_full[2], mega_full[3], mega_full[4]];
     let no_normal = opaque || shadow || matches!(kind, Color | Translucent);
     let buffers = [
         gpu::VertexBufferLayout {
@@ -574,11 +1360,34 @@ fn pipeline(
         },
     ]
     .map(Some);
-    let targets = [Some(gpu::ColorTargetState {
+    let mega_buffers = [Some(gpu::VertexBufferLayout {
+        array_stride: size_of::<resources::MegaVertex>() as u64,
+        step_mode: gpu::VertexStepMode::Vertex,
+        attributes: if shadow_opaque {
+            &mega_shadow_opaque
+        } else if shadow {
+            &mega_shadow
+        } else {
+            &mega_full
+        },
+    })];
+    let single_target = [Some(gpu::ColorTargetState {
         format: color,
         blend: blend.then_some(gpu::BlendState::ALPHA_BLENDING),
         write_mask: gpu::ColorWrites::ALL,
     })];
+    let wboit_targets = [
+        Some(gpu::ColorTargetState {
+            format: Format::Rgba16Float,
+            blend: Some(WBOIT_ACCUM_BLEND),
+            write_mask: gpu::ColorWrites::ALL,
+        }),
+        Some(gpu::ColorTargetState {
+            format: Format::Rgba8Unorm,
+            blend: Some(WBOIT_REVEAL_BLEND),
+            write_mask: gpu::ColorWrites::ALL,
+        }),
+    ];
     d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
         label: Some(kind.vertex(skinned)),
         layout: Some(layout),
@@ -587,6 +1396,8 @@ fn pipeline(
             entry_point: Some(kind.vertex(skinned)),
             buffers: if post {
                 &[]
+            } else if mega {
+                &mega_buffers
             } else if projected {
                 &buffers[2..]
             } else if skinned {
@@ -617,10 +1428,46 @@ fn pipeline(
         fragment: kind.fragment().map(|entry| gpu::FragmentState {
             module: shader,
             entry_point: Some(entry),
-            targets: if shadow { &[] } else { &targets },
+            targets: if shadow {
+                &[]
+            } else if wboit {
+                &wboit_targets
+            } else {
+                &single_target
+            },
             compilation_options: gpu::PipelineCompilationOptions::default(),
         }),
         multiview_mask: None,
         cache: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ksl::{KslKind, PRESET_NAMES, preset_graph};
+
+    #[test]
+    fn ksl_template_injection_replaces_markers_cleanly() {
+        for &name in PRESET_NAMES {
+            let graph = preset_graph(name).expect("preset exists");
+            match graph.kind {
+                KslKind::Material => {
+                    let compiled = graph.compile_material().expect("compile material");
+                    let wgsl = build_ksl_scene_wgsl(&compiled);
+                    assert!(wgsl.contains("const KSL_ENABLED: bool = true;"));
+                    assert!(!wgsl.contains("__KSL_MATERIAL_HOOKS_START__"));
+                    assert!(wgsl.contains("fn ksl_eval_surface("));
+                    assert!(wgsl.contains("fn ksl_vertex_offset("));
+                }
+                KslKind::Post => {
+                    let compiled = graph.compile_post().expect("compile post");
+                    let wgsl = build_ksl_post_wgsl(&compiled);
+                    assert!(wgsl.contains("const KSL_POST_ENABLED: bool = true;"));
+                    assert!(!wgsl.contains("__KSL_POST_HOOK_START__"));
+                    assert!(wgsl.contains("fn ksl_eval_post("));
+                }
+            }
+        }
+    }
 }

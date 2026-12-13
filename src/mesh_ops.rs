@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use anyhow::{Result, bail, ensure};
-use glam::{DVec3, Vec3};
+use glam::{DVec2, DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::{Geometry, Vertex};
@@ -2451,6 +2451,2107 @@ pub fn csg_boolean(a: &Geometry, b: &Geometry, op: CsgOp, resolution: u32) -> Re
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Projected Surface Decals (6-plane Sutherland-Hodgman OBB clipper)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct DecalVert {
+    pos: Vec3,
+    normal: Vec3,
+    color: [f32; 4],
+}
+
+#[inline]
+fn lerp_decal_vert(a: DecalVert, b: DecalVert, t: f32) -> DecalVert {
+    let pos = a.pos.lerp(b.pos, t);
+    let raw_n = a.normal.lerp(b.normal, t);
+    let normal = if raw_n.length_squared() > 1e-12 {
+        raw_n.normalize()
+    } else {
+        a.normal
+    };
+    let color = [
+        a.color[0] + (b.color[0] - a.color[0]) * t,
+        a.color[1] + (b.color[1] - a.color[1]) * t,
+        a.color[2] + (b.color[2] - a.color[2]) * t,
+        a.color[3] + (b.color[3] - a.color[3]) * t,
+    ];
+    DecalVert { pos, normal, color }
+}
+
+/// Clip a convex polygon against one axis-aligned half-space (`signed_dist >= 0.0`).
+fn clip_poly_plane<F: Fn(Vec3) -> f32>(
+    input: &[DecalVert],
+    output: &mut Vec<DecalVert>,
+    signed_dist: F,
+) {
+    output.clear();
+    let len = input.len();
+    if len < 3 {
+        return;
+    }
+    let mut prev = input[len - 1];
+    let mut prev_d = signed_dist(prev.pos);
+    let mut prev_in = prev_d >= 0.0;
+
+    for &curr in input {
+        let curr_d = signed_dist(curr.pos);
+        let curr_in = curr_d >= 0.0;
+        if curr_in {
+            if !prev_in {
+                let denom = prev_d - curr_d;
+                let t = if denom.abs() > 1e-12 {
+                    (prev_d / denom).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                output.push(lerp_decal_vert(prev, curr, t));
+            }
+            output.push(curr);
+        } else if prev_in {
+            let denom = prev_d - curr_d;
+            let t = if denom.abs() > 1e-12 {
+                (prev_d / denom).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            output.push(lerp_decal_vert(prev, curr, t));
+        }
+        prev = curr;
+        prev_d = curr_d;
+        prev_in = curr_in;
+    }
+}
+
+fn build_decal_basis(normal: Vec3, up: Vec3) -> (Vec3, Vec3, Vec3) {
+    let forward_z = normal.normalize();
+    let up_candidate = if up.length_squared() > 1e-12 {
+        up.normalize()
+    } else if forward_z.y.abs() < 0.99 {
+        Vec3::Y
+    } else {
+        Vec3::X
+    };
+    let raw_tangent = up_candidate.cross(forward_z);
+    let tangent_x = if raw_tangent.length_squared() > 1e-10 {
+        raw_tangent.normalize()
+    } else {
+        let fallback_up = if forward_z.y.abs() < 0.99 {
+            Vec3::Y
+        } else {
+            Vec3::X
+        };
+        fallback_up.cross(forward_z).normalize()
+    };
+    let bitangent_y = forward_z.cross(tangent_x).normalize();
+    (tangent_x, bitangent_y, forward_z)
+}
+
+struct DecalFrame {
+    center: Vec3,
+    tangent_x: Vec3,
+    bitangent_y: Vec3,
+    forward_z: Vec3,
+    half: Vec3,
+    inv_size_x: f32,
+    inv_size_y: f32,
+    offset_vec: Vec3,
+}
+
+impl DecalFrame {
+    fn new(center: Vec3, normal: Vec3, up: Vec3, size: Vec3, surface_offset: f32) -> Self {
+        let (tangent_x, bitangent_y, forward_z) = build_decal_basis(normal, up);
+        Self {
+            center,
+            tangent_x,
+            bitangent_y,
+            forward_z,
+            half: size * 0.5,
+            inv_size_x: 1.0 / size.x,
+            inv_size_y: 1.0 / size.y,
+            offset_vec: forward_z * surface_offset,
+        }
+    }
+
+    #[inline]
+    fn world_to_local(&self, p: Vec3) -> Vec3 {
+        let rel = p - self.center;
+        Vec3::new(
+            rel.dot(self.tangent_x),
+            rel.dot(self.bitangent_y),
+            rel.dot(self.forward_z),
+        )
+    }
+
+    #[inline]
+    fn dir_to_local(&self, d: Vec3) -> Vec3 {
+        Vec3::new(
+            d.dot(self.tangent_x),
+            d.dot(self.bitangent_y),
+            d.dot(self.forward_z),
+        )
+    }
+
+    #[inline]
+    fn local_to_world(&self, lp: Vec3) -> Vec3 {
+        self.center + self.tangent_x * lp.x + self.bitangent_y * lp.y + self.forward_z * lp.z
+    }
+
+    #[inline]
+    fn dir_to_world(&self, ld: Vec3) -> Vec3 {
+        self.tangent_x * ld.x + self.bitangent_y * ld.y + self.forward_z * ld.z
+    }
+
+    fn clip_triangle(
+        &self,
+        verts: [&Vertex; 3],
+        buf_a: &mut Vec<DecalVert>,
+        buf_b: &mut Vec<DecalVert>,
+        out_vertices: &mut Vec<Vertex>,
+        out_indices: &mut Vec<u32>,
+    ) {
+        let lp0 = self.world_to_local(Vec3::from_array(verts[0].position));
+        let lp1 = self.world_to_local(Vec3::from_array(verts[1].position));
+        let lp2 = self.world_to_local(Vec3::from_array(verts[2].position));
+
+        let tri_min = lp0.min(lp1).min(lp2);
+        let tri_max = lp0.max(lp1).max(lp2);
+        let h = self.half;
+        if tri_max.x < -h.x
+            || tri_min.x > h.x
+            || tri_max.y < -h.y
+            || tri_min.y > h.y
+            || tri_max.z < -h.z
+            || tri_min.z > h.z
+        {
+            return;
+        }
+
+        let face_cross = (lp1 - lp0).cross(lp2 - lp0);
+        let area2_sq = face_cross.length_squared();
+        if !area2_sq.is_finite() || area2_sq <= 1e-18 {
+            return;
+        }
+        let tri_n = face_cross / area2_sq.sqrt();
+        if tri_n.z <= -0.1 {
+            return;
+        }
+
+        let local_n = |raw: [f32; 3]| -> Vec3 {
+            let n = Vec3::from_array(raw);
+            if n.is_finite() && n.length_squared() > 1e-12 {
+                self.dir_to_local(n.normalize())
+            } else {
+                tri_n
+            }
+        };
+
+        buf_a.clear();
+        buf_a.push(DecalVert {
+            pos: lp0,
+            normal: local_n(verts[0].normal),
+            color: verts[0].color,
+        });
+        buf_a.push(DecalVert {
+            pos: lp1,
+            normal: local_n(verts[1].normal),
+            color: verts[1].color,
+        });
+        buf_a.push(DecalVert {
+            pos: lp2,
+            normal: local_n(verts[2].normal),
+            color: verts[2].color,
+        });
+
+        clip_poly_plane(buf_a, buf_b, |p| p.x + h.x);
+        clip_poly_plane(buf_b, buf_a, |p| h.x - p.x);
+        clip_poly_plane(buf_a, buf_b, |p| p.y + h.y);
+        clip_poly_plane(buf_b, buf_a, |p| h.y - p.y);
+        clip_poly_plane(buf_a, buf_b, |p| p.z + h.z);
+        clip_poly_plane(buf_b, buf_a, |p| h.z - p.z);
+
+        if buf_a.len() < 3 {
+            return;
+        }
+
+        let fallback_world_n = self.dir_to_world(tri_n).normalize_or(self.forward_z);
+        let poly_base = usize_to_u32(out_vertices.len());
+        let mut poly_verts_pushed = 0_u32;
+        for dv in buf_a.iter() {
+            let world_p = self.local_to_world(dv.pos) + self.offset_vec;
+            let raw_wn = self.dir_to_world(dv.normal);
+            let world_n = if raw_wn.is_finite() && raw_wn.length_squared() > 1e-12 {
+                raw_wn.normalize()
+            } else {
+                fallback_world_n
+            };
+            let u = (dv.pos.x * self.inv_size_x + 0.5).clamp(0.0, 1.0);
+            let v = (0.5 - dv.pos.y * self.inv_size_y).clamp(0.0, 1.0);
+            out_vertices.push(Vertex {
+                position: world_p.to_array(),
+                normal: world_n.to_array(),
+                uv: [u, v],
+                color: dv.color,
+            });
+            poly_verts_pushed += 1;
+        }
+
+        for k in 1..(poly_verts_pushed - 1) {
+            let i0 = poly_base;
+            let i1 = poly_base + k;
+            let i2 = poly_base + k + 1;
+            let p0 = Vec3::from_array(out_vertices[i0 as usize].position);
+            let p1 = Vec3::from_array(out_vertices[i1 as usize].position);
+            let p2 = Vec3::from_array(out_vertices[i2 as usize].position);
+            if (p1 - p0).cross(p2 - p0).length_squared() > 1e-16 {
+                out_indices.extend([i0, i1, i2]);
+            }
+        }
+    }
+}
+
+/// Project a surface decal onto `target` by clipping front-facing triangles against an oriented
+/// bounding box (`OBB`) centered at `center`.
+///
+/// Builds a right-handed `OBB` frame `(tangent_x, bitangent_y, forward_z = normal.normalize())`
+/// with half-extents `size * 0.5`, discards back-facing (`tri_n.z <= -0.1`) and non-overlapping
+/// triangles, clips survivors via exact 6-plane Sutherland-Hodgman clipping against
+/// `[-hx..hx, -hy..hy, -hz..hz]`, fan-triangulates clipped polygons, offsets vertices along
+/// `forward_z * surface_offset` to avoid z-fighting, and assigns `[0..1]` `UV` coordinates
+/// `(local.x / size.x + 0.5, 0.5 - local.y / size.y)`.
+///
+/// # Errors
+/// Returns an error if `target` is invalid, any vector/scalar parameter is non-finite or
+/// non-positive (`size`, `normal`), or no front-facing triangles intersect the decal volume.
+pub fn project_decal(
+    target: &Geometry,
+    center: Vec3,
+    normal: Vec3,
+    up: Vec3,
+    size: Vec3,
+    surface_offset: f32,
+) -> Result<Geometry> {
+    validate_mesh_input(target, "project_decal")?;
+    ensure!(center.is_finite(), "project_decal center must be finite");
+    ensure!(
+        normal.is_finite() && normal.length_squared() > 1e-12,
+        "project_decal normal must be finite and non-zero"
+    );
+    ensure!(up.is_finite(), "project_decal up must be finite");
+    ensure!(
+        size.is_finite() && size.x > 0.0 && size.y > 0.0 && size.z > 0.0,
+        "project_decal size components must be finite and positive"
+    );
+    ensure!(
+        surface_offset.is_finite(),
+        "project_decal surface_offset must be finite"
+    );
+
+    let frame = DecalFrame::new(center, normal, up, size, surface_offset);
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut buf_a: Vec<DecalVert> = Vec::with_capacity(12);
+    let mut buf_b: Vec<DecalVert> = Vec::with_capacity(12);
+
+    for tri in target.indices.chunks_exact(3) {
+        let verts = [
+            &target.vertices[tri[0] as usize],
+            &target.vertices[tri[1] as usize],
+            &target.vertices[tri[2] as usize],
+        ];
+        frame.clip_triangle(verts, &mut buf_a, &mut buf_b, &mut vertices, &mut indices);
+    }
+
+    ensure!(
+        !indices.is_empty(),
+        "project_decal did not intersect any front-facing triangles"
+    );
+
+    Ok(Geometry { vertices, indices })
+}
+
+// ---------------------------------------------------------------------------
+// Built-in 3D Extruded Geometric Vector Text (zero external fonts)
+// ---------------------------------------------------------------------------
+
+/// Inter-glyph horizontal tracking in normalized 0..100 glyph-cell units.
+const TEXT_TRACKING: f64 = 12.0;
+/// Space character horizontal advance in normalized 0..100 glyph-cell units.
+const TEXT_SPACE_ADVANCE: f64 = 38.0;
+
+struct GlyphComponent {
+    outer: &'static [[f64; 2]],
+    holes: &'static [&'static [[f64; 2]]],
+}
+
+struct GlyphDef {
+    advance: f64,
+    components: &'static [GlyphComponent],
+}
+
+macro_rules! glyph_solid {
+    ($adv:expr, $outer:expr) => {
+        GlyphDef {
+            advance: $adv,
+            components: &[GlyphComponent {
+                outer: $outer,
+                holes: &[],
+            }],
+        }
+    };
+}
+
+macro_rules! glyph_holed {
+    ($adv:expr, $outer:expr, $holes:expr) => {
+        GlyphDef {
+            advance: $adv,
+            components: &[GlyphComponent {
+                outer: $outer,
+                holes: $holes,
+            }],
+        }
+    };
+}
+
+#[allow(clippy::too_many_lines)]
+const fn lookup_glyph(ch: char) -> Option<GlyphDef> {
+    match ch {
+        'A' => Some(glyph_holed!(
+            68.0,
+            &[
+                [0.0, 0.0],
+                [19.0, 0.0],
+                [24.0, 22.0],
+                [44.0, 22.0],
+                [49.0, 0.0],
+                [68.0, 0.0],
+                [43.0, 100.0],
+                [25.0, 100.0],
+            ],
+            &[&[[26.0, 38.0], [34.0, 74.0], [42.0, 38.0]]]
+        )),
+        'B' => Some(glyph_holed!(
+            64.0,
+            &[
+                [0.0, 0.0],
+                [52.0, 0.0],
+                [64.0, 12.0],
+                [64.0, 38.0],
+                [56.0, 48.0],
+                [56.0, 52.0],
+                [62.0, 60.0],
+                [62.0, 88.0],
+                [50.0, 100.0],
+                [0.0, 100.0],
+            ],
+            &[
+                &[
+                    [18.0, 60.0],
+                    [18.0, 84.0],
+                    [39.0, 84.0],
+                    [44.0, 79.0],
+                    [44.0, 65.0],
+                    [39.0, 60.0],
+                ],
+                &[
+                    [18.0, 16.0],
+                    [18.0, 42.0],
+                    [41.0, 42.0],
+                    [46.0, 37.0],
+                    [46.0, 21.0],
+                    [41.0, 16.0],
+                ],
+            ]
+        )),
+        'C' => Some(glyph_solid!(
+            62.0,
+            &[
+                [14.0, 0.0],
+                [50.0, 0.0],
+                [62.0, 12.0],
+                [62.0, 30.0],
+                [44.0, 30.0],
+                [44.0, 22.0],
+                [39.0, 17.0],
+                [23.0, 17.0],
+                [18.0, 22.0],
+                [18.0, 78.0],
+                [23.0, 83.0],
+                [39.0, 83.0],
+                [44.0, 78.0],
+                [44.0, 70.0],
+                [62.0, 70.0],
+                [62.0, 88.0],
+                [50.0, 100.0],
+                [14.0, 100.0],
+                [0.0, 86.0],
+                [0.0, 14.0],
+            ]
+        )),
+        'D' => Some(glyph_holed!(
+            64.0,
+            &[
+                [0.0, 0.0],
+                [48.0, 0.0],
+                [64.0, 16.0],
+                [64.0, 84.0],
+                [48.0, 100.0],
+                [0.0, 100.0],
+            ],
+            &[&[
+                [18.0, 18.0],
+                [18.0, 82.0],
+                [40.0, 82.0],
+                [46.0, 76.0],
+                [46.0, 24.0],
+                [40.0, 18.0],
+            ]]
+        )),
+        'E' => Some(glyph_solid!(
+            58.0,
+            &[
+                [0.0, 0.0],
+                [58.0, 0.0],
+                [58.0, 18.0],
+                [18.0, 18.0],
+                [18.0, 42.0],
+                [52.0, 42.0],
+                [52.0, 58.0],
+                [18.0, 58.0],
+                [18.0, 82.0],
+                [58.0, 82.0],
+                [58.0, 100.0],
+                [0.0, 100.0],
+            ]
+        )),
+        'F' => Some(glyph_solid!(
+            56.0,
+            &[
+                [0.0, 0.0],
+                [18.0, 0.0],
+                [18.0, 42.0],
+                [50.0, 42.0],
+                [50.0, 58.0],
+                [18.0, 58.0],
+                [18.0, 82.0],
+                [56.0, 82.0],
+                [56.0, 100.0],
+                [0.0, 100.0],
+            ]
+        )),
+        'G' => Some(glyph_solid!(
+            64.0,
+            &[
+                [14.0, 0.0],
+                [50.0, 0.0],
+                [64.0, 14.0],
+                [64.0, 54.0],
+                [34.0, 54.0],
+                [34.0, 38.0],
+                [46.0, 38.0],
+                [46.0, 22.0],
+                [41.0, 17.0],
+                [23.0, 17.0],
+                [18.0, 22.0],
+                [18.0, 78.0],
+                [23.0, 83.0],
+                [41.0, 83.0],
+                [46.0, 78.0],
+                [46.0, 70.0],
+                [64.0, 70.0],
+                [64.0, 86.0],
+                [50.0, 100.0],
+                [14.0, 100.0],
+                [0.0, 86.0],
+                [0.0, 14.0],
+            ]
+        )),
+        'H' => Some(glyph_solid!(
+            64.0,
+            &[
+                [0.0, 0.0],
+                [18.0, 0.0],
+                [18.0, 41.0],
+                [46.0, 41.0],
+                [46.0, 0.0],
+                [64.0, 0.0],
+                [64.0, 100.0],
+                [46.0, 100.0],
+                [46.0, 59.0],
+                [18.0, 59.0],
+                [18.0, 100.0],
+                [0.0, 100.0],
+            ]
+        )),
+        'I' => Some(glyph_solid!(
+            20.0,
+            &[[0.0, 0.0], [20.0, 0.0], [20.0, 100.0], [0.0, 100.0]]
+        )),
+        'J' => Some(glyph_solid!(
+            56.0,
+            &[
+                [12.0, 0.0],
+                [44.0, 0.0],
+                [56.0, 12.0],
+                [56.0, 100.0],
+                [38.0, 100.0],
+                [38.0, 22.0],
+                [33.0, 17.0],
+                [22.0, 17.0],
+                [17.0, 22.0],
+                [17.0, 34.0],
+                [0.0, 34.0],
+                [0.0, 12.0],
+            ]
+        )),
+        'K' => Some(glyph_solid!(
+            64.0,
+            &[
+                [0.0, 0.0],
+                [18.0, 0.0],
+                [18.0, 38.0],
+                [28.0, 48.0],
+                [44.0, 0.0],
+                [64.0, 0.0],
+                [40.0, 56.0],
+                [64.0, 100.0],
+                [43.0, 100.0],
+                [18.0, 56.0],
+                [18.0, 100.0],
+                [0.0, 100.0],
+            ]
+        )),
+        'L' => Some(glyph_solid!(
+            56.0,
+            &[
+                [0.0, 0.0],
+                [56.0, 0.0],
+                [56.0, 18.0],
+                [18.0, 18.0],
+                [18.0, 100.0],
+                [0.0, 100.0],
+            ]
+        )),
+        'M' => Some(glyph_solid!(
+            78.0,
+            &[
+                [0.0, 0.0],
+                [18.0, 0.0],
+                [18.0, 66.0],
+                [33.0, 26.0],
+                [45.0, 26.0],
+                [60.0, 66.0],
+                [60.0, 0.0],
+                [78.0, 0.0],
+                [78.0, 100.0],
+                [57.0, 100.0],
+                [39.0, 50.0],
+                [21.0, 100.0],
+                [0.0, 100.0],
+            ]
+        )),
+        'N' => Some(glyph_solid!(
+            66.0,
+            &[
+                [0.0, 0.0],
+                [18.0, 0.0],
+                [18.0, 60.0],
+                [46.0, 0.0],
+                [66.0, 0.0],
+                [66.0, 100.0],
+                [48.0, 100.0],
+                [48.0, 40.0],
+                [20.0, 100.0],
+                [0.0, 100.0],
+            ]
+        )),
+        'O' => Some(glyph_holed!(
+            66.0,
+            &[
+                [16.0, 0.0],
+                [50.0, 0.0],
+                [66.0, 16.0],
+                [66.0, 84.0],
+                [50.0, 100.0],
+                [16.0, 100.0],
+                [0.0, 84.0],
+                [0.0, 16.0],
+            ],
+            &[&[
+                [24.0, 18.0],
+                [18.0, 24.0],
+                [18.0, 76.0],
+                [24.0, 82.0],
+                [42.0, 82.0],
+                [48.0, 76.0],
+                [48.0, 24.0],
+                [42.0, 18.0],
+            ]]
+        )),
+        'P' => Some(glyph_holed!(
+            62.0,
+            &[
+                [0.0, 0.0],
+                [18.0, 0.0],
+                [18.0, 42.0],
+                [48.0, 42.0],
+                [62.0, 56.0],
+                [62.0, 86.0],
+                [48.0, 100.0],
+                [0.0, 100.0],
+            ],
+            &[&[
+                [18.0, 58.0],
+                [18.0, 84.0],
+                [39.0, 84.0],
+                [44.0, 79.0],
+                [44.0, 63.0],
+                [39.0, 58.0],
+            ]]
+        )),
+        'Q' => Some(glyph_holed!(
+            68.0,
+            &[
+                [16.0, 0.0],
+                [68.0, 0.0],
+                [68.0, 14.0],
+                [58.0, 14.0],
+                [64.0, 20.0],
+                [64.0, 84.0],
+                [48.0, 100.0],
+                [16.0, 100.0],
+                [0.0, 84.0],
+                [0.0, 16.0],
+            ],
+            &[&[
+                [24.0, 18.0],
+                [18.0, 24.0],
+                [18.0, 76.0],
+                [24.0, 82.0],
+                [40.0, 82.0],
+                [46.0, 76.0],
+                [46.0, 30.0],
+                [36.0, 18.0],
+            ]]
+        )),
+        'R' => Some(glyph_holed!(
+            64.0,
+            &[
+                [0.0, 0.0],
+                [18.0, 0.0],
+                [18.0, 42.0],
+                [31.0, 42.0],
+                [45.0, 0.0],
+                [64.0, 0.0],
+                [49.0, 44.0],
+                [62.0, 56.0],
+                [62.0, 86.0],
+                [48.0, 100.0],
+                [0.0, 100.0],
+            ],
+            &[&[
+                [18.0, 58.0],
+                [18.0, 84.0],
+                [39.0, 84.0],
+                [44.0, 79.0],
+                [44.0, 63.0],
+                [39.0, 58.0],
+            ]]
+        )),
+        'S' => Some(glyph_solid!(
+            62.0,
+            &[
+                [12.0, 0.0],
+                [48.0, 0.0],
+                [62.0, 14.0],
+                [62.0, 46.0],
+                [48.0, 60.0],
+                [22.0, 60.0],
+                [18.0, 64.0],
+                [18.0, 78.0],
+                [22.0, 82.0],
+                [40.0, 82.0],
+                [44.0, 78.0],
+                [44.0, 72.0],
+                [62.0, 72.0],
+                [62.0, 86.0],
+                [48.0, 100.0],
+                [14.0, 100.0],
+                [0.0, 86.0],
+                [0.0, 56.0],
+                [14.0, 42.0],
+                [40.0, 42.0],
+                [44.0, 38.0],
+                [44.0, 22.0],
+                [40.0, 18.0],
+                [22.0, 18.0],
+                [18.0, 22.0],
+                [18.0, 28.0],
+                [0.0, 28.0],
+                [0.0, 14.0],
+            ]
+        )),
+        'T' => Some(glyph_solid!(
+            62.0,
+            &[
+                [22.0, 0.0],
+                [40.0, 0.0],
+                [40.0, 82.0],
+                [62.0, 82.0],
+                [62.0, 100.0],
+                [0.0, 100.0],
+                [0.0, 82.0],
+                [22.0, 82.0],
+            ]
+        )),
+        'U' => Some(glyph_solid!(
+            64.0,
+            &[
+                [14.0, 0.0],
+                [50.0, 0.0],
+                [64.0, 14.0],
+                [64.0, 100.0],
+                [46.0, 100.0],
+                [46.0, 22.0],
+                [41.0, 17.0],
+                [23.0, 17.0],
+                [18.0, 22.0],
+                [18.0, 100.0],
+                [0.0, 100.0],
+                [0.0, 14.0],
+            ]
+        )),
+        'V' => Some(glyph_solid!(
+            66.0,
+            &[
+                [24.0, 0.0],
+                [42.0, 0.0],
+                [66.0, 100.0],
+                [47.0, 100.0],
+                [33.0, 30.0],
+                [19.0, 100.0],
+                [0.0, 100.0],
+            ]
+        )),
+        'W' => Some(glyph_solid!(
+            84.0,
+            &[
+                [15.0, 0.0],
+                [32.0, 0.0],
+                [42.0, 42.0],
+                [52.0, 0.0],
+                [69.0, 0.0],
+                [84.0, 100.0],
+                [66.0, 100.0],
+                [58.0, 32.0],
+                [48.0, 72.0],
+                [36.0, 72.0],
+                [26.0, 32.0],
+                [18.0, 100.0],
+                [0.0, 100.0],
+            ]
+        )),
+        'X' => Some(glyph_solid!(
+            64.0,
+            &[
+                [0.0, 0.0],
+                [20.0, 0.0],
+                [32.0, 33.0],
+                [44.0, 0.0],
+                [64.0, 0.0],
+                [43.0, 50.0],
+                [64.0, 100.0],
+                [44.0, 100.0],
+                [32.0, 67.0],
+                [20.0, 100.0],
+                [0.0, 100.0],
+                [21.0, 50.0],
+            ]
+        )),
+        'Y' => Some(glyph_solid!(
+            66.0,
+            &[
+                [24.0, 0.0],
+                [42.0, 0.0],
+                [42.0, 44.0],
+                [66.0, 100.0],
+                [46.0, 100.0],
+                [33.0, 64.0],
+                [20.0, 100.0],
+                [0.0, 100.0],
+                [24.0, 44.0],
+            ]
+        )),
+        'Z' => Some(glyph_solid!(
+            62.0,
+            &[
+                [0.0, 0.0],
+                [62.0, 0.0],
+                [62.0, 18.0],
+                [23.0, 18.0],
+                [62.0, 82.0],
+                [62.0, 100.0],
+                [0.0, 100.0],
+                [0.0, 82.0],
+                [39.0, 82.0],
+                [0.0, 18.0],
+            ]
+        )),
+        '0' => Some(glyph_holed!(
+            62.0,
+            &[
+                [15.0, 0.0],
+                [47.0, 0.0],
+                [62.0, 15.0],
+                [62.0, 85.0],
+                [47.0, 100.0],
+                [15.0, 100.0],
+                [0.0, 85.0],
+                [0.0, 15.0],
+            ],
+            &[&[
+                [23.0, 18.0],
+                [18.0, 23.0],
+                [18.0, 77.0],
+                [23.0, 82.0],
+                [39.0, 82.0],
+                [44.0, 77.0],
+                [44.0, 23.0],
+                [39.0, 18.0],
+            ]]
+        )),
+        '1' => Some(glyph_solid!(
+            46.0,
+            &[
+                [2.0, 0.0],
+                [46.0, 0.0],
+                [46.0, 17.0],
+                [33.0, 17.0],
+                [33.0, 100.0],
+                [16.0, 100.0],
+                [0.0, 84.0],
+                [0.0, 68.0],
+                [15.0, 81.0],
+                [15.0, 17.0],
+                [2.0, 17.0],
+            ]
+        )),
+        '2' => Some(glyph_solid!(
+            62.0,
+            &[
+                [0.0, 0.0],
+                [62.0, 0.0],
+                [62.0, 18.0],
+                [25.0, 18.0],
+                [62.0, 55.0],
+                [62.0, 86.0],
+                [48.0, 100.0],
+                [14.0, 100.0],
+                [0.0, 86.0],
+                [0.0, 70.0],
+                [18.0, 70.0],
+                [18.0, 78.0],
+                [23.0, 83.0],
+                [39.0, 83.0],
+                [44.0, 78.0],
+                [44.0, 62.0],
+                [0.0, 18.0],
+            ]
+        )),
+        '3' => Some(glyph_solid!(
+            62.0,
+            &[
+                [14.0, 0.0],
+                [48.0, 0.0],
+                [62.0, 14.0],
+                [62.0, 42.0],
+                [52.0, 50.0],
+                [62.0, 58.0],
+                [62.0, 86.0],
+                [48.0, 100.0],
+                [14.0, 100.0],
+                [0.0, 86.0],
+                [0.0, 72.0],
+                [18.0, 72.0],
+                [18.0, 78.0],
+                [23.0, 83.0],
+                [39.0, 83.0],
+                [44.0, 78.0],
+                [44.0, 62.0],
+                [39.0, 58.0],
+                [22.0, 58.0],
+                [22.0, 42.0],
+                [39.0, 42.0],
+                [44.0, 38.0],
+                [44.0, 22.0],
+                [39.0, 17.0],
+                [23.0, 17.0],
+                [18.0, 22.0],
+                [18.0, 28.0],
+                [0.0, 28.0],
+                [0.0, 14.0],
+            ]
+        )),
+        '4' => Some(glyph_holed!(
+            66.0,
+            &[
+                [36.0, 0.0],
+                [54.0, 0.0],
+                [54.0, 24.0],
+                [66.0, 24.0],
+                [66.0, 42.0],
+                [54.0, 42.0],
+                [54.0, 100.0],
+                [34.0, 100.0],
+                [0.0, 42.0],
+                [0.0, 24.0],
+                [36.0, 24.0],
+            ],
+            &[&[[19.0, 42.0], [36.0, 73.0], [36.0, 42.0]]]
+        )),
+        '5' => Some(glyph_solid!(
+            62.0,
+            &[
+                [14.0, 0.0],
+                [48.0, 0.0],
+                [62.0, 14.0],
+                [62.0, 52.0],
+                [48.0, 66.0],
+                [19.0, 66.0],
+                [19.0, 82.0],
+                [60.0, 82.0],
+                [60.0, 100.0],
+                [1.0, 100.0],
+                [1.0, 48.0],
+                [40.0, 48.0],
+                [44.0, 44.0],
+                [44.0, 22.0],
+                [39.0, 17.0],
+                [23.0, 17.0],
+                [18.0, 22.0],
+                [18.0, 28.0],
+                [0.0, 28.0],
+                [0.0, 14.0],
+            ]
+        )),
+        '6' => Some(glyph_holed!(
+            62.0,
+            &[
+                [14.0, 0.0],
+                [48.0, 0.0],
+                [62.0, 14.0],
+                [62.0, 48.0],
+                [48.0, 62.0],
+                [18.0, 62.0],
+                [18.0, 78.0],
+                [23.0, 83.0],
+                [40.0, 83.0],
+                [44.0, 79.0],
+                [44.0, 74.0],
+                [62.0, 74.0],
+                [62.0, 86.0],
+                [48.0, 100.0],
+                [14.0, 100.0],
+                [0.0, 86.0],
+                [0.0, 14.0],
+            ],
+            &[&[
+                [23.0, 17.0],
+                [18.0, 22.0],
+                [18.0, 40.0],
+                [23.0, 45.0],
+                [39.0, 45.0],
+                [44.0, 40.0],
+                [44.0, 22.0],
+                [39.0, 17.0],
+            ]]
+        )),
+        '7' => Some(glyph_solid!(
+            60.0,
+            &[
+                [14.0, 0.0],
+                [34.0, 0.0],
+                [60.0, 82.0],
+                [60.0, 100.0],
+                [0.0, 100.0],
+                [0.0, 82.0],
+                [40.0, 82.0],
+            ]
+        )),
+        '8' => Some(glyph_holed!(
+            62.0,
+            &[
+                [14.0, 0.0],
+                [48.0, 0.0],
+                [62.0, 14.0],
+                [62.0, 41.0],
+                [53.0, 50.0],
+                [62.0, 59.0],
+                [62.0, 86.0],
+                [48.0, 100.0],
+                [14.0, 100.0],
+                [0.0, 86.0],
+                [0.0, 59.0],
+                [9.0, 50.0],
+                [0.0, 41.0],
+                [0.0, 14.0],
+            ],
+            &[
+                &[
+                    [23.0, 59.0],
+                    [18.0, 64.0],
+                    [18.0, 78.0],
+                    [23.0, 83.0],
+                    [39.0, 83.0],
+                    [44.0, 78.0],
+                    [44.0, 64.0],
+                    [39.0, 59.0],
+                ],
+                &[
+                    [23.0, 17.0],
+                    [18.0, 22.0],
+                    [18.0, 36.0],
+                    [23.0, 41.0],
+                    [39.0, 41.0],
+                    [44.0, 36.0],
+                    [44.0, 22.0],
+                    [39.0, 17.0],
+                ],
+            ]
+        )),
+        '9' => Some(glyph_holed!(
+            62.0,
+            &[
+                [14.0, 0.0],
+                [48.0, 0.0],
+                [62.0, 14.0],
+                [62.0, 86.0],
+                [48.0, 100.0],
+                [14.0, 100.0],
+                [0.0, 86.0],
+                [0.0, 52.0],
+                [14.0, 38.0],
+                [44.0, 38.0],
+                [44.0, 22.0],
+                [39.0, 17.0],
+                [22.0, 17.0],
+                [18.0, 21.0],
+                [18.0, 26.0],
+                [0.0, 26.0],
+                [0.0, 14.0],
+            ],
+            &[&[
+                [23.0, 55.0],
+                [18.0, 60.0],
+                [18.0, 78.0],
+                [23.0, 83.0],
+                [39.0, 83.0],
+                [44.0, 78.0],
+                [44.0, 60.0],
+                [39.0, 55.0],
+            ]]
+        )),
+        '-' => Some(glyph_solid!(
+            46.0,
+            &[[0.0, 41.0], [46.0, 41.0], [46.0, 59.0], [0.0, 59.0]]
+        )),
+        '.' => Some(glyph_solid!(
+            20.0,
+            &[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]
+        )),
+        '!' => Some(GlyphDef {
+            advance: 22.0,
+            components: &[
+                GlyphComponent {
+                    outer: &[[1.0, 30.0], [21.0, 30.0], [21.0, 100.0], [1.0, 100.0]],
+                    holes: &[],
+                },
+                GlyphComponent {
+                    outer: &[[1.0, 0.0], [21.0, 0.0], [21.0, 20.0], [1.0, 20.0]],
+                    holes: &[],
+                },
+            ],
+        }),
+        '?' => Some(GlyphDef {
+            advance: 60.0,
+            components: &[
+                GlyphComponent {
+                    outer: &[
+                        [21.0, 30.0],
+                        [39.0, 30.0],
+                        [39.0, 44.0],
+                        [60.0, 60.0],
+                        [60.0, 86.0],
+                        [46.0, 100.0],
+                        [14.0, 100.0],
+                        [0.0, 86.0],
+                        [0.0, 70.0],
+                        [18.0, 70.0],
+                        [18.0, 78.0],
+                        [23.0, 83.0],
+                        [37.0, 83.0],
+                        [42.0, 78.0],
+                        [42.0, 66.0],
+                        [21.0, 50.0],
+                    ],
+                    holes: &[],
+                },
+                GlyphComponent {
+                    outer: &[[20.0, 0.0], [40.0, 0.0], [40.0, 20.0], [20.0, 20.0]],
+                    holes: &[],
+                },
+            ],
+        }),
+        ':' => Some(GlyphDef {
+            advance: 22.0,
+            components: &[
+                GlyphComponent {
+                    outer: &[[1.0, 14.0], [21.0, 14.0], [21.0, 34.0], [1.0, 34.0]],
+                    holes: &[],
+                },
+                GlyphComponent {
+                    outer: &[[1.0, 62.0], [21.0, 62.0], [21.0, 82.0], [1.0, 82.0]],
+                    holes: &[],
+                },
+            ],
+        }),
+        '/' => Some(glyph_solid!(
+            52.0,
+            &[[0.0, 0.0], [18.0, 0.0], [52.0, 100.0], [34.0, 100.0]]
+        )),
+        '+' => Some(glyph_solid!(
+            56.0,
+            &[
+                [19.0, 22.0],
+                [37.0, 22.0],
+                [37.0, 41.0],
+                [56.0, 41.0],
+                [56.0, 59.0],
+                [37.0, 59.0],
+                [37.0, 78.0],
+                [19.0, 78.0],
+                [19.0, 59.0],
+                [0.0, 59.0],
+                [0.0, 41.0],
+                [19.0, 41.0],
+            ]
+        )),
+        '_' => Some(glyph_solid!(
+            60.0,
+            &[[0.0, 0.0], [60.0, 0.0], [60.0, 16.0], [0.0, 16.0]]
+        )),
+        '#' => Some(glyph_holed!(
+            70.0,
+            &[
+                [14.0, 0.0],
+                [28.0, 0.0],
+                [28.0, 24.0],
+                [42.0, 24.0],
+                [42.0, 0.0],
+                [56.0, 0.0],
+                [56.0, 24.0],
+                [70.0, 24.0],
+                [70.0, 38.0],
+                [56.0, 38.0],
+                [56.0, 62.0],
+                [70.0, 62.0],
+                [70.0, 76.0],
+                [56.0, 76.0],
+                [56.0, 100.0],
+                [42.0, 100.0],
+                [42.0, 76.0],
+                [28.0, 76.0],
+                [28.0, 100.0],
+                [14.0, 100.0],
+                [14.0, 76.0],
+                [0.0, 76.0],
+                [0.0, 62.0],
+                [14.0, 62.0],
+                [14.0, 38.0],
+                [0.0, 38.0],
+                [0.0, 24.0],
+                [14.0, 24.0],
+            ],
+            &[&[[28.0, 38.0], [28.0, 62.0], [42.0, 62.0], [42.0, 38.0]]]
+        )),
+        '&' => Some(glyph_holed!(
+            68.0,
+            &[
+                [12.0, 0.0],
+                [40.0, 0.0],
+                [49.0, 10.0],
+                [55.0, 0.0],
+                [68.0, 0.0],
+                [68.0, 14.0],
+                [58.0, 24.0],
+                [68.0, 42.0],
+                [68.0, 52.0],
+                [52.0, 52.0],
+                [46.0, 39.0],
+                [32.0, 55.0],
+                [46.0, 68.0],
+                [46.0, 88.0],
+                [34.0, 100.0],
+                [14.0, 100.0],
+                [2.0, 88.0],
+                [2.0, 68.0],
+                [13.0, 56.0],
+                [0.0, 42.0],
+                [0.0, 12.0],
+            ],
+            &[
+                &[
+                    [16.0, 69.0],
+                    [16.0, 83.0],
+                    [20.0, 86.0],
+                    [28.0, 86.0],
+                    [32.0, 83.0],
+                    [32.0, 69.0],
+                    [28.0, 66.0],
+                    [20.0, 66.0],
+                ],
+                &[
+                    [19.0, 15.0],
+                    [15.0, 19.0],
+                    [15.0, 36.0],
+                    [22.0, 43.0],
+                    [39.0, 25.0],
+                    [33.0, 15.0],
+                ],
+            ]
+        )),
+        '%' => Some(GlyphDef {
+            advance: 74.0,
+            components: &[
+                GlyphComponent {
+                    outer: &[[12.0, 0.0], [26.0, 0.0], [62.0, 100.0], [48.0, 100.0]],
+                    holes: &[],
+                },
+                GlyphComponent {
+                    outer: &[
+                        [7.0, 64.0],
+                        [25.0, 64.0],
+                        [32.0, 71.0],
+                        [32.0, 93.0],
+                        [25.0, 100.0],
+                        [7.0, 100.0],
+                        [0.0, 93.0],
+                        [0.0, 71.0],
+                    ],
+                    holes: &[&[[10.0, 74.0], [10.0, 90.0], [22.0, 90.0], [22.0, 74.0]]],
+                },
+                GlyphComponent {
+                    outer: &[
+                        [49.0, 0.0],
+                        [67.0, 0.0],
+                        [74.0, 7.0],
+                        [74.0, 29.0],
+                        [67.0, 36.0],
+                        [49.0, 36.0],
+                        [42.0, 29.0],
+                        [42.0, 7.0],
+                    ],
+                    holes: &[&[[52.0, 10.0], [52.0, 26.0], [64.0, 26.0], [64.0, 10.0]]],
+                },
+            ],
+        }),
+        '=' => Some(GlyphDef {
+            advance: 56.0,
+            components: &[
+                GlyphComponent {
+                    outer: &[[0.0, 28.0], [56.0, 28.0], [56.0, 44.0], [0.0, 44.0]],
+                    holes: &[],
+                },
+                GlyphComponent {
+                    outer: &[[0.0, 56.0], [56.0, 56.0], [56.0, 72.0], [0.0, 72.0]],
+                    holes: &[],
+                },
+            ],
+        }),
+        ',' => Some(glyph_solid!(
+            24.0,
+            &[
+                [0.0, 0.0],
+                [12.0, 0.0],
+                [22.0, 14.0],
+                [22.0, 28.0],
+                [4.0, 28.0],
+                [4.0, 14.0],
+                [9.0, 14.0],
+            ]
+        )),
+        '(' => Some(glyph_solid!(
+            34.0,
+            &[
+                [18.0, 0.0],
+                [34.0, 0.0],
+                [18.0, 24.0],
+                [18.0, 76.0],
+                [34.0, 100.0],
+                [18.0, 100.0],
+                [0.0, 74.0],
+                [0.0, 26.0],
+            ]
+        )),
+        ')' => Some(glyph_solid!(
+            34.0,
+            &[
+                [0.0, 0.0],
+                [16.0, 0.0],
+                [34.0, 26.0],
+                [34.0, 74.0],
+                [16.0, 100.0],
+                [0.0, 100.0],
+                [16.0, 76.0],
+                [16.0, 24.0],
+            ]
+        )),
+        _ => None,
+    }
+}
+
+const fn glyph_kerning(prev: char, curr: char) -> f64 {
+    match (prev, curr) {
+        ('A' | 'L', 'V' | 'W' | 'Y' | 'T') | ('V' | 'W' | 'Y' | 'T', 'A') => -8.0,
+        ('T', 'O' | '0') | ('O' | '0', 'T') | ('P' | 'F', 'A') => -5.0,
+        ('Y' | 'K' | 'V', 'O' | '0')
+        | ('O' | '0', 'Y' | 'V' | '.')
+        | ('.', '0' | '5')
+        | ('1' | '7' | 'F' | 'P' | 'T' | 'V' | 'Y', '.')
+        | ('7', '4')
+        | ('1', '1') => -4.0,
+        _ => 0.0,
+    }
+}
+
+#[inline]
+fn cross_2d(a: DVec2, b: DVec2) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+fn signed_area_2d(poly: &[DVec2]) -> f64 {
+    let n = poly.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..n {
+        sum += cross_2d(poly[i], poly[(i + 1) % n]);
+    }
+    0.5 * sum
+}
+
+fn compute_loop_inward_miters(loop_pts: &[DVec2]) -> Vec<DVec2> {
+    let n = loop_pts.len();
+    let mut miters = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = loop_pts[(i + n - 1) % n];
+        let curr = loop_pts[i];
+        let next = loop_pts[(i + 1) % n];
+        let e0 = (curr - prev).normalize_or(DVec2::X);
+        let e1 = (next - curr).normalize_or(DVec2::X);
+        let n0 = DVec2::new(-e0.y, e0.x);
+        let n1 = DVec2::new(-e1.y, e1.x);
+        let denom = 1.0 + n0.dot(n1);
+        let m = if denom > 1e-4 {
+            let raw = (n0 + n1) / denom;
+            let len = raw.length();
+            if len > 2.5 { raw * (2.5 / len) } else { raw }
+        } else {
+            n1
+        };
+        miters.push(m);
+    }
+    miters
+}
+
+fn point_to_segment_dist_sq(p: DVec2, a: DVec2, b: DVec2) -> f64 {
+    let ab = b - a;
+    let len_sq = ab.length_squared();
+    if len_sq <= 1e-24 {
+        return p.distance_squared(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    p.distance_squared(a + ab * t)
+}
+
+fn segments_intersect_strict(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
+    let d1 = cross_2d(b - a, c - a);
+    let d2 = cross_2d(b - a, d - a);
+    let d3 = cross_2d(d - c, a - c);
+    let d4 = cross_2d(d - c, b - c);
+    ((d1 > 1e-12 && d2 < -1e-12) || (d1 < -1e-12 && d2 > 1e-12))
+        && ((d3 > 1e-12 && d4 < -1e-12) || (d3 < -1e-12 && d4 > 1e-12))
+}
+
+fn loop_is_simple(loop_pts: &[DVec2]) -> bool {
+    let n = loop_pts.len();
+    if n < 3 {
+        return false;
+    }
+    for i in 0..n {
+        let a = loop_pts[i];
+        let b = loop_pts[(i + 1) % n];
+        if a.distance_squared(b) <= 1e-14 {
+            return false;
+        }
+        for j in (i + 2)..n {
+            if i == 0 && j + 1 == n {
+                continue;
+            }
+            if segments_intersect_strict(a, b, loop_pts[j], loop_pts[(j + 1) % n]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn loops_do_not_intersect(a: &[DVec2], b: &[DVec2]) -> bool {
+    for i in 0..a.len() {
+        let a0 = a[i];
+        let a1 = a[(i + 1) % a.len()];
+        for j in 0..b.len() {
+            let b0 = b[j];
+            let b1 = b[(j + 1) % b.len()];
+            if segments_intersect_strict(a0, a1, b0, b1) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn point_in_poly_2d(p: DVec2, poly: &[DVec2]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        if (a.y > p.y) != (b.y > p.y) {
+            let x_int = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y);
+            if p.x < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn compute_safe_glyph_inset(
+    outer: &[DVec2],
+    outer_miters: &[DVec2],
+    holes: &[Vec<DVec2>],
+    hole_miters: &[Vec<DVec2>],
+    requested: f64,
+) -> f64 {
+    if requested <= 1e-9 {
+        return 0.0;
+    }
+    let mut max_inset = requested;
+
+    let cap_edge_shrink = |pts: &[DVec2], miters: &[DVec2], limit: &mut f64| {
+        let n = pts.len();
+        for i in 0..n {
+            let next = (i + 1) % n;
+            let edge = pts[next] - pts[i];
+            let len = edge.length();
+            if len <= 1e-12 {
+                *limit = 0.0;
+                return;
+            }
+            let dir = edge / len;
+            let shrink_rate = miters[i].dot(dir) - miters[next].dot(dir);
+            if shrink_rate > 1e-6 {
+                *limit = (*limit).min(0.42 * len / shrink_rate);
+            }
+        }
+    };
+
+    cap_edge_shrink(outer, outer_miters, &mut max_inset);
+    for (h, hm) in holes.iter().zip(hole_miters) {
+        cap_edge_shrink(h, hm, &mut max_inset);
+        for &hp in h {
+            for i in 0..outer.len() {
+                let d = point_to_segment_dist_sq(hp, outer[i], outer[(i + 1) % outer.len()]).sqrt();
+                max_inset = max_inset.min(d * 0.35);
+            }
+        }
+    }
+    for i in 0..holes.len() {
+        for j in (i + 1)..holes.len() {
+            for &hp in &holes[i] {
+                for k in 0..holes[j].len() {
+                    let d = point_to_segment_dist_sq(
+                        hp,
+                        holes[j][k],
+                        holes[j][(k + 1) % holes[j].len()],
+                    )
+                    .sqrt();
+                    max_inset = max_inset.min(d * 0.35);
+                }
+            }
+        }
+    }
+
+    let mut candidate = max_inset;
+    for _ in 0..8 {
+        if candidate <= 1e-6 {
+            return 0.0;
+        }
+        let test_outer: Vec<DVec2> = outer
+            .iter()
+            .zip(outer_miters)
+            .map(|(&p, &m)| p + m * candidate)
+            .collect();
+        let mut valid = signed_area_2d(&test_outer) > 1e-10 && loop_is_simple(&test_outer);
+        if valid {
+            let test_holes: Vec<Vec<DVec2>> = holes
+                .iter()
+                .zip(hole_miters)
+                .map(|(h, hm)| h.iter().zip(hm).map(|(&p, &m)| p + m * candidate).collect())
+                .collect();
+            for (idx, th) in test_holes.iter().enumerate() {
+                if signed_area_2d(th) >= -1e-10
+                    || !loop_is_simple(th)
+                    || !loops_do_not_intersect(&test_outer, th)
+                    || !th.iter().all(|&p| point_in_poly_2d(p, &test_outer))
+                {
+                    valid = false;
+                    break;
+                }
+                for other in &test_holes[(idx + 1)..] {
+                    if !loops_do_not_intersect(th, other) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid {
+                    break;
+                }
+            }
+        }
+        if valid {
+            return candidate;
+        }
+        candidate *= 0.5;
+    }
+    0.0
+}
+
+fn point_in_triangle_2d(p: DVec2, a: DVec2, b: DVec2, c: DVec2) -> bool {
+    let c0 = cross_2d(b - a, p - a);
+    let c1 = cross_2d(c - b, p - b);
+    let c2 = cross_2d(a - c, p - c);
+    let all_non_neg = c0 >= -1e-12 && c1 >= -1e-12 && c2 >= -1e-12;
+    let all_non_pos = c0 <= 1e-12 && c1 <= 1e-12 && c2 <= 1e-12;
+    all_non_neg || all_non_pos
+}
+
+fn find_hole_bridge_vertex(ring: &[(DVec2, usize)], m_pt: DVec2) -> usize {
+    let rlen = ring.len();
+    let mut best_ix = f64::INFINITY;
+    let mut best_p_idx = 0_usize;
+    let mut exact_hit = false;
+
+    for i in 0..rlen {
+        let next = (i + 1) % rlen;
+        let a = ring[i].0;
+        let b = ring[next].0;
+        if (a.y - m_pt.y).abs() <= 1e-10 && (b.y - m_pt.y).abs() <= 1e-10 {
+            for (cand_idx, cand_pt) in [(i, a), (next, b)] {
+                if cand_pt.x >= m_pt.x - 1e-10 && cand_pt.x < best_ix - 1e-10 {
+                    best_ix = cand_pt.x;
+                    best_p_idx = cand_idx;
+                    exact_hit = true;
+                }
+            }
+            continue;
+        }
+        if (a.y <= m_pt.y && b.y >= m_pt.y) || (b.y <= m_pt.y && a.y >= m_pt.y) {
+            let denom = b.y - a.y;
+            if denom.abs() <= 1e-14 {
+                continue;
+            }
+            let t = ((m_pt.y - a.y) / denom).clamp(0.0, 1.0);
+            let ix = a.x + t * (b.x - a.x);
+            if ix < m_pt.x - 1e-10 {
+                continue;
+            }
+            let is_vert = t <= 1e-9 || t >= 1.0 - 1e-9;
+            if ix < best_ix - 1e-10 || ((ix - best_ix).abs() <= 1e-10 && is_vert && !exact_hit) {
+                best_ix = ix;
+                exact_hit = is_vert;
+                best_p_idx = if t <= 1e-9 {
+                    i
+                } else if t >= 1.0 - 1e-9 {
+                    next
+                } else if a.x >= b.x {
+                    i
+                } else {
+                    next
+                };
+            }
+        }
+    }
+
+    let mut vis_idx = best_p_idx;
+    if !exact_hit {
+        let hit_pt = DVec2::new(best_ix, m_pt.y);
+        let p_pt = ring[best_p_idx].0;
+        let mut best_tan = f64::INFINITY;
+        let mut best_dist_sq = f64::INFINITY;
+        for (cand_idx, &(cand_pt, _)) in ring.iter().enumerate() {
+            if cand_idx == best_p_idx
+                || cand_pt.distance_squared(p_pt) <= 1e-18
+                || cand_pt.distance_squared(m_pt) <= 1e-18
+                || cand_pt.x < m_pt.x - 1e-10
+            {
+                continue;
+            }
+            if point_in_triangle_2d(cand_pt, m_pt, hit_pt, p_pt) {
+                let dx = (cand_pt.x - m_pt.x).max(1e-12);
+                let tan_angle = (cand_pt.y - m_pt.y).abs() / dx;
+                let dist_sq = cand_pt.distance_squared(m_pt);
+                if tan_angle < best_tan - 1e-10
+                    || ((tan_angle - best_tan).abs() <= 1e-10 && dist_sq < best_dist_sq)
+                {
+                    best_tan = tan_angle;
+                    best_dist_sq = dist_sq;
+                    vis_idx = cand_idx;
+                }
+            }
+        }
+    }
+    vis_idx
+}
+
+/// Splice CW holes into a CCW outer loop via mutually visible Eberly bridge edges, preserving
+/// original vertex IDs so cap triangulation produces zero duplicate boundary vertices.
+fn bridge_holes_into_outer(
+    outer: &[DVec2],
+    holes: &[Vec<DVec2>],
+) -> (Vec<DVec2>, Vec<(DVec2, usize)>) {
+    let mut all_points: Vec<DVec2> = outer.to_vec();
+    let mut ring: Vec<(DVec2, usize)> =
+        outer.iter().enumerate().map(|(idx, &p)| (p, idx)).collect();
+
+    if holes.is_empty() {
+        return (all_points, ring);
+    }
+
+    let mut hole_order: Vec<(usize, usize, f64)> = holes
+        .iter()
+        .enumerate()
+        .map(|(h_idx, h)| {
+            let (m_idx, max_x) = h
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.x.total_cmp(&b.x))
+                .map_or((0, f64::NEG_INFINITY), |(i, p)| (i, p.x));
+            (h_idx, m_idx, max_x)
+        })
+        .collect();
+    hole_order.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+    let mut hole_bases = vec![0_usize; holes.len()];
+    for (h_idx, h) in holes.iter().enumerate() {
+        hole_bases[h_idx] = all_points.len();
+        all_points.extend_from_slice(h);
+    }
+
+    for (h_idx, m_idx, _) in hole_order {
+        let hole = &holes[h_idx];
+        let hole_base = hole_bases[h_idx];
+        let vis_idx = find_hole_bridge_vertex(&ring, hole[m_idx]);
+
+        let mut next_ring = Vec::with_capacity(ring.len() + hole.len() + 2);
+        next_ring.extend_from_slice(&ring[..=vis_idx]);
+        for step in 0..=hole.len() {
+            let k = (m_idx + step) % hole.len();
+            next_ring.push((hole[k], hole_base + k));
+        }
+        next_ring.extend_from_slice(&ring[vis_idx..]);
+        ring = next_ring;
+    }
+
+    (all_points, ring)
+}
+
+fn ear_clip_ring(ring: &[(DVec2, usize)]) -> Result<Vec<[usize; 3]>> {
+    let mut work: Vec<(DVec2, usize)> = ring.to_vec();
+    let mut tris = Vec::with_capacity(work.len().saturating_sub(2));
+    let mut guard = work.len().saturating_mul(work.len()).max(32);
+
+    while work.len() > 3 && guard > 0 {
+        guard -= 1;
+        let n = work.len();
+        let mut clipped = false;
+        for i in 0..n {
+            let prev = work[(i + n - 1) % n];
+            let curr = work[i];
+            let next = work[(i + 1) % n];
+            let area2 = cross_2d(curr.0 - prev.0, next.0 - prev.0);
+            if area2 <= 1e-14 {
+                continue;
+            }
+            let mut contains_other = false;
+            for (k, &(pt, _)) in work.iter().enumerate() {
+                if k == i || k == (i + n - 1) % n || k == (i + 1) % n {
+                    continue;
+                }
+                if pt.distance_squared(prev.0) <= 1e-18
+                    || pt.distance_squared(curr.0) <= 1e-18
+                    || pt.distance_squared(next.0) <= 1e-18
+                {
+                    continue;
+                }
+                if point_in_triangle_2d(pt, prev.0, curr.0, next.0) {
+                    contains_other = true;
+                    break;
+                }
+            }
+            if !contains_other {
+                if prev.1 != curr.1 && curr.1 != next.1 && next.1 != prev.1 {
+                    tris.push([prev.1, curr.1, next.1]);
+                }
+                work.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            // Drop any zero-area bridge spike or collinear vertex to keep progressing.
+            let mut removed = false;
+            for i in 0..work.len() {
+                let prev = work[(i + work.len() - 1) % work.len()];
+                let curr = work[i];
+                let next = work[(i + 1) % work.len()];
+                if cross_2d(curr.0 - prev.0, next.0 - prev.0).abs() <= 1e-14 {
+                    work.remove(i);
+                    removed = true;
+                    break;
+                }
+            }
+            if !removed {
+                bail!("generate_text_3d ear-clipping failed on glyph contour");
+            }
+        }
+    }
+
+    if work.len() == 3 {
+        let (a, b, c) = (work[0], work[1], work[2]);
+        if cross_2d(b.0 - a.0, c.0 - a.0) > 1e-14 && a.1 != b.1 && b.1 != c.1 && c.1 != a.1 {
+            tris.push([a.1, b.1, c.1]);
+        }
+    }
+    ensure!(
+        !tris.is_empty(),
+        "generate_text_3d glyph triangulation produced zero cap triangles"
+    );
+    Ok(tris)
+}
+
+fn emit_contour_ring_strip(
+    front_loop: &[DVec2],
+    front_z: f64,
+    back_loop: &[DVec2],
+    back_z: f64,
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+) {
+    let n = front_loop.len();
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let p00 = DVec3::new(front_loop[i].x, front_loop[i].y, front_z);
+        let p10 = DVec3::new(front_loop[next].x, front_loop[next].y, front_z);
+        let p11 = DVec3::new(back_loop[next].x, back_loop[next].y, back_z);
+        let p01 = DVec3::new(back_loop[i].x, back_loop[i].y, back_z);
+
+        let n_vec = (p01 - p00).cross(p11 - p00);
+        let normal = if n_vec.length_squared() > 1e-24 {
+            n_vec.normalize().as_vec3().to_array()
+        } else {
+            let alt = (p11 - p00).cross(p10 - p00);
+            if alt.length_squared() > 1e-24 {
+                alt.normalize().as_vec3().to_array()
+            } else {
+                [0.0, 1.0, 0.0]
+            }
+        };
+
+        let base = usize_to_u32(vertices.len());
+        vertices.push(Vertex {
+            position: [f64_to_f32(p00.x), f64_to_f32(p00.y), f64_to_f32(p00.z)],
+            normal,
+            uv: [0.0, 0.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+        });
+        vertices.push(Vertex {
+            position: [f64_to_f32(p01.x), f64_to_f32(p01.y), f64_to_f32(p01.z)],
+            normal,
+            uv: [0.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+        });
+        vertices.push(Vertex {
+            position: [f64_to_f32(p11.x), f64_to_f32(p11.y), f64_to_f32(p11.z)],
+            normal,
+            uv: [1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+        });
+        vertices.push(Vertex {
+            position: [f64_to_f32(p10.x), f64_to_f32(p10.y), f64_to_f32(p10.z)],
+            normal,
+            uv: [1.0, 0.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+        });
+        indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+fn emit_glyph_caps(
+    cap_pts: &[DVec2],
+    cap_tris: &[[usize; 3]],
+    half_z: f64,
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+) {
+    let front_base = usize_to_u32(vertices.len());
+    for &p in cap_pts {
+        vertices.push(Vertex {
+            position: [f64_to_f32(p.x), f64_to_f32(p.y), f64_to_f32(half_z)],
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+        });
+    }
+    for &[a, b, c] in cap_tris {
+        indices.extend([
+            front_base + usize_to_u32(a),
+            front_base + usize_to_u32(b),
+            front_base + usize_to_u32(c),
+        ]);
+    }
+
+    let back_base = usize_to_u32(vertices.len());
+    for &p in cap_pts {
+        vertices.push(Vertex {
+            position: [f64_to_f32(p.x), f64_to_f32(p.y), f64_to_f32(-half_z)],
+            normal: [0.0, 0.0, -1.0],
+            uv: [0.0, 0.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+        });
+    }
+    for &[a, b, c] in cap_tris {
+        indices.extend([
+            back_base + usize_to_u32(a),
+            back_base + usize_to_u32(c),
+            back_base + usize_to_u32(b),
+        ]);
+    }
+}
+
+fn extrude_glyph_component(
+    comp: &GlyphComponent,
+    x_offset: f64,
+    scale: f64,
+    depth: f64,
+    bevel: f64,
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+) -> Result<()> {
+    let outer: Vec<DVec2> = comp
+        .outer
+        .iter()
+        .map(|&[x, y]| DVec2::new((x + x_offset) * scale, y * scale))
+        .collect();
+    let holes: Vec<Vec<DVec2>> = comp
+        .holes
+        .iter()
+        .map(|h| {
+            h.iter()
+                .map(|&[x, y]| DVec2::new((x + x_offset) * scale, y * scale))
+                .collect()
+        })
+        .collect();
+
+    let half_z = depth * 0.5;
+    let outer_miters = compute_loop_inward_miters(&outer);
+    let hole_miters: Vec<Vec<DVec2>> = holes
+        .iter()
+        .map(|h| compute_loop_inward_miters(h))
+        .collect();
+
+    let req_bevel_z = bevel.min(half_z * 0.84);
+    let req_inset = bevel.min(req_bevel_z * 1.5);
+    let eff_inset = if req_bevel_z > 1e-6 && req_inset > 1e-6 {
+        compute_safe_glyph_inset(&outer, &outer_miters, &holes, &hole_miters, req_inset)
+    } else {
+        0.0
+    };
+    let eff_bevel_z = if eff_inset > 1e-6 {
+        req_bevel_z.min(eff_inset * 1.5).min(half_z * 0.84)
+    } else {
+        0.0
+    };
+
+    let (cap_outer, cap_holes): (Vec<DVec2>, Vec<Vec<DVec2>>) = if eff_inset > 1e-6 {
+        let co = outer
+            .iter()
+            .zip(&outer_miters)
+            .map(|(&p, &m)| p + m * eff_inset)
+            .collect();
+        let ch = holes
+            .iter()
+            .zip(&hole_miters)
+            .map(|(h, hm)| h.iter().zip(hm).map(|(&p, &m)| p + m * eff_inset).collect())
+            .collect();
+        (co, ch)
+    } else {
+        (outer.clone(), holes.clone())
+    };
+
+    let (cap_pts, merged_ring) = bridge_holes_into_outer(&cap_outer, &cap_holes);
+    let cap_tris = ear_clip_ring(&merged_ring)?;
+    emit_glyph_caps(&cap_pts, &cap_tris, half_z, vertices, indices);
+
+    // Side walls + optional front/back bevel strips for outer contour and every hole.
+    let emit_all_strips = |base_loop: &[DVec2],
+                           inset_loop: &[DVec2],
+                           verts: &mut Vec<Vertex>,
+                           idxs: &mut Vec<u32>| {
+        if eff_inset > 1e-6 && eff_bevel_z > 1e-6 {
+            let front_bevel_z = half_z - eff_bevel_z;
+            let back_bevel_z = -half_z + eff_bevel_z;
+            emit_contour_ring_strip(inset_loop, half_z, base_loop, front_bevel_z, verts, idxs);
+            emit_contour_ring_strip(
+                base_loop,
+                front_bevel_z,
+                base_loop,
+                back_bevel_z,
+                verts,
+                idxs,
+            );
+            emit_contour_ring_strip(base_loop, back_bevel_z, inset_loop, -half_z, verts, idxs);
+        } else {
+            emit_contour_ring_strip(base_loop, half_z, base_loop, -half_z, verts, idxs);
+        }
+    };
+
+    emit_all_strips(&outer, &cap_outer, vertices, indices);
+    for (h, ch) in holes.iter().zip(&cap_holes) {
+        emit_all_strips(h, ch, vertices, indices);
+    }
+
+    Ok(())
+}
+
+/// Generate clean extruded 3D vector typography with zero external font dependencies.
+///
+/// Uses an embedded geometric vector glyph table covering ASCII `A-Z` (lowercase characters are
+/// automatically uppercased), `0-9`, space, and punctuation (`-`, `.`, `!`, `?`, `:`, `/`, `+`,
+/// `_`, `#`, `&`, `%`, `=`, `,`, `(`, `)`). Each glyph is extruded to thickness `depth` with
+/// crisp front/back caps, optional chamfer bevel when `bevel > 0.0`, outward `CCW` winding,
+/// unit normals, optical kerning, horizontal centering on `X`, and exact grounding at `min_y == 0.0`.
+///
+/// # Errors
+/// Returns an error if `height` or `depth` is non-finite or non-positive, `bevel` is non-finite
+/// or negative, or `text` contains no renderable glyphs.
+pub fn generate_text_3d(text: &str, height: f32, depth: f32, bevel: f32) -> Result<Geometry> {
+    ensure!(
+        height.is_finite() && height > 0.0,
+        "generate_text_3d height must be finite and positive"
+    );
+    ensure!(
+        depth.is_finite() && depth > 0.0,
+        "generate_text_3d depth must be finite and positive"
+    );
+    ensure!(
+        bevel.is_finite() && bevel >= 0.0,
+        "generate_text_3d bevel must be finite and non-negative"
+    );
+
+    let scale = f64::from(height) / 100.0;
+    let depth_d = f64::from(depth);
+    let bevel_d = f64::from(bevel);
+
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut cursor_x = 0.0_f64;
+    let mut prev_char: Option<char> = None;
+
+    for raw_ch in text.chars() {
+        let ch = raw_ch.to_ascii_uppercase();
+        if ch == ' ' || ch == '\t' {
+            cursor_x += TEXT_SPACE_ADVANCE;
+            prev_char = None;
+            continue;
+        }
+        let Some(glyph) = lookup_glyph(ch) else {
+            continue;
+        };
+        if let Some(prev) = prev_char {
+            cursor_x += TEXT_TRACKING + glyph_kerning(prev, ch);
+        }
+        for comp in glyph.components {
+            extrude_glyph_component(
+                comp,
+                cursor_x,
+                scale,
+                depth_d,
+                bevel_d,
+                &mut vertices,
+                &mut indices,
+            )?;
+        }
+        cursor_x += glyph.advance;
+        prev_char = Some(ch);
+    }
+
+    ensure!(
+        !vertices.is_empty() && !indices.is_empty(),
+        "generate_text_3d produced zero triangles for text '{text}'"
+    );
+
+    let (min_d, max_d) = finite_aabb_f64(&vertices)
+        .ok_or_else(|| anyhow::anyhow!("generate_text_3d produced non-finite bounds"))?;
+    let center_x = (min_d.x + max_d.x) * 0.5;
+    let min_y = min_d.y;
+    let span_x = (max_d.x - min_d.x).max(1e-6);
+    let span_y = (max_d.y - min_d.y).max(1e-6);
+
+    for v in &mut vertices {
+        let sx = f64::from(v.position[0]) - center_x;
+        let sy = f64::from(v.position[1]) - min_y;
+        let sy_clean = if sy.abs() <= 1e-12 {
+            0.0
+        } else {
+            f64_to_f32(sy)
+        };
+        v.position[0] = f64_to_f32(sx);
+        v.position[1] = sy_clean;
+        if v.normal[2].abs() > 0.99 {
+            let u = ((f64::from(v.position[0]) + span_x * 0.5) / span_x).clamp(0.0, 1.0);
+            let v_uv = (1.0 - f64::from(sy_clean) / span_y).clamp(0.0, 1.0);
+            v.uv = [f64_to_f32(u), f64_to_f32(v_uv)];
+        }
+    }
+
+    ensure!(
+        vertices.iter().all(|v| {
+            position_is_finite(v.position)
+                && position_is_finite(v.normal)
+                && v.uv[0].is_finite()
+                && v.uv[1].is_finite()
+                && (Vec3::from_array(v.normal).length() - 1.0).abs() < 1e-3
+        }),
+        "generate_text_3d produced invalid vertex attributes"
+    );
+
+    Ok(Geometry { vertices, indices })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2752,5 +4853,143 @@ mod tests {
         }
         assert_eq!(CsgOp::from_name("subtract"), Some(CsgOp::Subtract));
         assert_eq!(CsgOp::Union.name(), "union");
+    }
+
+    #[test]
+    fn project_decal_clips_cube_and_sphere_with_bounded_uvs_and_surface_offset() {
+        let cube = box_mesh([2.0, 2.0, 2.0]);
+        let offset = 0.015_f32;
+        let cube_decal = project_decal(
+            &cube,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::Z,
+            Vec3::Y,
+            Vec3::new(0.8, 0.6, 0.4),
+            offset,
+        )
+        .expect("project decal on cube +Z face");
+
+        assert!(cube_decal.indices.len() >= 6);
+        assert!(cube_decal.indices.len().is_multiple_of(3));
+        let mut min_u = f32::INFINITY;
+        let mut max_u = f32::NEG_INFINITY;
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for v in &cube_decal.vertices {
+            assert!(position_is_finite(v.position));
+            assert!(
+                (v.position[2] - (1.0 + offset)).abs() < 1e-4,
+                "decal vertex must sit on +Z face + surface_offset, got z={}",
+                v.position[2]
+            );
+            assert!(v.position[0].abs() <= 0.4 + 1e-4);
+            assert!(v.position[1].abs() <= 0.3 + 1e-4);
+            assert!((0.0..=1.0).contains(&v.uv[0]));
+            assert!((0.0..=1.0).contains(&v.uv[1]));
+            min_u = min_u.min(v.uv[0]);
+            max_u = max_u.max(v.uv[0]);
+            min_v = min_v.min(v.uv[1]);
+            max_v = max_v.max(v.uv[1]);
+            let n = Vec3::from_array(v.normal);
+            assert!((n - Vec3::Z).length() < 1e-4);
+        }
+        assert!(min_u < 0.01 && max_u > 0.99);
+        assert!(min_v < 0.01 && max_v > 0.99);
+
+        // Project onto a curved sphere and verify clipped patch wraps cleanly with UVs in [0, 1].
+        let sphere = sphere_mesh(1.0, 24, 16);
+        let sphere_decal = project_decal(
+            &sphere,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::Z,
+            Vec3::Y,
+            Vec3::new(0.9, 0.9, 0.6),
+            0.01,
+        )
+        .expect("project decal on sphere");
+        assert!(sphere_decal.indices.len() >= 12);
+        for v in &sphere_decal.vertices {
+            assert!((0.0..=1.0).contains(&v.uv[0]));
+            assert!((0.0..=1.0).contains(&v.uv[1]));
+            let n = Vec3::from_array(v.normal);
+            assert!(n.is_finite() && (n.length() - 1.0).abs() < 1e-4);
+            assert!(n.z > -0.15, "back-facing sphere triangles must be culled");
+        }
+
+        // Decal aimed away from geometry returns an error.
+        assert!(
+            project_decal(
+                &cube,
+                Vec3::new(10.0, 0.0, 0.0),
+                Vec3::X,
+                Vec3::Y,
+                Vec3::splat(0.5),
+                0.01,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn generate_text_3d_komyo_and_full_glyph_table_are_watertight_and_grounded() {
+        let hero = generate_text_3d("KOMYO 0.5", 1.0, 0.2, 0.02).expect("generate KOMYO 0.5");
+        let rep = check_manifold(&hero);
+        assert!(rep.triangles > 50, "KOMYO 0.5 must produce rich geometry");
+        assert!(
+            rep.watertight,
+            "KOMYO 0.5 must be watertight (B={}, NM={}, degen={})",
+            rep.boundary_edges, rep.non_manifold_edges, rep.degenerate_triangles
+        );
+        assert_eq!(rep.boundary_edges, 0);
+        assert_eq!(rep.non_manifold_edges, 0);
+        assert_eq!(rep.degenerate_triangles, 0);
+        assert!(rep.signed_volume > 0.0, "outward CCW winding volume > 0");
+        assert!(
+            f64::from(rep.bounds_min[1]).abs() <= 1e-12,
+            "text must be grounded at min_y == 0.0, got {}",
+            rep.bounds_min[1]
+        );
+        assert!((rep.bounds_max[1] - 1.0).abs() < 1e-4);
+        assert!((rep.bounds_max[2] - 0.1).abs() < 1e-4);
+        assert!((rep.bounds_min[2] + 0.1).abs() < 1e-4);
+        let center_x = (rep.bounds_min[0] + rep.bounds_max[0]) * 0.5;
+        assert!(center_x.abs() < 1e-4, "text must be centered on X");
+        for v in &hero.vertices {
+            assert!(position_is_finite(v.position));
+            let n = Vec3::from_array(v.normal);
+            assert!(n.is_finite() && (n.length() - 1.0).abs() < 1e-4);
+        }
+
+        // Exhaustively verify every single supported glyph (both beveled and sharp) is watertight.
+        let alphabet =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-.!?: /+_#&%=,()";
+        for ch in alphabet.chars() {
+            if ch == ' ' {
+                continue;
+            }
+            let s = ch.to_string();
+            for bevel in [0.0_f32, 0.02_f32] {
+                let geom = generate_text_3d(&s, 1.0, 0.2, bevel)
+                    .unwrap_or_else(|e| panic!("glyph '{ch}' bevel={bevel} failed: {e}"));
+                let g_rep = check_manifold(&geom);
+                assert!(
+                    g_rep.watertight,
+                    "glyph '{ch}' bevel={bevel} must be watertight (B={}, NM={}, degen={})",
+                    g_rep.boundary_edges, g_rep.non_manifold_edges, g_rep.degenerate_triangles
+                );
+                assert!(
+                    g_rep.signed_volume > 0.0,
+                    "glyph '{ch}' bevel={bevel} must have positive volume, got {}",
+                    g_rep.signed_volume
+                );
+                assert!(f64::from(g_rep.bounds_min[1]).abs() <= 1e-12);
+            }
+        }
+
+        // Reject invalid parameters and whitespace-only strings.
+        assert!(generate_text_3d("   ", 1.0, 0.2, 0.02).is_err());
+        assert!(generate_text_3d("A", 0.0, 0.2, 0.02).is_err());
+        assert!(generate_text_3d("A", 1.0, -0.1, 0.02).is_err());
+        assert!(generate_text_3d("A", 1.0, 0.2, -0.01).is_err());
     }
 }

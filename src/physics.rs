@@ -25,6 +25,26 @@ const PARALLEL_CROSS_EPS_SQ: f32 = 1e-6;
 const FACE_SUPPORT_DOT: f32 = 0.05;
 const EDGE_AXIS_BIAS: f32 = 1.02;
 
+const SNAPSHOT_MAGIC: [u8; 4] = *b"KMP1";
+const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_HEADER_BYTES: usize = 88;
+const SNAPSHOT_PLANE_BYTES: usize = 24;
+const SNAPSHOT_BODY_BYTES: usize = 100;
+const MAX_SNAPSHOT_PLANES: usize = 65_536;
+
+const CFG_FLAG_FLOOR_Y: u32 = 1 << 0;
+const CFG_FLAG_BOUNDS_MIN: u32 = 1 << 1;
+const CFG_FLAG_BOUNDS_MAX: u32 = 1 << 2;
+const CFG_FLAGS_MASK: u32 = CFG_FLAG_FLOOR_Y | CFG_FLAG_BOUNDS_MIN | CFG_FLAG_BOUNDS_MAX;
+
+const BODY_FLAG_IS_BOX: u32 = 1 << 0;
+const BODY_FLAG_ACTIVE: u32 = 1 << 1;
+const BODY_FLAG_IN_GRID: u32 = 1 << 2;
+const BODY_FLAGS_MASK: u32 = BODY_FLAG_IS_BOX | BODY_FLAG_ACTIVE | BODY_FLAG_IN_GRID;
+
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
+
 /// Strictly lexicographically positive half-neighborhood cell offsets.
 ///
 /// Pairing the center cell `(0, 0, 0)` (with `j > i`) and these 13 forward
@@ -283,6 +303,7 @@ struct PairInertia {
 #[derive(Debug, Clone)]
 pub struct PhysicsWorld {
     config: PhysicsConfig,
+    tick: u64,
     planes: Vec<StaticPlane>,
     px: Vec<f32>,
     py: Vec<f32>,
@@ -372,6 +393,333 @@ fn table_size_for(body_count: usize) -> usize {
         .saturating_mul(4)
         .max(MIN_TABLE_SIZE)
         .next_power_of_two()
+}
+
+#[inline]
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value == 0.0 {
+        0.0f32.to_bits()
+    } else if value.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+#[inline]
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+}
+
+#[inline]
+fn fnv1a_f32(hash: u64, value: f32) -> u64 {
+    fnv1a_update(hash, &canonical_f32_bits(value).to_le_bytes())
+}
+
+#[inline]
+fn push_u32_le(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+#[inline]
+fn push_u64_le(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+#[inline]
+fn push_f32_le(out: &mut Vec<u8>, value: f32) {
+    out.extend_from_slice(&value.to_bits().to_le_bytes());
+}
+
+#[inline]
+fn push_f32_3_le(out: &mut Vec<u8>, values: [f32; 3]) {
+    push_f32_le(out, values[0]);
+    push_f32_le(out, values[1]);
+    push_f32_le(out, values[2]);
+}
+
+struct ByteReader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> ByteReader<'a> {
+    #[inline]
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+
+    #[inline]
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let end = self
+            .offset
+            .checked_add(N)
+            .ok_or_else(|| anyhow::anyhow!("physics snapshot offset overflow"))?;
+        let slice = self
+            .bytes
+            .get(self.offset..end)
+            .ok_or_else(|| anyhow::anyhow!("physics snapshot truncated"))?;
+        self.offset = end;
+        let mut out = [0u8; N];
+        out.copy_from_slice(slice);
+        Ok(out)
+    }
+
+    #[inline]
+    fn read_u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.read_array::<4>()?))
+    }
+
+    #[inline]
+    fn read_u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.read_array::<8>()?))
+    }
+
+    #[inline]
+    fn read_f32(&mut self) -> Result<f32> {
+        Ok(f32::from_bits(self.read_u32()?))
+    }
+
+    #[inline]
+    fn read_f32_3(&mut self) -> Result<[f32; 3]> {
+        Ok([self.read_f32()?, self.read_f32()?, self.read_f32()?])
+    }
+
+    #[inline]
+    fn read_f32_4(&mut self) -> Result<[f32; 4]> {
+        Ok([
+            self.read_f32()?,
+            self.read_f32()?,
+            self.read_f32()?,
+            self.read_f32()?,
+        ])
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ParsedSnapshotHeader {
+    config: PhysicsConfig,
+    tick: u64,
+    effective_cell_size: f32,
+    plane_count: usize,
+    body_count: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ParsedSnapshotBody {
+    pos: [f32; 3],
+    vel: [f32; 3],
+    quat: [f32; 4],
+    ang: [f32; 3],
+    inv_mass: f32,
+    inv_inertia: f32,
+    radius: f32,
+    half: [f32; 3],
+    restitution: f32,
+    friction: f32,
+    lin_damp: f32,
+    ang_damp: f32,
+    sleep_timer: f32,
+    flags: u32,
+}
+
+fn parse_snapshot_header(
+    reader: &mut ByteReader<'_>,
+    total_len: usize,
+) -> Result<ParsedSnapshotHeader> {
+    ensure!(
+        total_len >= SNAPSHOT_HEADER_BYTES,
+        "physics snapshot too short ({total_len} bytes)"
+    );
+    let magic = reader.read_array::<4>()?;
+    ensure!(magic == SNAPSHOT_MAGIC, "invalid physics snapshot magic");
+    let version = reader.read_u32()?;
+    ensure!(
+        version == SNAPSHOT_VERSION,
+        "unsupported physics snapshot version {version}"
+    );
+    let tick = reader.read_u64()?;
+    let gravity = reader.read_f32_3()?;
+    let substeps = reader.read_u32()?;
+    let floor_restitution = reader.read_f32()?;
+    let floor_friction = reader.read_f32()?;
+    let cell_size = reader.read_f32()?;
+    let effective_cell_size = reader.read_f32()?;
+    let config_flags = reader.read_u32()?;
+    ensure!(
+        config_flags & !CFG_FLAGS_MASK == 0,
+        "physics snapshot contains unknown config flags"
+    );
+    let floor_y_raw = reader.read_f32()?;
+    let bounds_min_raw = reader.read_f32_3()?;
+    let bounds_max_raw = reader.read_f32_3()?;
+    let plane_count = usize::try_from(reader.read_u32()?).map_err(|_| {
+        anyhow::anyhow!("physics snapshot plane count exceeds platform address space")
+    })?;
+    let body_count = usize::try_from(reader.read_u32()?).map_err(|_| {
+        anyhow::anyhow!("physics snapshot body count exceeds platform address space")
+    })?;
+
+    ensure!(
+        plane_count <= MAX_SNAPSHOT_PLANES,
+        "physics snapshot plane count ({plane_count}) exceeds limit ({MAX_SNAPSHOT_PLANES})"
+    );
+    ensure!(
+        body_count <= MAX_BODIES,
+        "physics snapshot body count ({body_count}) exceeds limit ({MAX_BODIES})"
+    );
+    ensure!(
+        effective_cell_size.is_finite() && effective_cell_size > 0.0,
+        "physics snapshot effective_cell_size must be finite and positive"
+    );
+
+    let config = PhysicsConfig {
+        gravity,
+        floor_y: (config_flags & CFG_FLAG_FLOOR_Y != 0).then_some(floor_y_raw),
+        floor_restitution,
+        floor_friction,
+        bounds_min: (config_flags & CFG_FLAG_BOUNDS_MIN != 0).then_some(bounds_min_raw),
+        bounds_max: (config_flags & CFG_FLAG_BOUNDS_MAX != 0).then_some(bounds_max_raw),
+        cell_size,
+        substeps,
+    };
+    config.validate()?;
+
+    let planes_bytes = plane_count
+        .checked_mul(SNAPSHOT_PLANE_BYTES)
+        .ok_or_else(|| anyhow::anyhow!("physics snapshot plane byte length overflow"))?;
+    let bodies_bytes = body_count
+        .checked_mul(SNAPSHOT_BODY_BYTES)
+        .ok_or_else(|| anyhow::anyhow!("physics snapshot body byte length overflow"))?;
+    let expected_len = SNAPSHOT_HEADER_BYTES
+        .checked_add(planes_bytes)
+        .and_then(|v| v.checked_add(bodies_bytes))
+        .ok_or_else(|| anyhow::anyhow!("physics snapshot total byte length overflow"))?;
+    ensure!(
+        total_len == expected_len,
+        "physics snapshot length mismatch: expected {expected_len} bytes, got {total_len}"
+    );
+
+    Ok(ParsedSnapshotHeader {
+        config,
+        tick,
+        effective_cell_size,
+        plane_count,
+        body_count,
+    })
+}
+
+fn read_snapshot_plane(reader: &mut ByteReader<'_>) -> Result<StaticPlane> {
+    let normal = reader.read_f32_3()?;
+    let offset = reader.read_f32()?;
+    let restitution = reader.read_f32()?;
+    let friction = reader.read_f32()?;
+    ensure!(
+        all_finite_3(normal) && Vec3::from_array(normal).length_squared() > EPSILON_SQ,
+        "physics snapshot static plane normal must be finite and non-zero"
+    );
+    ensure!(
+        offset.is_finite(),
+        "physics snapshot plane offset must be finite"
+    );
+    ensure!(
+        restitution.is_finite() && (0.0..=1.0).contains(&restitution),
+        "physics snapshot plane restitution must be in 0.0..=1.0"
+    );
+    ensure!(
+        friction.is_finite() && friction >= 0.0,
+        "physics snapshot plane friction must be finite and non-negative"
+    );
+    Ok(StaticPlane {
+        normal,
+        offset,
+        restitution,
+        friction,
+    })
+}
+
+fn read_snapshot_body(reader: &mut ByteReader<'_>) -> Result<ParsedSnapshotBody> {
+    let pos = reader.read_f32_3()?;
+    let vel = reader.read_f32_3()?;
+    let quat = reader.read_f32_4()?;
+    let ang = reader.read_f32_3()?;
+    let inv_mass = reader.read_f32()?;
+    let inv_inertia = reader.read_f32()?;
+    let radius = reader.read_f32()?;
+    let half = reader.read_f32_3()?;
+    let restitution = reader.read_f32()?;
+    let friction = reader.read_f32()?;
+    let lin_damp = reader.read_f32()?;
+    let ang_damp = reader.read_f32()?;
+    let sleep_timer = reader.read_f32()?;
+    let flags = reader.read_u32()?;
+
+    ensure!(
+        all_finite_3(pos) && all_finite_3(vel) && all_finite_4(quat) && all_finite_3(ang),
+        "physics snapshot body kinematics contain non-finite values"
+    );
+    let q_len_sq = quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3];
+    ensure!(
+        q_len_sq > EPSILON_SQ,
+        "physics snapshot body quaternion has zero norm"
+    );
+    ensure!(
+        inv_mass.is_finite()
+            && inv_mass >= 0.0
+            && inv_inertia.is_finite()
+            && inv_inertia >= 0.0
+            && ((inv_mass == 0.0) == (inv_inertia == 0.0)),
+        "physics snapshot body inertia properties are invalid"
+    );
+    ensure!(
+        radius.is_finite()
+            && radius > 0.0
+            && all_finite_3(half)
+            && half[0] > 0.0
+            && half[1] > 0.0
+            && half[2] > 0.0,
+        "physics snapshot body shape dimensions must be finite and positive"
+    );
+    ensure!(
+        restitution.is_finite() && (0.0..=1.0).contains(&restitution),
+        "physics snapshot body restitution must be in 0.0..=1.0"
+    );
+    ensure!(
+        friction.is_finite()
+            && friction >= 0.0
+            && lin_damp.is_finite()
+            && lin_damp >= 0.0
+            && ang_damp.is_finite()
+            && ang_damp >= 0.0
+            && sleep_timer.is_finite()
+            && sleep_timer >= 0.0,
+        "physics snapshot body material or sleep state is invalid"
+    );
+    ensure!(
+        flags & !BODY_FLAGS_MASK == 0,
+        "physics snapshot body contains unknown flags"
+    );
+
+    Ok(ParsedSnapshotBody {
+        pos,
+        vel,
+        quat,
+        ang,
+        inv_mass,
+        inv_inertia,
+        radius,
+        half,
+        restitution,
+        friction,
+        lin_damp,
+        ang_damp,
+        sleep_timer,
+        flags,
+    })
 }
 
 fn validate_body_desc(desc: RigidBodyDesc) -> Result<ValidatedBody> {
@@ -480,6 +828,7 @@ impl PhysicsWorld {
         Ok(Self {
             effective_cell_size: config.cell_size,
             config,
+            tick: 0,
             planes: Vec::new(),
             px: Vec::with_capacity(capacity),
             py: Vec::with_capacity(capacity),
@@ -526,6 +875,12 @@ impl PhysicsWorld {
     #[must_use]
     pub fn config(&self) -> &PhysicsConfig {
         &self.config
+    }
+
+    /// Return the number of completed simulation ticks since creation or clear.
+    #[must_use]
+    pub fn tick(&self) -> u64 {
+        self.tick
     }
 
     /// Return the total number of bodies in the world.
@@ -600,6 +955,7 @@ impl PhysicsWorld {
         self.next_entry.clear();
         self.entry_body.clear();
         self.effective_cell_size = self.config.cell_size;
+        self.tick = 0;
     }
 
     /// Add an infinite immovable [`StaticPlane`] collider and return its index.
@@ -823,6 +1179,271 @@ impl PhysicsWorld {
         Ok(())
     }
 
+    /// Apply a deterministic world-space linear impulse (`dv = impulse * inv_mass`) to a
+    /// dynamic body and wake it when the impulse is non-zero.
+    ///
+    /// Static bodies (`inv_mass == 0.0`) ignore impulses after bounds and finiteness checks.
+    ///
+    /// # Errors
+    /// Returns an error if `body_id` is out of bounds or `impulse` contains non-finite values.
+    pub fn apply_impulse(&mut self, body_id: usize, impulse: [f32; 3]) -> Result<()> {
+        ensure!(
+            body_id < self.px.len(),
+            "rigid body index {body_id} out of bounds"
+        );
+        ensure!(
+            all_finite_3(impulse),
+            "rigid body impulse contains non-finite values"
+        );
+        let inv_m = self.inv_mass[body_id];
+        if inv_m > 0.0 && (impulse[0] != 0.0 || impulse[1] != 0.0 || impulse[2] != 0.0) {
+            self.vx[body_id] += impulse[0] * inv_m;
+            self.vy[body_id] += impulse[1] * inv_m;
+            self.vz[body_id] += impulse[2] * inv_m;
+            self.active[body_id] = 1;
+            self.sleep_timer[body_id] = 0.0;
+        }
+        Ok(())
+    }
+
+    /// Serialize the complete physics world state into a compact, deterministic little-endian
+    /// `KMP1` binary snapshot suitable for bit-exact rollback and replay.
+    #[must_use]
+    pub fn snapshot_bytes(&self) -> Vec<u8> {
+        let plane_count = self.planes.len();
+        let body_count = self.px.len();
+        let total_bytes = SNAPSHOT_HEADER_BYTES
+            + plane_count * SNAPSHOT_PLANE_BYTES
+            + body_count * SNAPSHOT_BODY_BYTES;
+        let mut out = Vec::with_capacity(total_bytes);
+
+        let mut cfg_flags = 0u32;
+        if self.config.floor_y.is_some() {
+            cfg_flags |= CFG_FLAG_FLOOR_Y;
+        }
+        if self.config.bounds_min.is_some() {
+            cfg_flags |= CFG_FLAG_BOUNDS_MIN;
+        }
+        if self.config.bounds_max.is_some() {
+            cfg_flags |= CFG_FLAG_BOUNDS_MAX;
+        }
+
+        out.extend_from_slice(&SNAPSHOT_MAGIC);
+        push_u32_le(&mut out, SNAPSHOT_VERSION);
+        push_u64_le(&mut out, self.tick);
+        push_f32_3_le(&mut out, self.config.gravity);
+        push_u32_le(&mut out, self.config.substeps);
+        push_f32_le(&mut out, self.config.floor_restitution);
+        push_f32_le(&mut out, self.config.floor_friction);
+        push_f32_le(&mut out, self.config.cell_size);
+        push_f32_le(&mut out, self.effective_cell_size);
+        push_u32_le(&mut out, cfg_flags);
+        push_f32_le(&mut out, self.config.floor_y.unwrap_or(0.0));
+        push_f32_3_le(&mut out, self.config.bounds_min.unwrap_or([0.0; 3]));
+        push_f32_3_le(&mut out, self.config.bounds_max.unwrap_or([0.0; 3]));
+        push_u32_le(&mut out, usize_to_u32(plane_count));
+        push_u32_le(&mut out, usize_to_u32(body_count));
+
+        for plane in &self.planes {
+            push_f32_3_le(&mut out, plane.normal);
+            push_f32_le(&mut out, plane.offset);
+            push_f32_le(&mut out, plane.restitution);
+            push_f32_le(&mut out, plane.friction);
+        }
+
+        for idx in 0..body_count {
+            push_f32_3_le(&mut out, [self.px[idx], self.py[idx], self.pz[idx]]);
+            push_f32_3_le(&mut out, [self.vx[idx], self.vy[idx], self.vz[idx]]);
+            push_f32_le(&mut out, self.qx[idx]);
+            push_f32_le(&mut out, self.qy[idx]);
+            push_f32_le(&mut out, self.qz[idx]);
+            push_f32_le(&mut out, self.qw[idx]);
+            push_f32_3_le(&mut out, [self.wx[idx], self.wy[idx], self.wz[idx]]);
+            push_f32_le(&mut out, self.inv_mass[idx]);
+            push_f32_le(&mut out, self.inv_inertia[idx]);
+            push_f32_le(&mut out, self.radius[idx]);
+            push_f32_3_le(&mut out, [self.hx[idx], self.hy[idx], self.hz[idx]]);
+            push_f32_le(&mut out, self.restitution[idx]);
+            push_f32_le(&mut out, self.friction[idx]);
+            push_f32_le(&mut out, self.lin_damp[idx]);
+            push_f32_le(&mut out, self.ang_damp[idx]);
+            push_f32_le(&mut out, self.sleep_timer[idx]);
+            let mut flags = 0u32;
+            if self.is_box[idx] != 0 {
+                flags |= BODY_FLAG_IS_BOX;
+            }
+            if self.active[idx] != 0 {
+                flags |= BODY_FLAG_ACTIVE;
+            }
+            if self.in_grid[idx] != 0 {
+                flags |= BODY_FLAG_IN_GRID;
+            }
+            push_u32_le(&mut out, flags);
+        }
+
+        out
+    }
+
+    /// Validate and atomically restore a `KMP1` binary snapshot bit-for-bit.
+    ///
+    /// Reuses pre-allocated `SoA` buffers when restoring into a world of equal or larger
+    /// capacity, and leaves `self` untouched if validation fails.
+    ///
+    /// # Errors
+    /// Returns an error if `bytes` has invalid magic/version/length, non-finite values,
+    /// degenerate quaternions or plane normals, or out-of-range parameters.
+    pub fn restore_snapshot(&mut self, bytes: &[u8]) -> Result<()> {
+        let mut validator = ByteReader::new(bytes);
+        let header = parse_snapshot_header(&mut validator, bytes.len())?;
+        for _ in 0..header.plane_count {
+            let _ = read_snapshot_plane(&mut validator)?;
+        }
+        for _ in 0..header.body_count {
+            let _ = read_snapshot_body(&mut validator)?;
+        }
+
+        self.clear();
+        self.planes.clear();
+        self.config = header.config;
+        self.tick = header.tick;
+        self.effective_cell_size = header.effective_cell_size;
+        self.reserve_body_capacity(header.body_count);
+        if self.planes.capacity() < header.plane_count {
+            self.planes.reserve(header.plane_count - self.planes.len());
+        }
+
+        let mut reader = ByteReader {
+            bytes,
+            offset: SNAPSHOT_HEADER_BYTES,
+        };
+        for _ in 0..header.plane_count {
+            self.planes.push(read_snapshot_plane(&mut reader)?);
+        }
+        for idx in 0..header.body_count {
+            let body = read_snapshot_body(&mut reader)?;
+            self.push_snapshot_body(idx, body);
+        }
+
+        self.ensure_table_capacity();
+        self.current_stamp = 0;
+        self.cell_head.fill(-1);
+        self.cell_stamp.fill(0);
+        Ok(())
+    }
+
+    fn reserve_body_capacity(&mut self, needed: usize) {
+        if needed <= self.px.capacity() {
+            return;
+        }
+        let add = needed.saturating_sub(self.px.len());
+        self.px.reserve(add);
+        self.py.reserve(add);
+        self.pz.reserve(add);
+        self.vx.reserve(add);
+        self.vy.reserve(add);
+        self.vz.reserve(add);
+        self.qx.reserve(add);
+        self.qy.reserve(add);
+        self.qz.reserve(add);
+        self.qw.reserve(add);
+        self.wx.reserve(add);
+        self.wy.reserve(add);
+        self.wz.reserve(add);
+        self.inv_mass.reserve(add);
+        self.inv_inertia.reserve(add);
+        self.radius.reserve(add);
+        self.hx.reserve(add);
+        self.hy.reserve(add);
+        self.hz.reserve(add);
+        self.restitution.reserve(add);
+        self.friction.reserve(add);
+        self.lin_damp.reserve(add);
+        self.ang_damp.reserve(add);
+        self.is_box.reserve(add);
+        self.active.reserve(add);
+        self.sleep_timer.reserve(add);
+        self.in_grid.reserve(add);
+        self.cell_xyz.reserve(add);
+        self.pos_rad.reserve(add);
+        self.next_entry.reserve(add);
+        self.entry_body.reserve(add);
+    }
+
+    fn push_snapshot_body(&mut self, idx: usize, body: ParsedSnapshotBody) {
+        let is_box = u8::from(body.flags & BODY_FLAG_IS_BOX != 0);
+        let active = u8::from(body.flags & BODY_FLAG_ACTIVE != 0);
+        let in_grid = u8::from(body.flags & BODY_FLAG_IN_GRID != 0);
+
+        self.px.push(body.pos[0]);
+        self.py.push(body.pos[1]);
+        self.pz.push(body.pos[2]);
+        self.vx.push(body.vel[0]);
+        self.vy.push(body.vel[1]);
+        self.vz.push(body.vel[2]);
+        self.qx.push(body.quat[0]);
+        self.qy.push(body.quat[1]);
+        self.qz.push(body.quat[2]);
+        self.qw.push(body.quat[3]);
+        self.wx.push(body.ang[0]);
+        self.wy.push(body.ang[1]);
+        self.wz.push(body.ang[2]);
+        self.inv_mass.push(body.inv_mass);
+        self.inv_inertia.push(body.inv_inertia);
+        self.radius.push(body.radius);
+        self.hx.push(body.half[0]);
+        self.hy.push(body.half[1]);
+        self.hz.push(body.half[2]);
+        self.restitution.push(body.restitution);
+        self.friction.push(body.friction);
+        self.lin_damp.push(body.lin_damp);
+        self.ang_damp.push(body.ang_damp);
+        self.is_box.push(is_box);
+        if is_box != 0 {
+            self.has_boxes = true;
+        }
+        self.active.push(active);
+        self.sleep_timer.push(body.sleep_timer);
+        self.in_grid.push(in_grid);
+        if in_grid == 0 {
+            self.oversized.push(usize_to_u32(idx));
+        }
+        self.cell_xyz.push([0, 0, 0]);
+        self.pos_rad
+            .push([body.pos[0], body.pos[1], body.pos[2], body.radius]);
+        self.next_entry.push(-1);
+        self.entry_body.push(0);
+    }
+
+    /// Compute a fast deterministic FNV-1a 64-bit hash of the world simulation state.
+    ///
+    /// Canonicalizes IEEE-754 `-0.0` to `+0.0` across all body kinematics so multiplayer
+    /// peers can verify synchronization in 8 bytes.
+    #[must_use]
+    pub fn state_hash(&self) -> u64 {
+        let mut hash = FNV1A_OFFSET_BASIS;
+        hash = fnv1a_update(hash, &self.tick.to_le_bytes());
+        let body_count = u64::try_from(self.px.len()).unwrap_or(u64::MAX);
+        hash = fnv1a_update(hash, &body_count.to_le_bytes());
+        for idx in 0..self.px.len() {
+            hash = fnv1a_f32(hash, self.px[idx]);
+            hash = fnv1a_f32(hash, self.py[idx]);
+            hash = fnv1a_f32(hash, self.pz[idx]);
+            hash = fnv1a_f32(hash, self.vx[idx]);
+            hash = fnv1a_f32(hash, self.vy[idx]);
+            hash = fnv1a_f32(hash, self.vz[idx]);
+            hash = fnv1a_f32(hash, self.qx[idx]);
+            hash = fnv1a_f32(hash, self.qy[idx]);
+            hash = fnv1a_f32(hash, self.qz[idx]);
+            hash = fnv1a_f32(hash, self.qw[idx]);
+            hash = fnv1a_f32(hash, self.wx[idx]);
+            hash = fnv1a_f32(hash, self.wy[idx]);
+            hash = fnv1a_f32(hash, self.wz[idx]);
+            hash = fnv1a_update(hash, &[self.active[idx]]);
+            hash = fnv1a_f32(hash, self.sleep_timer[idx]);
+        }
+        hash
+    }
+
     /// Compute current world statistics without stepping the simulation.
     #[must_use]
     pub fn stats(&self) -> PhysicsStats {
@@ -849,6 +1470,7 @@ impl PhysicsWorld {
             contacts_resolved += self.solve_environment_planes(rest_vel_threshold);
             self.update_sleeping(sub_dt);
         }
+        self.tick = self.tick.wrapping_add(1);
         self.collect_stats(contacts_resolved)
     }
 
@@ -2848,5 +3470,289 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct BodyKinematics {
+        pos: [f32; 3],
+        rot: [f32; 4],
+        vel: [f32; 3],
+        ang: [f32; 3],
+    }
+
+    fn build_rollback_test_world() -> PhysicsWorld {
+        let cfg = PhysicsConfig {
+            gravity: [0.0, -9.81, 0.0],
+            floor_y: Some(0.0),
+            floor_restitution: 0.5,
+            floor_friction: 0.45,
+            bounds_min: Some([-6.0, 0.0, -6.0]),
+            bounds_max: Some([6.0, 14.0, 6.0]),
+            cell_size: 1.0,
+            substeps: 3,
+        };
+        let mut world = PhysicsWorld::with_capacity(cfg, 100).expect("valid world");
+        world
+            .add_plane(StaticPlane {
+                normal: [0.15, 1.0, 0.0],
+                offset: -0.25,
+                restitution: 0.4,
+                friction: 0.5,
+            })
+            .expect("add ramp plane");
+
+        // 1 static pedestal + 99 dynamic spheres and rotated boxes = 100 bodies.
+        world
+            .add_body(RigidBodyDesc {
+                position: [0.0, 0.5, 0.0],
+                shape: ColliderShape::Box {
+                    half_extents: [1.6, 0.35, 1.6],
+                },
+                mass: 0.0,
+                restitution: 0.3,
+                friction: 0.6,
+                ..RigidBodyDesc::default()
+            })
+            .expect("add static pedestal");
+
+        for i in 1u16..100 {
+            let row = (i - 1) / 10;
+            let col = (i - 1) % 10;
+            let layer = (i - 1) / 25;
+            let px = -3.2 + f32::from(col) * 0.68 + f32::from(layer) * 0.11;
+            let py = 1.4 + f32::from(layer) * 0.95 + f32::from(row % 3) * 0.25;
+            let pz = -3.0 + f32::from(row) * 0.65 - f32::from(layer) * 0.09;
+            let shape = if i % 3 == 0 {
+                ColliderShape::Box {
+                    half_extents: [0.24, 0.2, 0.26],
+                }
+            } else {
+                ColliderShape::Sphere { radius: 0.26 }
+            };
+            let q = Quat::from_euler(
+                glam::EulerRot::XYZ,
+                f32::from(i) * 0.13,
+                f32::from(i) * 0.21,
+                f32::from(i) * 0.07,
+            );
+            world
+                .add_body(RigidBodyDesc {
+                    position: [px, py, pz],
+                    velocity: [-px * 0.55, -0.8, -pz * 0.55],
+                    rotation: [q.x, q.y, q.z, q.w],
+                    angular_velocity: [0.3, -0.4, 0.2],
+                    shape,
+                    mass: 1.0 + f32::from(i % 4) * 0.5,
+                    restitution: 0.45,
+                    friction: 0.5,
+                    ..RigidBodyDesc::default()
+                })
+                .expect("add dynamic body");
+        }
+        world
+    }
+
+    fn capture_body_kinematics(world: &PhysicsWorld) -> Vec<BodyKinematics> {
+        (0..world.len())
+            .map(|idx| {
+                let (pos, rot) = world.body_pose(idx).expect("pose");
+                let (vel, ang) = world.body_velocity(idx).expect("vel");
+                BodyKinematics { pos, rot, vel, ang }
+            })
+            .collect()
+    }
+
+    fn apply_rollback_test_inputs(world: &mut PhysicsWorld, frame: usize) {
+        if frame == 12 {
+            world.apply_impulse(1, [4.5, 6.0, -2.5]).expect("f12");
+            world.apply_impulse(3, [-3.0, 5.0, 2.0]).expect("f12b");
+        } else if frame == 18 {
+            world.apply_impulse(10, [0.0, 8.0, 3.5]).expect("f18");
+        } else if frame == 25 {
+            world.apply_impulse(42, [-5.0, 4.0, -4.0]).expect("f25");
+        }
+    }
+
+    #[test]
+    fn rollback_snapshot_100_colliding_bodies_is_bit_exact() {
+        let mut world = build_rollback_test_world();
+        assert_eq!(world.len(), 100);
+
+        let dt = 1.0 / 60.0;
+        let mut total_contacts = 0usize;
+        let mut snap_frame_10 = Vec::new();
+        let mut hash_frame_10 = 0u64;
+        for frame in 0..30 {
+            if frame == 10 {
+                snap_frame_10 = world.snapshot_bytes();
+                hash_frame_10 = world.state_hash();
+                assert_eq!(world.tick(), 10);
+                assert_eq!(&snap_frame_10[0..4], b"KMP1");
+            }
+            apply_rollback_test_inputs(&mut world, frame);
+            total_contacts += world.step(dt).contacts_resolved;
+        }
+        assert_eq!(world.tick(), 30);
+        assert!(
+            total_contacts > 40,
+            "expected real rigid-body contacts across 100 bodies, got {total_contacts}"
+        );
+
+        let ref_hash_30 = world.state_hash();
+        let ref_state_30 = capture_body_kinematics(&world);
+
+        // Rollback in-place with zero buffer reallocation and replay frames 10..30.
+        let buf_before = buffer_snapshot(&world);
+        world
+            .restore_snapshot(&snap_frame_10)
+            .expect("restore snapshot at frame 10");
+        assert_eq!(
+            buf_before,
+            buffer_snapshot(&world),
+            "in-place rollback restore must reuse pre-allocated SoA buffers"
+        );
+        assert_eq!(world.tick(), 10);
+        assert_eq!(world.state_hash(), hash_frame_10);
+
+        for frame in 10..30 {
+            apply_rollback_test_inputs(&mut world, frame);
+            world.step(dt);
+        }
+
+        assert_eq!(world.tick(), 30);
+        assert_eq!(world.state_hash(), ref_hash_30);
+        let replayed = capture_body_kinematics(&world);
+        for (got, expected) in replayed.iter().zip(ref_state_30.iter()) {
+            assert_eq!(got.pos.map(f32::to_bits), expected.pos.map(f32::to_bits));
+            assert_eq!(got.rot.map(f32::to_bits), expected.rot.map(f32::to_bits));
+            assert_eq!(got.vel.map(f32::to_bits), expected.vel.map(f32::to_bits));
+            assert_eq!(got.ang.map(f32::to_bits), expected.ang.map(f32::to_bits));
+            for axis in 0..3 {
+                assert!((got.pos[axis] - expected.pos[axis]).abs() <= 0.0);
+                assert!((got.vel[axis] - expected.vel[axis]).abs() <= 0.0);
+            }
+        }
+
+        // Also restore into a brand-new peer world and prove identical convergence.
+        let mut peer = PhysicsWorld::new(PhysicsConfig::default()).expect("fresh peer");
+        peer.restore_snapshot(&snap_frame_10).expect("peer restore");
+        assert_eq!(peer.state_hash(), hash_frame_10);
+        for frame in 10..30 {
+            apply_rollback_test_inputs(&mut peer, frame);
+            peer.step(dt);
+        }
+        assert_eq!(peer.state_hash(), ref_hash_30);
+    }
+
+    #[test]
+    fn state_hash_normalizes_negative_zero_and_detects_desync() {
+        let mut world_pos = PhysicsWorld::new(PhysicsConfig::default()).expect("world_pos");
+        let mut world_neg = PhysicsWorld::new(PhysicsConfig::default()).expect("world_neg");
+        world_pos
+            .add_body(RigidBodyDesc {
+                position: [0.0, 1.0, 0.0],
+                velocity: [0.0, 0.0, 0.0],
+                ..RigidBodyDesc::default()
+            })
+            .expect("add pos body");
+        world_neg
+            .add_body(RigidBodyDesc {
+                position: [-0.0, 1.0, -0.0],
+                velocity: [-0.0, -0.0, -0.0],
+                ..RigidBodyDesc::default()
+            })
+            .expect("add neg body");
+
+        assert_eq!(world_pos.state_hash(), world_neg.state_hash());
+        let before = world_pos.state_hash();
+        world_pos
+            .apply_impulse(0, [1e-4, 0.0, 0.0])
+            .expect("apply tiny impulse");
+        assert_ne!(world_pos.state_hash(), before);
+    }
+
+    #[test]
+    fn apply_impulse_wakes_sleeping_body_and_validates_inputs() {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default()).expect("valid world");
+        let static_id = world
+            .add_body(RigidBodyDesc {
+                position: [0.0, 0.5, 0.0],
+                mass: 0.0,
+                ..RigidBodyDesc::default()
+            })
+            .expect("add static");
+        let dyn_id = world
+            .add_body(RigidBodyDesc {
+                position: [2.0, 0.5, 0.0],
+                mass: 2.0,
+                ..RigidBodyDesc::default()
+            })
+            .expect("add dynamic");
+
+        world.settle(120, 1.0 / 60.0);
+        assert_eq!(world.stats().sleeping_count, 1);
+
+        world
+            .apply_impulse(static_id, [10.0, 5.0, 0.0])
+            .expect("static ignores impulse");
+        let (static_vel, _) = world.body_velocity(static_id).expect("static vel");
+        assert_eq!(static_vel.map(f32::to_bits), [0.0f32; 3].map(f32::to_bits));
+
+        world
+            .apply_impulse(dyn_id, [4.0, 6.0, -2.0])
+            .expect("dynamic receives impulse");
+        assert_eq!(world.stats().sleeping_count, 0);
+        let (dyn_vel, _) = world.body_velocity(dyn_id).expect("dyn vel");
+        assert!((dyn_vel[0] - 2.0).abs() < 1e-6);
+        assert!((dyn_vel[1] - 3.0).abs() < 1e-6);
+        assert!((dyn_vel[2] + 1.0).abs() < 1e-6);
+
+        assert!(world.apply_impulse(99, [1.0, 0.0, 0.0]).is_err());
+        assert!(world.apply_impulse(dyn_id, [f32::NAN, 0.0, 0.0]).is_err());
+        assert!(
+            world
+                .apply_impulse(dyn_id, [0.0, f32::INFINITY, 0.0])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn restore_snapshot_rejects_corrupt_blobs_atomically() {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default()).expect("valid world");
+        world
+            .add_body(RigidBodyDesc {
+                position: [1.0, 2.0, 3.0],
+                velocity: [0.5, -0.2, 0.1],
+                ..RigidBodyDesc::default()
+            })
+            .expect("add body");
+        world.step(1.0 / 60.0);
+        let good = world.snapshot_bytes();
+        let orig_hash = world.state_hash();
+        let orig_tick = world.tick();
+
+        let mut bad_magic = good.clone();
+        bad_magic[0] = b'X';
+        assert!(world.restore_snapshot(&bad_magic).is_err());
+
+        let mut bad_version = good.clone();
+        bad_version[4..8].copy_from_slice(&99u32.to_le_bytes());
+        assert!(world.restore_snapshot(&bad_version).is_err());
+
+        let truncated = &good[..good.len() - 4];
+        assert!(world.restore_snapshot(truncated).is_err());
+
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert!(world.restore_snapshot(&trailing).is_err());
+
+        let mut nan_body = good.clone();
+        nan_body[SNAPSHOT_HEADER_BYTES..SNAPSHOT_HEADER_BYTES + 4]
+            .copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
+        assert!(world.restore_snapshot(&nan_body).is_err());
+
+        assert_eq!(world.len(), 1);
+        assert_eq!(world.tick(), orig_tick);
+        assert_eq!(world.state_hash(), orig_hash);
     }
 }

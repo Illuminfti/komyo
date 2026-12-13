@@ -1,4 +1,6 @@
-//! Radiance `RGBE` (`.hdr`) decoding, encoding, `RGBM` packing, and equirectangular sampling.
+//! Radiance `RGBE` (`.hdr`) and `OpenEXR` (`.exr`) decoding/encoding, `RGBM` packing,
+//! `L2` spherical harmonics (`SH9`), split-sum `GGX` `PMREM` prefiltering, and equirectangular
+//! sampling.
 
 use crate::{SamplerFilter, SamplerWrap, Texture, TextureSampler};
 use anyhow::{Context, Result, bail, ensure};
@@ -14,7 +16,42 @@ pub const HDR_MAX_WIDTH: u32 = 4096;
 /// Maximum accepted `HDR` image height in pixels.
 pub const HDR_MAX_HEIGHT: u32 = 2048;
 
+/// Default number of vertical roughness mip bands stacked in a `PMREM` atlas.
+pub const PMREM_MIPS: u32 = 5;
+
 const MAX_HEADER_BYTES: usize = 65_536;
+const EXR_MAGIC: [u8; 4] = [0x76, 0x2f, 0x31, 0x01];
+const EXR_FLAG_TILED: u32 = 0x0200;
+const EXR_FLAG_NON_IMAGE: u32 = 0x0800;
+const EXR_FLAG_MULTIPART: u32 = 0x1000;
+const EXR_COMPRESSION_NONE: u8 = 0;
+const EXR_COMPRESSION_RLE: u8 = 1;
+const EXR_PIXEL_UINT: i32 = 0;
+const EXR_PIXEL_HALF: i32 = 1;
+const EXR_PIXEL_FLOAT: i32 = 2;
+
+const SH_Y0: f32 = 0.282_094_8;
+const SH_Y1: f32 = 0.488_602_52;
+const SH_Y2_XY: f32 = 1.092_548_5;
+const SH_Y2_Z2: f32 = 0.315_391_57;
+const SH_Y2_X2Y2: f32 = 0.546_274_24;
+
+/// Pre-integrated `L2` spherical harmonics (`SH9`) diffuse irradiance and stacked split-sum
+/// `GGX` specular `PMREM` atlas.
+///
+/// The `pmrem_atlas` packs `mip_count` equirectangular bands vertically (`width = base_width`,
+/// `height = base_height * mip_count`). Band `mip` occupies rows
+/// `[mip * base_height .. (mip + 1) * base_height]` and corresponds to GGX alpha
+/// `r = (mip / (mip_count - 1))^2`.
+#[derive(Clone, Debug)]
+pub struct IblPrefilter {
+    pub sh9: [[f32; 3]; 9],
+    pub pmrem_atlas: Texture,
+    pub pmrem_sampler: TextureSampler,
+    pub base_width: u32,
+    pub base_height: u32,
+    pub mip_count: u32,
+}
 
 /// Linear-light `HDR` image with `[r, g, b]` radiance pixels in row-major top-to-bottom order.
 #[derive(Clone, Debug, PartialEq)]
@@ -605,6 +642,1046 @@ impl HdrImage {
             top + (bot - top) * ty
         })
     }
+
+    /// Integrate `L2` 9-band cosine-convolved diffuse spherical harmonics (`SH9`) over the
+    /// equirectangular sphere weighted by `sin(theta) * dtheta * dphi`.
+    ///
+    /// Normalized by `1 / pi` so a uniform radiance `[r, g, b]` evaluates to `[r, g, b]` via
+    /// [`eval_sh9`], ready for direct `PBR` diffuse `IBL` (`albedo * eval_sh9(sh9, N)`).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    pub fn compute_sh9(&self) -> [[f32; 3]; 9] {
+        let cols = self.width as usize;
+        let rows = self.height as usize;
+        let Some(expected) = cols.checked_mul(rows) else {
+            return [[0.0; 3]; 9];
+        };
+        if cols == 0 || rows == 0 || self.rgb.len() < expected {
+            return [[0.0; 3]; 9];
+        }
+
+        let step_x = (cols / 256).max(1);
+        let step_y = (rows / 128).max(1);
+        let inv_cols = 1.0 / (cols as f64);
+        let inv_rows = 1.0 / (rows as f64);
+        let dphi = std::f64::consts::TAU * (step_x as f64) * inv_cols;
+
+        let mut acc = [[0.0_f64; 3]; 9];
+        let mut weight_sum = 0.0_f64;
+
+        let mut py = 0usize;
+        while py < rows {
+            let py_end = (py + step_y).min(rows);
+            let theta0 = (py as f64) * inv_rows * std::f64::consts::PI;
+            let theta1 = (py_end as f64) * inv_rows * std::f64::consts::PI;
+            let c0 = theta0.cos();
+            let c1 = theta1.cos();
+            let d_cos = (c0 - c1).max(0.0);
+            let dw = d_cos * dphi;
+            let theta_mid = 0.5 * (theta0 + theta1);
+            let sin_mid = theta_mid.sin();
+            let avg_cos = 0.5 * (c0 + c1);
+            let avg_cos2 = (c0 * c0 + c0 * c1 + c1 * c1) / 3.0;
+            let avg_sin2 = (1.0 - avg_cos2).max(0.0);
+            let row_offset = py * cols;
+
+            let mut px = 0usize;
+            while px < cols {
+                let azimuth_u = (px as f64 + 0.5) * inv_cols;
+                let phi = (azimuth_u - 0.5) * std::f64::consts::TAU;
+                let cos_phi = phi.cos();
+                let sin_phi = phi.sin();
+
+                let basis = [
+                    f64::from(SH_Y0),
+                    f64::from(SH_Y1) * avg_cos,
+                    f64::from(SH_Y1) * (sin_mid * sin_phi),
+                    f64::from(SH_Y1) * (sin_mid * cos_phi),
+                    f64::from(SH_Y2_XY) * (sin_mid * cos_phi * avg_cos),
+                    f64::from(SH_Y2_XY) * (avg_cos * sin_mid * sin_phi),
+                    f64::from(SH_Y2_Z2) * (3.0 * avg_sin2 * sin_phi * sin_phi - 1.0),
+                    f64::from(SH_Y2_XY) * (avg_sin2 * cos_phi * sin_phi),
+                    f64::from(SH_Y2_X2Y2) * (avg_sin2 * cos_phi * cos_phi - avg_cos2),
+                ];
+                let pixel = self.rgb[row_offset + px];
+                let red = f64::from(sanitize_non_neg(pixel[0]));
+                let green = f64::from(sanitize_non_neg(pixel[1]));
+                let blue = f64::from(sanitize_non_neg(pixel[2]));
+                weight_sum += dw;
+
+                for (slot, &b_val) in acc.iter_mut().zip(&basis) {
+                    let w = b_val * dw;
+                    slot[0] += red * w;
+                    slot[1] += green * w;
+                    slot[2] += blue * w;
+                }
+                px += step_x;
+            }
+            py += step_y;
+        }
+
+        if weight_sum <= 1e-12 {
+            return [[0.0; 3]; 9];
+        }
+        let norm = (4.0 * std::f64::consts::PI) / weight_sum;
+        let band_scale = [
+            1.0_f64,
+            2.0 / 3.0,
+            2.0 / 3.0,
+            2.0 / 3.0,
+            0.25,
+            0.25,
+            0.25,
+            0.25,
+            0.25,
+        ];
+        std::array::from_fn(|k| {
+            let factor = norm * band_scale[k];
+            [
+                (acc[k][0] * factor) as f32,
+                (acc[k][1] * factor) as f32,
+                (acc[k][2] * factor) as f32,
+            ]
+        })
+    }
+
+    /// Build a combined `SH9` diffuse irradiance probe and vertically stacked split-sum `GGX`
+    /// specular `PMREM` `RGBM` atlas (`base_w x (base_h * mip_count)`).
+    ///
+    /// Mip `0` is a sharp copy; mips `1..mip_count` are convolved with Hammersley `GGX`
+    /// importance sampling for roughness `r = (mip / (mip_count - 1))^2`.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn build_pmrem_atlas(&self, base_w: u32, base_h: u32, mip_count: u32) -> IblPrefilter {
+        let mip_count = mip_count.clamp(1, 8);
+        let base_w = base_w.clamp(1, HDR_MAX_WIDTH);
+        let max_base_h = (4096 / mip_count).clamp(1, HDR_MAX_HEIGHT);
+        let base_h = base_h.clamp(1, max_base_h);
+
+        let sh9 = self.compute_sh9();
+        let level0 = resample_equirect_image(self, base_w, base_h);
+
+        // Build a compact box-filtered source pyramid for filtered importance sampling
+        // so rough GGX lobes integrate bright small sun peaks without aliasing.
+        let mut pyramid = Vec::with_capacity(4);
+        pyramid.push(level0);
+        for _ in 0..3 {
+            let Some(prev) = pyramid.last() else {
+                break;
+            };
+            if prev.width <= 8 || prev.height <= 4 {
+                break;
+            }
+            pyramid.push(downsample_half_equirect(prev));
+        }
+
+        let atlas_height = base_h * mip_count;
+        let band_pixels = (base_w as usize) * (base_h as usize);
+        let mut rgba = Vec::with_capacity(band_pixels * (mip_count as usize) * 4);
+
+        // Mip 0: sharp base copy.
+        for &px in &pyramid[0].rgb {
+            rgba.extend_from_slice(&encode_rgbm_pixel(px));
+        }
+
+        // Mips 1..mip_count: Hammersley GGX lobe convolution computed at mip-matched resolution
+        // (half-res for medium mips, quarter-res for broad rough lobes) and bilinearly upsampled.
+        let half_w = if base_w >= 32 { base_w / 2 } else { base_w };
+        let half_h = if base_h >= 16 { base_h / 2 } else { base_h };
+        let quarter_w = if base_w >= 64 { base_w / 4 } else { half_w };
+        let quarter_h = if base_h >= 32 { base_h / 4 } else { half_h };
+        let denom = (mip_count - 1).max(1) as f32;
+
+        for mip in 1..mip_count {
+            let linear_t = (mip as f32) / denom;
+            let roughness = linear_t * linear_t;
+            let (work_w, work_h, sample_count) = if mip <= 2 {
+                (half_w, half_h, 20_u32)
+            } else {
+                (quarter_w, quarter_h, 24_u32)
+            };
+            let src_idx = ((mip - 1) as usize).min(pyramid.len() - 1);
+            let convolved =
+                convolve_ggx_equirect(&pyramid[src_idx], work_w, work_h, roughness, sample_count);
+            write_upsampled_rgbm_band(&convolved, base_w, base_h, &mut rgba);
+        }
+
+        IblPrefilter {
+            sh9,
+            pmrem_atlas: Texture {
+                width: base_w,
+                height: atlas_height,
+                rgba,
+            },
+            pmrem_sampler: Self::rgbm_sampler(),
+            base_width: base_w,
+            base_height: base_h,
+            mip_count,
+        }
+    }
+}
+
+/// Evaluate `L2` 9-band spherical harmonics diffuse radiance along world direction `dir`.
+///
+/// Negative ringing lobes are clamped to `0.0` per channel.
+#[must_use]
+pub fn eval_sh9(sh9: &[[f32; 3]; 9], dir: Vec3) -> [f32; 3] {
+    let unit = if dir.is_finite() && dir.length_squared() > 1e-12 {
+        dir.normalize()
+    } else {
+        Vec3::Y
+    };
+    let basis = [
+        SH_Y0,
+        SH_Y1 * unit.y,
+        SH_Y1 * unit.z,
+        SH_Y1 * unit.x,
+        SH_Y2_XY * unit.x * unit.y,
+        SH_Y2_XY * unit.y * unit.z,
+        SH_Y2_Z2 * (3.0 * unit.z * unit.z - 1.0),
+        SH_Y2_XY * unit.x * unit.z,
+        SH_Y2_X2Y2 * (unit.x * unit.x - unit.y * unit.y),
+    ];
+    std::array::from_fn(|ch| {
+        let mut sum = 0.0_f32;
+        for (coeff, &b_val) in sh9.iter().zip(&basis) {
+            sum += coeff[ch] * b_val;
+        }
+        if sum.is_finite() { sum.max(0.0) } else { 0.0 }
+    })
+}
+
+#[inline]
+#[allow(clippy::cast_precision_loss)]
+fn radical_inverse_vdc(bits: u32) -> f32 {
+    (bits.reverse_bits() as f32) * 2.328_306_4e-10
+}
+
+#[inline]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn sample_equirect_uv(img: &HdrImage, azimuth_u: f32, polar_v: f32) -> [f32; 3] {
+    let cols = img.width as usize;
+    let rows = img.height as usize;
+    if cols == 0 || rows == 0 || img.rgb.len() < cols * rows {
+        return [0.0; 3];
+    }
+    let cols_f = cols as f32;
+    let mut u_unit = azimuth_u - azimuth_u.floor();
+    if !(0.0..1.0).contains(&u_unit) {
+        u_unit = 0.0;
+    }
+    let mut fx = u_unit * cols_f - 0.5;
+    if fx < 0.0 {
+        fx += cols_f;
+    }
+    let x0 = (fx as usize).min(cols - 1);
+    let tx = (fx - (x0 as f32)).clamp(0.0, 1.0);
+    let x1 = if x0 + 1 == cols { 0 } else { x0 + 1 };
+
+    let fy = (polar_v.clamp(0.0, 1.0) * (rows as f32) - 0.5).clamp(0.0, (rows - 1) as f32);
+    let y0 = (fy as usize).min(rows - 1);
+    let y1 = (y0 + 1).min(rows - 1);
+    let ty = fy - (y0 as f32);
+
+    let off_top = y0 * cols;
+    let off_bot = y1 * cols;
+    let tl = img.rgb[off_top + x0];
+    let tr = img.rgb[off_top + x1];
+    let bl = img.rgb[off_bot + x0];
+    let br = img.rgb[off_bot + x1];
+
+    let top_r = tl[0] + (tr[0] - tl[0]) * tx;
+    let bot_r = bl[0] + (br[0] - bl[0]) * tx;
+    let top_g = tl[1] + (tr[1] - tl[1]) * tx;
+    let bot_g = bl[1] + (br[1] - bl[1]) * tx;
+    let top_b = tl[2] + (tr[2] - tl[2]) * tx;
+    let bot_b = bl[2] + (br[2] - bl[2]) * tx;
+    [
+        top_r + (bot_r - top_r) * ty,
+        top_g + (bot_g - top_g) * ty,
+        top_b + (bot_b - top_b) * ty,
+    ]
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn resample_equirect_image(src: &HdrImage, dst_w: u32, dst_h: u32) -> HdrImage {
+    let cols = dst_w as usize;
+    let rows = dst_h as usize;
+    if src.width == dst_w && src.height == dst_h && src.rgb.len() >= cols * rows {
+        let mut rgb = Vec::with_capacity(cols * rows);
+        for &px in &src.rgb[..cols * rows] {
+            rgb.push([
+                sanitize_non_neg(px[0]),
+                sanitize_non_neg(px[1]),
+                sanitize_non_neg(px[2]),
+            ]);
+        }
+        return HdrImage {
+            width: dst_w,
+            height: dst_h,
+            rgb,
+        };
+    }
+
+    let inv_w = 1.0 / (dst_w as f32);
+    let inv_h = 1.0 / (dst_h as f32);
+    let mut rgb = Vec::with_capacity(cols * rows);
+    for py in 0..rows {
+        let polar_v = (py as f32 + 0.5) * inv_h;
+        for px in 0..cols {
+            let azimuth_u = (px as f32 + 0.5) * inv_w;
+            let c = sample_equirect_uv(src, azimuth_u, polar_v);
+            rgb.push([
+                sanitize_non_neg(c[0]),
+                sanitize_non_neg(c[1]),
+                sanitize_non_neg(c[2]),
+            ]);
+        }
+    }
+    HdrImage {
+        width: dst_w,
+        height: dst_h,
+        rgb,
+    }
+}
+
+fn downsample_half_equirect(src: &HdrImage) -> HdrImage {
+    let src_w = src.width as usize;
+    let src_h = src.height as usize;
+    let dst_w = (src_w / 2).max(1);
+    let dst_h = (src_h / 2).max(1);
+    let mut rgb = Vec::with_capacity(dst_w * dst_h);
+
+    for py in 0..dst_h {
+        let y0 = (py * 2).min(src_h - 1);
+        let y1 = (y0 + 1).min(src_h - 1);
+        let row0 = y0 * src_w;
+        let row1 = y1 * src_w;
+        for px in 0..dst_w {
+            let x0 = (px * 2).min(src_w - 1);
+            let x1 = (x0 + 1) % src_w;
+            let c00 = src.rgb[row0 + x0];
+            let c10 = src.rgb[row0 + x1];
+            let c01 = src.rgb[row1 + x0];
+            let c11 = src.rgb[row1 + x1];
+            rgb.push([
+                0.25 * (c00[0] + c10[0] + c01[0] + c11[0]),
+                0.25 * (c00[1] + c10[1] + c01[1] + c11[1]),
+                0.25 * (c00[2] + c10[2] + c01[2] + c11[2]),
+            ]);
+        }
+    }
+    HdrImage {
+        width: u32::try_from(dst_w).unwrap_or(1),
+        height: u32::try_from(dst_h).unwrap_or(1),
+        rgb,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GgxKernelSample {
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    two_hz: f32,
+    ndotl: f32,
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn build_ggx_kernel(roughness: f32, sample_count: u32) -> Vec<GgxKernelSample> {
+    let alpha = roughness.clamp(0.02, 1.0);
+    let a2 = alpha * alpha;
+    let inv_n = 1.0 / (sample_count.max(1) as f32);
+    let mut kernel = Vec::with_capacity(sample_count as usize);
+    for idx in 0..sample_count {
+        let xi1 = (idx as f32) * inv_n;
+        let xi2 = radical_inverse_vdc(idx);
+        let phi = TAU * xi1;
+        let denom = 1.0 + (a2 - 1.0) * xi2;
+        let cos_theta = ((1.0 - xi2) / denom.max(1e-6)).max(0.0).sqrt();
+        let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+        let ndotl = 2.0 * cos_theta * cos_theta - 1.0;
+        if ndotl > 1e-4 {
+            kernel.push(GgxKernelSample {
+                hx: phi.cos() * sin_theta,
+                hy: phi.sin() * sin_theta,
+                hz: cos_theta,
+                two_hz: 2.0 * cos_theta,
+                ndotl,
+            });
+        }
+    }
+    kernel
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn convolve_ggx_equirect(
+    src: &HdrImage,
+    out_w: u32,
+    out_h: u32,
+    roughness: f32,
+    sample_count: u32,
+) -> HdrImage {
+    let cols = out_w as usize;
+    let rows = out_h as usize;
+    let inv_w = 1.0 / (out_w as f32);
+    let inv_h = 1.0 / (out_h as f32);
+    let kernel = build_ggx_kernel(roughness, sample_count);
+
+    let mut azimuth_cs = Vec::with_capacity(cols);
+    for px in 0..cols {
+        let phi = ((px as f32 + 0.5) * inv_w - 0.5) * TAU;
+        azimuth_cs.push((phi.cos(), phi.sin()));
+    }
+
+    let mut rgb = Vec::with_capacity(cols * rows);
+    for py in 0..rows {
+        let theta = ((py as f32 + 0.5) * inv_h) * PI;
+        let sin_theta = theta.sin();
+        let cos_theta = theta.cos();
+        for &(cos_phi, sin_phi) in &azimuth_cs {
+            let normal = Vec3::new(sin_theta * cos_phi, cos_theta, sin_theta * sin_phi);
+            let up = if normal.y.abs() < 0.999 {
+                Vec3::Y
+            } else {
+                Vec3::X
+            };
+            let tangent = up.cross(normal).normalize();
+            let bitangent = normal.cross(tangent);
+
+            let mut acc_r = 0.0_f32;
+            let mut acc_g = 0.0_f32;
+            let mut acc_b = 0.0_f32;
+            let mut weight_sum = 0.0_f32;
+
+            let inv_tau = 1.0 / TAU;
+            let inv_pi = 1.0 / PI;
+            for sample in &kernel {
+                let half = tangent * sample.hx + bitangent * sample.hy + normal * sample.hz;
+                let light_dir = half * sample.two_hz - normal;
+                let azimuth_u = light_dir.z.atan2(light_dir.x) * inv_tau + 0.5;
+                let polar_v = light_dir.y.clamp(-1.0, 1.0).acos() * inv_pi;
+                let col = sample_equirect_uv(src, azimuth_u, polar_v);
+                acc_r += col[0] * sample.ndotl;
+                acc_g += col[1] * sample.ndotl;
+                acc_b += col[2] * sample.ndotl;
+                weight_sum += sample.ndotl;
+            }
+            if weight_sum > 1e-6 {
+                let inv = 1.0 / weight_sum;
+                rgb.push([acc_r * inv, acc_g * inv, acc_b * inv]);
+            } else {
+                rgb.push(src.sample_equirect(normal));
+            }
+        }
+    }
+
+    HdrImage {
+        width: out_w,
+        height: out_h,
+        rgb,
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn write_upsampled_rgbm_band(src: &HdrImage, dst_w: u32, dst_h: u32, out_rgba: &mut Vec<u8>) {
+    let cols = dst_w as usize;
+    let rows = dst_h as usize;
+    if src.width == dst_w && src.height == dst_h {
+        for &px in &src.rgb {
+            out_rgba.extend_from_slice(&encode_rgbm_pixel(px));
+        }
+        return;
+    }
+    let inv_w = 1.0 / (dst_w as f32);
+    let inv_h = 1.0 / (dst_h as f32);
+    for py in 0..rows {
+        let polar_v = (py as f32 + 0.5) * inv_h;
+        for px in 0..cols {
+            let azimuth_u = (px as f32 + 0.5) * inv_w;
+            let px_rgb = sample_equirect_uv(src, azimuth_u, polar_v);
+            out_rgba.extend_from_slice(&encode_rgbm_pixel(px_rgb));
+        }
+    }
+}
+
+/// Convert IEEE 754 binary16 (`HALF`) bits to `f32`.
+#[inline]
+#[must_use]
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let shift = mant.leading_zeros() - 21;
+        let f_exp = (127 - 14 - shift) << 23;
+        let f_mant = ((mant << shift) & 0x03ff) << 13;
+        f32::from_bits(sign | f_exp | f_mant)
+    } else if exp == 31 {
+        f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
+    } else {
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
+
+/// Convert `f32` to IEEE 754 binary16 (`HALF`) with round-to-nearest-even.
+///
+/// Finite values exceeding `65504.0` clamp to max finite half (`0x7bff`) to avoid introducing
+/// spurious infinities when exporting `HDR` environments.
+#[inline]
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff).cast_signed();
+    let mant = bits & 0x007f_ffff;
+
+    if exp == 255 {
+        if mant == 0 {
+            return sign | 0x7c00;
+        }
+        return sign | 0x7e00 | (((mant >> 13) as u16).max(1));
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7bff;
+    }
+    if unbiased < -25 {
+        return sign;
+    }
+    if unbiased < -14 {
+        let full_mant = 0x0080_0000 | mant;
+        let shift = (-14 - unbiased) as u32 + 13;
+        let half_lsb = 1_u32 << (shift - 1);
+        let mask = (1_u32 << shift) - 1;
+        let rem = full_mant & mask;
+        let shifted = full_mant >> shift;
+        let rounded = if rem > half_lsb || (rem == half_lsb && (shifted & 1) != 0) {
+            shifted + 1
+        } else {
+            shifted
+        };
+        return sign | (rounded as u16);
+    }
+
+    let h_exp = (unbiased + 15) as u32;
+    let rem = mant & 0x1fff;
+    let shifted = mant >> 13;
+    let rounded = if rem > 0x1000 || (rem == 0x1000 && (shifted & 1) != 0) {
+        shifted + 1
+    } else {
+        shifted
+    };
+    if rounded >= 0x0400 {
+        if h_exp + 1 >= 31 {
+            sign | 0x7bff
+        } else {
+            sign | (((h_exp + 1) << 10) as u16)
+        }
+    } else {
+        sign | (((h_exp << 10) | rounded) as u16)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ExrChannel {
+    name: String,
+    pixel_type: i32,
+    byte_width: usize,
+}
+
+fn read_exr_cstr<'a>(bytes: &'a [u8], cursor: &mut usize, limit: usize) -> Result<&'a str> {
+    let end = bytes.len().min(limit);
+    ensure!(*cursor < end, "unexpected EOF reading EXR header string");
+    let slice = &bytes[*cursor..end];
+    let nul = slice
+        .iter()
+        .position(|&b| b == 0)
+        .context("unterminated EXR null-terminated string")?;
+    let text = std::str::from_utf8(&slice[..nul]).context("non-UTF-8 EXR header string")?;
+    *cursor += nul + 1;
+    Ok(text)
+}
+
+fn read_le_i32(bytes: &[u8], cursor: &mut usize) -> Result<i32> {
+    ensure!(*cursor + 4 <= bytes.len(), "truncated EXR i32 field");
+    let val = i32::from_le_bytes([
+        bytes[*cursor],
+        bytes[*cursor + 1],
+        bytes[*cursor + 2],
+        bytes[*cursor + 3],
+    ]);
+    *cursor += 4;
+    Ok(val)
+}
+
+fn read_le_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64> {
+    ensure!(*cursor + 8 <= bytes.len(), "truncated EXR u64 field");
+    let val = u64::from_le_bytes([
+        bytes[*cursor],
+        bytes[*cursor + 1],
+        bytes[*cursor + 2],
+        bytes[*cursor + 3],
+        bytes[*cursor + 4],
+        bytes[*cursor + 5],
+        bytes[*cursor + 6],
+        bytes[*cursor + 7],
+    ]);
+    *cursor += 8;
+    Ok(val)
+}
+
+fn parse_exr_chlist(payload: &[u8]) -> Result<Vec<ExrChannel>> {
+    let mut pos = 0usize;
+    let mut channels = Vec::new();
+    while pos < payload.len() {
+        if payload[pos] == 0 {
+            return Ok(channels);
+        }
+        let name = read_exr_cstr(payload, &mut pos, payload.len())?.to_owned();
+        ensure!(pos + 16 <= payload.len(), "truncated EXR chlist entry");
+        let pixel_type = read_le_i32(payload, &mut pos)?;
+        // Skip pLinear (1B) and reserved (3B).
+        pos += 4;
+        let x_sampling = read_le_i32(payload, &mut pos)?;
+        let y_sampling = read_le_i32(payload, &mut pos)?;
+        ensure!(
+            x_sampling == 1 && y_sampling == 1,
+            "subsampled EXR channels are not supported"
+        );
+        let byte_width = match pixel_type {
+            EXR_PIXEL_UINT | EXR_PIXEL_FLOAT => 4,
+            EXR_PIXEL_HALF => 2,
+            _ => bail!("unsupported EXR channel pixel type {pixel_type}"),
+        };
+        channels.push(ExrChannel {
+            name,
+            pixel_type,
+            byte_width,
+        });
+    }
+    bail!("unterminated EXR channels attribute");
+}
+
+fn decode_exr_rle_scanline(packed: &[u8], raw_len: usize, scratch: &mut Vec<u8>) -> Result<()> {
+    scratch.clear();
+    scratch.reserve(raw_len);
+    let mut pos = 0usize;
+    while pos < packed.len() {
+        let count = i8::from_le_bytes([packed[pos]]);
+        pos += 1;
+        if count < 0 {
+            let lit_len = usize::from(count.unsigned_abs());
+            ensure!(
+                pos + lit_len <= packed.len(),
+                "truncated EXR RLE literal payload"
+            );
+            ensure!(
+                scratch.len() + lit_len <= raw_len,
+                "EXR RLE literal run overflows scanline"
+            );
+            scratch.extend_from_slice(&packed[pos..pos + lit_len]);
+            pos += lit_len;
+        } else {
+            let run_len = usize::from(count.unsigned_abs()) + 1;
+            let val = *packed.get(pos).context("truncated EXR RLE repeat value")?;
+            pos += 1;
+            ensure!(
+                scratch.len() + run_len <= raw_len,
+                "EXR RLE repeat run overflows scanline"
+            );
+            scratch.resize(scratch.len() + run_len, val);
+        }
+    }
+    ensure!(
+        scratch.len() == raw_len,
+        "EXR RLE decoded length mismatch (got {}, expected {raw_len})",
+        scratch.len()
+    );
+
+    // Undo OpenEXR horizontal byte predictor.
+    for idx in 1..scratch.len() {
+        let sum = i32::from(scratch[idx - 1]) + i32::from(scratch[idx]) - 128;
+        scratch[idx] = u8::try_from(sum.rem_euclid(256)).unwrap_or(0);
+    }
+
+    // Undo OpenEXR even/odd byte reordering.
+    let half = raw_len.div_ceil(2);
+    let mut reordered = vec![0u8; raw_len];
+    let mut t1 = 0usize;
+    let mut t2 = half;
+    let mut dst = 0usize;
+    while dst < raw_len {
+        reordered[dst] = scratch[t1];
+        dst += 1;
+        t1 += 1;
+        if dst < raw_len {
+            reordered[dst] = scratch[t2];
+            dst += 1;
+            t2 += 1;
+        }
+    }
+    *scratch = reordered;
+    Ok(())
+}
+
+struct ExrHeader {
+    width: u32,
+    height: u32,
+    y_min: i32,
+    y_max: i32,
+    compression: u8,
+    channels: Vec<ExrChannel>,
+}
+
+fn parse_exr_header(bytes: &[u8]) -> Result<(ExrHeader, usize)> {
+    ensure!(bytes.len() >= 8, "truncated EXR file header");
+    ensure!(bytes[0..4] == EXR_MAGIC, "invalid OpenEXR magic bytes");
+    let version_field = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let version = version_field & 0xff;
+    ensure!(version == 2, "unsupported OpenEXR version {version}");
+    ensure!(
+        (version_field & (EXR_FLAG_TILED | EXR_FLAG_NON_IMAGE | EXR_FLAG_MULTIPART)) == 0,
+        "only single-part scanline OpenEXR images are supported"
+    );
+
+    let mut cursor = 8usize;
+    let header_limit = bytes.len().min(MAX_HEADER_BYTES);
+    let mut channels: Option<Vec<ExrChannel>> = None;
+    let mut compression: Option<u8> = None;
+    let mut data_window: Option<(i32, i32, i32, i32)> = None;
+
+    loop {
+        ensure!(cursor < header_limit, "unterminated OpenEXR header");
+        if bytes[cursor] == 0 {
+            cursor += 1;
+            break;
+        }
+        let attr_name = read_exr_cstr(bytes, &mut cursor, header_limit)?;
+        let _attr_type = read_exr_cstr(bytes, &mut cursor, header_limit)?;
+        let attr_size_i32 = read_le_i32(bytes, &mut cursor)?;
+        let attr_size = usize::try_from(attr_size_i32)
+            .ok()
+            .context("negative EXR attribute size")?;
+        let end = cursor
+            .checked_add(attr_size)
+            .context("EXR attribute size overflow")?;
+        ensure!(end <= bytes.len(), "truncated EXR attribute payload");
+        let payload = &bytes[cursor..end];
+        cursor = end;
+
+        match attr_name {
+            "channels" => {
+                channels = Some(parse_exr_chlist(payload)?);
+            }
+            "compression" => {
+                ensure!(payload.len() == 1, "invalid EXR compression attribute");
+                compression = Some(payload[0]);
+            }
+            "dataWindow" => {
+                ensure!(payload.len() == 16, "invalid EXR dataWindow attribute");
+                let mut pos = 0usize;
+                let x_min = read_le_i32(payload, &mut pos)?;
+                let y_min = read_le_i32(payload, &mut pos)?;
+                let x_max = read_le_i32(payload, &mut pos)?;
+                let y_max = read_le_i32(payload, &mut pos)?;
+                data_window = Some((x_min, y_min, x_max, y_max));
+            }
+            _ => {}
+        }
+    }
+
+    let channels = channels.context("EXR header missing channels attribute")?;
+    ensure!(!channels.is_empty(), "EXR header has empty channel list");
+    let compression = compression.context("EXR header missing compression attribute")?;
+    ensure!(
+        matches!(compression, EXR_COMPRESSION_NONE | EXR_COMPRESSION_RLE),
+        "unsupported EXR compression {compression} (expected 0=NO_COMPRESSION or 1=RLE)"
+    );
+    let (x_min, y_min, x_max, y_max) =
+        data_window.context("EXR header missing dataWindow attribute")?;
+    ensure!(x_max >= x_min && y_max >= y_min, "inverted EXR dataWindow");
+
+    let width_i64 = i64::from(x_max) - i64::from(x_min) + 1;
+    let height_i64 = i64::from(y_max) - i64::from(y_min) + 1;
+    let width = u32::try_from(width_i64).context("EXR width overflow")?;
+    let height = u32::try_from(height_i64).context("EXR height overflow")?;
+    ensure!(
+        (1..=HDR_MAX_WIDTH).contains(&width) && (1..=HDR_MAX_HEIGHT).contains(&height),
+        "EXR dimensions out of bounds (max {HDR_MAX_WIDTH}x{HDR_MAX_HEIGHT})"
+    );
+
+    Ok((
+        ExrHeader {
+            width,
+            height,
+            y_min,
+            y_max,
+            compression,
+            channels,
+        },
+        cursor,
+    ))
+}
+
+fn read_exr_channel_sample(slice: &[u8], col: usize, pixel_type: i32) -> f32 {
+    let val = match pixel_type {
+        EXR_PIXEL_HALF => {
+            let off = col * 2;
+            f16_to_f32(u16::from_le_bytes([slice[off], slice[off + 1]]))
+        }
+        EXR_PIXEL_FLOAT => {
+            let off = col * 4;
+            f32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]])
+        }
+        _ => 0.0,
+    };
+    sanitize_non_neg(val)
+}
+
+#[derive(Clone, Copy)]
+struct ExrRgbLayout {
+    r: (usize, i32),
+    g: (usize, i32),
+    b: (usize, i32),
+    raw_line_bytes: usize,
+}
+
+fn resolve_exr_rgb_layout(channels: &[ExrChannel], width: usize) -> Result<ExrRgbLayout> {
+    let mut ch_r: Option<(usize, i32)> = None;
+    let mut ch_g: Option<(usize, i32)> = None;
+    let mut ch_b: Option<(usize, i32)> = None;
+    let mut ch_y: Option<(usize, i32)> = None;
+    let mut raw_line_bytes = 0usize;
+    for ch in channels {
+        let plane_bytes = width
+            .checked_mul(ch.byte_width)
+            .context("EXR scanline byte size overflow")?;
+        let offset = raw_line_bytes;
+        raw_line_bytes = raw_line_bytes
+            .checked_add(plane_bytes)
+            .context("EXR scanline total byte size overflow")?;
+        match ch.name.as_str() {
+            "R" => ch_r = Some((offset, ch.pixel_type)),
+            "G" => ch_g = Some((offset, ch.pixel_type)),
+            "B" => ch_b = Some((offset, ch.pixel_type)),
+            "Y" => ch_y = Some((offset, ch.pixel_type)),
+            _ => {}
+        }
+    }
+
+    let (r, g, b) = match (ch_r, ch_g, ch_b, ch_y) {
+        (Some(r), Some(g), Some(b), _) => (r, g, b),
+        (_, _, _, Some(y)) => (y, y, y),
+        _ => bail!("EXR image missing required R, G, B (or Y) channels"),
+    };
+    for (_, ptype) in [r, g, b] {
+        ensure!(
+            matches!(ptype, EXR_PIXEL_HALF | EXR_PIXEL_FLOAT),
+            "EXR color channels must be HALF or FLOAT"
+        );
+    }
+    Ok(ExrRgbLayout {
+        r,
+        g,
+        b,
+        raw_line_bytes,
+    })
+}
+
+/// Decode a single-part scanline `OpenEXR` (`.exr`) `HDR` image from bytes.
+///
+/// Supports version 2 single-part scanline images with `NO_COMPRESSION` (`0`) or
+/// `RLE_COMPRESSION` (`1`), `R`/`G`/`B` (optional `A` or grayscale `Y`) in `HALF` (16-bit
+/// IEEE 754 float) or `FLOAT` (32-bit), up to `4096x2048`.
+///
+/// # Errors
+/// Rejects invalid magic or version flags, tiled/multipart/deep files, unsupported compression,
+/// missing `R`/`G`/`B` channels, out-of-bounds dimensions, or truncated/corrupt scanlines.
+pub fn decode_exr_hdr(bytes: &[u8]) -> Result<HdrImage> {
+    let (header, mut cursor) = parse_exr_header(bytes)?;
+    let width = header.width as usize;
+    let height = header.height as usize;
+    let layout = resolve_exr_rgb_layout(&header.channels, width)?;
+
+    let table_bytes = height
+        .checked_mul(8)
+        .context("EXR offset table size overflow")?;
+    ensure!(
+        cursor + table_bytes <= bytes.len(),
+        "truncated EXR scanline offset table"
+    );
+    let mut offsets = Vec::with_capacity(height);
+    for _ in 0..height {
+        let off_u64 = read_le_u64(bytes, &mut cursor)?;
+        let off = usize::try_from(off_u64).context("EXR chunk offset overflow")?;
+        offsets.push(off);
+    }
+
+    let total_pixels = width
+        .checked_mul(height)
+        .context("EXR pixel count overflow")?;
+    let mut rgb = vec![[0.0_f32; 3]; total_pixels];
+    let mut seen_rows = vec![false; height];
+    let mut rle_scratch = Vec::new();
+
+    for offset in offsets {
+        ensure!(offset + 8 <= bytes.len(), "truncated EXR scanline header");
+        let mut pos = offset;
+        let y_coord = read_le_i32(bytes, &mut pos)?;
+        let packed_size_i32 = read_le_i32(bytes, &mut pos)?;
+        ensure!(
+            (header.y_min..=header.y_max).contains(&y_coord),
+            "EXR scanline y={y_coord} outside dataWindow"
+        );
+        let packed_size = usize::try_from(packed_size_i32)
+            .ok()
+            .context("negative EXR scanline packed size")?;
+        let end = pos
+            .checked_add(packed_size)
+            .context("EXR scanline payload overflow")?;
+        ensure!(end <= bytes.len(), "truncated EXR scanline payload");
+        let packed = &bytes[pos..end];
+
+        let raw_line: &[u8] = if header.compression == EXR_COMPRESSION_NONE
+            || packed.len() == layout.raw_line_bytes
+        {
+            ensure!(
+                packed.len() == layout.raw_line_bytes,
+                "uncompressed EXR scanline length mismatch"
+            );
+            packed
+        } else {
+            decode_exr_rle_scanline(packed, layout.raw_line_bytes, &mut rle_scratch)?;
+            &rle_scratch
+        };
+
+        let row = usize::try_from(i64::from(y_coord) - i64::from(header.y_min))
+            .context("EXR scanline row index overflow")?;
+        ensure!(!seen_rows[row], "duplicate EXR scanline row {y_coord}");
+        seen_rows[row] = true;
+
+        let r_slice = &raw_line[layout.r.0..];
+        let g_slice = &raw_line[layout.g.0..];
+        let b_slice = &raw_line[layout.b.0..];
+        let dst_row = row * width;
+        for col in 0..width {
+            rgb[dst_row + col] = [
+                read_exr_channel_sample(r_slice, col, layout.r.1),
+                read_exr_channel_sample(g_slice, col, layout.g.1),
+                read_exr_channel_sample(b_slice, col, layout.b.1),
+            ];
+        }
+    }
+
+    Ok(HdrImage {
+        width: header.width,
+        height: header.height,
+        rgb,
+    })
+}
+
+fn push_exr_attr(out: &mut Vec<u8>, name: &str, attr_type: &str, payload: &[u8]) {
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
+    out.extend_from_slice(attr_type.as_bytes());
+    out.push(0);
+    let len = i32::try_from(payload.len()).unwrap_or(0);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(payload);
+}
+
+/// Encode an [`HdrImage`] into an uncompressed 16-bit `HALF` `RGB` single-part scanline
+/// `OpenEXR` (`.exr`) byte buffer.
+#[must_use]
+pub fn encode_exr_hdr(img: &HdrImage) -> Vec<u8> {
+    if img.width == 0 || img.height == 0 {
+        return Vec::new();
+    }
+    let width = img.width as usize;
+    let height = img.height as usize;
+    let x_max = i32::try_from(img.width - 1).unwrap_or(0);
+    let y_max = i32::try_from(img.height - 1).unwrap_or(0);
+
+    let mut chlist = Vec::with_capacity(64);
+    // OpenEXR stores channels in alphabetical order: B, G, R.
+    for name in ["B", "G", "R"] {
+        chlist.extend_from_slice(name.as_bytes());
+        chlist.push(0);
+        chlist.extend_from_slice(&EXR_PIXEL_HALF.to_le_bytes());
+        chlist.extend_from_slice(&[0u8; 4]); // pLinear + 3 reserved bytes
+        chlist.extend_from_slice(&1_i32.to_le_bytes()); // xSampling
+        chlist.extend_from_slice(&1_i32.to_le_bytes()); // ySampling
+    }
+    chlist.push(0);
+
+    let mut box2i = [0u8; 16];
+    box2i[8..12].copy_from_slice(&x_max.to_le_bytes());
+    box2i[12..16].copy_from_slice(&y_max.to_le_bytes());
+
+    let row_bytes = width.saturating_mul(6);
+    let chunk_bytes = 8usize.saturating_add(row_bytes);
+    let mut out =
+        Vec::with_capacity(256 + height.saturating_mul(8) + height.saturating_mul(chunk_bytes));
+    out.extend_from_slice(&EXR_MAGIC);
+    out.extend_from_slice(&2_u32.to_le_bytes());
+
+    push_exr_attr(&mut out, "channels", "chlist", &chlist);
+    push_exr_attr(
+        &mut out,
+        "compression",
+        "compression",
+        &[EXR_COMPRESSION_NONE],
+    );
+    push_exr_attr(&mut out, "dataWindow", "box2i", &box2i);
+    push_exr_attr(&mut out, "displayWindow", "box2i", &box2i);
+    push_exr_attr(&mut out, "lineOrder", "lineOrder", &[0u8]);
+    push_exr_attr(
+        &mut out,
+        "pixelAspectRatio",
+        "float",
+        &1.0_f32.to_le_bytes(),
+    );
+    push_exr_attr(&mut out, "screenWindowCenter", "v2f", &[0u8; 8]);
+    push_exr_attr(
+        &mut out,
+        "screenWindowWidth",
+        "float",
+        &1.0_f32.to_le_bytes(),
+    );
+    out.push(0); // end of header
+
+    let first_chunk_offset = out.len() + height * 8;
+    for row in 0..height {
+        let off = u64::try_from(first_chunk_offset + row * chunk_bytes).unwrap_or(0);
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+
+    let row_bytes_i32 = i32::try_from(row_bytes).unwrap_or(0);
+    for row in 0..height {
+        let y_i32 = i32::try_from(row).unwrap_or(0);
+        out.extend_from_slice(&y_i32.to_le_bytes());
+        out.extend_from_slice(&row_bytes_i32.to_le_bytes());
+        let base = row * width;
+        // Planar channel order matching chlist: B, G, R.
+        for ch_idx in [2usize, 1, 0] {
+            for col in 0..width {
+                let linear = img.rgb.get(base + col).copied().unwrap_or([0.0; 3]);
+                let half = f32_to_f16(sanitize_non_neg(linear[ch_idx]));
+                out.extend_from_slice(&half.to_le_bytes());
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -789,5 +1866,274 @@ mod tests {
         );
         // Truncated pixel payload.
         assert!(decode_rgbe_hdr(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 2\n\0\0").is_err());
+    }
+
+    #[test]
+    fn sh9_energy_conservation_and_hemisphere_directionality() {
+        // Uniform constant radiance must evaluate identically along every direction.
+        let constant = HdrImage {
+            width: 32,
+            height: 16,
+            rgb: vec![[2.5, 1.25, 0.5]; 32 * 16],
+        };
+        let sh_const = constant.compute_sh9();
+        for dir in [
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Z,
+            Vec3::new(1.0, 2.0, -3.0),
+        ] {
+            let got = eval_sh9(&sh_const, dir);
+            assert!((got[0] - 2.5).abs() < 1e-3, "R mismatch: {got:?}");
+            assert!((got[1] - 1.25).abs() < 1e-3, "G mismatch: {got:?}");
+            assert!((got[2] - 0.5).abs() < 1e-3, "B mismatch: {got:?}");
+        }
+
+        // Upper-hemisphere sky = [4.0, 2.0, 1.0], lower hemisphere = [0.0; 3].
+        let mut hemi = HdrImage {
+            width: 64,
+            height: 32,
+            rgb: vec![[0.0; 3]; 64 * 32],
+        };
+        for py in 0..16 {
+            for px in 0..64 {
+                hemi.rgb[py * 64 + px] = [4.0, 2.0, 1.0];
+            }
+        }
+        let sh_hemi = hemi.compute_sh9();
+        let up = eval_sh9(&sh_hemi, Vec3::Y);
+        let horiz = eval_sh9(&sh_hemi, Vec3::X);
+        let down = eval_sh9(&sh_hemi, Vec3::NEG_Y);
+        assert!((up[0] - 4.0).abs() < 0.08, "up={up:?}");
+        assert!((horiz[0] - 2.0).abs() < 0.05, "horiz={horiz:?}");
+        assert!(down[0] < 0.08, "down={down:?}");
+        assert!(up[0] > horiz[0] * 1.8 && horiz[0] > down[0] + 1.5);
+    }
+
+    #[test]
+    fn pmrem_atlas_roughness_mips_decrease_variance_monotonically() {
+        let studio = generate_studio_hdr(128, 64);
+        let prefilter = studio.build_pmrem_atlas(128, 64, PMREM_MIPS);
+        assert_eq!(prefilter.base_width, 128);
+        assert_eq!(prefilter.base_height, 64);
+        assert_eq!(prefilter.mip_count, PMREM_MIPS);
+        assert_eq!(prefilter.pmrem_atlas.width, 128);
+        assert_eq!(prefilter.pmrem_atlas.height, 64 * PMREM_MIPS);
+        assert_eq!(
+            prefilter.pmrem_atlas.rgba.len(),
+            (128 * 64 * PMREM_MIPS * 4) as usize
+        );
+        assert!(prefilter.pmrem_sampler.is_hdr_rgbm);
+
+        // Compute luminance variance in each stacked mip band 0..PMREM_MIPS.
+        let band_pixels = (prefilter.base_width * prefilter.base_height) as usize;
+        let mut variances = Vec::with_capacity(PMREM_MIPS as usize);
+        for mip in 0..PMREM_MIPS as usize {
+            let start = mip * band_pixels * 4;
+            let mut lums = Vec::with_capacity(band_pixels);
+            for p in 0..band_pixels {
+                let off = start + p * 4;
+                let rgb = decode_rgbm_pixel([
+                    prefilter.pmrem_atlas.rgba[off],
+                    prefilter.pmrem_atlas.rgba[off + 1],
+                    prefilter.pmrem_atlas.rgba[off + 2],
+                    prefilter.pmrem_atlas.rgba[off + 3],
+                ]);
+                let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+                lums.push(lum);
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let mean = lums.iter().copied().sum::<f32>() / (lums.len() as f32);
+            #[allow(clippy::cast_precision_loss)]
+            let var =
+                lums.iter().map(|&l| (l - mean) * (l - mean)).sum::<f32>() / (lums.len() as f32);
+            assert!(mean > 0.1, "mip {mip} lost energy: mean={mean}");
+            variances.push(var);
+        }
+        for pair in variances.windows(2) {
+            assert!(
+                pair[0] > pair[1],
+                "PMREM variance must decrease monotonically across mips: {variances:?}"
+            );
+        }
+    }
+
+    fn exr_rle_compress_line(raw: &[u8]) -> Vec<u8> {
+        let len = raw.len();
+        let half = len.div_ceil(2);
+        let mut buf = vec![0u8; len];
+        let mut t1 = 0usize;
+        let mut t2 = half;
+        let mut idx = 0usize;
+        while idx < len {
+            buf[t1] = raw[idx];
+            t1 += 1;
+            idx += 1;
+            if idx < len {
+                buf[t2] = raw[idx];
+                t2 += 1;
+                idx += 1;
+            }
+        }
+        for i in (1..len).rev() {
+            let diff = i32::from(buf[i]) - i32::from(buf[i - 1]) + 384;
+            buf[i] = u8::try_from(diff & 0xff).unwrap_or(0);
+        }
+        let mut packed = Vec::new();
+        let mut pos = 0usize;
+        while pos < len {
+            let mut run = 1usize;
+            while pos + run < len && run < 128 && buf[pos + run] == buf[pos] {
+                run += 1;
+            }
+            if run >= 3 {
+                packed.push(u8::try_from(run - 1).unwrap_or(127));
+                packed.push(buf[pos]);
+                pos += run;
+            } else {
+                let start = pos;
+                pos += 1;
+                while pos < len && pos - start < 128 {
+                    if pos + 2 < len && buf[pos] == buf[pos + 1] && buf[pos] == buf[pos + 2] {
+                        break;
+                    }
+                    pos += 1;
+                }
+                let lit = pos - start;
+                let neg = i8::try_from(-(i16::try_from(lit).unwrap_or(1))).unwrap_or(-1);
+                packed.push(neg.to_le_bytes()[0]);
+                packed.extend_from_slice(&buf[start..pos]);
+            }
+        }
+        if packed.len() >= len {
+            raw.to_vec()
+        } else {
+            packed
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn exr_half_float_and_rle_encode_decode_roundtrip() {
+        // 1. Uncompressed 16-bit HALF RGB round-trip via encode_exr_hdr + decode_exr_hdr.
+        let studio = generate_studio_hdr(16, 8);
+        let encoded = encode_exr_hdr(&studio);
+        assert_eq!(&encoded[0..4], &EXR_MAGIC);
+        let decoded = decode_exr_hdr(&encoded).expect("HALF EXR should decode");
+        assert_eq!(decoded.width, 16);
+        assert_eq!(decoded.height, 8);
+        assert_eq!(decoded.rgb.len(), studio.rgb.len());
+        for (orig, dec) in studio.rgb.iter().zip(&decoded.rgb) {
+            for (&o, &d) in orig.iter().zip(dec) {
+                let tol = (o.abs() * 0.002).max(1e-3);
+                assert!((o - d).abs() <= tol, "HALF EXR mismatch: orig={o} dec={d}");
+            }
+        }
+
+        // 2. 32-bit FLOAT RGBA + RLE compression + non-zero dataWindow origin.
+        let width = 12usize;
+        let height = 4usize;
+        let mut expected = Vec::with_capacity(width * height);
+        for row in 0..height {
+            for col in 0..width {
+                #[allow(clippy::cast_precision_loss)]
+                let r = if col < 6 {
+                    3.25
+                } else {
+                    (row * width + col) as f32 * 0.5
+                };
+                #[allow(clippy::cast_precision_loss)]
+                let g = if col < 6 { 1.5 } else { (row as f32) + 0.125 };
+                let b = 0.75;
+                expected.push([r, g, b]);
+            }
+        }
+
+        let mut chlist = Vec::new();
+        for name in ["A", "B", "G", "R"] {
+            chlist.extend_from_slice(name.as_bytes());
+            chlist.push(0);
+            chlist.extend_from_slice(&EXR_PIXEL_FLOAT.to_le_bytes());
+            chlist.extend_from_slice(&[0u8; 4]);
+            chlist.extend_from_slice(&1_i32.to_le_bytes());
+            chlist.extend_from_slice(&1_i32.to_le_bytes());
+        }
+        chlist.push(0);
+
+        let mut box2i = [0u8; 16];
+        box2i[0..4].copy_from_slice(&10_i32.to_le_bytes());
+        box2i[4..8].copy_from_slice(&20_i32.to_le_bytes());
+        box2i[8..12].copy_from_slice(&21_i32.to_le_bytes());
+        box2i[12..16].copy_from_slice(&23_i32.to_le_bytes());
+
+        let mut exr = Vec::new();
+        exr.extend_from_slice(&EXR_MAGIC);
+        exr.extend_from_slice(&2_u32.to_le_bytes());
+        push_exr_attr(&mut exr, "channels", "chlist", &chlist);
+        push_exr_attr(
+            &mut exr,
+            "compression",
+            "compression",
+            &[EXR_COMPRESSION_RLE],
+        );
+        push_exr_attr(&mut exr, "dataWindow", "box2i", &box2i);
+        exr.push(0);
+
+        let mut chunks = Vec::with_capacity(height);
+        for row in 0..height {
+            let mut raw = Vec::with_capacity(width * 16);
+            // A channel = 1.0
+            for _ in 0..width {
+                raw.extend_from_slice(&1.0_f32.to_le_bytes());
+            }
+            // B, G, R channels
+            for ch_idx in [2usize, 1, 0] {
+                for col in 0..width {
+                    raw.extend_from_slice(&expected[row * width + col][ch_idx].to_le_bytes());
+                }
+            }
+            let packed = exr_rle_compress_line(&raw);
+            assert!(
+                packed.len() < raw.len(),
+                "test scanline should actually exercise RLE decompression"
+            );
+            chunks.push((20 + i32::try_from(row).unwrap(), packed));
+        }
+
+        let mut cur_off = exr.len() + height * 8;
+        for (_, packed) in &chunks {
+            exr.extend_from_slice(&(u64::try_from(cur_off).unwrap()).to_le_bytes());
+            cur_off += 8 + packed.len();
+        }
+        for (y_coord, packed) in chunks {
+            exr.extend_from_slice(&y_coord.to_le_bytes());
+            exr.extend_from_slice(&(i32::try_from(packed.len()).unwrap()).to_le_bytes());
+            exr.extend_from_slice(&packed);
+        }
+
+        let decoded_rle = decode_exr_hdr(&exr).expect("FLOAT RLE EXR should decode");
+        assert_eq!(decoded_rle.width, 12);
+        assert_eq!(decoded_rle.height, 4);
+        for (exp_px, got_px) in expected.iter().zip(&decoded_rle.rgb) {
+            for (&e, &g) in exp_px.iter().zip(got_px) {
+                assert!((e - g).abs() < 1e-6, "FLOAT RLE mismatch: exp={e} got={g}");
+            }
+        }
+
+        // 3. Reject malformed EXR headers (bad magic, tiled flag, unsupported compression).
+        assert!(decode_exr_hdr(b"NOT_EXR!").is_err());
+        let mut tiled = encoded.clone();
+        tiled[5] |= 0x02; // set TILED bit (0x0200)
+        assert!(decode_exr_hdr(&tiled).is_err());
+        let mut bad_zip = encoded;
+        if let Some(pos) = bad_zip
+            .windows(b"compression\0compression\0".len())
+            .position(|w| w == b"compression\0compression\0")
+        {
+            bad_zip[pos + b"compression\0compression\0".len() + 4] = 3; // ZIP
+            assert!(decode_exr_hdr(&bad_zip).is_err());
+        }
     }
 }

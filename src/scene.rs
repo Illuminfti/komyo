@@ -4,10 +4,22 @@ use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of dynamic scene lights supported in [`EnvironmentConfig::lights`].
-pub const MAX_SCENE_LIGHTS: usize = 16;
+pub const MAX_SCENE_LIGHTS: usize = 128;
 
 /// Maximum number of world clipping planes supported in [`EnvironmentConfig::clip_planes`].
 pub const MAX_CLIP_PLANES: usize = 4;
+
+/// Maximum number of compiled custom `KSL` material shader slots (`0..16`).
+pub const MAX_CUSTOM_SHADERS: u32 = 16;
+
+/// Maximum number of GPU morph targets per geometry in [`MorphTargetData`].
+pub const MAX_MORPH_TARGETS: usize = 8;
+
+/// Horizontal tile count for screen-space light culling in [`TileLightGrid`].
+pub const TILE_GRID_X: usize = 16;
+
+/// Vertical tile count for screen-space light culling in [`TileLightGrid`].
+pub const TILE_GRID_Y: usize = 12;
 
 /// Built-in analytic IBL preset indices for [`EnvironmentConfig::ibl_preset`].
 pub const IBL_STUDIO: u8 = 0;
@@ -177,6 +189,8 @@ pub struct Material {
     pub stylized_mode: u8,
     pub stylized_param: f32,
     pub time_phase: f32,
+    pub custom_shader: Option<u32>,
+    pub custom_params: [f32; 8],
 }
 impl Default for Material {
     fn default() -> Self {
@@ -214,6 +228,8 @@ impl Default for Material {
             stylized_mode: STYLIZED_PBR,
             stylized_param: 0.5,
             time_phase: 0.0,
+            custom_shader: None,
+            custom_params: [0.0; 8],
         }
     }
 }
@@ -248,6 +264,7 @@ impl Material {
             || (self.attenuation_color[1] - 1.0).abs() > 1e-4
             || (self.attenuation_color[2] - 1.0).abs() > 1e-4
             || self.stylized_mode != STYLIZED_PBR
+            || self.custom_shader.is_some()
     }
 
     /// Alias for [`Self::has_physical`].
@@ -324,6 +341,16 @@ impl Material {
             self.stylized_mode <= STYLIZED_DISSOLVE,
             "stylized_mode must be in 0..=4"
         );
+        ensure!(
+            self.custom_params.iter().all(|v| v.is_finite()),
+            "custom_params must be finite"
+        );
+        if let Some(slot) = self.custom_shader {
+            ensure!(
+                slot < MAX_CUSTOM_SHADERS,
+                "custom_shader must be in 0..{MAX_CUSTOM_SHADERS}"
+            );
+        }
         for t in self
             .maps()
             .into_iter()
@@ -353,9 +380,11 @@ pub enum LightKind {
     Point = 1,
     #[serde(alias = "Spot")]
     Spot = 2,
+    #[serde(alias = "Area", alias = "rect_area", alias = "rect")]
+    Area = 3,
 }
 
-/// Dynamic directional, point, or spot light stored in [`EnvironmentConfig::lights`].
+/// Dynamic directional, point, spot, or rectangular area light stored in [`EnvironmentConfig::lights`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SceneLight {
@@ -367,6 +396,10 @@ pub struct SceneLight {
     pub range: f32,
     pub inner_cone: f32,
     pub outer_cone: f32,
+    pub area_width: f32,
+    pub area_height: f32,
+    pub area_right: [f32; 3],
+    pub area_up: [f32; 3],
 }
 
 impl Default for SceneLight {
@@ -380,6 +413,10 @@ impl Default for SceneLight {
             range: 10.0,
             inner_cone: 0.35,
             outer_cone: 0.55,
+            area_width: 1.0,
+            area_height: 1.0,
+            area_right: [1.0, 0.0, 0.0],
+            area_up: [0.0, 1.0, 0.0],
         }
     }
 }
@@ -439,6 +476,35 @@ impl SceneLight {
             range,
             inner_cone,
             outer_cone,
+            ..Self::default()
+        }
+    }
+
+    /// Construct a rectangular area light centered at `position`, emitting along `direction`
+    /// with local basis `(right, up)` and dimensions `(width, height)`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn rect_area(
+        position: [f32; 3],
+        direction: [f32; 3],
+        right: [f32; 3],
+        up: [f32; 3],
+        width: f32,
+        height: f32,
+        color: [f32; 3],
+        intensity: f32,
+    ) -> Self {
+        Self {
+            kind: LightKind::Area,
+            position,
+            direction: normalize_or_keep(direction),
+            color,
+            intensity,
+            area_width: width,
+            area_height: height,
+            area_right: normalize_or_keep(right),
+            area_up: normalize_or_keep(up),
+            ..Self::default()
         }
     }
 
@@ -453,21 +519,52 @@ impl SceneLight {
         }
     }
 
+    /// Return a normalized area right basis vector (falls back to `+X` if degenerate).
+    #[must_use]
+    pub fn normalized_area_right(&self) -> [f32; 3] {
+        let vec = Vec3::from_array(self.area_right);
+        if vec.is_finite() && vec.length_squared() > 1e-12 {
+            vec.normalize().to_array()
+        } else {
+            [1.0, 0.0, 0.0]
+        }
+    }
+
+    /// Return a normalized area up basis vector (falls back to `+Y` if degenerate).
+    #[must_use]
+    pub fn normalized_area_up(&self) -> [f32; 3] {
+        let vec = Vec3::from_array(self.area_up);
+        if vec.is_finite() && vec.length_squared() > 1e-12 {
+            vec.normalize().to_array()
+        } else {
+            [0.0, 1.0, 0.0]
+        }
+    }
+
     /// Validate all light fields and geometric constraints.
     ///
     /// # Errors
     /// Rejects non-finite values, negative colors/intensities/ranges, zero directions,
-    /// and invalid spot cone angles.
+    /// invalid spot cone angles, and invalid area light dimensions or basis vectors.
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.position
                 .iter()
                 .chain(&self.direction)
                 .chain(&self.color)
+                .chain(&self.area_right)
+                .chain(&self.area_up)
                 .all(|v| v.is_finite())
-                && [self.intensity, self.range, self.inner_cone, self.outer_cone]
-                    .into_iter()
-                    .all(f32::is_finite),
+                && [
+                    self.intensity,
+                    self.range,
+                    self.inner_cone,
+                    self.outer_cone,
+                    self.area_width,
+                    self.area_height,
+                ]
+                .into_iter()
+                .all(f32::is_finite),
             "non-finite light parameter"
         );
         ensure!(
@@ -475,7 +572,14 @@ impl SceneLight {
             "negative light color or intensity"
         );
         ensure!(self.range >= 0.0, "negative light range");
-        if matches!(self.kind, LightKind::Directional | LightKind::Spot) {
+        ensure!(
+            self.area_width >= 0.0 && self.area_height >= 0.0,
+            "negative area light dimensions"
+        );
+        if matches!(
+            self.kind,
+            LightKind::Directional | LightKind::Spot | LightKind::Area
+        ) {
             ensure!(
                 Vec3::from_array(self.direction).length_squared() > 1e-12,
                 "light direction must be non-zero"
@@ -483,6 +587,17 @@ impl SceneLight {
         }
         if matches!(self.kind, LightKind::Point | LightKind::Spot) {
             ensure!(self.range > 0.0, "point/spot light range must be positive");
+        }
+        if self.kind == LightKind::Area {
+            ensure!(
+                self.area_width > 0.0 && self.area_height > 0.0,
+                "area light width and height must be positive"
+            );
+            ensure!(
+                Vec3::from_array(self.area_right).length_squared() > 1e-12
+                    && Vec3::from_array(self.area_up).length_squared() > 1e-12,
+                "area light basis vectors must be non-zero"
+            );
         }
         ensure!(
             self.inner_cone >= 0.0
@@ -593,6 +708,12 @@ pub struct EnvironmentConfig {
     pub hdr_env_rotation: f32,
     pub shadow_map_size: u32,
     pub spot_shadow_index: Option<u8>,
+    pub shadow_cascades: u8,
+    pub point_shadow_index: Option<u32>,
+    pub ssr_intensity: f32,
+    pub ssr_max_steps: u32,
+    pub oit_enabled: bool,
+    pub bloom_mip_levels: u8,
 }
 
 impl Default for EnvironmentConfig {
@@ -636,6 +757,12 @@ impl Default for EnvironmentConfig {
             hdr_env_rotation: 0.0,
             shadow_map_size: 1024,
             spot_shadow_index: None,
+            shadow_cascades: 1,
+            point_shadow_index: None,
+            ssr_intensity: 0.0,
+            ssr_max_steps: 24,
+            oit_enabled: false,
+            bloom_mip_levels: 3,
         }
     }
 }
@@ -654,11 +781,16 @@ impl EnvironmentConfig {
             && self.hdr_env_texture.is_none()
             && self.shadow_map_size == 1024
             && self.spot_shadow_index.is_none()
+            && self.shadow_cascades == 1
+            && self.point_shadow_index.is_none()
+            && self.ssr_intensity <= 0.0
+            && !self.oit_enabled
+            && self.bloom_mip_levels == 3
             && !self.needs_finish_pro()
     }
 
     /// Returns `true` when the extended finish pass (procedural or `HDR` sky, bloom, alternate
-    /// tonemapper, custom exposure, vignette, chromatic aberration, `SSAO`, depth of field,
+    /// tonemapper, custom exposure, vignette, chromatic aberration, `SSAO`, `SSR`, depth of field,
     /// color grading, or `FXAA`) is required.
     #[must_use]
     pub fn needs_finish_pro(&self) -> bool {
@@ -670,6 +802,7 @@ impl EnvironmentConfig {
             || self.vignette > 0.0
             || self.chromatic_aberration > 0.0
             || self.ssao_intensity > 0.0
+            || self.ssr_intensity > 0.0
             || self.dof_aperture > 0.0
             || self.fxaa
             || (self.saturation - 1.0).abs() > 1e-4
@@ -678,10 +811,10 @@ impl EnvironmentConfig {
     }
 
     /// Returns `true` when the finish pass requires a resolved depth buffer
-    /// (screen-space ambient occlusion or depth of field).
+    /// (screen-space ambient occlusion, screen-space reflections, or depth of field).
     #[must_use]
     pub fn needs_depth_resolve(&self) -> bool {
-        self.ssao_intensity > 0.0 || self.dof_aperture > 0.0
+        self.ssao_intensity > 0.0 || self.ssr_intensity > 0.0 || self.dof_aperture > 0.0
     }
 
     /// Return a unit sun direction vector for procedural sky rendering.
@@ -760,12 +893,17 @@ impl EnvironmentConfig {
             ("contrast", self.contrast, 0.5, 2.0),
             ("temperature", self.temperature, -1.0, 1.0),
             ("hdr_env_intensity", self.hdr_env_intensity, 0.0, 10.0),
+            ("ssr_intensity", self.ssr_intensity, 0.0, 1.0),
         ] {
             ensure!(
                 val.is_finite() && (min..=max).contains(&val),
                 "{name} must be in {min}..={max}"
             );
         }
+        self.validate_post_and_shadows()
+    }
+
+    fn validate_post_and_shadows(&self) -> Result<()> {
         ensure!(
             self.clip_planes.len() <= MAX_CLIP_PLANES,
             "too many clip planes (max {MAX_CLIP_PLANES})"
@@ -782,13 +920,456 @@ impl EnvironmentConfig {
             matches!(self.shadow_map_size, 512 | 1024 | 2048),
             "shadow_map_size must be 512, 1024, or 2048"
         );
+        ensure!(
+            matches!(self.shadow_cascades, 1 | 3),
+            "shadow_cascades must be 1 or 3"
+        );
+        ensure!(
+            (4..=64).contains(&self.ssr_max_steps),
+            "ssr_max_steps must be in 4..=64"
+        );
+        ensure!(
+            (1..=5).contains(&self.bloom_mip_levels),
+            "bloom_mip_levels must be in 1..=5"
+        );
         if let Some(idx) = self.spot_shadow_index {
             ensure!(
                 usize::from(idx) < MAX_SCENE_LIGHTS,
                 "spot_shadow_index must be < {MAX_SCENE_LIGHTS}"
             );
         }
+        if let Some(idx) = self.point_shadow_index {
+            ensure!(
+                usize::try_from(idx).is_ok_and(|i| i < MAX_SCENE_LIGHTS),
+                "point_shadow_index must be < {MAX_SCENE_LIGHTS}"
+            );
+        }
         Ok(())
+    }
+}
+
+/// Flat GPU-ready morph target delta buffers for one [`Geometry`].
+///
+/// Layout is target-major: `target * vertex_count + vert_idx`. `normal_deltas` is either empty
+/// or has the exact same length as `position_deltas`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MorphTargetData {
+    pub target_count: usize,
+    pub position_deltas: Vec<[f32; 3]>,
+    pub normal_deltas: Vec<[f32; 3]>,
+    pub weights: Vec<f32>,
+}
+
+impl MorphTargetData {
+    /// Validate target count, buffer lengths against `vertex_count`, and finite values.
+    ///
+    /// # Errors
+    /// Rejects more than [`MAX_MORPH_TARGETS`] targets, length mismatches, or non-finite values.
+    pub fn validate(&self, vertex_count: usize) -> Result<()> {
+        ensure!(
+            self.target_count <= MAX_MORPH_TARGETS,
+            "too many morph targets (max {MAX_MORPH_TARGETS})"
+        );
+        let expected = self
+            .target_count
+            .checked_mul(vertex_count)
+            .ok_or_else(|| anyhow::anyhow!("morph target delta size overflow"))?;
+        ensure!(
+            self.position_deltas.len() == expected,
+            "morph position_deltas length mismatch"
+        );
+        ensure!(
+            self.normal_deltas.is_empty() || self.normal_deltas.len() == expected,
+            "morph normal_deltas length mismatch"
+        );
+        ensure!(
+            self.weights.len() == self.target_count,
+            "morph weights length mismatch"
+        );
+        ensure!(
+            self.position_deltas
+                .iter()
+                .chain(&self.normal_deltas)
+                .flatten()
+                .all(|v| v.is_finite()),
+            "non-finite morph target delta"
+        );
+        ensure!(
+            self.weights.iter().all(|w| w.is_finite()),
+            "non-finite morph target weights"
+        );
+        Ok(())
+    }
+
+    /// Returns `true` if any target weight is non-zero (`|w| > 1e-6`).
+    #[must_use]
+    pub fn has_active_weights(&self) -> bool {
+        self.weights.iter().any(|w| w.abs() > 1e-6)
+    }
+
+    /// Evaluate the morphed `(position, normal)` for vertex `vert_idx` of a mesh with
+    /// `vertex_count` vertices.
+    #[must_use]
+    pub fn eval_vertex(
+        &self,
+        vertex_count: usize,
+        vert_idx: usize,
+        base_pos: [f32; 3],
+        base_norm: [f32; 3],
+    ) -> ([f32; 3], [f32; 3]) {
+        let mut pos = base_pos;
+        let mut norm = base_norm;
+        let has_normals = !self.normal_deltas.is_empty();
+        for (target_idx, &weight) in self.weights.iter().enumerate() {
+            if weight.abs() <= 1e-6 {
+                continue;
+            }
+            let delta_idx = target_idx.saturating_mul(vertex_count) + vert_idx;
+            if let Some(dp) = self.position_deltas.get(delta_idx) {
+                pos[0] += dp[0] * weight;
+                pos[1] += dp[1] * weight;
+                pos[2] += dp[2] * weight;
+            }
+            if has_normals && let Some(dn) = self.normal_deltas.get(delta_idx) {
+                norm[0] += dn[0] * weight;
+                norm[1] += dn[1] * weight;
+                norm[2] += dn[2] * weight;
+            }
+        }
+        if has_normals {
+            let vec = Vec3::from_array(norm);
+            norm = if vec.is_finite() && vec.length_squared() > 1e-12 {
+                vec.normalize().to_array()
+            } else {
+                base_norm
+            };
+        }
+        (pos, norm)
+    }
+}
+
+/// Screen-space `16x12` tile light culling bitmask grid supporting up to [`MAX_SCENE_LIGHTS`] lights.
+///
+/// Tiles are stored in row-major `NDC` order: `index = ty * TILE_GRID_X + tx`, where `tx = 0` is
+/// the left edge (`ndc_x = -1`), `tx = TILE_GRID_X - 1` is the right edge (`ndc_x = +1`),
+/// `ty = 0` is the bottom edge (`ndc_y = -1`), and `ty = TILE_GRID_Y - 1` is the top edge
+/// (`ndc_y = +1`). Each tile packs 128 light bits across `[u32; 4]` (`word = i / 32`, `bit = i % 32`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileLightGrid {
+    pub masks: [[u32; 4]; TILE_GRID_X * TILE_GRID_Y],
+    pub active_count: usize,
+}
+
+impl Default for TileLightGrid {
+    fn default() -> Self {
+        Self {
+            masks: [[0; 4]; TILE_GRID_X * TILE_GRID_Y],
+            active_count: 0,
+        }
+    }
+}
+
+impl TileLightGrid {
+    /// Return the 128-bit mask `[u32; 4]` for tile `(tx, ty)`, or zeros if out of bounds.
+    #[must_use]
+    pub fn tile_mask(&self, tx: usize, ty: usize) -> [u32; 4] {
+        if tx < TILE_GRID_X && ty < TILE_GRID_Y {
+            self.masks[ty * TILE_GRID_X + tx]
+        } else {
+            [0; 4]
+        }
+    }
+
+    /// Returns `true` if `light_idx` affects tile `(tx, ty)`.
+    #[must_use]
+    pub fn tile_has_light(&self, tx: usize, ty: usize, light_idx: usize) -> bool {
+        if tx >= TILE_GRID_X || ty >= TILE_GRID_Y || light_idx >= MAX_SCENE_LIGHTS {
+            return false;
+        }
+        let word = light_idx >> 5;
+        let bit = 1_u32 << (light_idx & 31);
+        (self.masks[ty * TILE_GRID_X + tx][word] & bit) != 0
+    }
+
+    /// Return the number of lights active in tile `(tx, ty)`.
+    #[must_use]
+    pub fn tile_light_count(&self, tx: usize, ty: usize) -> u32 {
+        let mask = self.tile_mask(tx, ty);
+        mask[0].count_ones() + mask[1].count_ones() + mask[2].count_ones() + mask[3].count_ones()
+    }
+}
+
+fn project_axis_tangent_bounds(
+    coord: f32,
+    depth: f32,
+    radius: f32,
+    proj_axis: f32,
+    proj_z_off: f32,
+    w_scale: f32,
+) -> (f32, f32) {
+    let dist_sq = coord * coord + depth * depth;
+    let rad_sq = radius * radius;
+    if dist_sq <= rad_sq {
+        return (-1.0, 1.0);
+    }
+    let tangent = (dist_sq - rad_sq).sqrt();
+    let lo_num = coord * tangent - depth * radius;
+    let lo_den = depth * tangent + coord * radius;
+    let hi_num = coord * tangent + depth * radius;
+    let hi_den = depth * tangent - coord * radius;
+
+    let inv_w = 1.0 / w_scale;
+    let lo_raw = if lo_den > 1e-6 {
+        (proj_axis * (lo_num / lo_den) + proj_z_off) * inv_w
+    } else {
+        -1.0
+    };
+    let hi_raw = if hi_den > 1e-6 {
+        (proj_axis * (hi_num / hi_den) + proj_z_off) * inv_w
+    } else {
+        1.0
+    };
+    if proj_axis >= 0.0 {
+        (lo_raw, hi_raw)
+    } else {
+        (hi_raw, lo_raw)
+    }
+}
+
+fn project_sphere_ndc_aabb(
+    center_view: Vec3,
+    radius: f32,
+    proj: Mat4,
+) -> Option<(f32, f32, f32, f32)> {
+    if !center_view.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+
+    let is_perspective = proj.z_axis.w.abs() > 1e-6 && proj.w_axis.w.abs() < 1e-6;
+    if is_perspective {
+        let sign_z = if proj.z_axis.w < 0.0 {
+            -1.0_f32
+        } else {
+            1.0_f32
+        };
+        let z_fwd = center_view.z * sign_z;
+        if z_fwd + radius <= 0.0 {
+            return None;
+        }
+        // Standard forward-Z finite far plane cull (valid for both 0..1 WebGPU and -1..1 GL).
+        let nearest_fwd = z_fwd - radius;
+        if nearest_fwd > 0.0 && proj.z_axis.z * sign_z > 0.0 {
+            let near_z_view = nearest_fwd * sign_z;
+            let clip_z = proj.z_axis.z * near_z_view + proj.w_axis.z;
+            let clip_w = proj.z_axis.w * near_z_view;
+            if clip_w > 0.0 && clip_z > clip_w {
+                return None;
+            }
+        }
+        let w_scale = proj.z_axis.w * sign_z;
+        if w_scale.abs() <= 1e-6 {
+            return Some((-1.0, 1.0, -1.0, 1.0));
+        }
+        let (min_x, max_x) = project_axis_tangent_bounds(
+            center_view.x,
+            z_fwd,
+            radius,
+            proj.x_axis.x,
+            proj.z_axis.x * sign_z,
+            w_scale,
+        );
+        let (min_y, max_y) = project_axis_tangent_bounds(
+            center_view.y,
+            z_fwd,
+            radius,
+            proj.y_axis.y,
+            proj.z_axis.y * sign_z,
+            w_scale,
+        );
+        if max_x < -1.0
+            || min_x > 1.0
+            || max_y < -1.0
+            || min_y > 1.0
+            || min_x > max_x
+            || min_y > max_y
+        {
+            return None;
+        }
+        return Some((min_x, max_x, min_y, max_y));
+    }
+
+    project_general_aabb_ndc(center_view, radius, proj)
+}
+
+fn project_general_aabb_ndc(
+    center_view: Vec3,
+    radius: f32,
+    proj: Mat4,
+) -> Option<(f32, f32, f32, f32)> {
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut any_in_front = false;
+    let mut any_behind = false;
+    let mut all_beyond_far = true;
+    for sx in [-radius, radius] {
+        for sy in [-radius, radius] {
+            for sz in [-radius, radius] {
+                let corner = Vec3::new(center_view.x + sx, center_view.y + sy, center_view.z + sz);
+                let clip = proj * corner.extend(1.0);
+                if !clip.is_finite() || clip.w <= 1e-6 {
+                    any_behind = true;
+                } else {
+                    any_in_front = true;
+                    let inv_w = 1.0 / clip.w;
+                    let ndc_x = clip.x * inv_w;
+                    let ndc_y = clip.y * inv_w;
+                    let ndc_z = clip.z * inv_w;
+                    min_x = min_x.min(ndc_x);
+                    max_x = max_x.max(ndc_x);
+                    min_y = min_y.min(ndc_y);
+                    max_y = max_y.max(ndc_y);
+                    if ndc_z <= 1.0 {
+                        all_beyond_far = false;
+                    }
+                }
+            }
+        }
+    }
+    if !any_in_front {
+        return None;
+    }
+    if any_behind {
+        return Some((-1.0, 1.0, -1.0, 1.0));
+    }
+    if all_beyond_far
+        || max_x < -1.0
+        || min_x > 1.0
+        || max_y < -1.0
+        || min_y > 1.0
+        || min_x > max_x
+        || min_y > max_y
+    {
+        return None;
+    }
+    Some((min_x, max_x, min_y, max_y))
+}
+
+#[inline]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn ndc_to_tile(ndc: f32, grid_dim: usize) -> usize {
+    let clamped = ndc.clamp(-1.0, 1.0) * 0.5 + 0.5;
+    let scaled = (clamped * (grid_dim as f32)).floor();
+    let idx = if scaled <= 0.0 { 0 } else { scaled as usize };
+    idx.min(grid_dim - 1)
+}
+
+/// Fill a caller-provided screen-space `grid_x x grid_y` tile light mask buffer (`[u32; 4]`
+/// per tile, row-major in `NDC` order) for up to [`MAX_SCENE_LIGHTS`] dynamic lights.
+pub fn build_tile_light_grid_into(
+    lights: &[SceneLight],
+    view: Mat4,
+    proj: Mat4,
+    grid_x: usize,
+    grid_y: usize,
+    masks: &mut [[u32; 4]],
+) -> usize {
+    let tile_count = grid_x.saturating_mul(grid_y);
+    let out_len = tile_count.min(masks.len());
+    let out = &mut masks[..out_len];
+    out.fill([0; 4]);
+    let active_count = lights.len().min(MAX_SCENE_LIGHTS);
+    if active_count == 0 || grid_x == 0 || grid_y == 0 || out.len() < tile_count {
+        return active_count;
+    }
+
+    let view_scale = view
+        .x_axis
+        .truncate()
+        .length()
+        .max(view.y_axis.truncate().length())
+        .max(view.z_axis.truncate().length());
+    let valid_matrices =
+        view.is_finite() && proj.is_finite() && view_scale.is_finite() && view_scale > 1e-6;
+
+    for (light_idx, light) in lights.iter().take(active_count).enumerate() {
+        if !light.intensity.is_finite()
+            || light.intensity <= 0.0
+            || light.color.iter().all(|&c| !c.is_finite() || c <= 0.0)
+        {
+            continue;
+        }
+        let word = light_idx >> 5;
+        let bit = 1_u32 << (light_idx & 31);
+
+        let full_screen = !valid_matrices
+            || match light.kind {
+                LightKind::Directional => true,
+                LightKind::Area => light.range <= 0.0,
+                LightKind::Point | LightKind::Spot => false,
+            };
+
+        if full_screen {
+            for tile in out.iter_mut() {
+                tile[word] |= bit;
+            }
+            continue;
+        }
+
+        let world_radius = match light.kind {
+            LightKind::Point | LightKind::Spot => light.range,
+            LightKind::Area => {
+                let half_diag = 0.5
+                    * (light.area_width * light.area_width + light.area_height * light.area_height)
+                        .sqrt();
+                light.range + half_diag
+            }
+            LightKind::Directional => 0.0,
+        };
+        if !world_radius.is_finite() || world_radius <= 0.0 {
+            continue;
+        }
+
+        let center_view = view.transform_point3(Vec3::from_array(light.position));
+        let Some((min_x, max_x, min_y, max_y)) =
+            project_sphere_ndc_aabb(center_view, world_radius * view_scale, proj)
+        else {
+            continue;
+        };
+
+        let tx0 = ndc_to_tile(min_x, grid_x);
+        let tx1 = ndc_to_tile(max_x, grid_x);
+        let ty0 = ndc_to_tile(min_y, grid_y);
+        let ty1 = ndc_to_tile(max_y, grid_y);
+        for ty in ty0..=ty1 {
+            let row = ty * grid_x;
+            for tx in tx0..=tx1 {
+                out[row + tx][word] |= bit;
+            }
+        }
+    }
+
+    active_count
+}
+
+/// Build a conservative screen-space `16x12` [`TileLightGrid`] packing up to [`MAX_SCENE_LIGHTS`]
+/// dynamic lights into `[u32; 4]` bitmasks per tile.
+///
+/// Directional lights mark every tile. Point, spot, and bounded area lights project their
+/// bounding sphere conservatively into `NDC` (`[-1, 1] x [-1, 1]`) and mark only overlapping tiles.
+#[must_use]
+pub fn build_tile_light_grid(lights: &[SceneLight], view: Mat4, proj: Mat4) -> TileLightGrid {
+    let mut masks = [[0; 4]; TILE_GRID_X * TILE_GRID_Y];
+    let active_count =
+        build_tile_light_grid_into(lights, view, proj, TILE_GRID_X, TILE_GRID_Y, &mut masks);
+    TileLightGrid {
+        masks,
+        active_count,
     }
 }
 
@@ -943,6 +1524,9 @@ pub struct Scene {
     pub warnings: Vec<String>,
     pub environment: EnvironmentConfig,
     pub morph_targets: Vec<MorphTargetMesh>,
+    /// Sparse per-geometry GPU morph target buffers indexed by [`Instance::geometry`].
+    /// Empty by default so scenes without GPU morph targets incur zero overhead.
+    pub gpu_morph_targets: Vec<Option<MorphTargetData>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1047,6 +1631,15 @@ impl Scene {
         for morph in &self.morph_targets {
             morph.validate(&self.geometries)?;
         }
+        ensure!(
+            self.gpu_morph_targets.len() <= self.geometries.len(),
+            "gpu_morph_targets exceeds geometries length"
+        );
+        for (geom_idx, morph) in self.gpu_morph_targets.iter().enumerate() {
+            if let Some(data) = morph {
+                data.validate(self.geometries[geom_idx].vertices.len())?;
+            }
+        }
         Ok(())
     }
 
@@ -1134,6 +1727,51 @@ impl Scene {
             .get_mut(morph.geometry)
             .ok_or_else(|| anyhow::anyhow!("invalid morph target geometry index"))?;
         morph.apply_weights(geom, weights)
+    }
+
+    /// Attach GPU [`MorphTargetData`] to `self.geometries[geom_idx]`.
+    ///
+    /// # Errors
+    /// Rejects out-of-range geometry indices or invalid morph target buffer sizes/values.
+    pub fn set_morph_targets(&mut self, geom_idx: usize, data: MorphTargetData) -> Result<()> {
+        let geom = self
+            .geometries
+            .get(geom_idx)
+            .ok_or_else(|| anyhow::anyhow!("unknown geometry index"))?;
+        data.validate(geom.vertices.len())?;
+        if self.gpu_morph_targets.len() <= geom_idx {
+            self.gpu_morph_targets.resize(geom_idx + 1, None);
+        }
+        self.gpu_morph_targets[geom_idx] = Some(data);
+        Ok(())
+    }
+
+    /// Update active GPU morph target weights for `self.geometries[geom_idx]`.
+    ///
+    /// # Errors
+    /// Rejects non-finite weights or a geometry without attached [`MorphTargetData`].
+    pub fn set_morph_weights(&mut self, geom_idx: usize, weights: &[f32]) -> Result<()> {
+        ensure!(
+            weights.iter().all(|w| w.is_finite()),
+            "non-finite morph target weights"
+        );
+        let morph = self
+            .gpu_morph_targets
+            .get_mut(geom_idx)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| anyhow::anyhow!("geometry has no morph targets"))?;
+        morph.weights.fill(0.0);
+        let copy_len = weights.len().min(morph.target_count);
+        morph.weights[..copy_len].copy_from_slice(&weights[..copy_len]);
+        Ok(())
+    }
+
+    /// Borrow GPU [`MorphTargetData`] attached to `geom_idx`, if present.
+    #[must_use]
+    pub fn morph_targets_for(&self, geom_idx: usize) -> Option<&MorphTargetData> {
+        self.gpu_morph_targets
+            .get(geom_idx)
+            .and_then(Option::as_ref)
     }
 
     /// The local AABBs are transformed using the absolute linear transform,
@@ -1752,11 +2390,387 @@ mod tests {
                 ..EnvironmentConfig::default()
             },
             EnvironmentConfig {
-                spot_shadow_index: Some(16),
+                spot_shadow_index: Some(128),
                 ..EnvironmentConfig::default()
             },
         ] {
             assert!(bad_env.validate().is_err());
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn apex_area_light_environment_material_and_serde_backcompat() {
+        // Legacy empty JSON deserializes with exact backwards-compatible defaults.
+        let env: EnvironmentConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(env, EnvironmentConfig::default());
+        assert!(env.is_legacy_default());
+        assert!(!env.needs_finish_pro());
+        assert!(!env.needs_depth_resolve());
+        assert_eq!(env.shadow_cascades, 1);
+        assert_eq!(env.point_shadow_index, None);
+        assert!(env.ssr_intensity.abs() <= f32::EPSILON);
+        assert_eq!(env.ssr_max_steps, 24);
+        assert!(!env.oit_enabled);
+        assert_eq!(env.bloom_mip_levels, 3);
+
+        // Area light construction, aliases, and validation.
+        let area = SceneLight::rect_area(
+            [0.0, 4.0, 0.0],
+            [0.0, -2.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 0.0, 3.0],
+            2.5,
+            1.25,
+            [1.0, 0.9, 0.8],
+            6.0,
+        );
+        assert_eq!(area.kind, LightKind::Area);
+        assert!((Vec3::from_array(area.direction).length() - 1.0).abs() < 1e-5);
+        assert!((Vec3::from_array(area.area_right).length() - 1.0).abs() < 1e-5);
+        assert!((Vec3::from_array(area.area_up).length() - 1.0).abs() < 1e-5);
+        area.validate().unwrap();
+
+        for alias in [
+            r#"{"kind":"area"}"#,
+            r#"{"kind":"rect_area"}"#,
+            r#"{"kind":"rect"}"#,
+        ] {
+            let parsed: SceneLight = serde_json::from_str(alias).unwrap();
+            assert_eq!(parsed.kind, LightKind::Area);
+            assert!((parsed.area_width - 1.0).abs() < 1e-6);
+            assert!((parsed.area_height - 1.0).abs() < 1e-6);
+            parsed.validate().unwrap();
+        }
+
+        // Invalid area light cases rejected.
+        for bad in [
+            SceneLight::rect_area(
+                [0.0; 3],
+                [0.0, -1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                0.0,
+                1.0,
+                [1.0; 3],
+                1.0,
+            ),
+            SceneLight::rect_area(
+                [0.0; 3],
+                [0.0, -1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                1.0,
+                -0.5,
+                [1.0; 3],
+                1.0,
+            ),
+            SceneLight::rect_area(
+                [0.0; 3],
+                [0.0, -1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                f32::NAN,
+                1.0,
+                [1.0; 3],
+                1.0,
+            ),
+            SceneLight::rect_area(
+                [0.0; 3],
+                [0.0; 3],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                1.0,
+                1.0,
+                [1.0; 3],
+                1.0,
+            ),
+            SceneLight::rect_area(
+                [0.0; 3],
+                [0.0, -1.0, 0.0],
+                [0.0; 3],
+                [0.0, 0.0, 1.0],
+                1.0,
+                1.0,
+                [1.0; 3],
+                1.0,
+            ),
+        ] {
+            assert!(bad.validate().is_err());
+        }
+
+        // Apex EnvironmentConfig fields + 128 lights support.
+        let apex_env = EnvironmentConfig {
+            lights: vec![area; MAX_SCENE_LIGHTS],
+            shadow_cascades: 3,
+            point_shadow_index: Some(127),
+            ssr_intensity: 0.6,
+            ssr_max_steps: 48,
+            oit_enabled: true,
+            bloom_mip_levels: 5,
+            ..EnvironmentConfig::default()
+        };
+        assert!(!apex_env.is_legacy_default());
+        assert!(apex_env.needs_finish_pro());
+        assert!(apex_env.needs_depth_resolve());
+        apex_env.validate().unwrap();
+
+        let json = serde_json::to_string(&apex_env).unwrap();
+        let roundtrip: EnvironmentConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, apex_env);
+
+        for bad_env in [
+            EnvironmentConfig {
+                shadow_cascades: 2,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                point_shadow_index: Some(128),
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                ssr_intensity: 1.5,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                ssr_max_steps: 2,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                ssr_max_steps: 65,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                bloom_mip_levels: 0,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                bloom_mip_levels: 6,
+                ..EnvironmentConfig::default()
+            },
+        ] {
+            assert!(bad_env.validate().is_err());
+        }
+
+        // Material custom_shader + custom_params validation.
+        let ksl_mat = Material {
+            custom_shader: Some(3),
+            custom_params: [1.0, 2.0, 3.0, 4.0, 0.5, 0.25, 0.0, -1.0],
+            ..Material::default()
+        };
+        assert!(ksl_mat.has_physical());
+        ksl_mat.validate(0).unwrap();
+        let mat_json = serde_json::to_string(&ksl_mat).unwrap();
+        let mat_rt: Material = serde_json::from_str(&mat_json).unwrap();
+        assert_eq!(mat_rt, ksl_mat);
+
+        assert!(
+            Material {
+                custom_shader: Some(16),
+                ..Material::default()
+            }
+            .validate(0)
+            .is_err()
+        );
+        assert!(
+            Material {
+                custom_params: [f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ..Material::default()
+            }
+            .validate(0)
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn gpu_morph_target_data_validation_and_eval() {
+        let mut scene = Scene {
+            geometries: vec![Geometry {
+                vertices: vec![
+                    Vertex {
+                        position: [0.0, 0.0, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                        uv: [0.0; 2],
+                        color: [1.0; 4],
+                    },
+                    Vertex {
+                        position: [1.0, 0.0, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                        uv: [0.0; 2],
+                        color: [1.0; 4],
+                    },
+                    Vertex {
+                        position: [0.0, 0.0, 1.0],
+                        normal: [0.0, 1.0, 0.0],
+                        uv: [0.0; 2],
+                        color: [1.0; 4],
+                    },
+                ],
+                indices: vec![0, 1, 2],
+            }],
+            materials: vec![Material::default()],
+            instances: vec![Instance::default()],
+            ..Scene::default()
+        };
+        assert!(scene.morph_targets_for(0).is_none());
+
+        let data = MorphTargetData {
+            target_count: 2,
+            position_deltas: vec![
+                [0.0, 2.0, 0.0],
+                [0.0, 2.0, 0.0],
+                [0.0, 2.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ],
+            normal_deltas: vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ],
+            weights: vec![0.0, 0.0],
+        };
+        scene.set_morph_targets(0, data).unwrap();
+        scene.validate().unwrap();
+        assert!(!scene.morph_targets_for(0).unwrap().has_active_weights());
+
+        scene.set_morph_weights(0, &[0.5, 1.0]).unwrap();
+        let morph = scene.morph_targets_for(0).unwrap();
+        assert!(morph.has_active_weights());
+        let (pos, norm) = morph.eval_vertex(3, 0, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        assert!((pos[0] - 1.0).abs() < 1e-6);
+        assert!((pos[1] - 1.0).abs() < 1e-6);
+        assert!((Vec3::from_array(norm).length() - 1.0).abs() < 1e-5);
+        assert!(norm[0] > 0.7 && norm[1] > 0.7);
+
+        // Reject invalid morph data: wrong length, > MAX_MORPH_TARGETS, NaN weights, bad geom idx.
+        assert!(
+            scene
+                .set_morph_targets(
+                    0,
+                    MorphTargetData {
+                        target_count: 1,
+                        position_deltas: vec![[0.0; 3]; 2],
+                        normal_deltas: Vec::new(),
+                        weights: vec![0.0],
+                    }
+                )
+                .is_err()
+        );
+        assert!(
+            scene
+                .set_morph_targets(
+                    0,
+                    MorphTargetData {
+                        target_count: MAX_MORPH_TARGETS + 1,
+                        position_deltas: vec![[0.0; 3]; (MAX_MORPH_TARGETS + 1) * 3],
+                        normal_deltas: Vec::new(),
+                        weights: vec![0.0; MAX_MORPH_TARGETS + 1],
+                    }
+                )
+                .is_err()
+        );
+        assert!(scene.set_morph_weights(0, &[f32::NAN]).is_err());
+        assert!(scene.set_morph_weights(5, &[0.5]).is_err());
+    }
+
+    #[test]
+    fn tile_light_grid_128_lights_culling_accuracy() {
+        let view = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::Y);
+        let proj = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 16.0 / 9.0, 0.1, 100.0);
+
+        // Light 0: directional -> hits all 192 tiles.
+        // Light 1: small point light near top-right corner at z=0 (ndc ~ (+0.5, +0.5)).
+        // Light 2: small point light near bottom-left corner at z=0 (ndc ~ (-0.5, -0.5)).
+        // Light 3: point light behind camera at z=+20 -> culled from all tiles!
+        // Light 4: point light far off-screen right at x=+100, z=0 -> culled from all tiles!
+        // Light 5..127: fill remaining 123 slots with localized lights across the frustum.
+        let mut lights = Vec::with_capacity(MAX_SCENE_LIGHTS);
+        lights.push(SceneLight::directional([0.0, -1.0, 0.0], [1.0; 3], 1.5));
+        lights.push(SceneLight::point(
+            [8.0, 4.5, 0.0],
+            [1.0, 0.5, 0.2],
+            5.0,
+            1.5,
+        ));
+        lights.push(SceneLight::point(
+            [-8.0, -4.5, 0.0],
+            [0.2, 0.5, 1.0],
+            5.0,
+            1.5,
+        ));
+        lights.push(SceneLight::point([0.0, 0.0, 20.0], [1.0; 3], 5.0, 2.0));
+        lights.push(SceneLight::point([100.0, 0.0, 0.0], [1.0; 3], 5.0, 2.0));
+        for idx in 5..MAX_SCENE_LIGHTS {
+            #[allow(clippy::cast_precision_loss)]
+            let phase = idx as f32;
+            let pos_x = (phase * 0.73).sin() * 14.0;
+            let pos_y = (phase * 1.17).cos() * 8.0;
+            lights.push(SceneLight::point(
+                [pos_x, pos_y, 0.0],
+                [1.0, 0.8, 0.6],
+                3.0,
+                1.2,
+            ));
+        }
+
+        let grid = build_tile_light_grid(&lights, view, proj);
+        assert_eq!(grid.active_count, MAX_SCENE_LIGHTS);
+
+        // Directional light 0 is active in every single tile.
+        for ty in 0..TILE_GRID_Y {
+            for tx in 0..TILE_GRID_X {
+                assert!(grid.tile_has_light(tx, ty, 0));
+                // Behind-camera light 3 and far off-screen light 4 are active in zero tiles.
+                assert!(!grid.tile_has_light(tx, ty, 3));
+                assert!(!grid.tile_has_light(tx, ty, 4));
+            }
+        }
+
+        // Light 1 (top-right: ndc_x ~ 8/(10*16/9) = +0.45, ndc_y ~ +0.45) hits top-right, NOT bottom-left.
+        assert!(grid.tile_has_light(11, 8, 1));
+        assert!(!grid.tile_has_light(0, 0, 1));
+
+        // Light 2 (bottom-left: ndc_x ~ -0.45, ndc_y ~ -0.45) hits bottom-left, NOT top-right.
+        assert!(grid.tile_has_light(4, 3, 2));
+        assert!(!grid.tile_has_light(15, 11, 2));
+
+        // Highest bit (light 127) works in word 3 bit 31, and average lights/tile << 128.
+        let mut area_lights = lights;
+        area_lights[127] = SceneLight::rect_area(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            2.0,
+            1.0,
+            [1.0; 3],
+            4.0,
+        );
+        area_lights[127].range = 1.5;
+        let grid = build_tile_light_grid(&area_lights, view, proj);
+        assert!(grid.tile_has_light(TILE_GRID_X / 2, TILE_GRID_Y / 2, 127));
+        assert!(!grid.tile_has_light(0, 0, 127));
+
+        let total_hits: u32 = (0..TILE_GRID_Y)
+            .flat_map(|ty| (0..TILE_GRID_X).map(move |tx| grid.tile_light_count(tx, ty)))
+            .sum();
+        let tile_count = f64::from(u32::try_from(TILE_GRID_X * TILE_GRID_Y).unwrap());
+        let avg_per_tile = f64::from(total_hits) / tile_count;
+        assert!(
+            avg_per_tile < 32.0,
+            "localized 128-light scene should cull tightly, got avg {avg_per_tile} lights/tile"
+        );
+
+        // Orthographic projection fallback also culls localized lights cleanly.
+        let ortho = Mat4::orthographic_rh(-10.0, 10.0, -10.0, 10.0, 0.1, 100.0);
+        let ortho_grid = build_tile_light_grid(&area_lights[..5], view, ortho);
+        assert!(ortho_grid.tile_has_light(0, 0, 0));
+        assert!(!ortho_grid.tile_has_light(0, 0, 3));
+        assert!(!ortho_grid.tile_has_light(0, 0, 4));
     }
 }

@@ -28,7 +28,7 @@ export type LightPreset = 'studio' | 'sunset' | 'moon' | 'ink' | 0 | 1 | 2 | 3;
 export type IblPreset = 'studio' | 'sky' | 'sunset' | 'night' | 0 | 1 | 2 | 3;
 
 /** Dynamic scene light kind. */
-export type LightKind = 'directional' | 'dir' | 'point' | 'spot';
+export type LightKind = 'directional' | 'dir' | 'point' | 'spot' | 'area' | 'rect_area' | 'rect';
 
 /** Procedural sky dome mode. */
 export type SkyMode = 'backdrop' | 'studio' | 'atmospheric' | 'sunset' | 'night' | 'night_stars' | 'solid';
@@ -137,6 +137,9 @@ export interface KomyoMaterial {
   stylized_mode: number;
   stylized_param: number;
   time_phase: number;
+  custom_shader: number | null;
+  custom_params: number[];
+  base_map: { texture: number; offset: [number, number]; scale: [number, number]; rotation: number } | null;
   texture: ProceduralTextureName | null;
   texture_scale: number;
   texture_size: number;
@@ -228,6 +231,14 @@ export interface MaterialPatch {
   tex_seed?: number;
   textureSeed?: number;
   texture_seed?: number;
+  customShader?: number | null;
+  custom_shader?: number | null;
+  shader?: number | null;
+  customParams?: number[];
+  custom_params?: number[];
+  params?: number[];
+  baseMap?: number | { texture: number; offset?: [number, number]; scale?: [number, number]; rotation?: number } | null;
+  base_map?: number | { texture: number; offset?: [number, number]; scale?: [number, number]; rotation?: number } | null;
 }
 
 /** Material input: preset name, hex/int color, or structured material patch. */
@@ -481,12 +492,13 @@ export interface FocusOptions {
   fovDeg?: number;
 }
 
-/** Dynamic scene light definition (up to 16 lights, zero shader recompile). */
+/** Dynamic scene light definition (up to 128 lights, zero shader recompile). */
 export interface SceneLightSpec {
   kind?: LightKind;
   type?: LightKind;
   position?: Vec3;
   pos?: Vec3;
+  at?: Vec3;
   direction?: Vec3;
   dir?: Vec3;
   color?: string | number | Vec3;
@@ -498,11 +510,23 @@ export interface SceneLightSpec {
   outerCone?: number;
   outer_cone?: number;
   outerDeg?: number;
+  width?: number;
+  area_width?: number;
+  areaWidth?: number;
+  height?: number;
+  area_height?: number;
+  areaHeight?: number;
+  right?: Vec3;
+  area_right?: Vec3;
+  areaRight?: Vec3;
+  up?: Vec3;
+  area_up?: Vec3;
+  areaUp?: Vec3;
 }
 
 /** Resolved scene light record matching Rust `SceneLight`. */
 export interface SceneLight {
-  kind: 'directional' | 'point' | 'spot';
+  kind: 'directional' | 'point' | 'spot' | 'area';
   position: Vec3;
   direction: Vec3;
   color: Vec3;
@@ -510,6 +534,10 @@ export interface SceneLight {
   range: number;
   inner_cone: number;
   outer_cone: number;
+  area_width?: number;
+  area_height?: number;
+  area_right?: Vec3;
+  area_up?: Vec3;
 }
 
 /** Full environment, multi-light, IBL, fog, sky, bloom, and post-FX configuration. */
@@ -552,6 +580,12 @@ export interface EnvironmentConfig {
   hdr_env_rotation: number;
   shadow_map_size: 512 | 1024 | 2048;
   spot_shadow_index: number | null;
+  shadow_cascades: 1 | 3;
+  point_shadow_index: number | null;
+  ssr_intensity: number;
+  ssr_max_steps: number;
+  oit_enabled: boolean;
+  bloom_mip_levels: number;
 }
 
 /** Partial camelCase or snake_case patch accepted by `stage.setEnvironment`. */
@@ -625,6 +659,18 @@ export interface EnvironmentPatch {
   shadow_map_size?: 512 | 1024 | 2048;
   spotShadowIndex?: number | null;
   spot_shadow_index?: number | null;
+  shadowCascades?: 1 | 3;
+  shadow_cascades?: 1 | 3;
+  pointShadowIndex?: number | null;
+  point_shadow_index?: number | null;
+  ssrIntensity?: number;
+  ssr_intensity?: number;
+  ssrMaxSteps?: number;
+  ssr_max_steps?: number;
+  oitEnabled?: boolean;
+  oit_enabled?: boolean;
+  bloomMipLevels?: number;
+  bloom_mip_levels?: number;
 }
 
 export interface SsaoOptions {
@@ -666,6 +712,9 @@ export interface BloomOptions {
   intensity?: number;
   threshold?: number;
   radius?: number;
+  mips?: number;
+  mipLevels?: number;
+  bloom_mip_levels?: number;
 }
 
 export interface TonemapOptions {
@@ -1153,6 +1202,15 @@ export type StageOp =
   | { op: 'hdr_studio' | 'hdrStudio'; intensity?: number; rotation?: number; rot?: number }
   | { op: 'shadow_size' | 'set_shadow_size' | 'shadowSize'; size: 512 | 1024 | 2048 }
   | { op: 'spot_shadow' | 'set_spot_shadow' | 'spotShadow'; index: number | null }
+  | { op: 'area_light' | 'areaLight'; at?: Vec3; pos?: Vec3; dir?: Vec3; right?: Vec3; up?: Vec3; width?: number; height?: number; color?: ColorInput; intensity?: number }
+  | { op: 'shadow_cascades' | 'shadowCascades'; count?: 1 | 3; cascades?: 1 | 3 }
+  | { op: 'point_shadow' | 'pointShadow'; index: number | null }
+  | { op: 'ssr'; intensity?: number; maxSteps?: number; max_steps?: number }
+  | { op: 'oit'; enabled?: boolean; value?: boolean }
+  | { op: 'bloom_mip_levels' | 'bloomMips'; levels?: number; mips?: number }
+  | { op: 'set_custom_shader' | 'setCustomShader'; slot: number; graph?: KslGraph | string; shader?: KslGraph | string }
+  | { op: 'clear_custom_shader' | 'clearCustomShader'; slot: number }
+  | { op: 'set_post_shader' | 'setPostShader'; graph?: KslGraph | string | null; shader?: KslGraph | string | null }
   | { op: 'lod' | 'set_lod' | 'setLod'; id: string; levels: LodLevelSpec[] }
   | { op: 'remove'; id: string };
 
@@ -1497,10 +1555,254 @@ export declare function addGlbAsync(
   options?: { maxEdge?: number; WorldClass?: typeof World },
 ): Promise<number>;
 
+/** KSL shader expression node produced by `KSL.*` builders. */
+export interface KslExpr {
+  readonly _ksl: true;
+  readonly x: KslExpr;
+  readonly y: KslExpr;
+  readonly z: KslExpr;
+  readonly w: KslExpr;
+  readonly xy: KslExpr;
+  readonly xz: KslExpr;
+  readonly yz: KslExpr;
+  readonly xyz: KslExpr;
+  readonly rgb: KslExpr;
+  add(b: KslInput): KslExpr;
+  sub(b: KslInput): KslExpr;
+  mul(b: KslInput): KslExpr;
+  div(b: KslInput): KslExpr;
+  pow(b: KslInput): KslExpr;
+  mod(b: KslInput): KslExpr;
+  min(b: KslInput): KslExpr;
+  max(b: KslInput): KslExpr;
+  clamp(lo: KslInput, hi: KslInput): KslExpr;
+  mix(b: KslInput, t: KslInput): KslExpr;
+  step(edge: KslInput): KslExpr;
+  dot(b: KslInput): KslExpr;
+  cross(b: KslInput): KslExpr;
+  reflect(n: KslInput): KslExpr;
+  sin(): KslExpr;
+  cos(): KslExpr;
+  abs(): KslExpr;
+  fract(): KslExpr;
+  floor(): KslExpr;
+  sqrt(): KslExpr;
+  exp(): KslExpr;
+  neg(): KslExpr;
+  oneMinus(): KslExpr;
+  normalize(): KslExpr;
+  length(): KslExpr;
+  swizzle(mask: string): KslExpr;
+}
+
+export type KslInput = KslExpr | number | [number, number] | Vec3 | Vec4;
+
+export interface KslGraph {
+  name: string;
+  kind: 'material' | 'post';
+  nodes: Array<{ id: string; op: Record<string, unknown> }>;
+  outputs: Record<string, string>;
+}
+
+/** Fluent Komyo Shader Language (KSL) node-graph builder compiling to GLSL 300 es + WGSL. */
+export declare const KSL: Readonly<{
+  worldPos(): KslExpr;
+  localPos(): KslExpr;
+  normal(): KslExpr;
+  viewDir(): KslExpr;
+  uv(): KslExpr;
+  vertexColor(): KslExpr;
+  time(): KslExpr;
+  param(index: number): KslExpr;
+  sceneColor(): KslExpr;
+  screenUv(): KslExpr;
+  depth(): KslExpr;
+  float(v: number): KslExpr;
+  vec2(x: KslInput | [number, number], y?: KslInput): KslExpr;
+  vec3(x: KslInput | Vec3, y?: KslInput, z?: KslInput): KslExpr;
+  vec4(x: KslInput | Vec4, y?: KslInput, z?: KslInput, w?: KslInput): KslExpr;
+  makeVec2(x: KslInput, y: KslInput): KslExpr;
+  makeVec3(x: KslInput, y: KslInput, z: KslInput): KslExpr;
+  makeVec4(x: KslInput, y: KslInput, z: KslInput, w: KslInput): KslExpr;
+  abs(a: KslInput): KslExpr;
+  floor(a: KslInput): KslExpr;
+  fract(a: KslInput): KslExpr;
+  sin(a: KslInput): KslExpr;
+  cos(a: KslInput): KslExpr;
+  sqrt(a: KslInput): KslExpr;
+  exp(a: KslInput): KslExpr;
+  neg(a: KslInput): KslExpr;
+  oneMinus(a: KslInput): KslExpr;
+  normalize(a: KslInput): KslExpr;
+  length(a: KslInput): KslExpr;
+  add(a: KslInput, b: KslInput): KslExpr;
+  sub(a: KslInput, b: KslInput): KslExpr;
+  mul(a: KslInput, b: KslInput): KslExpr;
+  div(a: KslInput, b: KslInput): KslExpr;
+  pow(a: KslInput, b: KslInput): KslExpr;
+  mod(a: KslInput, b: KslInput): KslExpr;
+  min(a: KslInput, b: KslInput): KslExpr;
+  max(a: KslInput, b: KslInput): KslExpr;
+  step(edge: KslInput, x: KslInput): KslExpr;
+  dot(a: KslInput, b: KslInput): KslExpr;
+  cross(a: KslInput, b: KslInput): KslExpr;
+  reflect(i: KslInput, n: KslInput): KslExpr;
+  clamp(x: KslInput, lo: KslInput, hi: KslInput): KslExpr;
+  mix(a: KslInput, b: KslInput, t: KslInput): KslExpr;
+  smoothstep(edge0: KslInput, edge1: KslInput, x: KslInput): KslExpr;
+  fresnel(power?: KslInput): KslExpr;
+  fresnel(normal: KslInput, viewDir: KslInput, power?: KslInput): KslExpr;
+  swizzle(node: KslInput, mask: string): KslExpr;
+  noise2d(p: KslInput): KslExpr;
+  noise3d(p: KslInput): KslExpr;
+  fbm2d(p: KslInput, octaves?: number): KslExpr;
+  voronoi2d(p: KslInput): KslExpr;
+  checker(p: KslInput, scale?: KslInput): KslExpr;
+  material(spec: {
+    name?: string;
+    vertexOffset?: KslInput;
+    vertex_offset?: KslInput;
+    baseColor?: KslInput;
+    base_color?: KslInput;
+    emissive?: KslInput;
+    roughness?: KslInput;
+    metallic?: KslInput;
+    alpha?: KslInput;
+    discardIf?: KslInput;
+    discard_if?: KslInput;
+  }): KslGraph;
+  post(spec: { name?: string; color: KslInput }): KslGraph;
+}>;
+
+/** Summary metadata returned when loading or generating 3D Gaussian Splats. */
+export interface SplatInfo {
+  count: number;
+  bounds_min: Vec3;
+  bounds_max: Vec3;
+  has_sh1: boolean;
+  memory_bytes: number;
+}
+
+/** Multi-bus HRTF 3D spatial audio engine (with deterministic headless mock mode). */
+export type AudioBusName = 'master' | 'sfx' | 'music' | 'ambience';
+
+export declare class StageAudio {
+  constructor(options?: { mock?: boolean });
+  setBusGain(bus: AudioBusName, gain: number): StageAudio;
+  getBusGain(bus: AudioBusName): number;
+  muteBus(bus: AudioBusName, muted?: boolean): StageAudio;
+  syncListener(eye: Vec3, target: Vec3, up?: Vec3): StageAudio;
+  attachSource(id: string, entityId?: string | null, opts?: {
+    bus?: AudioBusName;
+    position?: Vec3;
+    at?: Vec3;
+    panningModel?: 'HRTF' | 'equalpower';
+    distanceModel?: 'inverse' | 'linear' | 'exponential';
+    refDistance?: number;
+    maxDistance?: number;
+    rolloffFactor?: number;
+    gain?: number;
+  }): StageAudio;
+  detachSource(id: string): boolean;
+  setSourcePosition(id: string, position: Vec3): boolean;
+  syncEntities(stage: Stage): StageAudio;
+  playImpact(id: string, intensity?: number, pitchHz?: number, opts?: { bus?: AudioBusName; durationSec?: number; position?: Vec3 }): Record<string, unknown>;
+  playTone(id: string, freqHz?: number, durationSec?: number, type?: OscillatorType, opts?: { bus?: AudioBusName; gain?: number; position?: Vec3 }): Record<string, unknown>;
+  stopSource(id: string): boolean;
+  getState(): {
+    mode: 'live' | 'mock';
+    contextState: string;
+    buses: Record<AudioBusName, { gain: number; muted: boolean }>;
+    listener: { position: Vec3; forward: Vec3; up: Vec3 };
+    sources: Record<string, Record<string, unknown>>;
+    totalPlays: number;
+  };
+  dispose(): void;
+}
+
+export declare class RollbackNet {
+  readonly windowFrames: number;
+  readonly peerId: string;
+  readonly latestFrame: number;
+  constructor(options?: number | { windowFrames?: number; peerId?: string; hashFn?: (frame: number) => bigint | string });
+  recordFrame(frame: number, snapshotBytes: Uint8Array, hash: bigint | string, inputs?: Map<unknown, unknown> | Record<string, unknown> | null): Record<string, unknown>;
+  getFrame(frame: number): { frame: number; snapshot: Uint8Array; hash: bigint | string | null; inputs: Map<unknown, unknown> } | null;
+  setInput(frame: number, playerId: string | number, input: unknown): boolean;
+  getInputs(frame: number): Map<unknown, unknown>;
+  compareHash(frame: number, remoteHash: bigint | string): { frame: number; known: boolean; match: boolean; localHash: bigint | string | null; remoteHash: bigint | string | null };
+  rollbackTo(
+    targetFrame: number,
+    restoreFn: (snapshot: Uint8Array, frame: number) => void,
+    stepFn: (frame: number, inputs: Map<unknown, unknown>) => unknown,
+    applyInputFn?: ((inputs: Map<unknown, unknown>, frame: number) => void) | null,
+    latestFrame?: number,
+  ): { targetFrame: number; latestFrame: number; resimulatedFrames: number; previousHash: bigint | string | null; finalHash: bigint | string | null; converged: boolean };
+  connectChannel(roomName: string, handlers?: Record<string, unknown>): unknown;
+  broadcastInput(frame: number, playerId: string | number, input: unknown): boolean;
+  broadcastHash(frame: number, hash: bigint | string): boolean;
+  broadcastSnapshot(frame: number, snapshotBytes: Uint8Array, hash?: bigint | string | null): boolean;
+  disconnectChannel(): void;
+  getStats(): Record<string, unknown>;
+  clear(): void;
+  dispose(): void;
+}
+
+export declare class PortalSystem {
+  addPortal(id: string, config: {
+    entryAt: Vec3;
+    entryNormal?: Vec3;
+    entryUp?: Vec3;
+    width?: number;
+    height?: number;
+    exitAt: Vec3;
+    exitNormal?: Vec3;
+    exitUp?: Vec3;
+    texId?: number;
+    resolution?: number;
+    bidirectional?: boolean;
+  }): Record<string, unknown>;
+  removePortal(id: string): boolean;
+  getPortal(id: string): Record<string, unknown> | null;
+  listPortals(): Array<Record<string, unknown>>;
+  setPortalEnabled(id: string, enabled: boolean): boolean;
+  computeVirtualCamera(idOrPortal: string | Record<string, unknown>, playerCam: { eye: Vec3; target: Vec3; up?: Vec3; fovDeg?: number; near?: number; far?: number }): Record<string, unknown>;
+  update(stage: Stage, cameraOverride?: { eye: Vec3; target: Vec3; up?: Vec3; fovDeg?: number } | null): Array<Record<string, unknown>>;
+  checkTeleport(point: Vec3, prevPoint: Vec3, dirOrVelocity?: Vec3 | null): { portalId: string; newPos: Vec3; newDir: Vec3; t: number; transform: Float32Array; newVelocity?: Vec3 } | null;
+  clear(): void;
+}
+
+export declare class StateMachine {
+  constructor(stage?: Stage | null);
+  bind(stage: Stage): StateMachine;
+  defineState(entityId: string, stateName: string, spec?: { at?: Vec3; rot?: Vec3; rotDeg?: Vec3; scale?: ScaleInput; material?: MaterialPatch }): StateMachine;
+  getState(entityId: string, stateName: string): Record<string, unknown> | null;
+  getCurrentState(entityId: string): string | null;
+  listStates(entityId: string): string[];
+  hasActiveTransitions(): boolean;
+  cancelTransition(entityId: string): boolean;
+  setState(entityId: string, stateName: string, stage?: Stage): Record<string, unknown>;
+  transitionTo(entityId: string, stateName: string, options?: {
+    duration?: number;
+    easing?: 'spring' | 'easeOutCubic' | 'easeInCubic' | 'easeInOutCubic' | 'easeOutQuart' | 'cubicBezier' | 'linear' | [number, number, number, number] | ((t: number) => number);
+    stiffness?: number;
+    damping?: number;
+    mass?: number;
+    delay?: number;
+    onComplete?: (info: { entityId: string; state: string }) => void;
+    stage?: Stage;
+  }): Record<string, unknown>;
+  step(dt: number, stage?: Stage): number;
+  when(entityId: string, eventName: string, handlerOrTransition: unknown, stageOverride?: Stage | null): () => void;
+  dispose(): void;
+}
+
 /** High-level agent-first 3D stage wrapping Komyo `Viewer` and `World`. */
 export declare class Stage {
   readonly canvas: HTMLCanvasElement;
   readonly viewer: Viewer;
+  readonly audio: StageAudio;
+  readonly portals: PortalSystem;
+  readonly states: StateMachine;
 
   /** Register a custom `CameraControls` class (e.g. imported from `web/controls.js`). */
   static useControls(ControlsClass: typeof CameraControls): void;
@@ -1708,8 +2010,107 @@ export declare class Stage {
   /** Configure directional/spot shadow map resolution (`512`, `1024`, or `2048`). */
   setShadowMapSize(size: 512 | 1024 | 2048): Stage;
 
-  /** Select a `spot` light index (`0..15`) to cast perspective shadows, or `null` for directional sun shadow. */
+  /** Select a `spot` light index (`0..127`) to cast perspective shadows, or `null` for directional sun shadow. */
   setSpotShadow(index: number | null): Stage;
+
+  /** Append a physical rectangular area light (`LightKind::Area` evaluated with Heitz LTC). */
+  addAreaLight(opts: { at?: Vec3; position?: Vec3; dir?: Vec3; direction?: Vec3; right?: Vec3; up?: Vec3; width?: number; height?: number; color?: ColorInput; intensity?: number; range?: number }): Stage;
+
+  /** Configure directional shadow cascades (`1` single shadow map or `3` texel-snapped CSM cascades). */
+  setShadowCascades(count: 1 | 3): Stage;
+
+  /** Enable omnidirectional dual-paraboloid point-light shadow on light `index`, or `null` to disable. */
+  setPointShadow(index: number | null): Stage;
+
+  /** Configure screen-space reflections (`intensity` in `0..=1`, `maxSteps` in `4..=64`). */
+  setSsr(intensity: boolean | number | { intensity?: number; maxSteps?: number }, maxSteps?: number): Stage;
+
+  /** Toggle Weighted Blended Order-Independent Transparency (`WBOIT`). */
+  setOit(enabled: boolean): Stage;
+
+  /** Configure Dual-Kawase HDR bloom mip chain depth (`1..=5`). */
+  setBloomMips(levels: number): Stage;
+
+  /** Compile and mount a KSL custom material shader graph (object, JSON string, or preset) into `slot` (`0..15`). */
+  setCustomShader(slot: number, graphOrJson: KslGraph | string): Stage;
+
+  /** Clear any compiled KSL custom material shader in `slot`. */
+  clearCustomShader(slot: number): Stage;
+
+  /** Compile and mount a KSL custom post-process shader (or `null` to clear). */
+  setPostShader(graphOrJson: KslGraph | string | null): Stage;
+
+  /** Load a `.splat` or Inria 3DGS `.ply` Gaussian splat cloud onto the GPU. */
+  loadSplats(bytes: Uint8Array | ArrayBuffer | ArrayBufferView, format?: 'splat' | 'ply' | 'auto'): SplatInfo;
+
+  /** Generate and mount a deterministic procedural 3D Gaussian Splat cloud. */
+  generateSplats(count?: number, seed?: number): SplatInfo;
+
+  /** Mount explicit raw 3D Gaussian Splat arrays (`positions`, `scales`, `rotations`, `colors`, `opacities`). */
+  setRawSplats(
+    positions: Float32Array | number[] | Vec3[],
+    scales: Float32Array | number[] | Vec3[],
+    rotations: Float32Array | number[] | Vec4[],
+    colors: Float32Array | number[] | Vec3[],
+    opacities: Float32Array | number[],
+  ): SplatInfo;
+
+  /** Remove any mounted 3D Gaussian Splat cloud. */
+  clearSplats(): Stage;
+
+  /** Render the scene off-screen into live texture `texId` from a camera view or `{ eye, target, fovDeg? }`. */
+  renderToTexture(texId: number, cameraSpec: Float32Array | { view19?: Float32Array; eye?: Vec3; target?: Vec3; fovDeg?: number; near?: number; far?: number; aspect?: number }, width?: number, height?: number): Stage;
+
+  /** Capture a live 6-face reflection probe at `at`, mount live PMREM+SH9 IBL, and return its texture ID. */
+  captureReflectionProbe(at: Vec3, resolution?: number): number;
+
+  /** Upload resident GPU morph target position (and optional normal) deltas for `entityId` (or geometry index). */
+  setMorphTargets(entityId: string | number, targetCount: number, posDeltas: Float32Array | number[] | Vec3[], normalDeltas?: Float32Array | number[] | Vec3[] | null): Stage;
+
+  /** Update GPU or glTF morph target weights in O(1) without vertex re-upload. */
+  setMorphWeights(entityId: string | number, weights: Float32Array | number[]): Stage;
+
+  /** Load `.obj` (optional `{ mtl }`), `.stl`, `.ply`, `.glb` mesh or `.exr`/`.hdr` PMREM+SH9 HDR environment. */
+  loadAsset(bytes: Uint8Array | ArrayBuffer | ArrayBufferView | string, format?: 'obj' | 'stl' | 'ply' | 'exr' | 'hdr' | 'glb' | 'auto', opts?: { mtl?: Uint8Array | string; intensity?: number; rotation?: number; autoFrame?: boolean }): Record<string, unknown>;
+
+  /** Project a 6-plane OBB-clipped surface decal onto `targetId` via Rust `meshOp`. */
+  projectDecal(id: string, targetId: string, opts: { at?: Vec3; center?: Vec3; normal: Vec3; up?: Vec3; size?: number | Vec3; offset?: number; material?: MaterialInput; parent?: string | null; visible?: boolean; syncGpu?: boolean }): EntityHandle;
+
+  /** Spawn watertight 3D extruded vector typography (`A-Z`, `0-9`, punctuation) via Rust `meshOp`. */
+  spawnText3d(id: string, text: string, opts?: TransformSpec & { height?: number; depth?: number; bevel?: number; material?: MaterialInput; parent?: string | null; visible?: boolean; syncGpu?: boolean }): EntityHandle;
+
+  /** Register a live non-Euclidean 3D portal backed by `renderToTexture`. */
+  addPortal(id: string, config: Parameters<PortalSystem['addPortal']>[1]): Record<string, unknown>;
+
+  /** Remove a registered 3D portal. */
+  removePortal(id: string): boolean;
+
+  /** Render all enabled portals' virtual exit views into their target textures. */
+  updatePortals(cameraOverride?: { eye: Vec3; target: Vec3; up?: Vec3; fovDeg?: number } | null): Array<Record<string, unknown>>;
+
+  /** Declare a named transform/material state on `entityId` for spring transitions. */
+  defineState(entityId: string, stateName: string, spec?: { at?: Vec3; rot?: Vec3; rotDeg?: Vec3; scale?: ScaleInput; material?: MaterialPatch }): Stage;
+
+  /** Start a smooth spring or easing transition on `entityId` toward `stateName`. */
+  transitionTo(entityId: string, stateName: string, options?: Parameters<StateMachine['transitionTo']>[2]): Record<string, unknown>;
+
+  /** Bind a declarative interactive event rule (`click`, `pointerenter`, etc.) via `StateMachine`. */
+  when(entityId: string, eventName: string, handlerOrTransition: unknown): () => void;
+
+  /** Advance active `StateMachine` transitions by `dt` seconds. Returns active transition count. */
+  stepTransitions(dt: number): number;
+
+  /** Serialize active Rust rigid-body physics world into a deterministic binary rollback blob. */
+  physicsSnapshot(): Uint8Array;
+
+  /** Restore active Rust rigid-body physics world bit-for-bit from a snapshot blob. */
+  physicsRestore(bytes: Uint8Array | ArrayBuffer | ArrayBufferView): Stage;
+
+  /** Return canonical 16-hex 64-bit state hash of the active physics world. */
+  physicsHash(): string;
+
+  /** Apply a deterministic linear impulse to physics body `bodyId`. */
+  physicsApplyImpulse(bodyId: number, impulseOrIx: Vec3 | number, iy?: number, iz?: number): Stage;
 
   /** Decode and mount a Radiance `.hdr` (`RGBE`) equirectangular environment map for skybox and IBL. */
   loadHdr(bytes: Uint8Array | ArrayBuffer | ArrayBufferView, options?: HdrOptions | number): Stage;

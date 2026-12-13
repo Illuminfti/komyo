@@ -15,6 +15,8 @@ export interface UploadTarget {
   addTexture?(width: number, height: number, rgba: Uint8Array, samplerJson?: string): number;
   updateTexture?(texId: number, width: number, height: number, rgba: Uint8Array): void;
   setClipPlanes?(planes: Float32Array): void;
+  setMorphTargets?(geomIndex: number, targetCount: number, posDeltas: Float32Array, normalDeltas?: Float32Array): void;
+  setMorphWeights?(id: number, weights: Float32Array): void;
 }
 
 export interface SceneRoot {

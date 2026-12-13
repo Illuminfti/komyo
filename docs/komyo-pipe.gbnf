@@ -20,16 +20,22 @@ stmt ::=
   | dir-light-call
   | point-light-call
   | spot-light-call
+  | area-light-call
   | sky-call
   | fog-call
   | bloom-call
   | tonemap-call
   | ibl-call
   | ssao-call
+  | ssr-call
+  | oit-call
   | dof-call
   | grade-call
   | fxaa-call
+  | post-shader-call
   | shadow-softness-call
+  | shadow-cascades-call
+  | point-shadow-call
   | clip-plane-call
   | hdr-studio-call
   | shadow-size-call
@@ -48,6 +54,8 @@ pipe-sep ::= hws (newline hws)* "|" hws (newline hws)*
 
 entity-head ::=
     primitive-call
+  | text3d-call
+  | decal-call
   | load-call
   | clone-call
   | ident
@@ -58,6 +66,8 @@ primitive-call ::=
    | "plane" | "grid" | "ring" | "octahedron" | "icosahedron")
     hws "(" arg-list? ")"
 
+text3d-call ::= ("text3d" | "text_3d") hws "(" arg-list ")"
+decal-call ::= "decal" hws "(" arg-list ")"
 load-call ::= "load" hws "(" arg-list ")"
 clone-call ::= "clone" hws "(" arg-list ")"
 
@@ -126,9 +136,13 @@ mat-kwarg ::=
   | ("double_sided" | "unlit" | "blend") hws "=" hws bool
   | ("style" | "stylized_mode" | "stylized") hws "=" hws (("\"" style-mode "\"") | style-mode)
   | ("tex" | "texture") hws "=" hws (("\"" proc-tex-name "\"") | proc-tex-name)
+  | ("shader" | "custom_shader") hws "=" hws (number | ("\"" shader-preset "\"") | shader-preset)
+  | ("params" | "custom_params") hws "=" hws (number | tuple | array-lit)
   | ("preset" | "name") hws "=" hws (string | ident)
 
 style-mode ::= "pbr" | "toon" | "hologram" | "water" | "dissolve"
+
+shader-preset ::= "plasma" | "energy_shield" | "lava" | "none"
 
 proc-tex-name ::=
     "carbon_fiber"
@@ -180,6 +194,7 @@ light-preset ::= "studio" | "sunset" | "moon" | "ink"
 dir-light-call ::= "dir_light" hws "(" arg-list? ")"
 point-light-call ::= "point_light" hws "(" arg-list? ")"
 spot-light-call ::= "spot_light" hws "(" arg-list? ")"
+area-light-call ::= "area_light" hws "(" arg-list? ")"
 
 sky-call ::= "sky" hws "(" ws sky-arg-list ws ")"
 sky-arg-list ::= sky-arg (ws "," ws sky-arg)* (ws ",")?
@@ -220,10 +235,21 @@ ibl-arg ::=
 ibl-preset ::= "studio" | "sky" | "sunset" | "night"
 
 ssao-call ::= "ssao" hws "(" arg-list? ")"
+ssr-call ::= "ssr" hws "(" arg-list? ")"
+oit-call ::= "oit" hws "(" arg-list? ")"
 dof-call ::= "dof" hws "(" arg-list? ")"
 grade-call ::= "grade" hws "(" arg-list? ")"
 fxaa-call ::= "fxaa" hws "(" arg-list? ")"
+post-shader-call ::= "post_shader" hws "(" ws post-shader-arg? ws ")"
+post-shader-arg ::=
+    ("\"" post-shader-preset "\"")
+  | post-shader-preset
+  | "preset" hws "=" hws (("\"" post-shader-preset "\"") | post-shader-preset)
+  | arg
+post-shader-preset ::= "retro_crt" | "none"
 shadow-softness-call ::= "shadow_softness" hws "(" arg-list? ")"
+shadow-cascades-call ::= "shadow_cascades" hws "(" arg-list? ")"
+point-shadow-call ::= "point_shadow" hws "(" arg-list? ")"
 clip-plane-call ::= "clip_plane" hws "(" arg-list ")"
 hdr-studio-call ::= "hdr_studio" hws "(" arg-list? ")"
 shadow-size-call ::= "shadow_size" hws "(" arg-list? ")"

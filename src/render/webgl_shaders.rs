@@ -5,6 +5,9 @@
 //! exact zero-`pow` IEC 61966-2-1 sRGB tone mapping and studio backdrop directly
 //! into the default canvas framebuffer.
 
+use crate::{CompiledKslMaterial, CompiledKslPost};
+use std::borrow::Cow;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(super) enum ProgramKind {
@@ -54,59 +57,249 @@ pub(super) enum ProgramKind {
     ParticleBillboard = 43,
     Line = 44,
     Sprite = 45,
+    MegaLit = 46,
+    MegaColor = 47,
+    MegaWire = 48,
+    MegaShadowOpaque = 49,
+    MegaShadowAlpha = 50,
+    MorphLit = 51,
+    MorphColor = 52,
+    MorphShadowOpaque = 53,
+    MorphShadowAlpha = 54,
+    PointShadow = 55,
+    SkinPointShadow = 56,
+    MegaPointShadow = 57,
+    MorphPointShadow = 58,
+    Splat = 59,
+    WboitLit = 60,
+    WboitSkinLit = 61,
+    WboitMorphLit = 62,
+    WboitColor = 63,
+    WboitSkinColor = 64,
+    WboitMorphColor = 65,
+    WboitComposite = 66,
+}
+
+fn inject_after_version(src: &str, prefix: &str) -> String {
+    if let Some(rest) = src.strip_prefix("#version 300 es\n") {
+        let mut out = String::with_capacity(src.len() + prefix.len());
+        out.push_str("#version 300 es\n");
+        out.push_str(prefix);
+        out.push_str(rest);
+        out
+    } else {
+        format!("{prefix}{src}")
+    }
+}
+
+pub(super) fn build_ksl_material_sources(
+    compiled: &CompiledKslMaterial,
+    skinned: bool,
+    wboit: bool,
+) -> (String, String) {
+    let vs_tpl = if skinned { VS_SKIN_KSL } else { VS_MAIN_KSL };
+    let vs = vs_tpl.replace("// __KSL_VERTEX_FN__", &compiled.glsl_vertex_fn);
+    let mut defines = String::from("#define KOMYO_KSL 1\n");
+    if wboit {
+        defines.push_str("#define KOMYO_WBOIT 1\n");
+    }
+    let fs_with_defs = inject_after_version(FS_MAIN, &defines);
+    let fs = fs_with_defs.replace("// __KSL_FRAGMENT_FN__", &compiled.glsl_fragment_fn);
+    (vs, fs)
+}
+
+#[allow(dead_code)]
+pub(super) fn build_ksl_post_source(compiled: &CompiledKslPost) -> String {
+    let with_def = inject_after_version(FS_FINISH_PRO, "#define KOMYO_KSL_POST 1\n");
+    with_def.replace("// __KSL_POST_FN__", &compiled.glsl_post_fn)
 }
 
 impl ProgramKind {
-    pub const COUNT: usize = 46;
+    pub const COUNT: usize = 67;
 
-    pub fn sources(self) -> (&'static str, &'static str) {
+    #[allow(clippy::too_many_lines)]
+    pub fn sources(self) -> (Cow<'static, str>, Cow<'static, str>) {
         match self {
-            Self::Finish => (VS_FINISH, FS_FINISH),
-            Self::ProjectSkin1IdRaw => (VS_PROJECTED_SKIN1_ID, FS_OPAQUE_RAW),
-            Self::ProjectSkin1IdOpaque => (VS_PROJECTED_SKIN1_ID, FS_OPAQUE),
-            Self::ProjectSkin1IdCutout => (VS_PROJECTED_SKIN1_ID, FS_CUTOUT),
-            Self::ProjectSkin1Opaque => (VS_PROJECTED_SKIN1, FS_OPAQUE),
-            Self::ProjectSkin1Solid => (VS_PROJECTED_SKIN1_SOLID, FS_OPAQUE_SOLID),
-            Self::ProjectSkin1Cutout => (VS_PROJECTED_SKIN1, FS_CUTOUT),
-            Self::ProjectSkin4IdRaw => (VS_PROJECTED_SKIN4_ID, FS_OPAQUE_RAW),
-            Self::ProjectSkin4IdOpaque => (VS_PROJECTED_SKIN4_ID, FS_OPAQUE),
-            Self::ProjectSkin4IdCutout => (VS_PROJECTED_SKIN4_ID, FS_CUTOUT),
-            Self::ProjectSkin4Opaque => (VS_PROJECTED_SKIN4, FS_OPAQUE),
-            Self::ProjectSkin4Solid => (VS_PROJECTED_SKIN4_SOLID, FS_OPAQUE_SOLID),
-            Self::ProjectSkin4Cutout => (VS_PROJECTED_SKIN4, FS_CUTOUT),
-            Self::Opaque => (VS_OPAQUE, FS_OPAQUE),
-            Self::OpaqueIdRaw => (VS_OPAQUE_ID, FS_OPAQUE_RAW),
-            Self::OpaqueSolid => (VS_OPAQUE_SOLID, FS_OPAQUE_SOLID),
-            Self::Cutout => (VS_OPAQUE, FS_CUTOUT),
-            Self::OpaqueMvp => (VS_OPAQUE_MVP, FS_OPAQUE),
-            Self::OpaqueIdRawMvp => (VS_OPAQUE_ID_MVP, FS_OPAQUE_RAW),
-            Self::OpaqueSolidMvp => (VS_OPAQUE_SOLID_MVP, FS_OPAQUE_SOLID),
-            Self::CutoutMvp => (VS_OPAQUE_MVP, FS_CUTOUT),
-            Self::SkinOpaque => (VS_SKIN_OPAQUE, FS_OPAQUE),
-            Self::SkinCutout => (VS_SKIN_OPAQUE, FS_CUTOUT),
-            Self::SkinOpaqueMvp => (VS_SKIN_OPAQUE_MVP, FS_OPAQUE),
-            Self::SkinCutoutMvp => (VS_SKIN_OPAQUE_MVP, FS_CUTOUT),
-            Self::Color => (VS_COLOR, FS_COLOR),
-            Self::SkinColor => (VS_SKIN_COLOR, FS_COLOR),
-            Self::Lit => (VS_MAIN, FS_MAIN),
-            Self::SkinLit => (VS_SKIN, FS_MAIN),
-            Self::LitSimple => (VS_LIT_SIMPLE, FS_LIT_SIMPLE),
-            Self::LitSimpleTex => (VS_LIT_SIMPLE_TEX, FS_LIT_SIMPLE_TEX),
-            Self::SkinLitSimple => (VS_SKIN_LIT_SIMPLE, FS_LIT_SIMPLE),
-            Self::SkinLitSimpleTex => (VS_SKIN_LIT_SIMPLE_TEX, FS_LIT_SIMPLE_TEX),
-            Self::Wire => (VS_WIRE, FS_WIRE),
-            Self::SkinWire => (VS_SKIN_WIRE, FS_WIRE),
-            Self::ShadowOpaque => (VS_SHADOW_OPAQUE, FS_SHADOW_OPAQUE),
-            Self::ShadowAlpha => (VS_SHADOW_ALPHA, FS_SHADOW_ALPHA),
-            Self::SkinShadowOpaque => (VS_SKIN_SHADOW_OPAQUE, FS_SHADOW_OPAQUE),
-            Self::SkinShadowAlpha => (VS_SKIN_SHADOW_ALPHA, FS_SHADOW_ALPHA),
-            Self::FinishPro => (VS_FINISH_PRO, FS_FINISH_PRO),
-            Self::BloomExtract => (VS_FULLSCREEN, FS_BLOOM_EXTRACT),
-            Self::BloomDown => (VS_FULLSCREEN, FS_BLOOM_DOWN),
-            Self::BloomUp => (VS_FULLSCREEN, FS_BLOOM_UP),
-            Self::ParticleBillboard => (VS_PARTICLE_BILLBOARD, FS_PARTICLE_BILLBOARD),
-            Self::Line => (VS_LINE, FS_LINE),
-            Self::Sprite => (VS_SPRITE, FS_SPRITE),
+            Self::Finish => (Cow::Borrowed(VS_FINISH), Cow::Borrowed(FS_FINISH)),
+            Self::ProjectSkin1IdRaw => (
+                Cow::Borrowed(VS_PROJECTED_SKIN1_ID),
+                Cow::Borrowed(FS_OPAQUE_RAW),
+            ),
+            Self::ProjectSkin1IdOpaque => (
+                Cow::Borrowed(VS_PROJECTED_SKIN1_ID),
+                Cow::Borrowed(FS_OPAQUE),
+            ),
+            Self::ProjectSkin1IdCutout => (
+                Cow::Borrowed(VS_PROJECTED_SKIN1_ID),
+                Cow::Borrowed(FS_CUTOUT),
+            ),
+            Self::ProjectSkin1Opaque => {
+                (Cow::Borrowed(VS_PROJECTED_SKIN1), Cow::Borrowed(FS_OPAQUE))
+            }
+            Self::ProjectSkin1Solid => (
+                Cow::Borrowed(VS_PROJECTED_SKIN1_SOLID),
+                Cow::Borrowed(FS_OPAQUE_SOLID),
+            ),
+            Self::ProjectSkin1Cutout => {
+                (Cow::Borrowed(VS_PROJECTED_SKIN1), Cow::Borrowed(FS_CUTOUT))
+            }
+            Self::ProjectSkin4IdRaw => (
+                Cow::Borrowed(VS_PROJECTED_SKIN4_ID),
+                Cow::Borrowed(FS_OPAQUE_RAW),
+            ),
+            Self::ProjectSkin4IdOpaque => (
+                Cow::Borrowed(VS_PROJECTED_SKIN4_ID),
+                Cow::Borrowed(FS_OPAQUE),
+            ),
+            Self::ProjectSkin4IdCutout => (
+                Cow::Borrowed(VS_PROJECTED_SKIN4_ID),
+                Cow::Borrowed(FS_CUTOUT),
+            ),
+            Self::ProjectSkin4Opaque => {
+                (Cow::Borrowed(VS_PROJECTED_SKIN4), Cow::Borrowed(FS_OPAQUE))
+            }
+            Self::ProjectSkin4Solid => (
+                Cow::Borrowed(VS_PROJECTED_SKIN4_SOLID),
+                Cow::Borrowed(FS_OPAQUE_SOLID),
+            ),
+            Self::ProjectSkin4Cutout => {
+                (Cow::Borrowed(VS_PROJECTED_SKIN4), Cow::Borrowed(FS_CUTOUT))
+            }
+            Self::Opaque => (Cow::Borrowed(VS_OPAQUE), Cow::Borrowed(FS_OPAQUE)),
+            Self::OpaqueIdRaw => (Cow::Borrowed(VS_OPAQUE_ID), Cow::Borrowed(FS_OPAQUE_RAW)),
+            Self::OpaqueSolid => (
+                Cow::Borrowed(VS_OPAQUE_SOLID),
+                Cow::Borrowed(FS_OPAQUE_SOLID),
+            ),
+            Self::Cutout => (Cow::Borrowed(VS_OPAQUE), Cow::Borrowed(FS_CUTOUT)),
+            Self::OpaqueMvp => (Cow::Borrowed(VS_OPAQUE_MVP), Cow::Borrowed(FS_OPAQUE)),
+            Self::OpaqueIdRawMvp => (
+                Cow::Borrowed(VS_OPAQUE_ID_MVP),
+                Cow::Borrowed(FS_OPAQUE_RAW),
+            ),
+            Self::OpaqueSolidMvp => (
+                Cow::Borrowed(VS_OPAQUE_SOLID_MVP),
+                Cow::Borrowed(FS_OPAQUE_SOLID),
+            ),
+            Self::CutoutMvp => (Cow::Borrowed(VS_OPAQUE_MVP), Cow::Borrowed(FS_CUTOUT)),
+            Self::SkinOpaque => (Cow::Borrowed(VS_SKIN_OPAQUE), Cow::Borrowed(FS_OPAQUE)),
+            Self::SkinCutout => (Cow::Borrowed(VS_SKIN_OPAQUE), Cow::Borrowed(FS_CUTOUT)),
+            Self::SkinOpaqueMvp => (Cow::Borrowed(VS_SKIN_OPAQUE_MVP), Cow::Borrowed(FS_OPAQUE)),
+            Self::SkinCutoutMvp => (Cow::Borrowed(VS_SKIN_OPAQUE_MVP), Cow::Borrowed(FS_CUTOUT)),
+            Self::Color => (Cow::Borrowed(VS_COLOR), Cow::Borrowed(FS_COLOR)),
+            Self::SkinColor => (Cow::Borrowed(VS_SKIN_COLOR), Cow::Borrowed(FS_COLOR)),
+            Self::Lit => (Cow::Borrowed(VS_MAIN), Cow::Borrowed(FS_MAIN)),
+            Self::SkinLit => (Cow::Borrowed(VS_SKIN), Cow::Borrowed(FS_MAIN)),
+            Self::LitSimple => (Cow::Borrowed(VS_LIT_SIMPLE), Cow::Borrowed(FS_LIT_SIMPLE)),
+            Self::LitSimpleTex => (
+                Cow::Borrowed(VS_LIT_SIMPLE_TEX),
+                Cow::Borrowed(FS_LIT_SIMPLE_TEX),
+            ),
+            Self::SkinLitSimple => (
+                Cow::Borrowed(VS_SKIN_LIT_SIMPLE),
+                Cow::Borrowed(FS_LIT_SIMPLE),
+            ),
+            Self::SkinLitSimpleTex => (
+                Cow::Borrowed(VS_SKIN_LIT_SIMPLE_TEX),
+                Cow::Borrowed(FS_LIT_SIMPLE_TEX),
+            ),
+            Self::Wire => (Cow::Borrowed(VS_WIRE), Cow::Borrowed(FS_WIRE)),
+            Self::SkinWire => (Cow::Borrowed(VS_SKIN_WIRE), Cow::Borrowed(FS_WIRE)),
+            Self::ShadowOpaque => (
+                Cow::Borrowed(VS_SHADOW_OPAQUE),
+                Cow::Borrowed(FS_SHADOW_OPAQUE),
+            ),
+            Self::ShadowAlpha => (
+                Cow::Borrowed(VS_SHADOW_ALPHA),
+                Cow::Borrowed(FS_SHADOW_ALPHA),
+            ),
+            Self::SkinShadowOpaque => (
+                Cow::Borrowed(VS_SKIN_SHADOW_OPAQUE),
+                Cow::Borrowed(FS_SHADOW_OPAQUE),
+            ),
+            Self::SkinShadowAlpha => (
+                Cow::Borrowed(VS_SKIN_SHADOW_ALPHA),
+                Cow::Borrowed(FS_SHADOW_ALPHA),
+            ),
+            Self::FinishPro => (Cow::Borrowed(VS_FINISH_PRO), Cow::Borrowed(FS_FINISH_PRO)),
+            Self::BloomExtract => (
+                Cow::Borrowed(VS_FULLSCREEN),
+                Cow::Borrowed(FS_BLOOM_EXTRACT),
+            ),
+            Self::BloomDown => (Cow::Borrowed(VS_FULLSCREEN), Cow::Borrowed(FS_BLOOM_DOWN)),
+            Self::BloomUp => (Cow::Borrowed(VS_FULLSCREEN), Cow::Borrowed(FS_BLOOM_UP)),
+            Self::ParticleBillboard => (
+                Cow::Borrowed(VS_PARTICLE_BILLBOARD),
+                Cow::Borrowed(FS_PARTICLE_BILLBOARD),
+            ),
+            Self::Line => (Cow::Borrowed(VS_LINE), Cow::Borrowed(FS_LINE)),
+            Self::Sprite => (Cow::Borrowed(VS_SPRITE), Cow::Borrowed(FS_SPRITE)),
+            Self::MegaLit => (Cow::Borrowed(VS_MEGA_LIT), Cow::Borrowed(FS_MAIN)),
+            Self::MegaColor => (Cow::Borrowed(VS_MEGA_COLOR), Cow::Borrowed(FS_COLOR)),
+            Self::MegaWire => (Cow::Borrowed(VS_MEGA_WIRE), Cow::Borrowed(FS_WIRE)),
+            Self::MegaShadowOpaque => (
+                Cow::Borrowed(VS_MEGA_SHADOW_OPAQUE),
+                Cow::Borrowed(FS_SHADOW_OPAQUE),
+            ),
+            Self::MegaShadowAlpha => (
+                Cow::Borrowed(VS_MEGA_SHADOW_ALPHA),
+                Cow::Borrowed(FS_SHADOW_ALPHA),
+            ),
+            Self::MorphLit => (Cow::Borrowed(VS_MORPH_LIT), Cow::Borrowed(FS_MAIN)),
+            Self::MorphColor => (Cow::Borrowed(VS_MORPH_COLOR), Cow::Borrowed(FS_COLOR)),
+            Self::MorphShadowOpaque => (
+                Cow::Borrowed(VS_MORPH_SHADOW_OPAQUE),
+                Cow::Borrowed(FS_SHADOW_OPAQUE),
+            ),
+            Self::MorphShadowAlpha => (
+                Cow::Borrowed(VS_MORPH_SHADOW_ALPHA),
+                Cow::Borrowed(FS_SHADOW_ALPHA),
+            ),
+            Self::PointShadow => (
+                Cow::Borrowed(VS_POINT_SHADOW),
+                Cow::Borrowed(FS_POINT_SHADOW),
+            ),
+            Self::SkinPointShadow => (
+                Cow::Borrowed(VS_SKIN_POINT_SHADOW),
+                Cow::Borrowed(FS_POINT_SHADOW),
+            ),
+            Self::MegaPointShadow => (
+                Cow::Borrowed(VS_MEGA_POINT_SHADOW),
+                Cow::Borrowed(FS_POINT_SHADOW),
+            ),
+            Self::MorphPointShadow => (
+                Cow::Borrowed(VS_MORPH_POINT_SHADOW),
+                Cow::Borrowed(FS_POINT_SHADOW),
+            ),
+            Self::Splat => (Cow::Borrowed(VS_SPLAT), Cow::Borrowed(FS_SPLAT)),
+            Self::WboitLit => (
+                Cow::Borrowed(VS_MAIN),
+                Cow::Owned(inject_after_version(FS_MAIN, "#define KOMYO_WBOIT 1\n")),
+            ),
+            Self::WboitSkinLit => (
+                Cow::Borrowed(VS_SKIN),
+                Cow::Owned(inject_after_version(FS_MAIN, "#define KOMYO_WBOIT 1\n")),
+            ),
+            Self::WboitMorphLit => (
+                Cow::Borrowed(VS_MORPH_LIT),
+                Cow::Owned(inject_after_version(FS_MAIN, "#define KOMYO_WBOIT 1\n")),
+            ),
+            Self::WboitColor => (
+                Cow::Borrowed(VS_COLOR),
+                Cow::Owned(inject_after_version(FS_COLOR, "#define KOMYO_WBOIT 1\n")),
+            ),
+            Self::WboitSkinColor => (
+                Cow::Borrowed(VS_SKIN_COLOR),
+                Cow::Owned(inject_after_version(FS_COLOR, "#define KOMYO_WBOIT 1\n")),
+            ),
+            Self::WboitMorphColor => (
+                Cow::Borrowed(VS_MORPH_COLOR),
+                Cow::Owned(inject_after_version(FS_COLOR, "#define KOMYO_WBOIT 1\n")),
+            ),
+            Self::WboitComposite => (
+                Cow::Borrowed(VS_FULLSCREEN),
+                Cow::Borrowed(FS_WBOIT_COMPOSITE),
+            ),
         }
     }
 }
@@ -247,6 +440,8 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 uniform highp sampler2D u_bone_tex;
 layout(location = 0) in vec3 a_pos;
@@ -327,6 +522,8 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 uniform highp sampler2D u_bone_tex;
 layout(location = 0) in vec3 a_pos;
@@ -409,6 +606,8 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 layout(location = 0) in vec3 a_pos;
 layout(location = 2) in vec2 a_uv;
@@ -512,6 +711,8 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 layout(location = 0) in vec3 a_pos;
 layout(location = 2) in vec2 a_uv;
@@ -544,6 +745,8 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 layout(std140) uniform JointBlock {
     mat4 u_joints[256];
@@ -599,6 +802,8 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 layout(std140) uniform JointBlock {
     mat4 u_joints[256];
@@ -658,6 +863,8 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 uniform sampler2D u_base_map;
 in vec2 v_uv;
@@ -683,6 +890,8 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 out vec4 o_color;
 void main() {
@@ -706,6 +915,8 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 uniform sampler2D u_base_map;
 in vec2 v_uv;
@@ -821,15 +1032,10 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
-};
-struct GpuLight {
-    vec4 pos_range;
-    vec4 dir_kind;
-    vec4 color_intensity;
-    vec4 cone;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 layout(std140) uniform LightsBlock {
-    GpuLight u_lights[16];
     vec4 u_light_meta;
     vec4 u_ambient_sky;
     vec4 u_ambient_gnd;
@@ -844,6 +1050,11 @@ layout(std140) uniform LightsBlock {
     vec4 u_hdr_env_params;
     vec4 u_clip_planes[4];
     vec4 u_clip_shadow;
+    vec4 u_point_shadow_pos;
+    vec4 u_point_shadow_cfg;
+    vec4 u_csm_splits;
+    mat4 u_csm_vp[3];
+    vec4 u_sh9[9];
 };
 uniform sampler2D u_base_map;
 uniform sampler2D u_emissive_map;
@@ -851,7 +1062,12 @@ in vec3 v_world;
 in vec2 v_uv;
 in vec4 v_color;
 in float v_handed;
+#ifdef KOMYO_WBOIT
+layout(location = 0) out vec4 o_accum;
+layout(location = 1) out vec4 o_reveal;
+#else
 out vec4 o_color;
+#endif
 vec2 uv_xform(vec2 p, int i) {
     vec3 q = vec3(p, 1.0);
     return vec2(dot(u_uv_rows[i].xyz, q), dot(u_uv_rows[i + 1].xyz, q));
@@ -892,7 +1108,16 @@ void main() {
     if (u_ambient_gnd.w > 0.5) {
         out_rgb = apply_fog(out_rgb, v_world);
     }
+#ifdef KOMYO_WBOIT
+    float a = clamp(alpha, 0.0, 0.999);
+    if (a < 0.002) { discard; }
+    float dist = length(v_world - u_eye.xyz);
+    float w = clamp(a * (10.0 / (1e-5 + pow(dist / 5.0, 2.0) + pow(dist / 200.0, 6.0))), 1e-2, 3e3);
+    o_accum = vec4(out_rgb * a, a) * w;
+    o_reveal = vec4(-log(max(1.0 - a, 1e-4)), 0.0, 0.0, 0.0);
+#else
     o_color = vec4(out_rgb, u_flags.y > 0.5 ? alpha : 1.0);
+#endif
 }
 ";
 
@@ -1003,6 +1228,8 @@ void main() {
 
 const FS_MAIN: &str = r"#version 300 es
 precision highp float;
+precision highp int;
+precision highp usampler2D;
 precision highp sampler2DShadow;
 layout(std140) uniform FrameBlock {
     mat4 u_vp;
@@ -1025,15 +1252,10 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
-};
-struct GpuLight {
-    vec4 pos_range;
-    vec4 dir_kind;
-    vec4 color_intensity;
-    vec4 cone;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 layout(std140) uniform LightsBlock {
-    GpuLight u_lights[16];
     vec4 u_light_meta;
     vec4 u_ambient_sky;
     vec4 u_ambient_gnd;
@@ -1048,6 +1270,11 @@ layout(std140) uniform LightsBlock {
     vec4 u_hdr_env_params;
     vec4 u_clip_planes[4];
     vec4 u_clip_shadow;
+    vec4 u_point_shadow_pos;
+    vec4 u_point_shadow_cfg;
+    vec4 u_csm_splits;
+    mat4 u_csm_vp[3];
+    vec4 u_sh9[9];
 };
 uniform sampler2D u_base_map;
 uniform sampler2D u_normal_map;
@@ -1055,20 +1282,76 @@ uniform sampler2D u_mr_map;
 uniform sampler2D u_emissive_map;
 uniform sampler2D u_occlusion_map;
 uniform sampler2DShadow u_shadow_map;
+uniform sampler2DShadow u_point_shadow_map;
 uniform sampler2D u_env_map;
 uniform sampler2D u_refraction_map;
+uniform highp sampler2D u_light_tex;
+uniform highp usampler2D u_tile_grid;
+#ifdef KOMYO_KSL
+uniform float u_time;
+in vec3 v_local_pos;
+#endif
 in vec3 v_world;
 in vec3 v_normal;
 in vec2 v_uv;
 in vec4 v_color;
 in float v_handed;
+#ifdef KOMYO_WBOIT
+layout(location = 0) out vec4 o_accum;
+layout(location = 1) out vec4 o_reveal;
+#else
 out vec4 o_color;
+#endif
+
+void emit_fragment(vec3 rgb, float alpha, vec3 world_pos) {
+#ifdef KOMYO_WBOIT
+    float a = clamp(alpha, 0.0, 0.999);
+    if (a < 0.002) { discard; }
+    float dist = length(world_pos - u_eye.xyz);
+    float w = clamp(a * (10.0 / (1e-5 + pow(dist / 5.0, 2.0) + pow(dist / 200.0, 6.0))), 1e-2, 3e3);
+    o_accum = vec4(rgb * a, a) * w;
+    o_reveal = vec4(-log(max(1.0 - a, 1e-4)), 0.0, 0.0, 0.0);
+#else
+    o_color = vec4(rgb, u_flags.y > 0.5 ? alpha : 1.0);
+#endif
+}
 
 vec2 uv_xform(vec2 p, int i) {
     vec3 q = vec3(p, 1.0);
     return vec2(dot(u_uv_rows[i].xyz, q), dot(u_uv_rows[i + 1].xyz, q));
 }
 vec3 safe_unit(vec3 v) { return v * inversesqrt(max(1e-22, dot(v, v))); }
+
+float sample_shadow_region(vec3 q, vec2 quad_off, vec2 quad_scale, float bias_scale) {
+    float inv_sz = u_clip_shadow.y > 0.0 ? u_clip_shadow.y : (1.0 / 1024.0);
+    vec2 local_uv = q.xy * 0.5 + 0.5;
+    vec2 margin = vec2(inv_sz * 1.5);
+    vec2 uv_min = quad_off + margin;
+    vec2 uv_max = quad_off + quad_scale - margin;
+    vec2 coord = clamp(quad_off + local_uv * quad_scale, uv_min, uv_max);
+    float softness = u_post_extra.z;
+    if (softness <= 0.001) {
+        float ref_z = q.z - 0.00055 * bias_scale;
+        float s = 0.0;
+        s += texture(u_shadow_map, vec3(clamp(coord + vec2(-0.5, -0.5) * inv_sz, uv_min, uv_max), ref_z));
+        s += texture(u_shadow_map, vec3(clamp(coord + vec2( 0.5, -0.5) * inv_sz, uv_min, uv_max), ref_z));
+        s += texture(u_shadow_map, vec3(clamp(coord + vec2(-0.5,  0.5) * inv_sz, uv_min, uv_max), ref_z));
+        s += texture(u_shadow_map, vec3(clamp(coord + vec2( 0.5,  0.5) * inv_sz, uv_min, uv_max), ref_z));
+        return s * 0.25;
+    }
+    float ref_z = q.z - (0.00055 + 0.00025 * softness) * bias_scale;
+    float phi = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float spread = (softness * 2.0) * inv_sz;
+    float s = 0.0;
+    for (int i = 0; i < 12; i++) {
+        float r = sqrt((float(i) + 0.5) / 12.0) * spread;
+        float theta = float(i) * 2.39996323 + phi;
+        vec2 tap = clamp(coord + vec2(cos(theta), sin(theta)) * r, uv_min, uv_max);
+        s += texture(u_shadow_map, vec3(tap, ref_z));
+    }
+    return s * (1.0 / 12.0);
+}
+
 float visibility(vec3 p) {
     vec4 lp = u_light_vp * vec4(p, 1.0);
     if (lp.w <= 1e-5) {
@@ -1078,29 +1361,93 @@ float visibility(vec3 p) {
     if (abs(q.x) >= 0.998 || abs(q.y) >= 0.998 || q.z <= 0.0 || q.z >= 1.0) {
         return 1.0;
     }
-    vec2 coord = q.xy * 0.5 + 0.5;
-    float inv_sz = u_clip_shadow.y > 0.0 ? u_clip_shadow.y : (1.0 / 1024.0);
-    float softness = u_post_extra.z;
-    if (softness <= 0.001) {
-        float ref_z = q.z - 0.00055;
-        float s = 0.0;
-        s += texture(u_shadow_map, vec3(coord + vec2(-0.5, -0.5) * inv_sz, ref_z));
-        s += texture(u_shadow_map, vec3(coord + vec2( 0.5, -0.5) * inv_sz, ref_z));
-        s += texture(u_shadow_map, vec3(coord + vec2(-0.5,  0.5) * inv_sz, ref_z));
-        s += texture(u_shadow_map, vec3(coord + vec2( 0.5,  0.5) * inv_sz, ref_z));
-        return s * 0.25;
-    }
-    float ref_z = q.z - (0.00055 + 0.00025 * softness);
-    float phi = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    float spread = (softness * 2.0) * inv_sz;
-    float s = 0.0;
-    for (int i = 0; i < 12; i++) {
-        float r = sqrt((float(i) + 0.5) / 12.0) * spread;
-        float theta = float(i) * 2.39996323 + phi;
-        s += texture(u_shadow_map, vec3(coord + vec2(cos(theta), sin(theta)) * r, ref_z));
-    }
-    return s * (1.0 / 12.0);
+    return sample_shadow_region(q, vec2(0.0), vec2(1.0), 1.0);
 }
+
+float visibility_spot(vec3 p) {
+    vec4 lp = u_light_vp * vec4(p, 1.0);
+    if (lp.w <= 1e-5) {
+        return 1.0;
+    }
+    vec3 q = lp.xyz / lp.w;
+    if (abs(q.x) >= 0.998 || abs(q.y) >= 0.998 || q.z <= 0.0 || q.z >= 1.0) {
+        return 1.0;
+    }
+    if (u_clip_shadow.w > 1.5) {
+        return sample_shadow_region(q, vec2(0.5, 0.5), vec2(0.5), 1.2);
+    }
+    return sample_shadow_region(q, vec2(0.0), vec2(1.0), 1.0);
+}
+
+float visibility_csm(vec3 p) {
+    if (u_clip_shadow.w < 1.5) {
+        return visibility(p);
+    }
+    vec4 lp0 = u_csm_vp[0] * vec4(p, 1.0);
+    vec3 q0 = lp0.xyz / max(lp0.w, 1e-5);
+    float e0 = max(abs(q0.x), abs(q0.y));
+    if (e0 < 0.98 && q0.z > 0.0 && q0.z < 1.0) {
+        float s0 = sample_shadow_region(q0, vec2(0.0, 0.0), vec2(0.5), 1.0);
+        if (e0 > 0.84) {
+            vec4 lp1 = u_csm_vp[1] * vec4(p, 1.0);
+            vec3 q1 = lp1.xyz / max(lp1.w, 1e-5);
+            if (max(abs(q1.x), abs(q1.y)) < 0.98 && q1.z > 0.0 && q1.z < 1.0) {
+                float s1 = sample_shadow_region(q1, vec2(0.5, 0.0), vec2(0.5), 1.35);
+                return mix(s0, s1, smoothstep(0.84, 0.98, e0));
+            }
+        }
+        return s0;
+    }
+    vec4 lp1 = u_csm_vp[1] * vec4(p, 1.0);
+    vec3 q1 = lp1.xyz / max(lp1.w, 1e-5);
+    float e1 = max(abs(q1.x), abs(q1.y));
+    if (e1 < 0.98 && q1.z > 0.0 && q1.z < 1.0) {
+        float s1 = sample_shadow_region(q1, vec2(0.5, 0.0), vec2(0.5), 1.35);
+        if (e1 > 0.84) {
+            vec4 lp2 = u_csm_vp[2] * vec4(p, 1.0);
+            vec3 q2 = lp2.xyz / max(lp2.w, 1e-5);
+            if (max(abs(q2.x), abs(q2.y)) < 0.98 && q2.z > 0.0 && q2.z < 1.0) {
+                float s2 = sample_shadow_region(q2, vec2(0.0, 0.5), vec2(0.5), 1.8);
+                return mix(s1, s2, smoothstep(0.84, 0.98, e1));
+            }
+        }
+        return s1;
+    }
+    vec4 lp2 = u_csm_vp[2] * vec4(p, 1.0);
+    vec3 q2 = lp2.xyz / max(lp2.w, 1e-5);
+    if (max(abs(q2.x), abs(q2.y)) < 0.99 && q2.z > 0.0 && q2.z < 1.0) {
+        return sample_shadow_region(q2, vec2(0.0, 0.5), vec2(0.5), 1.8);
+    }
+    return 1.0;
+}
+
+float point_visibility(vec3 world_pos, vec3 n, vec3 l_dir) {
+    vec3 rel = world_pos - u_point_shadow_pos.xyz;
+    float range = max(u_point_shadow_cfg.x, 0.5);
+    float len = length(rel);
+    if (len >= range || len < 1e-4) {
+        return 1.0;
+    }
+    bool front_hemi = rel.z >= 0.0;
+    vec3 p = vec3(rel.x, rel.y, front_hemi ? rel.z : -rel.z);
+    vec3 dir = p / len;
+    vec2 para = (dir.xy / (dir.z + 1.0)) * 0.98;
+    float inv_h = u_point_shadow_cfg.w > 0.0 ? u_point_shadow_cfg.w : (1.0 / 512.0);
+    vec2 hemi_uv = clamp(para * 0.5 + 0.5, vec2(inv_h * 1.5), vec2(1.0 - inv_h * 1.5));
+    vec2 atlas_uv = vec2(hemi_uv.x * 0.5 + (front_hemi ? 0.0 : 0.5), hemi_uv.y);
+    float bias = 0.0025 + 0.0045 * (1.0 - clamp(dot(n, l_dir), 0.0, 1.0));
+    float ref_z = (len / range) - bias;
+    vec2 texel = vec2(inv_h * 0.5, inv_h);
+    vec2 uv_min = vec2(front_hemi ? inv_h * 0.75 : 0.5 + inv_h * 0.75, inv_h * 1.5);
+    vec2 uv_max = vec2(front_hemi ? 0.5 - inv_h * 0.75 : 1.0 - inv_h * 0.75, 1.0 - inv_h * 1.5);
+    float s = 0.0;
+    s += texture(u_point_shadow_map, vec3(clamp(atlas_uv + vec2(-0.5, -0.5) * texel, uv_min, uv_max), ref_z));
+    s += texture(u_point_shadow_map, vec3(clamp(atlas_uv + vec2( 0.5, -0.5) * texel, uv_min, uv_max), ref_z));
+    s += texture(u_point_shadow_map, vec3(clamp(atlas_uv + vec2(-0.5,  0.5) * texel, uv_min, uv_max), ref_z));
+    s += texture(u_point_shadow_map, vec3(clamp(atlas_uv + vec2( 0.5,  0.5) * texel, uv_min, uv_max), ref_z));
+    return s * 0.25;
+}
+
 vec3 decode_env_texel(vec4 s) {
     vec3 rgb = u_hdr_env_params.x > 1.5 ? (s.rgb * (s.a * 16.0)) : s.rgb;
     return rgb * u_hdr_env_params.y;
@@ -1110,10 +1457,53 @@ vec2 equirect_uv(vec3 d) {
     float v = acos(clamp(d.y, -1.0, 1.0)) / 3.14159265359;
     return vec2(u, v);
 }
+vec3 rotate_env_dir(vec3 d) {
+    float rot = u_hdr_env_params.z;
+    if (abs(rot) < 1e-5) { return d; }
+    float c = cos(rot);
+    float s = sin(rot);
+    return vec3(d.x * c - d.z * s, d.y, d.x * s + d.z * c);
+}
+vec3 eval_sh9(vec3 n) {
+    vec3 d = safe_unit(rotate_env_dir(n));
+    vec3 c = u_sh9[0].xyz * 0.2820948
+           + u_sh9[1].xyz * (0.48860252 * d.y)
+           + u_sh9[2].xyz * (0.48860252 * d.z)
+           + u_sh9[3].xyz * (0.48860252 * d.x)
+           + u_sh9[4].xyz * (1.0925485 * d.x * d.y)
+           + u_sh9[5].xyz * (1.0925485 * d.y * d.z)
+           + u_sh9[6].xyz * (0.31539157 * (3.0 * d.z * d.z - 1.0))
+           + u_sh9[7].xyz * (1.0925485 * d.x * d.z)
+           + u_sh9[8].xyz * (0.54627424 * (d.x * d.x - d.y * d.y));
+    return max(c, vec3(0.0)) * u_hdr_env_params.y;
+}
+vec3 sample_pmrem_band(vec2 uv, int band, float mips, float half_v) {
+    float v_clamped = clamp(uv.y, half_v, 1.0 - half_v);
+    float atlas_v = (float(band) + v_clamped) / mips;
+    vec4 s = textureLod(u_env_map, vec2(uv.x, atlas_v), 0.0);
+    return (s.rgb * (s.a * 16.0)) * u_hdr_env_params.y;
+}
+vec3 sample_pmrem(vec3 r, float rough) {
+    float mips = max(u_hdr_env_params.w, 1.0);
+    vec2 uv = equirect_uv(safe_unit(r));
+    int tex_h = textureSize(u_env_map, 0).y;
+    float band_h = max(float(tex_h) / mips, 1.0);
+    float half_v = 0.5 / band_h;
+    float mip_f = sqrt(clamp(rough, 0.0, 1.0)) * max(mips - 1.0, 0.0);
+    int m0 = int(floor(mip_f));
+    int m1 = min(m0 + 1, int(mips + 0.5) - 1);
+    vec3 c0 = sample_pmrem_band(uv, m0, mips, half_v);
+    if (m0 == m1) { return c0; }
+    vec3 c1 = sample_pmrem_band(uv, m1, mips, half_v);
+    return mix(c0, c1, fract(mip_f));
+}
 vec3 sample_hdr_env(vec3 d) {
     return decode_env_texel(textureLod(u_env_map, equirect_uv(safe_unit(d)), 0.0));
 }
 vec3 sample_hdr_env_blur(vec3 r, float blur) {
+    if (u_hdr_env_params.x > 2.5) {
+        return sample_pmrem(r, clamp(sqrt(max(blur / 0.45, 0.0)), 0.0, 1.0));
+    }
     vec3 d = safe_unit(r);
     vec3 c = sample_hdr_env(d);
     if (blur <= 0.02) {
@@ -1131,6 +1521,9 @@ vec3 sample_hdr_env_blur(vec3 r, float blur) {
     return sum * (1.0 / 6.0);
 }
 vec3 eval_hdr_irradiance(vec3 n) {
+    if (u_sh9[0].w > 0.5) {
+        return eval_sh9(n);
+    }
     vec3 d = safe_unit(n);
     vec3 up = abs(d.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
     vec3 t = safe_unit(cross(up, d));
@@ -1347,15 +1740,364 @@ vec3 apply_fog(vec3 col, vec3 world_pos) {
     }
     return mix(col, u_fog_color.rgb, clamp(factor, 0.0, 1.0));
 }
+
+// Heitz 2016 LTC analytic clipped-quad irradiance + GGX specular for RectAreaLight.
+vec3 integrate_edge_vec(vec3 v1, vec3 v2) {
+    float x = dot(v1, v2);
+    float y = abs(x);
+    float a = 0.8543985 + (0.4965155 + 0.0145206 * y) * y;
+    float b = 3.4175940 + (4.1616724 + y) * y;
+    float v = a / b;
+    float theta_sintheta = (x > 0.0) ? v : 0.5 * inversesqrt(max(1.0 - x * x, 1e-7)) - v;
+    return cross(v1, v2) * theta_sintheta;
+}
+
+int clip_quad_to_horizon(inout vec3 L[5]) {
+    int config = 0;
+    if (L[0].z > 0.0) config += 1;
+    if (L[1].z > 0.0) config += 2;
+    if (L[2].z > 0.0) config += 4;
+    if (L[3].z > 0.0) config += 8;
+    int n = 0;
+    if (config == 0) {
+        return 0;
+    } else if (config == 1) {
+        n = 3;
+        L[1] = -L[1].z * L[0] + L[0].z * L[1];
+        L[2] = -L[3].z * L[0] + L[0].z * L[3];
+    } else if (config == 2) {
+        n = 3;
+        L[0] = -L[0].z * L[1] + L[1].z * L[0];
+        L[2] = -L[2].z * L[1] + L[1].z * L[2];
+    } else if (config == 3) {
+        n = 4;
+        L[2] = -L[2].z * L[1] + L[1].z * L[2];
+        L[3] = -L[3].z * L[0] + L[0].z * L[3];
+    } else if (config == 4) {
+        n = 3;
+        vec3 c12 = -L[1].z * L[2] + L[2].z * L[1];
+        vec3 c23 = -L[3].z * L[2] + L[2].z * L[3];
+        L[0] = c12;
+        L[1] = L[2];
+        L[2] = c23;
+    } else if (config == 5) {
+        n = 0;
+    } else if (config == 6) {
+        n = 4;
+        L[0] = -L[0].z * L[1] + L[1].z * L[0];
+        L[3] = -L[3].z * L[2] + L[2].z * L[3];
+    } else if (config == 7) {
+        n = 5;
+        L[4] = -L[3].z * L[0] + L[0].z * L[3];
+        L[3] = -L[3].z * L[2] + L[2].z * L[3];
+    } else if (config == 8) {
+        n = 3;
+        vec3 c30 = -L[0].z * L[3] + L[3].z * L[0];
+        L[0] = -L[2].z * L[3] + L[3].z * L[2];
+        L[1] = L[3];
+        L[2] = c30;
+    } else if (config == 9) {
+        n = 4;
+        L[1] = -L[1].z * L[0] + L[0].z * L[1];
+        L[2] = -L[2].z * L[3] + L[3].z * L[2];
+    } else if (config == 10) {
+        n = 0;
+    } else if (config == 11) {
+        n = 5;
+        L[4] = L[3];
+        L[3] = -L[2].z * L[3] + L[3].z * L[2];
+        L[2] = -L[2].z * L[1] + L[1].z * L[2];
+    } else if (config == 12) {
+        n = 4;
+        L[1] = -L[1].z * L[2] + L[2].z * L[1];
+        L[0] = -L[0].z * L[3] + L[3].z * L[0];
+    } else if (config == 13) {
+        n = 5;
+        L[4] = L[3];
+        L[3] = L[2];
+        L[2] = -L[1].z * L[2] + L[2].z * L[1];
+        L[1] = -L[1].z * L[0] + L[0].z * L[1];
+    } else if (config == 14) {
+        n = 5;
+        L[4] = -L[0].z * L[3] + L[3].z * L[0];
+        L[0] = -L[0].z * L[1] + L[1].z * L[0];
+    } else if (config == 15) {
+        n = 4;
+    }
+    if (n == 3) { L[3] = L[0]; }
+    if (n == 4) { L[4] = L[0]; }
+    return n;
+}
+
+float ltc_polygon_form_factor(vec3 L[5], int n) {
+    vec3 v0 = safe_unit(L[0]);
+    vec3 v1 = safe_unit(L[1]);
+    vec3 v2 = safe_unit(L[2]);
+    if (n == 3) {
+        vec3 sum = integrate_edge_vec(v0, v1) + integrate_edge_vec(v1, v2) + integrate_edge_vec(v2, v0);
+        return max(abs(sum.z) * (1.0 / 6.28318530718), 0.0);
+    }
+    vec3 v3 = safe_unit(L[3]);
+    if (n == 4) {
+        vec3 sum = integrate_edge_vec(v0, v1) + integrate_edge_vec(v1, v2)
+                 + integrate_edge_vec(v2, v3) + integrate_edge_vec(v3, v0);
+        return max(abs(sum.z) * (1.0 / 6.28318530718), 0.0);
+    }
+    vec3 v4 = safe_unit(L[4]);
+    vec3 sum = integrate_edge_vec(v0, v1) + integrate_edge_vec(v1, v2)
+             + integrate_edge_vec(v2, v3) + integrate_edge_vec(v3, v4)
+             + integrate_edge_vec(v4, v0);
+    return max(abs(sum.z) * (1.0 / 6.28318530718), 0.0);
+}
+
+vec3 eval_rect_area_light(
+    vec3 world_pos,
+    vec3 n,
+    vec3 view,
+    float nv,
+    vec3 diffuse,
+    vec3 f0,
+    float rough,
+    vec3 light_pos,
+    vec3 light_dir,
+    vec3 light_right,
+    vec3 light_up,
+    float width,
+    float height,
+    float range,
+    vec3 radiance
+) {
+    vec3 to_p = world_pos - light_pos;
+    if (dot(to_p, light_dir) <= 0.0) {
+        return vec3(0.0);
+    }
+    vec3 r_axis = safe_unit(light_right);
+    vec3 u_axis = safe_unit(light_up);
+    float hw = max(width * 0.5, 1e-4);
+    float hh = max(height * 0.5, 1e-4);
+
+    float win = 1.0;
+    if (range > 0.0) {
+        float cx = clamp(dot(to_p, r_axis), -hw, hw);
+        float cy = clamp(dot(to_p, u_axis), -hh, hh);
+        float d_rect = length(to_p - r_axis * cx - u_axis * cy);
+        float r_eff = range + length(vec2(hw, hh));
+        float ratio = d_rect / max(r_eff, 1.0);
+        float r2 = ratio * ratio;
+        float w_r = max(1.0 - r2 * r2, 0.0);
+        win = w_r * w_r;
+        if (win <= 1e-5) { return vec3(0.0); }
+    }
+
+    vec3 ex = r_axis * hw;
+    vec3 ey = u_axis * hh;
+    vec3 q0 = (light_pos - ex - ey) - world_pos;
+    vec3 q1 = (light_pos + ex - ey) - world_pos;
+    vec3 q2 = (light_pos + ex + ey) - world_pos;
+    vec3 q3 = (light_pos - ex + ey) - world_pos;
+
+    vec3 T1 = view - n * dot(view, n);
+    if (dot(T1, T1) < 1e-8) {
+        T1 = abs(n.y) < 0.99 ? cross(vec3(0.0, 1.0, 0.0), n) : cross(vec3(1.0, 0.0, 0.0), n);
+    }
+    T1 = safe_unit(T1);
+    vec3 T2 = cross(n, T1);
+
+    vec3 L_diff[5];
+    L_diff[0] = vec3(dot(q0, T1), dot(q0, T2), dot(q0, n));
+    L_diff[1] = vec3(dot(q1, T1), dot(q1, T2), dot(q1, n));
+    L_diff[2] = vec3(dot(q2, T1), dot(q2, T2), dot(q2, n));
+    L_diff[3] = vec3(dot(q3, T1), dot(q3, T2), dot(q3, n));
+    L_diff[4] = L_diff[0];
+
+    int n_verts = clip_quad_to_horizon(L_diff);
+    if (n_verts == 0) {
+        return vec3(0.0);
+    }
+    float diff_ff = ltc_polygon_form_factor(L_diff, n_verts);
+
+    float s_ang = sqrt(max(1.0 - nv * nv, 0.0));
+    float s_dom = s_ang * (1.0 - rough * rough);
+    float c_dom = sqrt(max(1.0 - s_dom * s_dom, 0.04));
+    float lobe_w = clamp(rough * rough * 0.78 + rough * 0.22, 0.045, 1.0);
+    float inv_w = 1.0 / lobe_w;
+
+    vec3 L_spec[5];
+    L_spec[0] = vec3(inv_w * (c_dom * L_diff[0].x + s_dom * L_diff[0].z), inv_w * L_diff[0].y, L_diff[0].z);
+    L_spec[1] = vec3(inv_w * (c_dom * L_diff[1].x + s_dom * L_diff[1].z), inv_w * L_diff[1].y, L_diff[1].z);
+    L_spec[2] = vec3(inv_w * (c_dom * L_diff[2].x + s_dom * L_diff[2].z), inv_w * L_diff[2].y, L_diff[2].z);
+    if (n_verts >= 4) {
+        L_spec[3] = vec3(inv_w * (c_dom * L_diff[3].x + s_dom * L_diff[3].z), inv_w * L_diff[3].y, L_diff[3].z);
+    }
+    if (n_verts == 5) {
+        L_spec[4] = vec3(inv_w * (c_dom * L_diff[4].x + s_dom * L_diff[4].z), inv_w * L_diff[4].y, L_diff[4].z);
+    }
+    float spec_ff = ltc_polygon_form_factor(L_spec, n_verts);
+
+    vec2 brdf = env_brdf(rough, nv);
+    vec3 spec_col = f0 * brdf.x + brdf.y;
+    return (diffuse * diff_ff + spec_col * spec_ff) * (radiance * win);
+}
+
+vec3 eval_scene_light(
+    int idx,
+    int spot_shadow_idx,
+    int point_shadow_idx,
+    inout bool used_dir_shadow,
+    vec3 world_pos,
+    vec3 n,
+    vec3 n_geo,
+    vec3 view,
+    float nv,
+    float cc_nv,
+    vec3 diffuse,
+    vec3 diff_pi,
+    vec3 f0,
+    float rough,
+    float a,
+    float a2,
+    float k_vis,
+    float inv_nv_vis,
+    bool simple_pbr,
+    float aniso,
+    vec3 t_aniso,
+    vec3 b_aniso,
+    float at,
+    float ab,
+    float cc,
+    float cc_rough,
+    float cc_a,
+    vec3 sheen_col,
+    float has_sheen,
+    float sheen_rough
+) {
+    vec4 r0 = texelFetch(u_light_tex, ivec2(idx, 0), 0);
+    if (r0.w < 0.0) {
+        vec3 to_light = r0.xyz - world_pos;
+        float d2 = dot(to_light, to_light);
+        float range = -r0.w;
+        float range2 = range * range;
+        if (d2 >= range2) {
+            return vec3(0.0);
+        }
+        float ndl_raw = dot(n, to_light);
+        if (ndl_raw <= 0.0 && cc <= 0.0) {
+            return vec3(0.0);
+        }
+        float r2_dist = d2 / max(range2, 1e-6);
+        float win = 1.0 - r2_dist * r2_dist;
+        float atten = (win * win) / (d2 + 1.0);
+        if (atten <= 1e-5) {
+            return vec3(0.0);
+        }
+        float inv_dist = inversesqrt(max(d2, 1e-10));
+        vec3 l_dir = to_light * inv_dist;
+        if (idx == point_shadow_idx) {
+            atten *= point_visibility(world_pos, n, l_dir);
+            if (atten <= 1e-5) {
+                return vec3(0.0);
+            }
+        }
+        vec4 r2 = texelFetch(u_light_tex, ivec2(idx, 2), 0);
+        vec3 radiance = r2.rgb * (r2.w * atten);
+        if (simple_pbr) {
+            float nl = clamp(ndl_raw * inv_dist, 0.0, 1.0);
+            vec3 h = safe_unit(view + l_dir);
+            float nh = clamp(dot(n, h), 0.0, 1.0);
+            float vh = clamp(dot(view, h), 0.0, 1.0);
+            float den = nh * nh * (a2 - 1.0) + 1.0;
+            float distribution = a2 / (3.141593 * den * den + 0.000001);
+            float vis = inv_nv_vis / mix(nl, 1.0, k_vis);
+            float ovh = 1.0 - vh;
+            float ovh2 = ovh * ovh;
+            vec3 fresnel = f0 + (1.0 - f0) * (ovh2 * ovh2 * ovh);
+            return (diff_pi * (1.0 - fresnel) + distribution * vis * fresnel) * (nl * radiance);
+        }
+        return eval_direct_pbr(
+            n, n_geo, view, l_dir, nv, cc_nv, diffuse, f0, rough, a,
+            aniso, t_aniso, b_aniso, at, ab,
+            cc, cc_rough, cc_a, sheen_col, has_sheen, sheen_rough, radiance
+        );
+    }
+    vec4 r1 = texelFetch(u_light_tex, ivec2(idx, 1), 0);
+    int kind = int(r0.w + 0.5);
+    if (kind == 3) {
+        if (dot(world_pos - r0.xyz, r1.xyz) <= 0.0) {
+            return vec3(0.0);
+        }
+        vec4 r2 = texelFetch(u_light_tex, ivec2(idx, 2), 0);
+        vec4 r3 = texelFetch(u_light_tex, ivec2(idx, 3), 0);
+        vec4 r4 = texelFetch(u_light_tex, ivec2(idx, 4), 0);
+        vec4 r5 = texelFetch(u_light_tex, ivec2(idx, 5), 0);
+        return eval_rect_area_light(
+            world_pos, n, view, nv, diffuse, f0, rough,
+            r0.xyz, r1.xyz, r4.xyz, r5.xyz, r3.z, r3.w, r1.w,
+            r2.rgb * r2.w
+        );
+    }
+    vec3 l_dir;
+    float atten = 1.0;
+    if (kind == 0) {
+        l_dir = safe_unit(-r1.xyz);
+        if ((spot_shadow_idx < 0 || u_clip_shadow.w > 1.5) && !used_dir_shadow) {
+            atten = visibility_csm(world_pos);
+            used_dir_shadow = true;
+        }
+    } else {
+        vec3 to_light = r0.xyz - world_pos;
+        float d2 = dot(to_light, to_light);
+        float range = max(r1.w, 1e-3);
+        float range2 = range * range;
+        if (d2 >= range2) {
+            return vec3(0.0);
+        }
+        float inv_dist = inversesqrt(max(d2, 1e-10));
+        l_dir = to_light * inv_dist;
+        float r2_dist = d2 / range2;
+        float win = max(1.0 - r2_dist * r2_dist, 0.0);
+        atten = (win * win) / (d2 + 1.0);
+        if (kind == 2) {
+            vec4 r3 = texelFetch(u_light_tex, ivec2(idx, 3), 0);
+            float cos_theta = dot(-l_dir, safe_unit(r1.xyz));
+            float cos_in = r3.x;
+            float cos_out = r3.y;
+            float t = clamp((cos_theta - cos_out) / max(cos_in - cos_out, 1e-4), 0.0, 1.0);
+            atten *= t * t * (3.0 - 2.0 * t);
+            if (idx == spot_shadow_idx) {
+                atten *= visibility_spot(world_pos);
+            }
+        }
+    }
+    if (atten <= 1e-5) {
+        return vec3(0.0);
+    }
+    vec4 r2 = texelFetch(u_light_tex, ivec2(idx, 2), 0);
+    vec3 radiance = r2.rgb * (r2.w * atten);
+    return eval_direct_pbr(
+        n, n_geo, view, l_dir, nv, cc_nv, diffuse, f0, rough, a,
+        aniso, t_aniso, b_aniso, at, ab,
+        cc, cc_rough, cc_a, sheen_col, has_sheen, sheen_rough, radiance
+    );
+}
+
+#ifdef KOMYO_KSL
+// __KSL_FRAGMENT_FN__
+#endif
+
 void main() {
     vec4 albedo = texture(u_base_map, uv_xform(v_uv, 0));
     vec3 color = albedo.rgb * u_base.rgb * v_color.rgb;
     float alpha = u_base.a * v_color.a * albedo.a;
-    vec3 px = dFdx(v_world);
-    vec3 py = dFdy(v_world);
+    vec3 px = vec3(0.0);
+    vec3 py = vec3(0.0);
     vec2 tx = vec2(0.0);
     vec2 ty = vec2(0.0);
     vec3 bump = vec3(0.0, 0.0, 1.0);
+    bool faceted = dot(v_normal, v_normal) < 1e-16;
+    if (u_options_m.w > 0.0 || faceted) {
+        px = dFdx(v_world);
+        py = dFdy(v_world);
+    }
     if (u_options_m.w > 0.0) {
         vec2 normal_uv = uv_xform(v_uv, 2);
         tx = dFdx(normal_uv);
@@ -1367,7 +2109,6 @@ void main() {
         glow = u_emission.xyz * texture(u_emissive_map, uv_xform(v_uv, 6)).rgb;
     }
     vec3 view = safe_unit(u_eye.xyz - v_world);
-    bool faceted = dot(v_normal, v_normal) < 1e-16;
     vec3 n = safe_unit(faceted ? cross(py, px) : v_normal);
     bool facing = gl_FrontFacing == (v_handed > 0.0);
     if (u_clip_shadow.x > 0.5) {
@@ -1378,14 +2119,16 @@ void main() {
         }
     }
     if (alpha < u_options_m.z || (!facing && u_flags.z < 0.5)) { discard; }
+#ifndef KOMYO_KSL
     if (u_flags.x > 0.5 && u_eye.w != 3.0) {
         vec3 unlit_rgb = color + glow;
         if (u_ambient_gnd.w > 0.5) {
             unlit_rgb = apply_fog(unlit_rgb, v_world);
         }
-        o_color = vec4(unlit_rgb, u_flags.y > 0.5 ? alpha : 1.0);
+        emit_fragment(unlit_rgb, alpha, v_world);
         return;
     }
+#endif
     if (dot(n, view) < 0.0) { n = -n; }
     vec3 n_geo = n;
     if (u_options_m.w > 0.0) {
@@ -1427,19 +2170,41 @@ void main() {
     if (style_mode == 3) {
         rough = min(rough, 0.14);
     }
+#ifdef KOMYO_KSL
+    bool ksl_discard = false;
+    ksl_eval_surface(
+        v_local_pos, v_world, n, view, v_uv, v_color,
+        u_time, u_custom_p0, u_custom_p1,
+        color, glow, rough, metal, alpha, ksl_discard
+    );
+    if (ksl_discard) { discard; }
+    rough = clamp(rough, 0.04, 1.0);
+    metal = clamp(metal, 0.0, 1.0);
+    alpha = clamp(alpha, 0.0, 1.0);
+    if (u_flags.x > 0.5 && u_eye.w != 3.0) {
+        vec3 unlit_rgb = color + glow;
+        if (u_ambient_gnd.w > 0.5) {
+            unlit_rgb = apply_fog(unlit_rgb, v_world);
+        }
+        emit_fragment(unlit_rgb, alpha, v_world);
+        return;
+    }
+#endif
     float nv = max(0.001, clamp(dot(n, view), 0.0, 1.0));
     float a = rough * rough;
     bool legacy_lit = u_light_meta.w > 0.5;
     bool has_phys = u_phys2.w > 0.5;
     bool has_hdr = u_hdr_env_params.x > 0.5;
+    bool has_pmrem = u_hdr_env_params.x > 2.5;
 
+#ifndef KOMYO_KSL
     if (legacy_lit && !has_phys && !has_hdr) {
         vec3 l = u_sun.xyz;
         vec3 h = safe_unit(view + l);
         float nl = clamp(dot(n, l), 0.0, 1.0);
         float nh = clamp(dot(n, h), 0.0, 1.0);
         float vh = clamp(dot(view, h), 0.0, 1.0);
-        float shadow = visibility(v_world);
+        float shadow = visibility_csm(v_world);
         float den = nh * nh * (a * a - 1.0) + 1.0;
         float distribution = a * a / (3.141593 * den * den + 0.000001);
         float k = (rough + 1.0) * (rough + 1.0) * 0.125;
@@ -1477,9 +2242,10 @@ void main() {
         if (u_ambient_gnd.w > 0.5) {
             out_rgb = apply_fog(out_rgb, v_world);
         }
-        o_color = vec4(out_rgb, u_flags.y > 0.5 ? alpha : 1.0);
+        emit_fragment(out_rgb, alpha, v_world);
         return;
     }
+#endif
 
     float ao = 1.0;
     if (u_phys2.z > 0.5) {
@@ -1491,9 +2257,10 @@ void main() {
     if (style_mode == 1) {
         vec3 l_dir = u_sun.xyz;
         if (!legacy_lit && int(u_light_meta.x + 0.5) > 0) {
-            GpuLight l0 = u_lights[0];
-            int k0 = int(l0.dir_kind.w + 0.5);
-            l_dir = k0 == 0 ? safe_unit(-l0.dir_kind.xyz) : safe_unit(l0.pos_range.xyz - v_world);
+            vec4 l0_p = texelFetch(u_light_tex, ivec2(0, 0), 0);
+            vec4 l0_d = texelFetch(u_light_tex, ivec2(0, 1), 0);
+            int k0 = int(l0_p.w + 0.5);
+            l_dir = k0 == 0 ? safe_unit(-l0_d.xyz) : safe_unit(l0_p.xyz - v_world);
         }
         float bands = clamp(floor(u_stylized.x * 5.0 + 2.0), 2.0, 6.0);
         float nl = clamp(dot(n, l_dir), 0.0, 1.0);
@@ -1512,7 +2279,7 @@ void main() {
         if (u_ambient_gnd.w > 0.5) {
             toon_rgb = apply_fog(toon_rgb, v_world);
         }
-        o_color = vec4(toon_rgb, u_flags.y > 0.5 ? alpha : 1.0);
+        emit_fragment(toon_rgb, alpha, v_world);
         return;
     }
 
@@ -1528,7 +2295,7 @@ void main() {
             holo_rgb = apply_fog(holo_rgb, v_world);
         }
         float holo_alpha = clamp(0.24 + 0.76 * holo_fres * (0.5 + 0.5 * scan), 0.18, 0.96);
-        o_color = vec4(holo_rgb, u_flags.y > 0.5 ? alpha * holo_alpha : 1.0);
+        emit_fragment(holo_rgb, alpha * holo_alpha, v_world);
         return;
     }
 
@@ -1595,7 +2362,7 @@ void main() {
         bool cold = mode == 2.0;
         vec3 key = cold ? vec3(0.45, 0.68, 1.28) : (warm ? vec3(1.4, 0.5, 0.2) : vec3(1.0, 0.9, 0.78));
         vec3 sky = cold ? vec3(0.22, 0.38, 0.72) : vec3(0.54, 0.62, 0.79);
-        float shadow = visibility(v_world);
+        float shadow = visibility_csm(v_world);
         float key_gain = has_hdr ? 2.2 : 4.25;
         result += eval_direct_pbr(
             n, n_geo, view, u_sun.xyz, nv, cc_nv, diffuse, f0, rough, a,
@@ -1605,7 +2372,17 @@ void main() {
         if (has_hdr) {
             indirect_irr = eval_hdr_irradiance(n);
             vec2 brdf = env_brdf(rough, nv);
-            indirect_spec = sample_hdr_env_blur(reflect(-view, refl_n), a * 0.45) * (f0 * brdf.x + brdf.y);
+            vec3 FssEss = f0 * brdf.x + brdf.y;
+            if (has_pmrem) {
+                float Ess = brdf.x + brdf.y;
+                float Ems = max(1.0 - Ess, 0.0);
+                vec3 Favg = f0 + (1.0 - f0) / 21.0;
+                vec3 Fms = FssEss * Favg / max(1.0 - Ems * Favg, vec3(1e-4));
+                indirect_spec = sample_pmrem(reflect(-view, refl_n), rough) * FssEss
+                    + indirect_irr * (Fms * Ems);
+            } else {
+                indirect_spec = sample_hdr_env_blur(reflect(-view, refl_n), a * 0.45) * FssEss;
+            }
         } else {
             indirect_irr = mix(vec3(0.17, 0.113, 0.105), sky, n.y * 0.5 + 0.5);
             indirect_spec = studio(reflect(-view, refl_n), a * 0.38) * mix(f0, vec3(1.0), onv5);
@@ -1615,45 +2392,81 @@ void main() {
     } else {
         int light_count = int(u_light_meta.x + 0.5);
         int spot_shadow_idx = int(floor(u_clip_shadow.z + 0.5));
-        bool used_shadow = false;
-        for (int i = 0; i < 16; i++) {
-            if (i >= light_count) { break; }
-            GpuLight glt = u_lights[i];
-            int kind = int(glt.dir_kind.w + 0.5);
-            vec3 l_dir;
-            float atten = 1.0;
-            if (kind == 0) {
-                l_dir = safe_unit(-glt.dir_kind.xyz);
-                if (spot_shadow_idx < 0 && !used_shadow) {
-                    atten = visibility(v_world);
-                    used_shadow = true;
-                }
-            } else {
-                vec3 to_light = glt.pos_range.xyz - v_world;
-                float dist = length(to_light);
-                l_dir = to_light / max(dist, 1e-5);
-                float ratio = dist / max(glt.pos_range.w, 1e-3);
-                float r2 = ratio * ratio;
-                float win = max(1.0 - r2 * r2, 0.0);
-                atten = (win * win) / (dist * dist + 1.0);
-                if (kind == 2) {
-                    float cos_theta = dot(-l_dir, safe_unit(glt.dir_kind.xyz));
-                    float cos_in = glt.cone.x;
-                    float cos_out = glt.cone.y;
-                    float t = clamp((cos_theta - cos_out) / max(cos_in - cos_out, 1e-4), 0.0, 1.0);
-                    atten *= t * t * (3.0 - 2.0 * t);
-                    if (i == spot_shadow_idx) {
-                        atten *= visibility(v_world);
+        int point_shadow_idx = int(floor(u_point_shadow_pos.w + 0.5));
+        bool used_dir_shadow = false;
+        bool simple_pbr = (aniso <= 0.01 && has_sheen <= 0.5 && cc <= 0.0);
+        float a2 = a * a;
+        float k_vis = (rough + 1.0) * (rough + 1.0) * 0.125;
+        float inv_nv_vis = 0.25 / mix(nv, 1.0, k_vis);
+        vec3 diff_pi = diffuse * (1.0 / 3.141593);
+        if (light_count <= 8) {
+            for (int i = 0; i < 8; i++) {
+                if (i >= light_count) { break; }
+                result += eval_scene_light(
+                    i, spot_shadow_idx, point_shadow_idx, used_dir_shadow,
+                    v_world, n, n_geo, view, nv, cc_nv, diffuse, diff_pi, f0, rough, a,
+                    a2, k_vis, inv_nv_vis, simple_pbr,
+                    aniso, t_aniso, b_aniso, at, ab,
+                    cc, cc_rough, cc_a, sheen_col, has_sheen, sheen_rough
+                );
+            }
+        } else {
+            vec2 screen_uv = gl_FragCoord.xy * u_options.xy;
+            int tx = clamp(int(screen_uv.x * 24.0), 0, 23);
+            int ty = clamp(int((1.0 - screen_uv.y) * 18.0), 0, 17);
+            uvec4 tile_mask = texelFetch(u_tile_grid, ivec2(tx, ty), 0);
+            for (int w = 0; w < 4; w++) {
+                uint bits = tile_mask[w];
+                if (bits == 0u) { continue; }
+                int base = w * 32;
+                for (int iter = 0; iter < 32; iter++) {
+                    if (bits == 0u) { break; }
+                    uint lsb = bits & (~bits + 1u);
+                    int b = int((floatBitsToUint(float(lsb)) >> 23u) - 127u);
+                    bits &= bits - 1u;
+                    int idx = base + b;
+                    if (idx < light_count) {
+                        vec4 r0 = texelFetch(u_light_tex, ivec2(idx, 0), 0);
+                        if (r0.w < 0.0 && simple_pbr && idx != point_shadow_idx) {
+                            vec3 to_light = r0.xyz - v_world;
+                            float d2 = dot(to_light, to_light);
+                            float range = -r0.w;
+                            float range2 = range * range;
+                            if (d2 < range2) {
+                                float ndl_raw = dot(n, to_light);
+                                if (ndl_raw > 0.0) {
+                                    float r2_dist = d2 / max(range2, 1e-6);
+                                    float win = 1.0 - r2_dist * r2_dist;
+                                    float atten = (win * win) / (d2 + 1.0);
+                                    if (atten > 1e-5) {
+                                        float inv_dist = inversesqrt(max(d2, 1e-10));
+                                        vec3 l_dir = to_light * inv_dist;
+                                        float nl = clamp(ndl_raw * inv_dist, 0.0, 1.0);
+                                        vec3 h = safe_unit(view + l_dir);
+                                        float nh = clamp(dot(n, h), 0.0, 1.0);
+                                        float vh = clamp(dot(view, h), 0.0, 1.0);
+                                        float den = nh * nh * (a2 - 1.0) + 1.0;
+                                        float distribution = a2 / (3.141593 * den * den + 0.000001);
+                                        float vis = inv_nv_vis / mix(nl, 1.0, k_vis);
+                                        float ovh = 1.0 - vh;
+                                        float ovh2 = ovh * ovh;
+                                        vec3 fresnel = f0 + (1.0 - f0) * (ovh2 * ovh2 * ovh);
+                                        vec4 r2 = texelFetch(u_light_tex, ivec2(idx, 2), 0);
+                                        result += (diff_pi * (1.0 - fresnel) + distribution * vis * fresnel) * (nl * r2.w * atten * r2.rgb);
+                                    }
+                                }
+                            }
+                        } else {
+                            result += eval_scene_light(
+                                idx, spot_shadow_idx, point_shadow_idx, used_dir_shadow,
+                                v_world, n, n_geo, view, nv, cc_nv, diffuse, diff_pi, f0, rough, a,
+                                a2, k_vis, inv_nv_vis, simple_pbr,
+                                aniso, t_aniso, b_aniso, at, ab,
+                                cc, cc_rough, cc_a, sheen_col, has_sheen, sheen_rough
+                            );
+                        }
                     }
                 }
-            }
-            if (atten > 1e-5) {
-                vec3 radiance = glt.color_intensity.rgb * (glt.color_intensity.w * atten);
-                result += eval_direct_pbr(
-                    n, n_geo, view, l_dir, nv, cc_nv, diffuse, f0, rough, a,
-                    aniso, t_aniso, b_aniso, at, ab,
-                    cc, cc_rough, cc_a, sheen_col, has_sheen, sheen_rough, radiance
-                );
             }
         }
         float ibl_i = u_light_meta.y;
@@ -1663,9 +2476,22 @@ void main() {
             indirect_irr += mix(u_ambient_gnd.rgb, u_ambient_sky.rgb, n.y * 0.5 + 0.5) * amb_i;
         }
         if (eff_ibl > 0.0) {
-            indirect_irr += eval_ibl_irradiance(n, env_preset) * eff_ibl;
+            vec3 ibl_irr = has_hdr ? eval_hdr_irradiance(n) : eval_ibl_irradiance(n, env_preset) * eff_ibl;
+            indirect_irr += ibl_irr;
             vec2 brdf = env_brdf(rough, nv);
-            indirect_spec += eval_ibl_env(reflect(-view, refl_n), a * 0.45, env_preset) * (f0 * brdf.x + brdf.y) * eff_ibl;
+            vec3 FssEss = f0 * brdf.x + brdf.y;
+            if (has_pmrem) {
+                float Ess = brdf.x + brdf.y;
+                float Ems = max(1.0 - Ess, 0.0);
+                vec3 Favg = f0 + (1.0 - f0) / 21.0;
+                vec3 Fms = FssEss * Favg / max(1.0 - Ems * Favg, vec3(1e-4));
+                indirect_spec += (sample_pmrem(reflect(-view, refl_n), rough) * FssEss)
+                    + ibl_irr * (Fms * Ems);
+            } else if (has_hdr) {
+                indirect_spec += sample_hdr_env_blur(reflect(-view, refl_n), a * 0.45) * FssEss;
+            } else {
+                indirect_spec += eval_ibl_env(reflect(-view, refl_n), a * 0.45, env_preset) * FssEss * eff_ibl;
+            }
         }
         if (amb_i <= 0.0 && eff_ibl <= 0.0) {
             indirect_irr = mix(vec3(0.03, 0.03, 0.04), vec3(0.07, 0.08, 0.11), n.y * 0.5 + 0.5);
@@ -1681,8 +2507,11 @@ void main() {
         float occ2 = occ * occ;
         float f_cc_v = 0.04 + 0.96 * (occ2 * occ2 * occ);
         float cc_scale = has_hdr ? 1.0 : (legacy_lit ? 1.0 : max(u_light_meta.y, 0.55));
+        vec3 cc_env = has_pmrem
+            ? sample_pmrem(reflect(-view, n_geo), cc_rough)
+            : eval_ibl_env(reflect(-view, n_geo), cc_a * 0.35, env_preset);
         indirect_spec = indirect_spec * (1.0 - cc * f_cc_v)
-            + eval_ibl_env(reflect(-view, n_geo), cc_a * 0.35, env_preset) * (f_cc_v * cc * cc_scale);
+            + cc_env * (f_cc_v * cc * cc_scale);
         indirect_diff *= (1.0 - cc * f_cc_v);
     }
     if (has_sheen > 0.5) {
@@ -1726,7 +2555,7 @@ void main() {
     if (u_ambient_gnd.w > 0.5) {
         final_rgb = apply_fog(final_rgb, v_world);
     }
-    o_color = vec4(final_rgb, u_flags.y > 0.5 ? alpha : 1.0);
+    emit_fragment(final_rgb, alpha, v_world);
 }
 ";
 
@@ -1784,6 +2613,8 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_normal;
@@ -1892,6 +2723,8 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 layout(std140) uniform JointBlock {
     mat4 u_joints[256];
@@ -1970,6 +2803,8 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 uniform sampler2DShadow u_shadow_map;
 in vec3 v_world;
@@ -2068,6 +2903,8 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 uniform sampler2D u_base_map;
 uniform sampler2DShadow u_shadow_map;
@@ -2224,6 +3061,8 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 in vec3 v_color;
 out vec4 o_color;
@@ -2279,6 +3118,8 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 layout(location = 0) in vec3 a_pos;
 layout(location = 2) in vec2 a_uv;
@@ -2366,6 +3207,8 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 layout(std140) uniform JointBlock {
     mat4 u_joints[256];
@@ -2427,15 +3270,10 @@ layout(std140) uniform MaterialBlock {
     vec4 u_phys4;
     vec4 u_phys5;
     vec4 u_stylized;
-};
-struct GpuLight {
-    vec4 pos_range;
-    vec4 dir_kind;
-    vec4 color_intensity;
-    vec4 cone;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
 };
 layout(std140) uniform LightsBlock {
-    GpuLight u_lights[16];
     vec4 u_light_meta;
     vec4 u_ambient_sky;
     vec4 u_ambient_gnd;
@@ -2450,6 +3288,11 @@ layout(std140) uniform LightsBlock {
     vec4 u_hdr_env_params;
     vec4 u_clip_planes[4];
     vec4 u_clip_shadow;
+    vec4 u_point_shadow_pos;
+    vec4 u_point_shadow_cfg;
+    vec4 u_csm_splits;
+    mat4 u_csm_vp[3];
+    vec4 u_sh9[9];
 };
 uniform sampler2D u_base_map;
 in vec3 v_world;
@@ -2481,14 +3324,7 @@ void main() {
 
 const FS_BLOOM_EXTRACT: &str = r"#version 300 es
 precision highp float;
-struct GpuLight {
-    vec4 pos_range;
-    vec4 dir_kind;
-    vec4 color_intensity;
-    vec4 cone;
-};
 layout(std140) uniform LightsBlock {
-    GpuLight u_lights[16];
     vec4 u_light_meta;
     vec4 u_ambient_sky;
     vec4 u_ambient_gnd;
@@ -2503,6 +3339,11 @@ layout(std140) uniform LightsBlock {
     vec4 u_hdr_env_params;
     vec4 u_clip_planes[4];
     vec4 u_clip_shadow;
+    vec4 u_point_shadow_pos;
+    vec4 u_point_shadow_cfg;
+    vec4 u_csm_splits;
+    mat4 u_csm_vp[3];
+    vec4 u_sh9[9];
 };
 uniform sampler2D u_scene;
 uniform vec2 u_texel;
@@ -2533,14 +3374,7 @@ void main() {
 
 const FS_BLOOM_DOWN: &str = r"#version 300 es
 precision highp float;
-struct GpuLight {
-    vec4 pos_range;
-    vec4 dir_kind;
-    vec4 color_intensity;
-    vec4 cone;
-};
 layout(std140) uniform LightsBlock {
-    GpuLight u_lights[16];
     vec4 u_light_meta;
     vec4 u_ambient_sky;
     vec4 u_ambient_gnd;
@@ -2555,6 +3389,11 @@ layout(std140) uniform LightsBlock {
     vec4 u_hdr_env_params;
     vec4 u_clip_planes[4];
     vec4 u_clip_shadow;
+    vec4 u_point_shadow_pos;
+    vec4 u_point_shadow_cfg;
+    vec4 u_csm_splits;
+    mat4 u_csm_vp[3];
+    vec4 u_sh9[9];
 };
 uniform sampler2D u_bloom;
 uniform vec2 u_texel;
@@ -2573,14 +3412,7 @@ void main() {
 
 const FS_BLOOM_UP: &str = r"#version 300 es
 precision highp float;
-struct GpuLight {
-    vec4 pos_range;
-    vec4 dir_kind;
-    vec4 color_intensity;
-    vec4 cone;
-};
 layout(std140) uniform LightsBlock {
-    GpuLight u_lights[16];
     vec4 u_light_meta;
     vec4 u_ambient_sky;
     vec4 u_ambient_gnd;
@@ -2595,6 +3427,11 @@ layout(std140) uniform LightsBlock {
     vec4 u_hdr_env_params;
     vec4 u_clip_planes[4];
     vec4 u_clip_shadow;
+    vec4 u_point_shadow_pos;
+    vec4 u_point_shadow_cfg;
+    vec4 u_csm_splits;
+    mat4 u_csm_vp[3];
+    vec4 u_sh9[9];
 };
 uniform sampler2D u_bloom;
 uniform vec2 u_texel;
@@ -2659,14 +3496,7 @@ layout(std140) uniform FrameBlock {
     vec4 u_sun;
     vec4 u_options;
 };
-struct GpuLight {
-    vec4 pos_range;
-    vec4 dir_kind;
-    vec4 color_intensity;
-    vec4 cone;
-};
 layout(std140) uniform LightsBlock {
-    GpuLight u_lights[16];
     vec4 u_light_meta;
     vec4 u_ambient_sky;
     vec4 u_ambient_gnd;
@@ -2681,12 +3511,20 @@ layout(std140) uniform LightsBlock {
     vec4 u_hdr_env_params;
     vec4 u_clip_planes[4];
     vec4 u_clip_shadow;
+    vec4 u_point_shadow_pos;
+    vec4 u_point_shadow_cfg;
+    vec4 u_csm_splits;
+    mat4 u_csm_vp[3];
+    vec4 u_sh9[9];
 };
 uniform mat4 u_inv_vp;
 uniform sampler2D u_scene;
 uniform sampler2D u_bloom;
 uniform highp sampler2D u_depth;
 uniform sampler2D u_env_map;
+#ifdef KOMYO_KSL_POST
+uniform float u_time;
+#endif
 in vec2 v_uv;
 in vec2 v_scene_uv;
 in vec2 v_p;
@@ -2744,6 +3582,13 @@ vec3 sample_hdr_env_sky(vec3 d) {
     vec3 unit = safe_unit(d);
     float u = atan(unit.z, unit.x) / 6.28318530718 + 0.5 + u_hdr_env_params.z / 6.28318530718;
     float v = acos(clamp(unit.y, -1.0, 1.0)) / 3.14159265359;
+    if (u_csm_splits.w > 0.5) {
+        float mips = max(u_hdr_env_params.w, 1.0);
+        int tex_h = textureSize(u_env_map, 0).y;
+        float band_h = max(float(tex_h) / mips, 1.0);
+        float half_v = 0.5 / band_h;
+        v = clamp(v, half_v, 1.0 - half_v) / mips;
+    }
     vec4 s = textureLod(u_env_map, vec2(u, v), 0.0);
     vec3 rgb = u_hdr_env_params.x > 1.5 ? (s.rgb * (s.a * 16.0)) : s.rgb;
     return rgb * u_hdr_env_params.y;
@@ -2890,14 +3735,8 @@ float linearize_depth(vec2 suv, float d) {
     return length(reconstruct_world(suv, d) - u_eye.xyz);
 }
 
-float compute_ssao(ivec2 src_xy, ivec2 max_xy, vec2 suv, float center_d) {
-    if (center_d >= 0.9999) {
-        return 1.0;
-    }
+vec3 reconstruct_normal(ivec2 src_xy, ivec2 max_xy, vec2 suv, float center_d, vec3 p, vec3 view_dir) {
     vec2 texel = u_options.xy;
-    vec3 p = reconstruct_world(suv, center_d);
-    vec3 view_dir = safe_unit(u_eye.xyz - p);
-
     ivec2 xy_l = clamp(src_xy + ivec2(-1, 0), ivec2(0), max_xy);
     ivec2 xy_r = clamp(src_xy + ivec2( 1, 0), ivec2(0), max_xy);
     ivec2 xy_u = clamp(src_xy + ivec2( 0,-1), ivec2(0), max_xy);
@@ -2931,6 +3770,17 @@ float compute_ssao(ivec2 src_xy, ivec2 max_xy, vec2 suv, float center_d) {
             }
         }
     }
+    return n;
+}
+
+float compute_ssao(ivec2 src_xy, ivec2 max_xy, vec2 suv, float center_d) {
+    if (center_d >= 0.9999) {
+        return 1.0;
+    }
+    vec2 texel = u_options.xy;
+    vec3 p = reconstruct_world(suv, center_d);
+    vec3 view_dir = safe_unit(u_eye.xyz - p);
+    vec3 n = reconstruct_normal(src_xy, max_xy, suv, center_d, p, view_dir);
 
     float radius = u_ssao_dof.y;
     vec3 p_step_y = reconstruct_world(suv + vec2(0.0, texel.y), center_d);
@@ -3086,6 +3936,89 @@ vec3 apply_fxaa(vec3 rgb_m, vec2 suv, vec3 sky_lin, float v_att, float ao_factor
     return (luma_b < luma_min || luma_b > luma_max) ? rgb_a : rgb_b;
 }
 
+vec3 compute_ssr(ivec2 src_xy, ivec2 max_xy, vec2 suv, float center_d) {
+    if (center_d >= 0.9999) {
+        return vec3(0.0);
+    }
+    vec3 p = reconstruct_world(suv, center_d);
+    vec3 to_eye = u_eye.xyz - p;
+    float cam_dist = length(to_eye);
+    vec3 view_dir = to_eye / max(cam_dist, 1e-5);
+    vec3 n = reconstruct_normal(src_xy, max_xy, suv, center_d, p, view_dir);
+    vec3 refl_dir = reflect(-view_dir, n);
+    if (dot(refl_dir, n) <= 0.01) {
+        return vec3(0.0);
+    }
+
+    int max_steps = clamp(int(u_point_shadow_cfg.z + 0.5), 4, 64);
+    float step0 = clamp(cam_dist * 0.035, 0.06, 0.22);
+    float jitter = 0.45 + 0.5 * ign_noise(gl_FragCoord.xy + vec2(3.1, 7.7));
+    vec3 origin = p + n * max(cam_dist * 0.004, 0.015);
+    float t_prev = 0.0;
+    bool hit = false;
+    vec2 hit_uv = vec2(0.0);
+
+    for (int i = 0; i < 64; i++) {
+        if (i >= max_steps) { break; }
+        float fi = float(i) + jitter;
+        float t_curr = step0 * (fi + 0.04 * fi * fi);
+        vec3 sp = origin + refl_dir * t_curr;
+        vec4 clip = u_vp * vec4(sp, 1.0);
+        if (clip.w <= 1e-4) { break; }
+        vec3 ndc = clip.xyz / clip.w;
+        vec2 uv = ndc.xy * 0.5 + 0.5;
+        if (uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998) { break; }
+        float ray_d = ndc.z * 0.5 + 0.5;
+        if (ray_d <= 0.0 || ray_d >= 1.0) { break; }
+        float scene_d = texture(u_depth, uv).r;
+        if (scene_d < 0.9999 && ray_d > scene_d) {
+            float ray_z = linearize_depth(uv, ray_d);
+            float scene_z = linearize_depth(uv, scene_d);
+            float step_delta = max(t_curr - t_prev, step0);
+            float thickness = max(0.55, step_delta * 2.5);
+            if (ray_z > scene_z && (ray_z - scene_z) < thickness) {
+                float lo = t_prev;
+                float hi = t_curr;
+                for (int b = 0; b < 4; b++) {
+                    float mid = 0.5 * (lo + hi);
+                    vec3 mp = origin + refl_dir * mid;
+                    vec4 mc = u_vp * vec4(mp, 1.0);
+                    if (mc.w > 1e-4) {
+                        vec3 mndc = mc.xyz / mc.w;
+                        vec2 muv = clamp(mndc.xy * 0.5 + 0.5, vec2(0.001), vec2(0.999));
+                        float mrd = mndc.z * 0.5 + 0.5;
+                        float msd = texture(u_depth, muv).r;
+                        if (msd < 0.9999 && mrd > msd) {
+                            hi = mid;
+                            uv = muv;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                }
+                hit = true;
+                hit_uv = uv;
+                break;
+            }
+        }
+        t_prev = t_curr;
+    }
+
+    if (!hit) {
+        return vec3(0.0);
+    }
+    vec4 refl_sample = texture(u_scene, hit_uv);
+    vec2 edge = min(hit_uv, vec2(1.0) - hit_uv);
+    float edge_fade = smoothstep(0.0, 0.08, min(edge.x, edge.y));
+    float nv = clamp(dot(n, view_dir), 0.0, 1.0);
+    float fresnel = 0.25 + 0.75 * pow(1.0 - nv, 3.0);
+    return refl_sample.rgb * (refl_sample.a * u_point_shadow_cfg.y * fresnel * edge_fade);
+}
+
+#ifdef KOMYO_KSL_POST
+// __KSL_POST_FN__
+#endif
+
 void main() {
     vec3 ray_dir = safe_unit(v_far.xyz / v_far.w - v_near.xyz / v_near.w);
     vec3 sky_lin = eval_sky(ray_dir);
@@ -3095,7 +4028,11 @@ void main() {
         ivec2(0),
         max_xy
     );
-    bool need_depth = u_ssao_dof.x > 0.0 || u_ssao_dof.w > 0.0;
+#ifdef KOMYO_KSL_POST
+    bool need_depth = true;
+#else
+    bool need_depth = u_ssao_dof.x > 0.0 || u_ssao_dof.w > 0.0 || u_point_shadow_cfg.y > 0.0;
+#endif
     float center_d = need_depth ? texelFetch(u_depth, src_xy, 0).r : 1.0;
     float ao_factor = u_ssao_dof.x > 0.0
         ? compute_ssao(src_xy, max_xy, v_scene_uv, center_d)
@@ -3115,6 +4052,10 @@ void main() {
     } else {
         vec4 data = texelFetch(u_scene, src_xy, 0);
         lin = sky_lin * (1.0 - data.a) + data.rgb * ao_factor;
+    }
+
+    if (u_point_shadow_cfg.y > 0.0) {
+        lin += compute_ssr(src_xy, max_xy, v_scene_uv, center_d);
     }
 
     float center_coc = 0.0;
@@ -3138,6 +4079,9 @@ void main() {
     if (u_post_extra.w > 0.5 && center_coc <= 0.5) {
         srgb = apply_fxaa(srgb, v_scene_uv, sky_lin, v_att, ao_factor);
     }
+#ifdef KOMYO_KSL_POST
+    srgb = clamp(ksl_eval_post(srgb, v_scene_uv, center_d, u_time, vec4(0.0), vec4(0.0)), vec3(0.0), vec3(1.0));
+#endif
     o_color = vec4(srgb, 1.0);
 }
 ";
@@ -3252,5 +4196,945 @@ void main() {
     vec4 c = texture(u_base_map, v_uv) * v_color;
     if (c.a < 0.01) { discard; }
     o_color = c;
+}
+";
+
+// KSL custom material vertex templates (vertex displacement + world/local pass-through).
+const VS_MAIN_KSL: &str = r"#version 300 es
+precision highp float;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+layout(std140) uniform MaterialBlock {
+    vec4 u_base;
+    vec4 u_emission;
+    vec4 u_options_m;
+    vec4 u_flags;
+    vec4 u_uv_rows[8];
+    vec4 u_phys0;
+    vec4 u_phys1;
+    vec4 u_phys2;
+    vec4 u_occ_uv[2];
+    vec4 u_phys3;
+    vec4 u_phys4;
+    vec4 u_phys5;
+    vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
+};
+uniform float u_time;
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec4 a_color;
+layout(location = 4) in vec4 a_m0;
+layout(location = 5) in vec4 a_m1;
+layout(location = 6) in vec4 a_m2;
+layout(location = 7) in vec4 a_m3;
+layout(location = 8) in vec4 a_nx;
+layout(location = 9) in vec4 a_ny;
+layout(location = 10) in vec4 a_nz;
+out vec3 v_local_pos;
+out vec3 v_world;
+out vec3 v_normal;
+out vec2 v_uv;
+out vec4 v_color;
+out float v_handed;
+vec3 safe_unit(vec3 v) { return v * inversesqrt(max(1e-22, dot(v, v))); }
+// __KSL_VERTEX_FN__
+void main() {
+    mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
+    vec3 world0 = (model * vec4(a_pos, 1.0)).xyz;
+    vec3 wn = mat3(a_nx.xyz, a_ny.xyz, a_nz.xyz) * a_normal;
+    vec3 wn_u = dot(wn, wn) > 1e-16 ? safe_unit(wn) : vec3(0.0, 1.0, 0.0);
+    vec3 ksl_off = ksl_vertex_offset(a_pos, world0, wn_u, a_uv, a_color, u_time, u_custom_p0, u_custom_p1);
+    vec3 world = world0 + ksl_off;
+    gl_Position = u_vp * vec4(world, 1.0);
+    v_local_pos = a_pos;
+    v_world = world;
+    v_normal = wn;
+    v_uv = a_uv;
+    v_color = a_color;
+    v_handed = sign(dot(cross(a_m0.xyz, a_m1.xyz), a_m2.xyz));
+}
+";
+
+const VS_SKIN_KSL: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+layout(std140) uniform MaterialBlock {
+    vec4 u_base;
+    vec4 u_emission;
+    vec4 u_options_m;
+    vec4 u_flags;
+    vec4 u_uv_rows[8];
+    vec4 u_phys0;
+    vec4 u_phys1;
+    vec4 u_phys2;
+    vec4 u_occ_uv[2];
+    vec4 u_phys3;
+    vec4 u_phys4;
+    vec4 u_phys5;
+    vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
+};
+layout(std140) uniform JointBlock {
+    mat4 u_joints[256];
+};
+uniform float u_time;
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec4 a_color;
+layout(location = 4) in vec4 a_m0;
+layout(location = 5) in vec4 a_m1;
+layout(location = 6) in vec4 a_m2;
+layout(location = 7) in vec4 a_m3;
+layout(location = 8) in vec4 a_nx;
+layout(location = 9) in vec4 a_ny;
+layout(location = 10) in vec4 a_nz;
+layout(location = 11) in uvec4 a_joints;
+layout(location = 12) in vec4 a_weights;
+out vec3 v_local_pos;
+out vec3 v_world;
+out vec3 v_normal;
+out vec2 v_uv;
+out vec4 v_color;
+out float v_handed;
+vec3 safe_unit(vec3 v) { return v * inversesqrt(max(1e-22, dot(v, v))); }
+// __KSL_VERTEX_FN__
+void main() {
+    mat4 m = u_joints[int(a_joints.x)];
+    if (a_weights.y > 0.0) {
+        m = m * a_weights.x + u_joints[int(a_joints.y)] * a_weights.y;
+        if (a_weights.z > 0.0) {
+            m += u_joints[int(a_joints.z)] * a_weights.z;
+            if (a_weights.w > 0.0) {
+                m += u_joints[int(a_joints.w)] * a_weights.w;
+            }
+        }
+    }
+    vec3 posed_p = (m * vec4(a_pos, 1.0)).xyz;
+    vec3 sizes = max(max(abs(m[0].xyz), abs(m[1].xyz)), abs(m[2].xyz));
+    float scale = max(max(sizes.x, sizes.y), sizes.z);
+    float divisor = scale > 0.0 ? scale : 1.0;
+    vec3 a = m[0].xyz / divisor;
+    vec3 b = m[1].xyz / divisor;
+    vec3 c = m[2].xyz / divisor;
+    mat3 cof = mat3(cross(b, c), cross(c, a), cross(a, b));
+    float det = dot(a, cof[0]);
+    vec3 n = det != 0.0 ? (cof * a_normal) * sign(det) : mat3(a, b, c) * a_normal;
+    float mag = max(max(abs(n.x), abs(n.y)), abs(n.z));
+    vec3 posed_n = mag > 0.0 ? safe_unit(n / mag) : a_normal;
+
+    mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
+    vec3 world0 = (model * vec4(posed_p, 1.0)).xyz;
+    vec3 wn = mat3(a_nx.xyz, a_ny.xyz, a_nz.xyz) * posed_n;
+    vec3 wn_u = dot(wn, wn) > 1e-16 ? safe_unit(wn) : vec3(0.0, 1.0, 0.0);
+    vec3 ksl_off = ksl_vertex_offset(posed_p, world0, wn_u, a_uv, a_color, u_time, u_custom_p0, u_custom_p1);
+    vec3 world = world0 + ksl_off;
+    gl_Position = u_vp * vec4(world, 1.0);
+    v_local_pos = posed_p;
+    v_world = world;
+    v_normal = wn;
+    v_uv = a_uv;
+    v_color = a_color;
+    v_handed = sign(dot(cross(a_m0.xyz, a_m1.xyz), a_m2.xyz));
+}
+";
+
+// Automatic Mega-Buffer batching vertex shaders (per-vertex a_draw_id -> RGBA32F 7xN matrix texture).
+const VS_MEGA_LIT: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+uniform highp sampler2D u_mega_mat_tex;
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec4 a_color;
+layout(location = 13) in float a_draw_id;
+out vec3 v_world;
+out vec3 v_normal;
+out vec2 v_uv;
+out vec4 v_color;
+out float v_handed;
+void main() {
+    int row = int(a_draw_id + 0.5);
+    vec4 m0 = texelFetch(u_mega_mat_tex, ivec2(0, row), 0);
+    vec4 m1 = texelFetch(u_mega_mat_tex, ivec2(1, row), 0);
+    vec4 m2 = texelFetch(u_mega_mat_tex, ivec2(2, row), 0);
+    vec4 m3 = texelFetch(u_mega_mat_tex, ivec2(3, row), 0);
+    vec4 nx = texelFetch(u_mega_mat_tex, ivec2(4, row), 0);
+    vec4 ny = texelFetch(u_mega_mat_tex, ivec2(5, row), 0);
+    vec4 nz = texelFetch(u_mega_mat_tex, ivec2(6, row), 0);
+    mat4 model = mat4(m0, m1, m2, m3);
+    vec4 p = model * vec4(a_pos, 1.0);
+    gl_Position = u_vp * p;
+    v_world = p.xyz;
+    v_normal = mat3(nx.xyz, ny.xyz, nz.xyz) * a_normal;
+    v_uv = a_uv;
+    v_color = a_color;
+    v_handed = sign(dot(cross(m0.xyz, m1.xyz), m2.xyz));
+}
+";
+
+const VS_MEGA_COLOR: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+uniform highp sampler2D u_mega_mat_tex;
+layout(location = 0) in vec3 a_pos;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec4 a_color;
+layout(location = 13) in float a_draw_id;
+out vec3 v_world;
+out vec2 v_uv;
+out vec4 v_color;
+out float v_handed;
+void main() {
+    int row = int(a_draw_id + 0.5);
+    vec4 m0 = texelFetch(u_mega_mat_tex, ivec2(0, row), 0);
+    vec4 m1 = texelFetch(u_mega_mat_tex, ivec2(1, row), 0);
+    vec4 m2 = texelFetch(u_mega_mat_tex, ivec2(2, row), 0);
+    vec4 m3 = texelFetch(u_mega_mat_tex, ivec2(3, row), 0);
+    mat4 model = mat4(m0, m1, m2, m3);
+    vec4 p = model * vec4(a_pos, 1.0);
+    gl_Position = u_vp * p;
+    v_world = p.xyz;
+    v_uv = a_uv;
+    v_color = a_color;
+    v_handed = sign(dot(cross(m0.xyz, m1.xyz), m2.xyz));
+}
+";
+
+const VS_MEGA_WIRE: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+uniform highp sampler2D u_mega_mat_tex;
+layout(location = 0) in vec3 a_pos;
+layout(location = 3) in vec4 a_color;
+layout(location = 13) in float a_draw_id;
+out vec3 v_color;
+void main() {
+    int row = int(a_draw_id + 0.5);
+    vec4 m0 = texelFetch(u_mega_mat_tex, ivec2(0, row), 0);
+    vec4 m1 = texelFetch(u_mega_mat_tex, ivec2(1, row), 0);
+    vec4 m2 = texelFetch(u_mega_mat_tex, ivec2(2, row), 0);
+    vec4 m3 = texelFetch(u_mega_mat_tex, ivec2(3, row), 0);
+    gl_Position = u_vp * (mat4(m0, m1, m2, m3) * vec4(a_pos, 1.0));
+    v_color = a_color.rgb;
+}
+";
+
+const VS_MEGA_SHADOW_OPAQUE: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+uniform highp sampler2D u_mega_mat_tex;
+layout(location = 0) in vec3 a_pos;
+layout(location = 13) in float a_draw_id;
+void main() {
+    int row = int(a_draw_id + 0.5);
+    vec4 m0 = texelFetch(u_mega_mat_tex, ivec2(0, row), 0);
+    vec4 m1 = texelFetch(u_mega_mat_tex, ivec2(1, row), 0);
+    vec4 m2 = texelFetch(u_mega_mat_tex, ivec2(2, row), 0);
+    vec4 m3 = texelFetch(u_mega_mat_tex, ivec2(3, row), 0);
+    vec4 clip = u_light_vp * (mat4(m0, m1, m2, m3) * vec4(a_pos, 1.0));
+    clip.z = clip.z * 2.0 - clip.w;
+    gl_Position = clip;
+}
+";
+
+const VS_MEGA_SHADOW_ALPHA: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+layout(std140) uniform MaterialBlock {
+    vec4 u_base;
+    vec4 u_emission;
+    vec4 u_options_m;
+    vec4 u_flags;
+    vec4 u_uv_rows[8];
+    vec4 u_phys0;
+    vec4 u_phys1;
+    vec4 u_phys2;
+    vec4 u_occ_uv[2];
+    vec4 u_phys3;
+    vec4 u_phys4;
+    vec4 u_phys5;
+    vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
+};
+uniform highp sampler2D u_mega_mat_tex;
+layout(location = 0) in vec3 a_pos;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec4 a_color;
+layout(location = 13) in float a_draw_id;
+out vec3 v_world;
+out vec2 v_uv;
+out float v_alpha;
+void main() {
+    int row = int(a_draw_id + 0.5);
+    vec4 m0 = texelFetch(u_mega_mat_tex, ivec2(0, row), 0);
+    vec4 m1 = texelFetch(u_mega_mat_tex, ivec2(1, row), 0);
+    vec4 m2 = texelFetch(u_mega_mat_tex, ivec2(2, row), 0);
+    vec4 m3 = texelFetch(u_mega_mat_tex, ivec2(3, row), 0);
+    vec4 wp = mat4(m0, m1, m2, m3) * vec4(a_pos, 1.0);
+    vec4 clip = u_light_vp * wp;
+    clip.z = clip.z * 2.0 - clip.w;
+    gl_Position = clip;
+    v_world = wp.xyz;
+    vec3 q = vec3(a_uv, 1.0);
+    v_uv = vec2(dot(u_uv_rows[0].xyz, q), dot(u_uv_rows[1].xyz, q));
+    v_alpha = u_base.a * a_color.a;
+}
+";
+
+// GPU Morph Targets vertex shaders (resident RGBA32F delta texture indexed by gl_VertexID).
+const VS_MORPH_LIT: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+uniform highp sampler2D u_morph_tex;
+uniform float u_morph_weights[8];
+uniform ivec4 u_morph_info;
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec4 a_color;
+layout(location = 4) in vec4 a_m0;
+layout(location = 5) in vec4 a_m1;
+layout(location = 6) in vec4 a_m2;
+layout(location = 7) in vec4 a_m3;
+layout(location = 8) in vec4 a_nx;
+layout(location = 9) in vec4 a_ny;
+layout(location = 10) in vec4 a_nz;
+out vec3 v_world;
+out vec3 v_normal;
+out vec2 v_uv;
+out vec4 v_color;
+out float v_handed;
+void main() {
+    vec3 pos = a_pos;
+    vec3 norm = a_normal;
+    int vcount = u_morph_info.x;
+    int tcount = u_morph_info.y;
+    int has_norm = u_morph_info.z;
+    int stride = has_norm > 0 ? 2 : 1;
+    for (int t = 0; t < 8; t++) {
+        if (t >= tcount) { break; }
+        float w = u_morph_weights[t];
+        if (abs(w) > 1e-6) {
+            int idx = (t * vcount + gl_VertexID) * stride;
+            pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
+            if (has_norm > 0) {
+                int nidx = idx + 1;
+                norm += texelFetch(u_morph_tex, ivec2(nidx & 1023, nidx >> 10), 0).xyz * w;
+            }
+        }
+    }
+    mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
+    vec4 p = model * vec4(pos, 1.0);
+    gl_Position = u_vp * p;
+    v_world = p.xyz;
+    v_normal = mat3(a_nx.xyz, a_ny.xyz, a_nz.xyz) * norm;
+    v_uv = a_uv;
+    v_color = a_color;
+    v_handed = sign(dot(cross(a_m0.xyz, a_m1.xyz), a_m2.xyz));
+}
+";
+
+const VS_MORPH_COLOR: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+uniform highp sampler2D u_morph_tex;
+uniform float u_morph_weights[8];
+uniform ivec4 u_morph_info;
+layout(location = 0) in vec3 a_pos;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec4 a_color;
+layout(location = 4) in vec4 a_m0;
+layout(location = 5) in vec4 a_m1;
+layout(location = 6) in vec4 a_m2;
+layout(location = 7) in vec4 a_m3;
+out vec3 v_world;
+out vec2 v_uv;
+out vec4 v_color;
+out float v_handed;
+void main() {
+    vec3 pos = a_pos;
+    int vcount = u_morph_info.x;
+    int tcount = u_morph_info.y;
+    int stride = u_morph_info.z > 0 ? 2 : 1;
+    for (int t = 0; t < 8; t++) {
+        if (t >= tcount) { break; }
+        float w = u_morph_weights[t];
+        if (abs(w) > 1e-6) {
+            int idx = (t * vcount + gl_VertexID) * stride;
+            pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
+        }
+    }
+    mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
+    vec4 p = model * vec4(pos, 1.0);
+    gl_Position = u_vp * p;
+    v_world = p.xyz;
+    v_uv = a_uv;
+    v_color = a_color;
+    v_handed = sign(dot(cross(a_m0.xyz, a_m1.xyz), a_m2.xyz));
+}
+";
+
+const VS_MORPH_SHADOW_OPAQUE: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+uniform highp sampler2D u_morph_tex;
+uniform float u_morph_weights[8];
+uniform ivec4 u_morph_info;
+layout(location = 0) in vec3 a_pos;
+layout(location = 4) in vec4 a_m0;
+layout(location = 5) in vec4 a_m1;
+layout(location = 6) in vec4 a_m2;
+layout(location = 7) in vec4 a_m3;
+void main() {
+    vec3 pos = a_pos;
+    int vcount = u_morph_info.x;
+    int tcount = u_morph_info.y;
+    int stride = u_morph_info.z > 0 ? 2 : 1;
+    for (int t = 0; t < 8; t++) {
+        if (t >= tcount) { break; }
+        float w = u_morph_weights[t];
+        if (abs(w) > 1e-6) {
+            int idx = (t * vcount + gl_VertexID) * stride;
+            pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
+        }
+    }
+    vec4 clip = u_light_vp * (mat4(a_m0, a_m1, a_m2, a_m3) * vec4(pos, 1.0));
+    clip.z = clip.z * 2.0 - clip.w;
+    gl_Position = clip;
+}
+";
+
+const VS_MORPH_SHADOW_ALPHA: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+layout(std140) uniform MaterialBlock {
+    vec4 u_base;
+    vec4 u_emission;
+    vec4 u_options_m;
+    vec4 u_flags;
+    vec4 u_uv_rows[8];
+    vec4 u_phys0;
+    vec4 u_phys1;
+    vec4 u_phys2;
+    vec4 u_occ_uv[2];
+    vec4 u_phys3;
+    vec4 u_phys4;
+    vec4 u_phys5;
+    vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
+};
+uniform highp sampler2D u_morph_tex;
+uniform float u_morph_weights[8];
+uniform ivec4 u_morph_info;
+layout(location = 0) in vec3 a_pos;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec4 a_color;
+layout(location = 4) in vec4 a_m0;
+layout(location = 5) in vec4 a_m1;
+layout(location = 6) in vec4 a_m2;
+layout(location = 7) in vec4 a_m3;
+out vec3 v_world;
+out vec2 v_uv;
+out float v_alpha;
+void main() {
+    vec3 pos = a_pos;
+    int vcount = u_morph_info.x;
+    int tcount = u_morph_info.y;
+    int stride = u_morph_info.z > 0 ? 2 : 1;
+    for (int t = 0; t < 8; t++) {
+        if (t >= tcount) { break; }
+        float w = u_morph_weights[t];
+        if (abs(w) > 1e-6) {
+            int idx = (t * vcount + gl_VertexID) * stride;
+            pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
+        }
+    }
+    vec4 wp = mat4(a_m0, a_m1, a_m2, a_m3) * vec4(pos, 1.0);
+    vec4 clip = u_light_vp * wp;
+    clip.z = clip.z * 2.0 - clip.w;
+    gl_Position = clip;
+    v_world = wp.xyz;
+    vec3 q = vec3(a_uv, 1.0);
+    v_uv = vec2(dot(u_uv_rows[0].xyz, q), dot(u_uv_rows[1].xyz, q));
+    v_alpha = u_base.a * a_color.a;
+}
+";
+
+// Dual-paraboloid omnidirectional point-light shadow pass shaders (front+back hemispheres).
+const VS_POINT_SHADOW: &str = r"#version 300 es
+precision highp float;
+layout(std140) uniform LightsBlock {
+    vec4 u_light_meta;
+    vec4 u_ambient_sky;
+    vec4 u_ambient_gnd;
+    vec4 u_fog_color;
+    vec4 u_fog_params;
+    vec4 u_sky_color;
+    vec4 u_sun_dir;
+    vec4 u_post_params;
+    vec4 u_post_extra;
+    vec4 u_ssao_dof;
+    vec4 u_grade_dof;
+    vec4 u_hdr_env_params;
+    vec4 u_clip_planes[4];
+    vec4 u_clip_shadow;
+    vec4 u_point_shadow_pos;
+    vec4 u_point_shadow_cfg;
+    vec4 u_csm_splits;
+    mat4 u_csm_vp[3];
+    vec4 u_sh9[9];
+};
+uniform float u_hemi_sign;
+layout(location = 0) in vec3 a_pos;
+layout(location = 4) in vec4 a_m0;
+layout(location = 5) in vec4 a_m1;
+layout(location = 6) in vec4 a_m2;
+layout(location = 7) in vec4 a_m3;
+out vec3 v_world;
+out vec3 v_rel;
+out float v_hemi_z;
+void main() {
+    vec3 wp = (mat4(a_m0, a_m1, a_m2, a_m3) * vec4(a_pos, 1.0)).xyz;
+    vec3 rel = wp - u_point_shadow_pos.xyz;
+    vec3 p = vec3(rel.x, rel.y, rel.z * u_hemi_sign);
+    float len = length(p);
+    vec3 dir = p / max(len, 1e-5);
+    float denom = dir.z + 1.0;
+    vec2 para = denom > 0.05 ? (dir.xy / denom) : (normalize(dir.xy + vec2(1e-5, 0.0)) * 20.0);
+    float depth01 = clamp(len / max(u_point_shadow_cfg.x, 0.5), 0.0, 1.0);
+    gl_Position = vec4(para * 0.98, depth01 * 2.0 - 1.0, 1.0);
+    v_world = wp;
+    v_rel = rel;
+    v_hemi_z = p.z;
+}
+";
+
+const VS_SKIN_POINT_SHADOW: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform JointBlock {
+    mat4 u_joints[256];
+};
+layout(std140) uniform LightsBlock {
+    vec4 u_light_meta;
+    vec4 u_ambient_sky;
+    vec4 u_ambient_gnd;
+    vec4 u_fog_color;
+    vec4 u_fog_params;
+    vec4 u_sky_color;
+    vec4 u_sun_dir;
+    vec4 u_post_params;
+    vec4 u_post_extra;
+    vec4 u_ssao_dof;
+    vec4 u_grade_dof;
+    vec4 u_hdr_env_params;
+    vec4 u_clip_planes[4];
+    vec4 u_clip_shadow;
+    vec4 u_point_shadow_pos;
+    vec4 u_point_shadow_cfg;
+    vec4 u_csm_splits;
+    mat4 u_csm_vp[3];
+    vec4 u_sh9[9];
+};
+uniform float u_hemi_sign;
+layout(location = 0) in vec3 a_pos;
+layout(location = 4) in vec4 a_m0;
+layout(location = 5) in vec4 a_m1;
+layout(location = 6) in vec4 a_m2;
+layout(location = 7) in vec4 a_m3;
+layout(location = 11) in uvec4 a_joints;
+layout(location = 12) in vec4 a_weights;
+out vec3 v_world;
+out vec3 v_rel;
+out float v_hemi_z;
+void main() {
+    vec4 p4 = vec4(a_pos, 1.0);
+    vec3 posed = (u_joints[int(a_joints.x)] * p4).xyz;
+    if (a_weights.y > 0.0) {
+        posed = posed * a_weights.x + (u_joints[int(a_joints.y)] * p4).xyz * a_weights.y;
+        if (a_weights.z > 0.0) {
+            posed += (u_joints[int(a_joints.z)] * p4).xyz * a_weights.z;
+            if (a_weights.w > 0.0) {
+                posed += (u_joints[int(a_joints.w)] * p4).xyz * a_weights.w;
+            }
+        }
+    }
+    vec3 wp = (mat4(a_m0, a_m1, a_m2, a_m3) * vec4(posed, 1.0)).xyz;
+    vec3 rel = wp - u_point_shadow_pos.xyz;
+    vec3 p = vec3(rel.x, rel.y, rel.z * u_hemi_sign);
+    float len = length(p);
+    vec3 dir = p / max(len, 1e-5);
+    float denom = dir.z + 1.0;
+    vec2 para = denom > 0.05 ? (dir.xy / denom) : (normalize(dir.xy + vec2(1e-5, 0.0)) * 20.0);
+    float depth01 = clamp(len / max(u_point_shadow_cfg.x, 0.5), 0.0, 1.0);
+    gl_Position = vec4(para * 0.98, depth01 * 2.0 - 1.0, 1.0);
+    v_world = wp;
+    v_rel = rel;
+    v_hemi_z = p.z;
+}
+";
+
+const VS_MEGA_POINT_SHADOW: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform LightsBlock {
+    vec4 u_light_meta;
+    vec4 u_ambient_sky;
+    vec4 u_ambient_gnd;
+    vec4 u_fog_color;
+    vec4 u_fog_params;
+    vec4 u_sky_color;
+    vec4 u_sun_dir;
+    vec4 u_post_params;
+    vec4 u_post_extra;
+    vec4 u_ssao_dof;
+    vec4 u_grade_dof;
+    vec4 u_hdr_env_params;
+    vec4 u_clip_planes[4];
+    vec4 u_clip_shadow;
+    vec4 u_point_shadow_pos;
+    vec4 u_point_shadow_cfg;
+    vec4 u_csm_splits;
+    mat4 u_csm_vp[3];
+    vec4 u_sh9[9];
+};
+uniform highp sampler2D u_mega_mat_tex;
+uniform float u_hemi_sign;
+layout(location = 0) in vec3 a_pos;
+layout(location = 13) in float a_draw_id;
+out vec3 v_world;
+out vec3 v_rel;
+out float v_hemi_z;
+void main() {
+    int row = int(a_draw_id + 0.5);
+    vec4 m0 = texelFetch(u_mega_mat_tex, ivec2(0, row), 0);
+    vec4 m1 = texelFetch(u_mega_mat_tex, ivec2(1, row), 0);
+    vec4 m2 = texelFetch(u_mega_mat_tex, ivec2(2, row), 0);
+    vec4 m3 = texelFetch(u_mega_mat_tex, ivec2(3, row), 0);
+    vec3 wp = (mat4(m0, m1, m2, m3) * vec4(a_pos, 1.0)).xyz;
+    vec3 rel = wp - u_point_shadow_pos.xyz;
+    vec3 p = vec3(rel.x, rel.y, rel.z * u_hemi_sign);
+    float len = length(p);
+    vec3 dir = p / max(len, 1e-5);
+    float denom = dir.z + 1.0;
+    vec2 para = denom > 0.05 ? (dir.xy / denom) : (normalize(dir.xy + vec2(1e-5, 0.0)) * 20.0);
+    float depth01 = clamp(len / max(u_point_shadow_cfg.x, 0.5), 0.0, 1.0);
+    gl_Position = vec4(para * 0.98, depth01 * 2.0 - 1.0, 1.0);
+    v_world = wp;
+    v_rel = rel;
+    v_hemi_z = p.z;
+}
+";
+
+const VS_MORPH_POINT_SHADOW: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform LightsBlock {
+    vec4 u_light_meta;
+    vec4 u_ambient_sky;
+    vec4 u_ambient_gnd;
+    vec4 u_fog_color;
+    vec4 u_fog_params;
+    vec4 u_sky_color;
+    vec4 u_sun_dir;
+    vec4 u_post_params;
+    vec4 u_post_extra;
+    vec4 u_ssao_dof;
+    vec4 u_grade_dof;
+    vec4 u_hdr_env_params;
+    vec4 u_clip_planes[4];
+    vec4 u_clip_shadow;
+    vec4 u_point_shadow_pos;
+    vec4 u_point_shadow_cfg;
+    vec4 u_csm_splits;
+    mat4 u_csm_vp[3];
+    vec4 u_sh9[9];
+};
+uniform highp sampler2D u_morph_tex;
+uniform float u_morph_weights[8];
+uniform ivec4 u_morph_info;
+uniform float u_hemi_sign;
+layout(location = 0) in vec3 a_pos;
+layout(location = 4) in vec4 a_m0;
+layout(location = 5) in vec4 a_m1;
+layout(location = 6) in vec4 a_m2;
+layout(location = 7) in vec4 a_m3;
+out vec3 v_world;
+out vec3 v_rel;
+out float v_hemi_z;
+void main() {
+    vec3 pos = a_pos;
+    int vcount = u_morph_info.x;
+    int tcount = u_morph_info.y;
+    int stride = u_morph_info.z > 0 ? 2 : 1;
+    for (int t = 0; t < 8; t++) {
+        if (t >= tcount) { break; }
+        float w = u_morph_weights[t];
+        if (abs(w) > 1e-6) {
+            int idx = (t * vcount + gl_VertexID) * stride;
+            pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
+        }
+    }
+    vec3 wp = (mat4(a_m0, a_m1, a_m2, a_m3) * vec4(pos, 1.0)).xyz;
+    vec3 rel = wp - u_point_shadow_pos.xyz;
+    vec3 p = vec3(rel.x, rel.y, rel.z * u_hemi_sign);
+    float len = length(p);
+    vec3 dir = p / max(len, 1e-5);
+    float denom = dir.z + 1.0;
+    vec2 para = denom > 0.05 ? (dir.xy / denom) : (normalize(dir.xy + vec2(1e-5, 0.0)) * 20.0);
+    float depth01 = clamp(len / max(u_point_shadow_cfg.x, 0.5), 0.0, 1.0);
+    gl_Position = vec4(para * 0.98, depth01 * 2.0 - 1.0, 1.0);
+    v_world = wp;
+    v_rel = rel;
+    v_hemi_z = p.z;
+}
+";
+
+const FS_POINT_SHADOW: &str = r"#version 300 es
+precision highp float;
+layout(std140) uniform LightsBlock {
+    vec4 u_light_meta;
+    vec4 u_ambient_sky;
+    vec4 u_ambient_gnd;
+    vec4 u_fog_color;
+    vec4 u_fog_params;
+    vec4 u_sky_color;
+    vec4 u_sun_dir;
+    vec4 u_post_params;
+    vec4 u_post_extra;
+    vec4 u_ssao_dof;
+    vec4 u_grade_dof;
+    vec4 u_hdr_env_params;
+    vec4 u_clip_planes[4];
+    vec4 u_clip_shadow;
+    vec4 u_point_shadow_pos;
+    vec4 u_point_shadow_cfg;
+    vec4 u_csm_splits;
+    mat4 u_csm_vp[3];
+    vec4 u_sh9[9];
+};
+in vec3 v_world;
+in vec3 v_rel;
+in float v_hemi_z;
+void main() {
+    float len = length(v_rel);
+    if (v_hemi_z < -0.15 * len) { discard; }
+    if (u_clip_shadow.x > 0.5) {
+        for (int i = 0; i < 4; i++) {
+            if (float(i) < u_clip_shadow.x && dot(v_world, u_clip_planes[i].xyz) + u_clip_planes[i].w < 0.0) {
+                discard;
+            }
+        }
+    }
+    gl_FragDepth = clamp(len / max(u_point_shadow_cfg.x, 0.5), 0.0, 1.0);
+}
+";
+
+// Native 3D Gaussian Splatting EWA shaders (64-byte SplatGpuInstance, 1 instanced TRIANGLE_STRIP draw).
+const VS_SPLAT: &str = r"#version 300 es
+precision highp float;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+uniform mat4 u_splat_view;
+uniform vec4 u_splat_proj;
+layout(location = 1) in vec4 a_pos_opacity;
+layout(location = 2) in vec4 a_cov_a;
+layout(location = 3) in vec4 a_cov_b;
+layout(location = 4) in vec4 a_color;
+out vec2 v_local;
+out vec4 v_color;
+void main() {
+    vec2 corner = vec2(
+        (gl_VertexID & 1) == 0 ? -1.0 : 1.0,
+        (gl_VertexID & 2) == 0 ? -1.0 : 1.0
+    );
+    vec4 center_clip = u_vp * vec4(a_pos_opacity.xyz, 1.0);
+    if (center_clip.w <= 1e-4 || a_pos_opacity.w <= 0.002) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        v_local = vec2(10.0);
+        v_color = vec4(0.0);
+        return;
+    }
+
+    vec3 view_p = (u_splat_view * vec4(a_pos_opacity.xyz, 1.0)).xyz;
+    float fx = u_splat_proj.x;
+    float fy = u_splat_proj.y;
+    float vp_w = max(u_splat_proj.z, 1.0);
+    float vp_h = max(u_splat_proj.w, 1.0);
+
+    mat3 J;
+    if (fx > 0.0) {
+        float tz = max(-view_p.z, 0.05);
+        float lim_x = 1.3 * (0.5 * vp_w / fx);
+        float lim_y = 1.3 * (0.5 * vp_h / fy);
+        float tx = clamp(view_p.x / tz, -lim_x, lim_x) * tz;
+        float ty = clamp(view_p.y / tz, -lim_y, lim_y) * tz;
+        J = mat3(
+            fx / tz, 0.0, 0.0,
+            0.0, fy / tz, 0.0,
+            fx * tx / (tz * tz), fy * ty / (tz * tz), 0.0
+        );
+    } else {
+        float ox = -fx;
+        float oy = -fy;
+        J = mat3(
+            ox, 0.0, 0.0,
+            0.0, oy, 0.0,
+            0.0, 0.0, 0.0
+        );
+    }
+
+    mat3 W = mat3(u_splat_view);
+    mat3 Vrk = mat3(
+        a_cov_a.x, a_cov_a.y, a_cov_a.z,
+        a_cov_a.y, a_cov_a.w, a_cov_b.x,
+        a_cov_a.z, a_cov_b.x, a_cov_b.y
+    );
+    mat3 T = J * W;
+    mat3 cov = T * Vrk * transpose(T);
+
+    float a = cov[0][0] + 0.3;
+    float b = cov[0][1];
+    float d = cov[1][1] + 0.3;
+    float mid = 0.5 * (a + d);
+    float det = a * d - b * b;
+    float disc = sqrt(max(0.1, mid * mid - det));
+    float lambda1 = max(mid + disc, 0.1);
+    float lambda2 = max(mid - disc, 0.1);
+
+    vec2 major_dir = (abs(b) > 1e-6 || lambda1 > a + 1e-6)
+        ? normalize(vec2(b, lambda1 - a))
+        : vec2(1.0, 0.0);
+    vec2 minor_dir = vec2(-major_dir.y, major_dir.x);
+    float sigma_cut = min(3.0, sqrt(max(2.0 * log(max(a_pos_opacity.w * 255.0, 1.0)), 0.0)));
+    float r1 = min(sigma_cut * sqrt(lambda1), max(vp_w, vp_h));
+    float r2 = min(sigma_cut * sqrt(lambda2), max(vp_w, vp_h));
+
+    vec2 px_off = corner.x * major_dir * r1 + corner.y * minor_dir * r2;
+    vec2 ndc_off = vec2(px_off.x * (2.0 / vp_w), -px_off.y * (2.0 / vp_h));
+    gl_Position = vec4(center_clip.xy + ndc_off * center_clip.w, center_clip.z, center_clip.w);
+    v_local = corner * sigma_cut;
+    v_color = vec4(a_color.rgb, a_pos_opacity.w);
+}
+";
+
+const FS_SPLAT: &str = r"#version 300 es
+precision highp float;
+in vec2 v_local;
+in vec4 v_color;
+out vec4 o_color;
+void main() {
+    float r2 = dot(v_local, v_local);
+    if (r2 > 9.0) { discard; }
+    float alpha = v_color.a * exp(-0.5 * r2);
+    if (alpha < (1.0 / 255.0)) { discard; }
+    o_color = vec4(v_color.rgb, alpha);
+}
+";
+
+// Weighted Blended OIT (McGuire-Bavoil log-revealage single-blend composite pass).
+const FS_WBOIT_COMPOSITE: &str = r"#version 300 es
+precision highp float;
+uniform sampler2D u_scene;
+uniform sampler2D u_bloom;
+out vec4 o_color;
+void main() {
+    ivec2 xy = ivec2(gl_FragCoord.xy);
+    vec4 accum = texelFetch(u_scene, xy, 0);
+    float neg_log_reveal = texelFetch(u_bloom, xy, 0).r;
+    if (accum.a < 1e-5 && neg_log_reveal < 1e-5) {
+        discard;
+    }
+    float reveal = exp(-max(neg_log_reveal, 0.0));
+    vec3 avg_col = accum.rgb / max(accum.a, 1e-5);
+    o_color = vec4(avg_col, clamp(1.0 - reveal, 0.0, 1.0));
 }
 ";

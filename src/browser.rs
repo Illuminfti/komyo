@@ -1,15 +1,18 @@
 use crate::{
-    EnvironmentConfig, Geometry, Instance, LineVertex, MAX_CLIP_PLANES, Material, SamplerFilter,
-    SamplerWrap, Scene, SpriteInstance, Texture, TextureSampler, Vertex, World,
+    EnvironmentConfig, Geometry, Instance, LineVertex, MAX_CLIP_PLANES, MAX_CUSTOM_SHADERS,
+    MAX_MORPH_TARGETS, Material, MorphTargetData, SamplerFilter, SamplerWrap, Scene,
+    SpriteInstance, Texture, TextureSampler, Vertex, World,
     bvh::SceneBvh,
     from_glb, from_streams,
-    hdr::{HdrImage, decode_rgbe_hdr, generate_studio_hdr},
+    hdr::{HdrImage, PMREM_MIPS, decode_exr_hdr, decode_rgbe_hdr, generate_studio_hdr},
+    ksl::{KslGraph, preset_graph},
     mesh_ops::CsgOp,
     particles::{ParticleEmitterConfig, ParticleInstance, ParticleSystem},
     pathtrace::PathTraceConfig,
     physics::{PhysicsConfig, PhysicsWorld, RigidBodyDesc, StaticPlane},
     render::{Camera, Renderer, View, request_device},
     showcase_with_motion,
+    splat::{MAX_SPLATS, SplatCloud, SplatInfo},
     textures::ProceduralTexture,
 };
 use serde::Deserialize;
@@ -50,7 +53,7 @@ fn call_create_image_bitmap(
         let rh = (f64::from(h0) * scale).round().max(1.0);
         set_prop(&opts, "resizeWidth", &JsValue::from_f64(rw));
         set_prop(&opts, "resizeHeight", &JsValue::from_f64(rh));
-        set_prop(&opts, "resizeQuality", &JsValue::from_str("high"));
+        set_prop(&opts, "resizeQuality", &JsValue::from_str("low"));
     }
     let promise = create_fn
         .call2(&JsValue::UNDEFINED, source, &opts)
@@ -60,41 +63,41 @@ fn call_create_image_bitmap(
         .map_err(|_| error("createImageBitmap did not return a Promise"))
 }
 
-fn decode_glb_bitmaps_pure(
+fn decode_glb_bitmaps_from_slices(
     bytes: &js_sys::Uint8Array,
     raw: &[u8],
+    slices: &[Option<(usize, usize, String)>],
     max_edge: u32,
-) -> Result<js_sys::Promise, JsValue> {
+) -> Result<(js_sys::Promise, bool), JsValue> {
     let limit = max_edge.clamp(1, 4096);
-    let slices = crate::glb::extract_glb_image_slices(raw).map_err(error)?;
     let create_val =
         js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("createImageBitmap"))
             .unwrap_or(JsValue::UNDEFINED);
     let Ok(create_fn) = create_val.dyn_into::<js_sys::Function>() else {
-        return Ok(js_sys::Promise::resolve(&JsValue::NULL));
+        return Ok((js_sys::Promise::resolve(&JsValue::NULL), false));
     };
     if !slices.iter().any(Option::is_some) {
-        return Ok(js_sys::Promise::resolve(&JsValue::NULL));
+        return Ok((js_sys::Promise::resolve(&JsValue::NULL), false));
     }
     let promises = js_sys::Array::new_with_length(u32::try_from(slices.len()).map_err(error)?);
-    for (idx, entry) in slices.into_iter().enumerate() {
+    for (idx, entry) in slices.iter().enumerate() {
         let slot = u32::try_from(idx).map_err(error)?;
-        let Some((offset, len, mime)) = entry else {
+        let Some((offset, len, mime)) = entry.as_ref() else {
             promises.set(slot, js_sys::Promise::resolve(&JsValue::NULL).into());
             continue;
         };
         let (w0, h0) = raw
-            .get(offset..offset + len)
-            .map_or((0, 0), |s| crate::glb::peek_image_dimensions(s, &mime));
-        let start = u32::try_from(offset).map_err(error)?;
-        let end = u32::try_from(offset + len).map_err(error)?;
+            .get(*offset..*offset + *len)
+            .map_or((0, 0), |s| crate::glb::peek_image_dimensions(s, mime));
+        let start = u32::try_from(*offset).map_err(error)?;
+        let end = u32::try_from(*offset + *len).map_err(error)?;
         let sub = bytes.subarray(start, end);
-        let blob = make_blob(&sub, &mime)?;
+        let blob = make_blob(&sub, mime)?;
         let p = call_create_image_bitmap(&create_fn, &blob, w0, h0, limit)?;
         promises.set(slot, p.into());
     }
     let all = js_sys::Promise::all(&promises);
-    Ok(wasm_bindgen_futures::future_to_promise(async move {
+    let prom = wasm_bindgen_futures::future_to_promise(async move {
         let resolved = wasm_bindgen_futures::JsFuture::from(all).await?;
         let arr: js_sys::Array = resolved
             .dyn_into()
@@ -119,7 +122,17 @@ fn decode_glb_bitmaps_pure(
             }
         }
         Ok(arr.into())
-    }))
+    });
+    Ok((prom, true))
+}
+
+fn decode_glb_bitmaps_pure(
+    bytes: &js_sys::Uint8Array,
+    raw: &[u8],
+    max_edge: u32,
+) -> Result<js_sys::Promise, JsValue> {
+    let slices = crate::glb::extract_glb_image_slices(raw).map_err(error)?;
+    Ok(decode_glb_bitmaps_from_slices(bytes, raw, &slices, max_edge)?.0)
 }
 
 fn create_2d_surface(
@@ -229,6 +242,47 @@ fn rasterize_bitmaps_pure(
 /// Load a GLB into a `World` using parallel multi-threaded `createImageBitmap` decoding
 /// and direct GPU `ImageBitmap` texture upload on WebGL 2 (zero CPU pixel readback).
 /// Safe to invoke concurrently via `Promise.all` on the same `World`.
+struct ParsedGlbStash {
+    scene: crate::Scene,
+    rig: Option<crate::Rig>,
+    sources: Vec<Option<usize>>,
+}
+
+thread_local! {
+    static PARSED_GLB_STASH: std::cell::RefCell<Vec<Option<ParsedGlbStash>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct StashGuard(usize);
+impl Drop for StashGuard {
+    fn drop(&mut self) {
+        PARSED_GLB_STASH.with(|cell| {
+            let mut v = cell.borrow_mut();
+            if let Some(slot) = v.get_mut(self.0) {
+                *slot = None;
+            }
+        });
+    }
+}
+
+fn stash_parsed_glb(item: ParsedGlbStash) -> StashGuard {
+    let idx = PARSED_GLB_STASH.with(|cell| {
+        let mut v = cell.borrow_mut();
+        if let Some(pos) = v.iter().position(Option::is_none) {
+            v[pos] = Some(item);
+            pos
+        } else {
+            v.push(Some(item));
+            v.len() - 1
+        }
+    });
+    StashGuard(idx)
+}
+
+fn take_stashed_glb(idx: usize) -> Option<ParsedGlbStash> {
+    PARSED_GLB_STASH.with(|cell| cell.borrow_mut().get_mut(idx).and_then(Option::take))
+}
+
 #[wasm_bindgen(js_name = addGlbAsync)]
 pub fn add_glb_async(
     world: JsValue,
@@ -237,17 +291,73 @@ pub fn add_glb_async(
     rigged: bool,
     max_edge: Option<u32>,
 ) -> js_sys::Promise {
+    let limit = max_edge.unwrap_or(1024);
+    let raw = bytes.to_vec();
+    let prep = crate::glb::extract_glb_image_slices(&raw)
+        .map_err(error)
+        .and_then(|slices| {
+            let (prom, has_bitmaps) = decode_glb_bitmaps_from_slices(&bytes, &raw, &slices, limit)?;
+            Ok((slices, prom, has_bitmaps))
+        });
     wasm_bindgen_futures::future_to_promise(async move {
-        let bitmaps = match World::decode_glb_bitmaps(&bytes, max_edge) {
-            Ok(p) => wasm_bindgen_futures::JsFuture::from(p).await?,
-            Err(e) => return Err(e),
-        };
-        if !bitmaps.is_null() && !bitmaps.is_undefined() {
-            let add_fn = js_sys::Reflect::get(&world, &JsValue::from_str("addGlbBitmaps"))?
-                .dyn_into::<js_sys::Function>()
-                .map_err(|_| error("world.addGlbBitmaps unavailable"))?;
-            let args = js_sys::Array::of4(&bytes, &root, &JsValue::from_bool(rigged), &bitmaps);
-            return add_fn.apply(&world, &args);
+        let (slices, bitmaps_prom, has_bitmaps) = prep?;
+        if has_bitmaps {
+            let bitmaps = wasm_bindgen_futures::JsFuture::from(bitmaps_prom).await?;
+            if let Ok(arr) = bitmaps.clone().dyn_into::<js_sys::Array>() {
+                let all_present = slices.iter().enumerate().all(|(i, s)| {
+                    if s.is_none() {
+                        return true;
+                    }
+                    u32::try_from(i)
+                        .ok()
+                        .is_some_and(|idx| arr.get(idx).dyn_into::<web_sys::ImageBitmap>().is_ok())
+                });
+                if all_present {
+                    let placeholders: Vec<Option<crate::Texture>> = slices
+                        .iter()
+                        .map(|slot| {
+                            slot.as_ref().map(|_| crate::Texture {
+                                width: 1,
+                                height: 1,
+                                rgba: vec![255, 255, 255, 255],
+                            })
+                        })
+                        .collect();
+                    let parsed = if rigged {
+                        crate::glb::rigged_glb_with_images_mapped(&raw, placeholders)
+                            .map(|(scene, rig, sources)| ParsedGlbStash {
+                                scene,
+                                rig: Some(rig),
+                                sources,
+                            })
+                            .map_err(error)?
+                    } else {
+                        crate::glb::from_glb_with_images_mapped(&raw, placeholders)
+                            .map(|(scene, sources)| ParsedGlbStash {
+                                scene,
+                                rig: None,
+                                sources,
+                            })
+                            .map_err(error)?
+                    };
+                    let guard = stash_parsed_glb(parsed);
+                    let attach_fn =
+                        js_sys::Reflect::get(&world, &JsValue::from_str("_attachParsedGlb"))?
+                            .dyn_into::<js_sys::Function>()
+                            .map_err(|_| error("world._attachParsedGlb unavailable"))?;
+                    let slot_val =
+                        JsValue::from_f64(f64::from(u32::try_from(guard.0).map_err(error)?));
+                    let args = js_sys::Array::of3(&slot_val, &root, &bitmaps);
+                    return attach_fn.apply(&world, &args);
+                }
+            }
+            if !bitmaps.is_null() && !bitmaps.is_undefined() {
+                let add_fn = js_sys::Reflect::get(&world, &JsValue::from_str("addGlbBitmaps"))?
+                    .dyn_into::<js_sys::Function>()
+                    .map_err(|_| error("world.addGlbBitmaps unavailable"))?;
+                let args = js_sys::Array::of4(&bytes, &root, &JsValue::from_bool(rigged), &bitmaps);
+                return add_fn.apply(&world, &args);
+            }
         }
         let add_fn = js_sys::Reflect::get(&world, &JsValue::from_str("addGlb"))?
             .dyn_into::<js_sys::Function>()
@@ -290,6 +400,32 @@ struct PhysicalPatch {
     stylized_param: Option<f32>,
     #[serde(alias = "timePhase")]
     time_phase: Option<f32>,
+    #[serde(
+        default,
+        alias = "customShader",
+        deserialize_with = "deserialize_shader_patch"
+    )]
+    custom_shader: CustomShaderPatch,
+    #[serde(default, alias = "customParams")]
+    custom_params: Option<Vec<f32>>,
+}
+
+#[derive(Default)]
+enum CustomShaderPatch {
+    #[default]
+    Unchanged,
+    Clear,
+    Slot(u32),
+}
+
+fn deserialize_shader_patch<'de, D>(deserializer: D) -> Result<CustomShaderPatch, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Option::<u32>::deserialize(deserializer)? {
+        Some(slot) => CustomShaderPatch::Slot(slot),
+        None => CustomShaderPatch::Clear,
+    })
 }
 
 #[derive(Deserialize)]
@@ -351,6 +487,18 @@ struct MeshOpRequest {
     iterations: Option<u32>,
     lambda: Option<f32>,
     resolution: Option<u32>,
+    center: Option<[f32; 3]>,
+    #[serde(alias = "at")]
+    pos: Option<[f32; 3]>,
+    normal: Option<[f32; 3]>,
+    up: Option<[f32; 3]>,
+    size: Option<[f32; 3]>,
+    #[serde(alias = "surfaceOffset")]
+    offset: Option<f32>,
+    text: Option<String>,
+    height: Option<f32>,
+    depth: Option<f32>,
+    bevel: Option<f32>,
 }
 
 fn error(e: impl std::fmt::Display) -> JsValue {
@@ -720,6 +868,44 @@ impl Viewer {
         self.bvh_tlas_dirty = false;
         Ok(())
     }
+    /// Upload resident GPU morph target position (and optional normal) deltas for `geom_index`.
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name=setMorphTargets)]
+    pub fn set_morph_targets(
+        &mut self,
+        geom_index: u32,
+        target_count: u32,
+        pos_deltas: &js_sys::Float32Array,
+        normal_deltas: Option<js_sys::Float32Array>,
+    ) -> Result<(), JsValue> {
+        let tc = target_count as usize;
+        if tc == 0 || tc > MAX_MORPH_TARGETS {
+            return Err(error("morph target_count out of range"));
+        }
+        let pos_vec = copy_vec3_js(pos_deltas)?;
+        let norm_vec = match normal_deltas {
+            Some(ref arr) if arr.length() > 0 => copy_vec3_js(arr)?,
+            _ => Vec::new(),
+        };
+        let data = MorphTargetData {
+            target_count: tc,
+            position_deltas: pos_vec,
+            normal_deltas: norm_vec,
+            weights: vec![0.0; tc],
+        };
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu
+                .set_morph_targets(geom_index as usize, data)
+                .map_err(error)?,
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu
+                .set_morph_targets(geom_index as usize, data)
+                .map_err(error)?,
+        }
+        self.bvh = None;
+        self.bvh_tlas_dirty = false;
+        Ok(())
+    }
     pub fn showcase(&mut self) -> Result<(), JsValue> {
         let (scene, animation) = showcase_with_motion();
         match &mut self.backend {
@@ -828,6 +1014,22 @@ impl Viewer {
             Backend::WebGl2(gpu) => gpu.set_environment(env).map_err(error),
         }
     }
+    /// Update positions of active scene lights directly from a flat `Float32Array` (`[x,y,z,...]`).
+    ///
+    /// # Errors
+    /// Rejects non-multiple-of-3 lengths, out-of-range light counts, or non-finite coordinates.
+    #[wasm_bindgen(js_name=setLightPositions)]
+    pub fn set_light_positions(&mut self, positions: &js_sys::Float32Array) -> Result<(), JsValue> {
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => {
+                let mut buf = vec![0.0_f32; positions.length() as usize];
+                positions.copy_to(&mut buf);
+                gpu.set_light_positions(&buf).map_err(error)
+            }
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.set_light_positions_f32(positions).map_err(error),
+        }
+    }
     /// Patch physical `PBR-Next` and stylized fields on a material.
     ///
     /// # Errors
@@ -842,11 +1044,229 @@ impl Viewer {
             .get(idx)
             .cloned()
             .ok_or_else(|| error("material out of range"))?;
-        apply_physical_patch(&mut updated, &patch);
+        apply_physical_patch(&mut updated, &patch)?;
         match &mut self.backend {
             Backend::WebGpu { gpu, .. } => gpu.set_material(idx, updated).map_err(error),
             #[cfg(feature = "webgl")]
             Backend::WebGl2(gpu) => gpu.set_material(idx, updated).map_err(error),
+        }
+    }
+    /// Compile and mount a `KSL` material shader graph (JSON or preset name) into `slot` (`0..16`).
+    #[wasm_bindgen(js_name=setCustomShader)]
+    pub fn set_custom_shader(&mut self, slot: u32, ksl_json: &str) -> Result<(), JsValue> {
+        if slot >= MAX_CUSTOM_SHADERS {
+            return Err(error("custom shader slot out of range"));
+        }
+        let graph = parse_ksl_graph(ksl_json)?;
+        let compiled = graph.compile_material().map_err(error)?;
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu
+                .set_custom_shader(slot as usize, compiled)
+                .map_err(error),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu
+                .set_custom_shader(slot as usize, compiled)
+                .map_err(error),
+        }
+    }
+    /// Remove any compiled `KSL` custom material shader bound to `slot`.
+    #[wasm_bindgen(js_name=clearCustomShader)]
+    pub fn clear_custom_shader(&mut self, slot: u32) {
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.clear_custom_shader(slot as usize),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.clear_custom_shader(slot as usize),
+        }
+    }
+    /// Compile and mount a custom `KSL` post-process shader (or clear when `null`/empty).
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name=setPostShader)]
+    pub fn set_post_shader(&mut self, ksl_json: Option<String>) -> Result<(), JsValue> {
+        let compiled = match ksl_json.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(s) => Some(parse_ksl_graph(s)?.compile_post().map_err(error)?),
+        };
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.set_post_shader(compiled).map_err(error),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.set_post_shader(compiled).map_err(error),
+        }
+    }
+    /// Load a `.splat` or Inria 3DGS `.ply` cloud onto the GPU and return JSON `SplatInfo`.
+    #[wasm_bindgen(js_name=loadSplats)]
+    pub fn load_splats(&mut self, bytes: &[u8], format: &str) -> Result<String, JsValue> {
+        let fmt = format.trim().trim_start_matches('.').to_ascii_lowercase();
+        let cloud = match fmt.as_str() {
+            "ply" => SplatCloud::from_ply_bytes(bytes).map_err(error)?,
+            "splat" => SplatCloud::from_splat_bytes(bytes).map_err(error)?,
+            "auto" | "" => {
+                if bytes.starts_with(b"ply\n") || bytes.starts_with(b"ply\r\n") {
+                    SplatCloud::from_ply_bytes(bytes).map_err(error)?
+                } else {
+                    SplatCloud::from_splat_bytes(bytes).map_err(error)?
+                }
+            }
+            other => return Err(error(format!("unsupported splat format '{other}'"))),
+        };
+        self.mount_splat_cloud(cloud)
+    }
+    /// Generate a deterministic procedural 3D Gaussian Splat cloud, mount it, and return JSON `SplatInfo`.
+    #[wasm_bindgen(js_name=generateSplats)]
+    pub fn generate_splats(&mut self, count: u32, seed: u32) -> Result<String, JsValue> {
+        let n = count as usize;
+        if n > MAX_SPLATS {
+            return Err(error("splat count exceeds maximum"));
+        }
+        let cloud = SplatCloud::generate_procedural(n, u64::from(seed));
+        self.mount_splat_cloud(cloud)
+    }
+    /// Mount explicit raw 3D Gaussian Splat arrays onto the GPU and return JSON `SplatInfo`.
+    #[wasm_bindgen(js_name=setRawSplats)]
+    pub fn set_raw_splats(
+        &mut self,
+        positions: &js_sys::Float32Array,
+        scales: &js_sys::Float32Array,
+        rotations: &js_sys::Float32Array,
+        colors: &js_sys::Float32Array,
+        opacities: &js_sys::Float32Array,
+    ) -> Result<String, JsValue> {
+        let pos = copy_vec3_js(positions)?;
+        let scl = copy_vec3_js(scales)?;
+        let rot = copy_vec4_js(rotations)?;
+        let col = copy_vec3_js(colors)?;
+        let mut opa = vec![0.0_f32; opacities.length() as usize];
+        if !opa.is_empty() {
+            opacities.copy_to(&mut opa);
+        }
+        let cloud = SplatCloud::from_raw(&pos, &scl, &rot, &col, &opa).map_err(error)?;
+        self.mount_splat_cloud(cloud)
+    }
+    /// Remove any mounted 3D Gaussian Splat cloud.
+    #[wasm_bindgen(js_name=clearSplats)]
+    pub fn clear_splats(&mut self) {
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.clear_splats(),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.clear_splats(),
+        }
+    }
+    /// Render the scene off-screen from a 19-float `cameraView` buffer into live texture `tex_id`.
+    #[wasm_bindgen(js_name=renderToTexture)]
+    pub fn render_to_texture(
+        &mut self,
+        tex_id: u32,
+        camera_f32: &js_sys::Float32Array,
+        width: u32,
+        height: u32,
+    ) -> Result<(), JsValue> {
+        if camera_f32.length() != 19 {
+            return Err(error("expected 19 view floats [vp16, eye3]"));
+        }
+        let mut arr = [0.0_f32; 19];
+        camera_f32.copy_to(&mut arr);
+        let view = View::new(
+            glam::Mat4::from_cols_slice(&arr[..16]),
+            glam::Vec3::from_slice(&arr[16..]),
+        )
+        .map_err(error)?;
+        self.ensure_showcase()?;
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu
+                .render_to_texture(tex_id as usize, &view, width, height)
+                .map_err(error),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu
+                .render_to_texture(tex_id as usize, &view, width, height)
+                .map_err(error),
+        }
+    }
+    /// Capture a live 6-face reflection probe at `(x, y, z)`, mount PMREM+SH9 IBL, and return its texture ID.
+    #[wasm_bindgen(js_name=captureReflectionProbe)]
+    pub fn capture_reflection_probe(
+        &mut self,
+        x: f32,
+        y: f32,
+        z: f32,
+        resolution: u32,
+    ) -> Result<u32, JsValue> {
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return Err(error("non-finite reflection probe center"));
+        }
+        self.ensure_showcase()?;
+        let center = glam::Vec3::new(x, y, z);
+        let tex_id = match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu
+                .capture_reflection_probe(center, resolution)
+                .map_err(error)?,
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu
+                .capture_reflection_probe(center, resolution)
+                .map_err(error)?,
+        };
+        u32::try_from(tex_id).map_err(error)
+    }
+    /// Load `.obj`/`.stl`/`.ply`/`.glb` mesh into the resident scene, or `.exr`/`.hdr` into live PMREM+SH9 IBL.
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name=loadAsset)]
+    pub fn load_asset(
+        &mut self,
+        bytes: &[u8],
+        format: &str,
+        aux_bytes: Option<js_sys::Uint8Array>,
+    ) -> Result<String, JsValue> {
+        let mut fmt = format.trim().trim_start_matches('.').to_ascii_lowercase();
+        if (fmt.is_empty() || fmt == "auto") && bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01]) {
+            fmt = String::from("exr");
+        }
+        match fmt.as_str() {
+            "exr" => {
+                let img = decode_exr_hdr(bytes).map_err(error)?;
+                let tex_id = self.mount_hdr_image(&img, None, None)?;
+                Ok(serde_json::json!({
+                    "kind": "exr",
+                    "texture_id": tex_id,
+                    "width": img.width,
+                    "height": img.height,
+                })
+                .to_string())
+            }
+            "hdr" | "rgbe" => {
+                let img = decode_rgbe_hdr(bytes).map_err(error)?;
+                let tex_id = self.mount_hdr_image(&img, None, None)?;
+                Ok(serde_json::json!({
+                    "kind": "hdr",
+                    "texture_id": tex_id,
+                    "width": img.width,
+                    "height": img.height,
+                })
+                .to_string())
+            }
+            "obj" | "stl" | "ply" | "glb" => {
+                let scene = if fmt == "glb" {
+                    from_glb(bytes).map_err(error)?
+                } else if fmt == "obj" {
+                    let mtl = aux_bytes.map(|a| a.to_vec());
+                    crate::assets::load_obj(bytes, mtl.as_deref()).map_err(error)?
+                } else {
+                    crate::assets::load_asset_by_format(bytes, &fmt).map_err(error)?
+                };
+                let (bmin, bmax, tris) = scene_summary_bounds(&scene);
+                let geoms = scene.geometries.len();
+                let mats = scene.materials.len();
+                let insts = scene.instances.len();
+                self.load_scene(scene).map_err(error)?;
+                Ok(serde_json::json!({
+                    "kind": fmt,
+                    "geometries": geoms,
+                    "materials": mats,
+                    "instances": insts,
+                    "triangles": tris,
+                    "bounds_min": bmin,
+                    "bounds_max": bmax,
+                })
+                .to_string())
+            }
+            other => Err(error(format!("unsupported asset format '{other}'"))),
         }
     }
     /// Decode a Radiance `.hdr` (`RGBE`) buffer, pack to `RGBM`, mount on GPU, and return its texture ID.
@@ -1303,6 +1723,55 @@ impl Viewer {
         out.copy_from(&buf);
         Ok(out)
     }
+    /// Serialize the active physics world state into a deterministic binary rollback blob.
+    #[wasm_bindgen(js_name=physicsSnapshot)]
+    pub fn physics_snapshot(&self) -> Result<js_sys::Uint8Array, JsValue> {
+        let state = self
+            .physics
+            .as_ref()
+            .ok_or_else(|| error("physics world not created; call createPhysics first"))?;
+        bytes_to_u8_array(&state.world.snapshot_bytes())
+    }
+    /// Restore the active physics world bit-for-bit from a `physicsSnapshot()` blob.
+    #[wasm_bindgen(js_name=physicsRestore)]
+    pub fn physics_restore(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        {
+            let state = self
+                .physics
+                .as_mut()
+                .ok_or_else(|| error("physics world not created; call createPhysics first"))?;
+            state.world.restore_snapshot(bytes).map_err(error)?;
+        }
+        self.sync_physics_transforms()?;
+        Ok(())
+    }
+    /// Return a deterministic 16-hex 64-bit hash of the active physics world state.
+    #[wasm_bindgen(js_name=physicsHash)]
+    pub fn physics_hash(&self) -> Result<String, JsValue> {
+        let state = self
+            .physics
+            .as_ref()
+            .ok_or_else(|| error("physics world not created; call createPhysics first"))?;
+        Ok(format!("{:016x}", state.world.state_hash()))
+    }
+    /// Apply a deterministic linear impulse `(ix, iy, iz)` to physics body `body_id`.
+    #[wasm_bindgen(js_name=physicsApplyImpulse)]
+    pub fn physics_apply_impulse(
+        &mut self,
+        body_id: u32,
+        ix: f32,
+        iy: f32,
+        iz: f32,
+    ) -> Result<(), JsValue> {
+        let state = self
+            .physics
+            .as_mut()
+            .ok_or_else(|| error("physics world not created; call createPhysics first"))?;
+        state
+            .world
+            .apply_impulse(body_id as usize, [ix, iy, iz])
+            .map_err(error)
+    }
     /// Render the currently mounted scene with Komyo's pure-Rust hardware-independent
     /// Monte Carlo global-illumination path tracer + 3-pass A-Trous denoiser (zero GPU calls).
     /// Returns RGBA8 `Uint8Array` of length `width * height * 4`.
@@ -1500,16 +1969,37 @@ impl Viewer {
                 Backend::WebGl2(gpu) => gpu.add_texture(tex, sampler).map_err(error)?,
             }
         };
+        let prefilter = img.build_pmrem_atlas(128, 64, PMREM_MIPS);
         let mut env = self.backend_scene().environment.clone();
         env.hdr_env_texture = Some(tex_id);
         env.hdr_env_intensity = inten;
         env.hdr_env_rotation = rot;
         match &mut self.backend {
-            Backend::WebGpu { gpu, .. } => gpu.set_environment(env).map_err(error)?,
+            Backend::WebGpu { gpu, .. } => {
+                gpu.set_environment(env).map_err(error)?;
+                gpu.set_ibl_prefilter(prefilter).map_err(error)?;
+            }
             #[cfg(feature = "webgl")]
-            Backend::WebGl2(gpu) => gpu.set_environment(env).map_err(error)?,
+            Backend::WebGl2(gpu) => {
+                gpu.set_environment(env).map_err(error)?;
+                gpu.set_ibl_prefilter(prefilter).map_err(error)?;
+            }
         }
         u32::try_from(tex_id).map_err(error)
+    }
+    fn mount_splat_cloud(&mut self, cloud: SplatCloud) -> Result<String, JsValue> {
+        let info = cloud.info();
+        if self.showcase_pending {
+            let env = self.backend_scene().environment.clone();
+            let holder = invisible_bounds_holder_scene(info.bounds_min, info.bounds_max, env);
+            self.load_scene_keep_particles(holder).map_err(error)?;
+        }
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.set_splats(cloud).map_err(error)?,
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.set_splats(cloud).map_err(error)?,
+        }
+        Ok(splat_info_json(info))
     }
     fn clear_particles(&mut self) {
         self.particles.clear();
@@ -1672,7 +2162,7 @@ impl Viewer {
     }
 }
 
-fn apply_physical_patch(dst: &mut Material, patch: &PhysicalPatch) {
+fn apply_physical_patch(dst: &mut Material, patch: &PhysicalPatch) -> Result<(), JsValue> {
     if let Some(v) = patch.clearcoat {
         dst.clearcoat = v;
     }
@@ -1726,6 +2216,152 @@ fn apply_physical_patch(dst: &mut Material, patch: &PhysicalPatch) {
     }
     if let Some(v) = patch.time_phase {
         dst.time_phase = v;
+    }
+    match patch.custom_shader {
+        CustomShaderPatch::Unchanged => {}
+        CustomShaderPatch::Clear => dst.custom_shader = None,
+        CustomShaderPatch::Slot(slot) => {
+            if slot >= MAX_CUSTOM_SHADERS {
+                return Err(error("custom_shader slot out of range"));
+            }
+            dst.custom_shader = Some(slot);
+        }
+    }
+    if let Some(ref params) = patch.custom_params {
+        if params.len() > 8 || !params.iter().copied().all(f32::is_finite) {
+            return Err(error("custom_params expects up to 8 finite floats"));
+        }
+        dst.custom_params = [0.0; 8];
+        dst.custom_params[..params.len()].copy_from_slice(params);
+    }
+    Ok(())
+}
+
+fn parse_ksl_graph(input: &str) -> Result<KslGraph, JsValue> {
+    let trimmed = input.trim();
+    if trimmed.starts_with('{') {
+        KslGraph::from_json(trimmed).map_err(error)
+    } else {
+        preset_graph(trimmed)
+            .ok_or_else(|| error(format!("unknown KSL preset or invalid JSON '{trimmed}'")))
+    }
+}
+
+fn splat_info_json(info: SplatInfo) -> String {
+    serde_json::json!({
+        "count": info.count,
+        "bounds_min": info.bounds_min,
+        "bounds_max": info.bounds_max,
+        "has_sh1": info.has_sh1,
+        "memory_bytes": info.memory_bytes,
+    })
+    .to_string()
+}
+
+fn copy_vec3_js(src: &js_sys::Float32Array) -> Result<Vec<[f32; 3]>, JsValue> {
+    let len = src.length() as usize;
+    if !len.is_multiple_of(3) {
+        return Err(error("expected Float32Array with length divisible by 3"));
+    }
+    let mut flat = vec![0.0_f32; len];
+    if len > 0 {
+        src.copy_to(&mut flat);
+    }
+    let mut out = Vec::with_capacity(len / 3);
+    for c in flat.chunks_exact(3) {
+        out.push([c[0], c[1], c[2]]);
+    }
+    Ok(out)
+}
+
+fn copy_vec4_js(src: &js_sys::Float32Array) -> Result<Vec<[f32; 4]>, JsValue> {
+    let len = src.length() as usize;
+    if !len.is_multiple_of(4) {
+        return Err(error("expected Float32Array with length divisible by 4"));
+    }
+    let mut flat = vec![0.0_f32; len];
+    if len > 0 {
+        src.copy_to(&mut flat);
+    }
+    let mut out = Vec::with_capacity(len / 4);
+    for c in flat.chunks_exact(4) {
+        out.push([c[0], c[1], c[2], c[3]]);
+    }
+    Ok(out)
+}
+
+fn scene_summary_bounds(scene: &Scene) -> ([f32; 3], [f32; 3], usize) {
+    let mut bmin = glam::Vec3::splat(f32::INFINITY);
+    let mut bmax = glam::Vec3::splat(f32::NEG_INFINITY);
+    let mut tris = 0usize;
+    for inst in &scene.instances {
+        if let Some(geom) = scene.geometries.get(inst.geometry) {
+            tris += geom.indices.len() / 3;
+            let b = geom.bounds();
+            let corners = [
+                glam::Vec3::new(-b.half.x, -b.half.y, -b.half.z),
+                glam::Vec3::new(b.half.x, -b.half.y, -b.half.z),
+                glam::Vec3::new(-b.half.x, b.half.y, -b.half.z),
+                glam::Vec3::new(b.half.x, b.half.y, -b.half.z),
+                glam::Vec3::new(-b.half.x, -b.half.y, b.half.z),
+                glam::Vec3::new(b.half.x, -b.half.y, b.half.z),
+                glam::Vec3::new(-b.half.x, b.half.y, b.half.z),
+                glam::Vec3::new(b.half.x, b.half.y, b.half.z),
+            ];
+            for off in corners {
+                let p = inst.transform.transform_point3(b.center + off);
+                bmin = bmin.min(p);
+                bmax = bmax.max(p);
+            }
+        }
+    }
+    if !bmin.is_finite() || !bmax.is_finite() {
+        return ([-1.0; 3], [1.0; 3], tris);
+    }
+    (bmin.to_array(), bmax.to_array(), tris)
+}
+
+fn invisible_bounds_holder_scene(
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+    environment: EnvironmentConfig,
+) -> Scene {
+    let lo = glam::Vec3::from_array(bmin);
+    let hi = glam::Vec3::from_array(bmax);
+    let center = if lo.is_finite() && hi.is_finite() {
+        (lo + hi) * 0.5
+    } else {
+        glam::Vec3::ZERO
+    };
+    let half = if lo.is_finite() && hi.is_finite() {
+        ((hi - lo) * 0.5).max(glam::Vec3::splat(1.0))
+    } else {
+        glam::Vec3::ONE
+    };
+    let make = |p: glam::Vec3| Vertex {
+        position: p.to_array(),
+        normal: [0.0, 1.0, 0.0],
+        uv: [0.0, 0.0],
+        color: [0.0; 4],
+    };
+    Scene {
+        geometries: vec![Geometry {
+            vertices: vec![
+                make(center - half),
+                make(center + glam::Vec3::new(half.x, -half.y, half.z)),
+                make(center + glam::Vec3::new(0.0, half.y, 0.0)),
+            ],
+            indices: vec![0, 1, 2],
+        }],
+        materials: vec![Material {
+            base_color: [0.0; 4],
+            alpha_cutoff: 0.5,
+            unlit: true,
+            ..Material::default()
+        }],
+        instances: vec![Instance::default()],
+        environment,
+        ..Scene::default()
     }
 }
 
@@ -1991,21 +2627,26 @@ pub fn mesh_op(
     indices_b: &[u32],
 ) -> Result<JsValue, JsValue> {
     let req: MeshOpRequest = serde_json::from_str(op_json).map_err(error)?;
-    let geom_a = geometry_from_slices(vertices_a, indices_a)?;
     let out_geom = match req.op.trim().to_ascii_lowercase().as_str() {
         "simplify" => {
+            let geom_a = geometry_from_slices(vertices_a, indices_a)?;
             crate::mesh_ops::simplify_mesh(&geom_a, req.ratio.unwrap_or(0.5)).map_err(error)?
         }
         "subdivide" => {
+            let geom_a = geometry_from_slices(vertices_a, indices_a)?;
             crate::mesh_ops::subdivide_mesh(&geom_a, req.levels.unwrap_or(1)).map_err(error)?
         }
-        "smooth" => crate::mesh_ops::smooth_mesh(
-            &geom_a,
-            req.iterations.unwrap_or(3),
-            req.lambda.unwrap_or(0.4),
-        )
-        .map_err(error)?,
+        "smooth" => {
+            let geom_a = geometry_from_slices(vertices_a, indices_a)?;
+            crate::mesh_ops::smooth_mesh(
+                &geom_a,
+                req.iterations.unwrap_or(3),
+                req.lambda.unwrap_or(0.4),
+            )
+            .map_err(error)?
+        }
         "csg_union" | "union" => {
+            let geom_a = geometry_from_slices(vertices_a, indices_a)?;
             let geom_b = geometry_from_slices(vertices_b, indices_b)?;
             crate::mesh_ops::csg_boolean(
                 &geom_a,
@@ -2016,6 +2657,7 @@ pub fn mesh_op(
             .map_err(error)?
         }
         "csg_subtract" | "subtract" | "diff" | "difference" => {
+            let geom_a = geometry_from_slices(vertices_a, indices_a)?;
             let geom_b = geometry_from_slices(vertices_b, indices_b)?;
             crate::mesh_ops::csg_boolean(
                 &geom_a,
@@ -2026,6 +2668,7 @@ pub fn mesh_op(
             .map_err(error)?
         }
         "csg_intersect" | "intersect" | "intersection" => {
+            let geom_a = geometry_from_slices(vertices_a, indices_a)?;
             let geom_b = geometry_from_slices(vertices_b, indices_b)?;
             crate::mesh_ops::csg_boolean(
                 &geom_a,
@@ -2035,6 +2678,26 @@ pub fn mesh_op(
             )
             .map_err(error)?
         }
+        "decal" | "project_decal" => {
+            let geom_a = geometry_from_slices(vertices_a, indices_a)?;
+            let center = glam::Vec3::from_array(req.center.or(req.pos).unwrap_or([0.0; 3]));
+            let normal = glam::Vec3::from_array(req.normal.unwrap_or([0.0, 0.0, 1.0]));
+            let up = glam::Vec3::from_array(req.up.unwrap_or([0.0, 1.0, 0.0]));
+            let size = glam::Vec3::from_array(req.size.unwrap_or([1.0; 3]));
+            let offset = req.offset.unwrap_or(0.004);
+            crate::mesh_ops::project_decal(&geom_a, center, normal, up, size, offset)
+                .map_err(error)?
+        }
+        "text3d" | "text_3d" => {
+            let text = req
+                .text
+                .as_deref()
+                .ok_or_else(|| error("text3d requires 'text'"))?;
+            let height = req.height.unwrap_or(1.0);
+            let depth = req.depth.unwrap_or(0.2);
+            let bevel = req.bevel.unwrap_or(0.02);
+            crate::mesh_ops::generate_text_3d(text, height, depth, bevel).map_err(error)?
+        }
         other => return Err(error(format!("unknown meshOp '{other}'"))),
     };
     let v_f32: &[f32] = bytemuck::cast_slice(&out_geom.vertices);
@@ -2043,7 +2706,10 @@ pub fn mesh_op(
     let i_arr =
         js_sys::Uint32Array::new_with_length(u32::try_from(out_geom.indices.len()).map_err(error)?);
     i_arr.copy_from(&out_geom.indices);
-    Ok(js_sys::Array::of2(&v_arr, &i_arr).into())
+    let out = js_sys::Array::of2(&v_arr, &i_arr);
+    set_prop(&out, "vertices", &v_arr);
+    set_prop(&out, "indices", &i_arr);
+    Ok(out.into())
 }
 
 /// Synthesize seamless procedural PBR RGBA8 textures (`[albedo, normal, mr]`) for one of the
@@ -2294,6 +2960,27 @@ impl World {
         let decoded = decode_bitmaps_array(bitmaps)?;
         let id = self
             .add_glb_with_bitmaps(bytes, mat, rigged, decoded)
+            .map_err(error)?;
+        u32::try_from(id).map_err(error)
+    }
+    /// Internal fast path used by `addGlbAsync` to attach a GLB whose geometry/rig was
+    /// parsed concurrently while `createImageBitmap` decoded embedded images off-thread.
+    ///
+    /// # Errors
+    /// Rejects invalid world matrices, missing stash slots, or invalid bitmap arrays.
+    #[wasm_bindgen(js_name = _attachParsedGlb, skip_typescript)]
+    pub fn attach_parsed_glb(
+        &mut self,
+        slot: u32,
+        root: &js_sys::Float32Array,
+        bitmaps: &js_sys::Array,
+    ) -> Result<u32, JsValue> {
+        let mat = matrix_js(root)?;
+        let decoded = decode_bitmaps_array(bitmaps)?;
+        let parsed = take_stashed_glb(slot as usize)
+            .ok_or_else(|| error("parsed GLB stash entry missing"))?;
+        let id = self
+            .append_parsed_glb_with_bitmaps(parsed.scene, parsed.rig, parsed.sources, mat, decoded)
             .map_err(error)?;
         u32::try_from(id).map_err(error)
     }

@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::bvh::{RayHit, SceneBvh, TraversalScratch};
 use crate::{
-    EnvironmentConfig, IBL_NIGHT, IBL_SKY, IBL_SUNSET, LightKind, MAX_CLIP_PLANES,
-    MAX_SCENE_LIGHTS, SamplerFilter, SamplerWrap, Scene, SceneLight, SkyMode, Texture, TextureRef,
-    TonemapMode, Vertex, affine,
+    EnvironmentConfig, Geometry, IBL_NIGHT, IBL_SKY, IBL_SUNSET, LightKind, MAX_CLIP_PLANES,
+    MAX_SCENE_LIGHTS, MorphTargetData, SamplerFilter, SamplerWrap, Scene, SceneLight, SkyMode,
+    Texture, TextureRef, TonemapMode, Vertex, affine,
 };
 
 /// Minimum rendered width/height in pixels.
@@ -37,6 +37,8 @@ const FIREFLY_MAX_LUMA: f32 = 24.0;
 const BOUNCE_WEIGHT_CAP: f32 = 8.0;
 const MAX_PASSTHROUGH_STEPS: u32 = 16;
 const MAX_SHADOW_STEPS: u32 = 16;
+const NEE_EXACT_LIGHT_LIMIT: usize = 8;
+const NEE_STOCHASTIC_SAMPLES: usize = 4;
 
 /// Configuration for pure-Rust Monte Carlo global illumination rendering.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -110,9 +112,17 @@ impl PathTraceConfig {
             if geom.vertices.is_empty() || !affine(inst.transform) {
                 continue;
             }
-            let bounds = geom.bounds();
-            let center = inst.transform.transform_point3(bounds.center);
-            let half = Mat3::from_mat4(inst.transform).abs() * bounds.half;
+            let (local_center, local_half) = if let Some(morph) = scene
+                .morph_targets_for(inst.geometry)
+                .filter(|m| m.has_active_weights())
+            {
+                morphed_bounds(geom, morph)
+            } else {
+                let bounds = geom.bounds();
+                (bounds.center, bounds.half)
+            };
+            let center = inst.transform.transform_point3(local_center);
+            let half = Mat3::from_mat4(inst.transform).abs() * local_half;
             let lo = center - half;
             let hi = center + half;
             if lo.is_finite() && hi.is_finite() {
@@ -264,10 +274,70 @@ impl Camera {
     }
 }
 
+/// Precomputed rectangular area-light frame and emitted radiance for NEE and ray intersection.
+#[derive(Clone, Copy)]
+struct AreaLightCache {
+    light_idx: usize,
+    center: Vec3,
+    normal: Vec3,
+    right: Vec3,
+    up: Vec3,
+    width: f32,
+    height: f32,
+    area: f32,
+    radiance: Vec3,
+}
+
+/// Intersection hit against a visible one-sided rectangular area light.
+#[derive(Clone, Copy)]
+struct AreaLightHit {
+    light_idx: usize,
+    distance: f32,
+    normal: Vec3,
+    area: f32,
+    cos_light: f32,
+    radiance: Vec3,
+}
+
+/// Precomputed per-light importance metadata for `O(1)` stochastic NEE up to `MAX_SCENE_LIGHTS`.
+#[derive(Clone, Copy)]
+struct LightWeightInfo {
+    kind: LightKind,
+    position: Vec3,
+    direction: Vec3,
+    range: f32,
+    cos_outer: f32,
+    area: f32,
+    base_power: f32,
+    area_cache_idx: u8,
+}
+
+/// Previous non-delta BSDF scatter state carried to the next bounce for MIS against area lights.
+#[derive(Clone, Copy)]
+struct PrevScatter {
+    point: Vec3,
+    bsdf_pdf: f32,
+}
+
+/// Mutable per-path PRNG, BVH scratch, and ray counter bundle.
+struct TraceState<'a> {
+    rng: &'a mut Rng,
+    scratch: &'a mut TraversalScratch,
+    rays_traced: &'a mut u64,
+}
+
+/// NEE MIS and stochastic selection scaling options for [`eval_single_light`].
+#[derive(Clone, Copy)]
+struct DirectSampleOpts {
+    eff_sel: f32,
+    allow_area_mis: bool,
+}
+
 /// Shared read-only scene context passed through path tracing and shading.
 #[allow(clippy::struct_excessive_bools)]
 struct RenderCtx<'a> {
     scene: &'a Scene,
+    geom_scene: &'a Scene,
     bvh: &'a SceneBvh,
     srgb_lut: [f32; 256],
     has_transparent: bool,
@@ -275,10 +345,119 @@ struct RenderCtx<'a> {
     has_hdr_env: bool,
     sun_dir: Vec3,
     has_dir_light: bool,
+    light_weights: Vec<LightWeightInfo>,
+    area_lights: Vec<AreaLightCache>,
+}
+
+fn build_area_light_cache(light_idx: usize, light: &SceneLight) -> Option<AreaLightCache> {
+    if light.kind != LightKind::Area || !light.intensity.is_finite() || light.intensity <= 0.0 {
+        return None;
+    }
+    let width = light.area_width;
+    let height = light.area_height;
+    if !width.is_finite() || !height.is_finite() || width <= 1e-6 || height <= 1e-6 {
+        return None;
+    }
+    let color = Vec3::from_array(light.color);
+    if !color.is_finite() || color.max_element() <= 0.0 {
+        return None;
+    }
+    let center = Vec3::from_array(light.position);
+    if !center.is_finite() {
+        return None;
+    }
+    let normal = Vec3::from_array(light.normalized_direction());
+    let raw_right = Vec3::from_array(light.normalized_area_right());
+    let raw_up = Vec3::from_array(light.normalized_area_up());
+    let right_proj = raw_right - normal * raw_right.dot(normal);
+    let (right, up) = if right_proj.is_finite() && right_proj.length_squared() > 1e-10 {
+        let r = right_proj.normalize();
+        let up_proj = raw_up - normal * raw_up.dot(normal) - r * raw_up.dot(r);
+        let u = if up_proj.is_finite() && up_proj.length_squared() > 1e-10 {
+            up_proj.normalize()
+        } else {
+            normal.cross(r).normalize()
+        };
+        (r, u)
+    } else {
+        build_onb(normal)
+    };
+    let area = width * height;
+    Some(AreaLightCache {
+        light_idx,
+        center,
+        normal,
+        right,
+        up,
+        width,
+        height,
+        area,
+        radiance: color.max(Vec3::ZERO) * light.intensity,
+    })
+}
+
+fn build_light_caches(lights: &[SceneLight]) -> (bool, Vec<LightWeightInfo>, Vec<AreaLightCache>) {
+    let active_lights = lights.len().min(MAX_SCENE_LIGHTS);
+    let mut has_dir_light = false;
+    let mut light_weights = Vec::with_capacity(active_lights);
+    let mut area_lights = Vec::new();
+    for (light_idx, light) in lights.iter().take(active_lights).enumerate() {
+        let intensity = if light.intensity.is_finite() {
+            light.intensity.max(0.0)
+        } else {
+            0.0
+        };
+        let color = Vec3::from_array(light.color);
+        let color_lum = if color.is_finite() {
+            luma(color.max(Vec3::ZERO))
+        } else {
+            0.0
+        };
+        if light.kind == LightKind::Directional && intensity > 0.0 {
+            has_dir_light = true;
+        }
+        let (area_cache_idx, area, base_power) = if light.kind == LightKind::Area {
+            if let Some(cache) = build_area_light_cache(light_idx, light) {
+                let slot = u8::try_from(area_lights.len()).unwrap_or(u8::MAX);
+                let area_val = cache.area;
+                area_lights.push(cache);
+                (slot, area_val, color_lum * intensity * area_val)
+            } else {
+                (u8::MAX, 0.0, 0.0)
+            }
+        } else {
+            (u8::MAX, 0.0, color_lum * intensity)
+        };
+        let pos = Vec3::from_array(light.position);
+        light_weights.push(LightWeightInfo {
+            kind: light.kind,
+            position: if pos.is_finite() { pos } else { Vec3::ZERO },
+            direction: Vec3::from_array(light.normalized_direction()),
+            range: if light.range.is_finite() {
+                light.range.max(0.0)
+            } else {
+                0.0
+            },
+            cos_outer: if light.outer_cone.is_finite() {
+                light.outer_cone.cos()
+            } else {
+                0.0
+            },
+            area,
+            base_power,
+            area_cache_idx,
+        });
+    }
+    (has_dir_light, light_weights, area_lights)
 }
 
 impl<'a> RenderCtx<'a> {
+    #[cfg(test)]
     fn new(scene: &'a Scene, bvh: &'a SceneBvh) -> Self {
+        Self::with_geometry(scene, scene, bvh)
+    }
+
+    fn with_geometry(scene: &'a Scene, geom_scene: &'a Scene, bvh: &'a SceneBvh) -> Self {
         let mut srgb_lut = [0.0_f32; 256];
         for (idx, slot) in srgb_lut.iter_mut().enumerate() {
             let val = u32_to_f32(u32::try_from(idx).unwrap_or(0)) / 255.0;
@@ -305,14 +484,11 @@ impl<'a> RenderCtx<'a> {
                     && tex.rgba.len() >= tex_w.saturating_mul(tex_h).saturating_mul(4)
             });
         let sun_dir = Vec3::from_array(scene.environment.normalized_sun_direction());
-        let has_dir_light = scene
-            .environment
-            .lights
-            .iter()
-            .take(MAX_SCENE_LIGHTS)
-            .any(|lt| lt.kind == LightKind::Directional && lt.intensity > 0.0);
+        let (has_dir_light, light_weights, area_lights) =
+            build_light_caches(&scene.environment.lights);
         Self {
             scene,
+            geom_scene,
             bvh,
             srgb_lut,
             has_transparent,
@@ -320,8 +496,91 @@ impl<'a> RenderCtx<'a> {
             has_hdr_env,
             sun_dir,
             has_dir_light,
+            light_weights,
+            area_lights,
         }
     }
+}
+
+/// Compute local `(center, half_extents)` of a geometry with active morph target deltas applied.
+fn morphed_bounds(geom: &Geometry, morph: &MorphTargetData) -> (Vec3, Vec3) {
+    let vcount = geom.vertices.len();
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for (vert_idx, vert) in geom.vertices.iter().enumerate() {
+        let (pos, _) = morph.eval_vertex(vcount, vert_idx, vert.position, vert.normal);
+        let p = Vec3::from_array(pos);
+        if p.is_finite() {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+    }
+    ((hi + lo) * 0.5, (hi - lo) * 0.5)
+}
+
+/// Bake active GPU [`MorphTargetData`] position and normal deltas into a CPU [`Geometry`].
+fn bake_morphed_geometry(geom: &Geometry, morph: &MorphTargetData) -> Geometry {
+    let vcount = geom.vertices.len();
+    let mut vertices = Vec::with_capacity(vcount);
+    for (vert_idx, vert) in geom.vertices.iter().enumerate() {
+        let (pos, norm) = morph.eval_vertex(vcount, vert_idx, vert.position, vert.normal);
+        let safe_pos = if Vec3::from_array(pos).is_finite() {
+            pos
+        } else {
+            vert.position
+        };
+        let safe_norm = if Vec3::from_array(norm).is_finite() {
+            norm
+        } else {
+            vert.normal
+        };
+        vertices.push(Vertex {
+            position: safe_pos,
+            normal: safe_norm,
+            uv: vert.uv,
+            color: vert.color,
+        });
+    }
+    Geometry {
+        vertices,
+        indices: geom.indices.clone(),
+    }
+}
+
+/// Build a lightweight geometry-only proxy [`Scene`] and [`SceneBvh`] when any geometry in
+/// `scene` has active GPU morph target weights, leaving heavy textures uncloned.
+fn build_morphed_proxy(scene: &Scene) -> Option<(Scene, SceneBvh)> {
+    let has_active = (0..scene.geometries.len()).any(|geom_idx| {
+        scene
+            .morph_targets_for(geom_idx)
+            .is_some_and(MorphTargetData::has_active_weights)
+    });
+    if !has_active {
+        return None;
+    }
+    let geometries = scene
+        .geometries
+        .iter()
+        .enumerate()
+        .map(|(geom_idx, geom)| {
+            if let Some(morph) = scene
+                .morph_targets_for(geom_idx)
+                .filter(|m| m.has_active_weights())
+            {
+                bake_morphed_geometry(geom, morph)
+            } else {
+                geom.clone()
+            }
+        })
+        .collect();
+    let proxy = Scene {
+        geometries,
+        materials: scene.materials.clone(),
+        instances: scene.instances.clone(),
+        ..Scene::default()
+    };
+    let bvh = SceneBvh::build(&proxy);
+    Some((proxy, bvh))
 }
 
 /// Evaluated surface shading state at a ray-triangle intersection.
@@ -360,6 +619,20 @@ struct BsdfSample {
     wi: Vec3,
     weight: Vec3,
     transmitted: bool,
+    is_delta: bool,
+}
+
+/// Shared BSDF lobe selection probabilities used identically by [`sample_bsdf`] and [`eval_bsdf_pdf`].
+#[derive(Clone, Copy)]
+struct LobeProbs {
+    trans_w: f32,
+    p_cc: f32,
+    p_spec: f32,
+    p_diff: f32,
+    f0: Vec3,
+    f90: f32,
+    cc_f_v: f32,
+    diffuse_color: Vec3,
 }
 
 /// Per-pixel linear HDR radiance and primary G-buffers used by the denoiser.
@@ -862,8 +1135,8 @@ fn resolve_surface_normals(
 
 #[inline]
 fn evaluate_hit(ctx: &RenderCtx<'_>, hit: RayHit, ray_dir: Vec3) -> Option<SurfaceHit> {
-    let inst = ctx.scene.instances.get(hit.instance)?;
-    let mesh = ctx.scene.geometries.get(hit.geometry)?;
+    let inst = ctx.geom_scene.instances.get(hit.instance)?;
+    let mesh = ctx.geom_scene.geometries.get(hit.geometry)?;
     let mat = ctx.scene.materials.get(inst.material)?;
 
     let base = hit.triangle * 3;
@@ -1012,6 +1285,110 @@ fn eval_bsdf(surf: &SurfaceHit, wo: Vec3, wi: Vec3) -> Vec3 {
     brdf.max(Vec3::ZERO)
 }
 
+/// Overflow-safe Veach power heuristic (`beta = 2`) for combining two sampling densities.
+#[inline]
+fn power_heuristic(pdf_a: f32, pdf_b: f32) -> f32 {
+    if !pdf_a.is_finite() || pdf_a <= 0.0 {
+        return 0.0;
+    }
+    if !pdf_b.is_finite() || pdf_b <= 0.0 {
+        return 1.0;
+    }
+    let scale = pdf_a.max(pdf_b);
+    let na = pdf_a / scale;
+    let nb = pdf_b / scale;
+    let na2 = na * na;
+    na2 / (na2 + nb * nb)
+}
+
+#[inline]
+fn compute_lobe_probs(surf: &SurfaceHit, nv: f32) -> LobeProbs {
+    let trans_w = surf.transmission * (1.0 - surf.metallic);
+    let (f0, f90) = eval_f0_f90(surf);
+    let f_v = schlick_fresnel_f90(f0, f90, nv);
+    let cc_f_v = if surf.clearcoat > 0.0 {
+        0.04 + 0.96 * pow5((1.0 - nv).clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    let diffuse_color = surf.base_color * (1.0 - surf.metallic) * surf.occlusion;
+    let p_cc = (surf.clearcoat * cc_f_v).clamp(0.0, 0.85);
+    let rem = 1.0 - p_cc;
+    let spec_e = f_v.max_element();
+    let diff_e = luma(diffuse_color) * (1.0 - spec_e).max(0.0);
+    let p_spec = if surf.metallic >= 0.999 || (spec_e + diff_e) <= 1e-6 {
+        rem
+    } else {
+        rem * (spec_e / (spec_e + diff_e)).clamp(0.05, 0.95)
+    };
+    let p_diff = (rem - p_spec).max(0.0);
+    LobeProbs {
+        trans_w,
+        p_cc,
+        p_spec,
+        p_diff,
+        f0,
+        f90,
+        cc_f_v,
+        diffuse_color,
+    }
+}
+
+/// Evaluate continuous reflection sampling PDF `p(wi | wo)` matching [`sample_bsdf`].
+#[inline]
+fn eval_bsdf_pdf(surf: &SurfaceHit, wo: Vec3, wi: Vec3) -> f32 {
+    let normal = surf.shading_n;
+    let nl = normal.dot(wi);
+    if nl <= 0.0 {
+        return 0.0;
+    }
+    let nv = normal.dot(wo).clamp(1e-4, 1.0);
+    let half_sum = wo + wi;
+    if half_sum.length_squared() <= 1e-12 {
+        return 0.0;
+    }
+    let half = half_sum.normalize();
+    let nh = normal.dot(half).max(0.0);
+    let vh = wo.dot(half).max(1e-5);
+    let inv_4vh = 1.0 / (4.0 * vh);
+    let probs = compute_lobe_probs(surf, nv);
+
+    let mut pdf = 0.0_f32;
+    if probs.trans_w > 0.0 {
+        let eta = if surf.front_face {
+            1.0 / surf.ior
+        } else {
+            surf.ior
+        };
+        let kr = dielectric_fresnel(vh.clamp(0.0, 1.0), eta);
+        let alpha = (surf.roughness * surf.roughness).max(1e-3);
+        pdf += probs.trans_w * kr * ggx_d(nh, alpha) * nh * inv_4vh;
+    }
+    let refl_w = 1.0 - probs.trans_w;
+    if refl_w > 0.0 {
+        let mut lobe_pdf = 0.0_f32;
+        if probs.p_cc > 1e-5 {
+            let cc_alpha = (surf.clearcoat_roughness * surf.clearcoat_roughness).max(1e-3);
+            lobe_pdf += probs.p_cc * ggx_d(nh, cc_alpha) * nh * inv_4vh;
+        }
+        if probs.p_spec > 1e-5 {
+            let d_spec = if surf.anisotropy > 1e-4 {
+                let (ax, ay) = aniso_alphas(surf.roughness, surf.anisotropy);
+                ggx_d_aniso(surf, half, ax, ay)
+            } else {
+                let alpha = (surf.roughness * surf.roughness).max(1e-3);
+                ggx_d(nh, alpha)
+            };
+            lobe_pdf += probs.p_spec * d_spec * nh * inv_4vh;
+        }
+        if probs.p_diff > 1e-5 {
+            lobe_pdf += probs.p_diff * nl * FRAC_1_PI;
+        }
+        pdf += refl_w * lobe_pdf;
+    }
+    pdf.max(0.0)
+}
+
 /// Importance-sample dielectric Fresnel reflection or Snell refraction.
 #[inline]
 fn sample_dielectric_glass(surf: &SurfaceHit, wo: Vec3, rng: &mut Rng) -> BsdfSample {
@@ -1040,6 +1417,7 @@ fn sample_dielectric_glass(surf: &SurfaceHit, wo: Vec3, rng: &mut Rng) -> BsdfSa
             wi,
             weight: Vec3::ONE,
             transmitted: false,
+            is_delta: false,
         };
     }
     let cos_t = (1.0 - sin2_t).max(0.0).sqrt();
@@ -1048,6 +1426,7 @@ fn sample_dielectric_glass(surf: &SurfaceHit, wo: Vec3, rng: &mut Rng) -> BsdfSa
         wi,
         weight: surf.base_color.clamp(Vec3::ZERO, Vec3::ONE),
         transmitted: true,
+        is_delta: true,
     }
 }
 
@@ -1092,6 +1471,7 @@ fn sample_glossy_lobe(
         wi,
         weight,
         transmitted: false,
+        is_delta: false,
     })
 }
 
@@ -1099,35 +1479,15 @@ fn sample_glossy_lobe(
 /// isotropic/anisotropic GGX metallic/dielectric specular, or cosine-weighted diffuse).
 #[inline]
 fn sample_bsdf(surf: &SurfaceHit, wo: Vec3, rng: &mut Rng) -> Option<BsdfSample> {
-    let trans_w = surf.transmission * (1.0 - surf.metallic);
-    if trans_w > 0.0 && rng.next_f32() < trans_w {
+    let normal = surf.shading_n;
+    let nv = normal.dot(wo).clamp(1e-4, 1.0);
+    let probs = compute_lobe_probs(surf, nv);
+    if probs.trans_w > 0.0 && rng.next_f32() < probs.trans_w {
         return Some(sample_dielectric_glass(surf, wo, rng));
     }
 
-    let normal = surf.shading_n;
-    let nv = normal.dot(wo).clamp(1e-4, 1.0);
-    let (f0, f90) = eval_f0_f90(surf);
-    let f_v = schlick_fresnel_f90(f0, f90, nv);
-    let cc_f_v = if surf.clearcoat > 0.0 {
-        0.04 + 0.96 * pow5((1.0 - nv).clamp(0.0, 1.0))
-    } else {
-        0.0
-    };
-    let diffuse_color = surf.base_color * (1.0 - surf.metallic) * surf.occlusion;
-
-    let p_cc = (surf.clearcoat * cc_f_v).clamp(0.0, 0.85);
-    let rem = 1.0 - p_cc;
-    let spec_e = f_v.max_element();
-    let diff_e = luma(diffuse_color) * (1.0 - spec_e).max(0.0);
-    let p_spec = if surf.metallic >= 0.999 || (spec_e + diff_e) <= 1e-6 {
-        rem
-    } else {
-        rem * (spec_e / (spec_e + diff_e)).clamp(0.05, 0.95)
-    };
-    let p_diff = (rem - p_spec).max(0.0);
-
     let u_lobe = rng.next_f32();
-    if u_lobe < p_cc && p_cc > 1e-5 {
+    if u_lobe < probs.p_cc && probs.p_cc > 1e-5 {
         let cc_alpha = (surf.clearcoat_roughness * surf.clearcoat_roughness).max(1e-3);
         let half = sample_ggx_half(normal, cc_alpha, rng.next_f32(), rng.next_f32());
         let wi = reflect(-wo, half).normalize();
@@ -1139,33 +1499,35 @@ fn sample_bsdf(surf: &SurfaceHit, wo: Vec3, rng: &mut Rng) -> Option<BsdfSample>
         let vh = wo.dot(half).max(1e-5);
         let geom = smith_g2_ggx(nv, nl, cc_alpha);
         let cc_f = 0.04 + 0.96 * pow5((1.0 - vh).clamp(0.0, 1.0));
-        let w_s = (surf.clearcoat * cc_f * geom * vh / (nv * nh).max(1e-5) / p_cc)
+        let w_s = (surf.clearcoat * cc_f * geom * vh / (nv * nh).max(1e-5) / probs.p_cc)
             .clamp(0.0, BOUNCE_WEIGHT_CAP);
         return Some(BsdfSample {
             wi,
             weight: Vec3::splat(w_s),
             transmitted: false,
+            is_delta: false,
         });
     }
 
-    let cc_atten = 1.0 - surf.clearcoat * cc_f_v;
-    if u_lobe < p_cc + p_spec && p_spec > 1e-5 {
-        return sample_glossy_lobe(surf, wo, (f0, f90), cc_atten, p_spec, rng);
+    let cc_atten = 1.0 - surf.clearcoat * probs.cc_f_v;
+    if u_lobe < probs.p_cc + probs.p_spec && probs.p_spec > 1e-5 {
+        return sample_glossy_lobe(surf, wo, (probs.f0, probs.f90), cc_atten, probs.p_spec, rng);
     }
 
-    if p_diff <= 1e-5 {
+    if probs.p_diff <= 1e-5 {
         return None;
     }
     let wi = sample_cosine_hemisphere(normal, rng.next_f32(), rng.next_f32());
     let half = (wo + wi).normalize_or_zero();
     let vh = wo.dot(half).max(0.0);
-    let fresnel = schlick_fresnel_f90(f0, f90, vh);
-    let weight = (diffuse_color * (Vec3::ONE - fresnel) * (cc_atten / p_diff))
+    let fresnel = schlick_fresnel_f90(probs.f0, probs.f90, vh);
+    let weight = (probs.diffuse_color * (Vec3::ONE - fresnel) * (cc_atten / probs.p_diff))
         .clamp(Vec3::ZERO, Vec3::splat(BOUNCE_WEIGHT_CAP));
     Some(BsdfSample {
         wi,
         weight,
         transmitted: false,
+        is_delta: false,
     })
 }
 
@@ -1183,7 +1545,7 @@ fn trace_shadow_visibility(
         *rays_traced += 1;
         return if ctx
             .bvh
-            .occluded_with_scratch(ctx.scene, origin, dir, max_t, scratch)
+            .occluded_with_scratch(ctx.geom_scene, origin, dir, max_t, scratch)
         {
             Vec3::ZERO
         } else {
@@ -1201,9 +1563,9 @@ fn trace_shadow_visibility(
             break;
         }
         *rays_traced += 1;
-        let Some(hit) = ctx
-            .bvh
-            .raycast_pathtrace(ctx.scene, cur_origin, dir, remaining, scratch)
+        let Some(hit) =
+            ctx.bvh
+                .raycast_pathtrace(ctx.geom_scene, cur_origin, dir, remaining, scratch)
         else {
             break;
         };
@@ -1246,17 +1608,205 @@ fn trace_shadow_visibility(
     trans
 }
 
-/// Evaluate one analytical [`SceneLight`] with soft shadow jitter.
+/// Compute power- and distance-weighted importance of a light at world `point`.
+#[inline]
+fn eval_light_importance(info: &LightWeightInfo, point: Vec3) -> f32 {
+    if info.base_power <= 0.0 {
+        return 0.0;
+    }
+    match info.kind {
+        LightKind::Directional => info.base_power,
+        LightKind::Point => {
+            let range = info.range.max(1e-4);
+            let max_jitter = (range * 0.02).clamp(0.05, 0.25);
+            let eff_range = range + max_jitter;
+            let dist_sq = (info.position - point).length_squared();
+            let eff_range_sq = eff_range * eff_range;
+            if dist_sq >= eff_range_sq {
+                return 0.0;
+            }
+            let ratio_sq = dist_sq / eff_range_sq;
+            let win = (1.0 - ratio_sq * ratio_sq).clamp(0.0, 1.0);
+            info.base_power * ((win * win) / (dist_sq + 1.0)).max(1e-6)
+        }
+        LightKind::Spot => {
+            let range = info.range.max(1e-4);
+            let max_jitter = (range * 0.02).clamp(0.05, 0.25);
+            let eff_range = range + max_jitter;
+            let to_p = point - info.position;
+            let dist_sq = to_p.length_squared();
+            let eff_range_sq = eff_range * eff_range;
+            if dist_sq >= eff_range_sq {
+                return 0.0;
+            }
+            let ratio_sq = dist_sq / eff_range_sq;
+            let win = (1.0 - ratio_sq * ratio_sq).clamp(0.0, 1.0);
+            let dist = dist_sq.sqrt().max(1e-4);
+            let cos_cone = (to_p / dist).dot(info.direction);
+            let cone_t = ((cos_cone - (info.cos_outer - 0.15)) / 0.25).clamp(0.0, 1.0);
+            let cone_w = 0.05 + 0.95 * cone_t;
+            info.base_power * (((win * win) / (dist_sq + 1.0)) * cone_w).max(1e-6)
+        }
+        LightKind::Area => {
+            let to_p = point - info.position;
+            let side_dist = to_p.dot(info.direction);
+            if side_dist <= 0.0 {
+                return 0.0;
+            }
+            let dist_sq = to_p.length_squared();
+            let dist = dist_sq.sqrt().max(1e-4);
+            let approx_cos = (side_dist / dist).clamp(0.05, 1.0);
+            let approx_dist_sq = dist_sq.max(info.area * 0.25).max(0.05);
+            info.base_power * (approx_cos / approx_dist_sq)
+        }
+    }
+}
+
+/// Effective NEE selection density factor for `light_idx` at `point` (`1.0` when `lights <= 8`,
+/// or `NEE_STOCHASTIC_SAMPLES * p_sel(light_idx)` for stochastic multi-light NEE).
+#[inline]
+fn area_light_effective_selection(ctx: &RenderCtx<'_>, point: Vec3, light_idx: usize) -> f32 {
+    let light_count = ctx.light_weights.len();
+    if light_count <= NEE_EXACT_LIGHT_LIMIT {
+        return 1.0;
+    }
+    let Some(target_info) = ctx.light_weights.get(light_idx) else {
+        return 0.0;
+    };
+    let target_w = eval_light_importance(target_info, point);
+    if !target_w.is_finite() || target_w <= 0.0 {
+        return 0.0;
+    }
+    let mut total = 0.0_f32;
+    for info in &ctx.light_weights {
+        let w = eval_light_importance(info, point);
+        if w.is_finite() && w > 0.0 {
+            total += w;
+        }
+    }
+    if total <= 1e-12 || !total.is_finite() {
+        return 0.0;
+    }
+    let samples_f = u32_to_f32(u32::try_from(NEE_STOCHASTIC_SAMPLES).unwrap_or(4));
+    samples_f * (target_w / total)
+}
+
+/// Intersect a ray against all active one-sided rectangular [`LightKind::Area`] lights closer
+/// than `max_t`.
+#[inline]
+fn intersect_area_lights(
+    ctx: &RenderCtx<'_>,
+    origin: Vec3,
+    dir: Vec3,
+    max_t: f32,
+) -> Option<AreaLightHit> {
+    let mut best_t = max_t;
+    let mut best: Option<AreaLightHit> = None;
+    for area in &ctx.area_lights {
+        let denom = dir.dot(area.normal);
+        // One-sided emission along `area.normal`: ray must face against the light normal.
+        if denom >= -1e-6 {
+            continue;
+        }
+        let t = (area.center - origin).dot(area.normal) / denom;
+        if t <= 1e-4 || t >= best_t || !t.is_finite() {
+            continue;
+        }
+        let rel = (origin + dir * t) - area.center;
+        let u_local = rel.dot(area.right);
+        let v_local = rel.dot(area.up);
+        if u_local.abs() <= 0.5 * area.width && v_local.abs() <= 0.5 * area.height {
+            best_t = t;
+            best = Some(AreaLightHit {
+                light_idx: area.light_idx,
+                distance: t,
+                normal: area.normal,
+                area: area.area,
+                cos_light: -denom,
+                radiance: area.radiance,
+            });
+        }
+    }
+    best
+}
+
+/// Monte Carlo NEE evaluation for a one-sided rectangular [`LightKind::Area`] light.
+#[inline]
+fn eval_area_light(
+    ctx: &RenderCtx<'_>,
+    surf: &SurfaceHit,
+    wo: Vec3,
+    light_idx: usize,
+    opts: DirectSampleOpts,
+    state: &mut TraceState<'_>,
+) -> Vec3 {
+    let Some(cache_idx) = ctx
+        .light_weights
+        .get(light_idx)
+        .map(|info| usize::from(info.area_cache_idx))
+    else {
+        return Vec3::ZERO;
+    };
+    let Some(area) = ctx.area_lights.get(cache_idx) else {
+        return Vec3::ZERO;
+    };
+    let u = state.rng.next_f32() - 0.5;
+    let v = state.rng.next_f32() - 0.5;
+    let sample_pos = area.center + area.right * (u * area.width) + area.up * (v * area.height);
+    let to_l = sample_pos - surf.point;
+    let dist_sq = to_l.length_squared();
+    if dist_sq <= 1e-8 {
+        return Vec3::ZERO;
+    }
+    let dist = dist_sq.sqrt();
+    let wi = to_l / dist;
+    let nl = surf.shading_n.dot(wi);
+    if nl <= 0.0 || surf.geom_n.dot(wi) <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let cos_light = (-wi).dot(area.normal);
+    if cos_light <= 1e-6 {
+        return Vec3::ZERO;
+    }
+    let safe_dist_sq = dist_sq.max(1e-4);
+    let geom_att = (cos_light * area.area) / safe_dist_sq;
+    if geom_att <= 1e-7 {
+        return Vec3::ZERO;
+    }
+    let shadow_origin = offset_ray_origin(surf.point, surf.geom_n);
+    let vis = trace_shadow_visibility(
+        ctx,
+        shadow_origin,
+        wi,
+        (dist - 2e-3).max(1e-4),
+        state.scratch,
+        state.rays_traced,
+    );
+    if vis.max_element() <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let mis_w = if opts.allow_area_mis {
+        let p_area_omega = safe_dist_sq / (cos_light * area.area).max(1e-8);
+        power_heuristic(opts.eff_sel * p_area_omega, eval_bsdf_pdf(surf, wo, wi))
+    } else {
+        1.0
+    };
+    eval_bsdf(surf, wo, wi) * (area.radiance * (nl * geom_att * mis_w) * vis)
+}
+
+/// Evaluate one analytical [`SceneLight`] with soft shadow jitter or rectangular area sampling.
 #[inline]
 fn eval_single_light(
     ctx: &RenderCtx<'_>,
     surf: &SurfaceHit,
     wo: Vec3,
-    light: &SceneLight,
-    rng: &mut Rng,
-    scratch: &mut TraversalScratch,
-    rays_traced: &mut u64,
+    light_idx: usize,
+    opts: DirectSampleOpts,
+    state: &mut TraceState<'_>,
 ) -> Vec3 {
+    let Some(light) = ctx.scene.environment.lights.get(light_idx) else {
+        return Vec3::ZERO;
+    };
     if light.intensity <= 0.0 {
         return Vec3::ZERO;
     }
@@ -1270,7 +1820,7 @@ fn eval_single_light(
         LightKind::Directional => {
             let base_l = -Vec3::from_array(light.normalized_direction());
             let (tangent, bitangent) = build_onb(base_l);
-            let (dx, dy) = sample_concentric_disk(rng.next_f32(), rng.next_f32());
+            let (dx, dy) = sample_concentric_disk(state.rng.next_f32(), state.rng.next_f32());
             let sun_radius = 0.018_f32;
             let wi = (base_l + (tangent * dx + bitangent * dy) * sun_radius).normalize();
             let nl = surf.shading_n.dot(wi);
@@ -1282,8 +1832,8 @@ fn eval_single_light(
                 shadow_origin,
                 wi,
                 f32::INFINITY,
-                scratch,
-                rays_traced,
+                state.scratch,
+                state.rays_traced,
             );
             if vis.max_element() <= 0.0 {
                 return Vec3::ZERO;
@@ -1301,7 +1851,7 @@ fn eval_single_light(
                 .clamp(0.05, 0.25)
                 .min(center_dist * 0.4);
             let (tangent, bitangent) = build_onb(to_center / center_dist);
-            let (dx, dy) = sample_concentric_disk(rng.next_f32(), rng.next_f32());
+            let (dx, dy) = sample_concentric_disk(state.rng.next_f32(), state.rng.next_f32());
             let sample_pos = center + (tangent * dx + bitangent * dy) * light_radius;
 
             let to_l = sample_pos - surf.point;
@@ -1336,33 +1886,84 @@ fn eval_single_light(
                 shadow_origin,
                 wi,
                 (dist - 2e-3).max(1e-4),
-                scratch,
-                rays_traced,
+                state.scratch,
+                state.rays_traced,
             );
             if vis.max_element() <= 0.0 {
                 return Vec3::ZERO;
             }
             eval_bsdf(surf, wo, wi) * (light_color * (light.intensity * att * nl) * vis)
         }
+        LightKind::Area => eval_area_light(ctx, surf, wo, light_idx, opts, state),
     }
 }
 
-/// Next-Event Estimation direct lighting over all scene lights, or fallback
-/// studio key sun when `scene.environment.lights` is empty.
+/// Next-Event Estimation direct lighting over scene lights (exact for `<= 8` lights,
+/// power/distance-weighted 4-sample stochastic importance sampling for `9..=128` lights),
+/// or fallback studio key sun when `scene.environment.lights` is empty.
 #[inline]
 fn eval_direct_lighting(
     ctx: &RenderCtx<'_>,
     surf: &SurfaceHit,
     wo: Vec3,
-    rng: &mut Rng,
-    scratch: &mut TraversalScratch,
-    rays_traced: &mut u64,
+    allow_area_mis: bool,
+    state: &mut TraceState<'_>,
 ) -> Vec3 {
-    let lights = &ctx.scene.environment.lights;
-    if !lights.is_empty() {
+    let light_count = ctx.light_weights.len();
+    if light_count > 0 {
+        if light_count <= NEE_EXACT_LIGHT_LIMIT {
+            let opts = DirectSampleOpts {
+                eff_sel: 1.0,
+                allow_area_mis,
+            };
+            let mut sum = Vec3::ZERO;
+            for light_idx in 0..light_count {
+                sum += eval_single_light(ctx, surf, wo, light_idx, opts, state);
+            }
+            return sum;
+        }
+
+        let mut cdf = [0.0_f32; MAX_SCENE_LIGHTS];
+        let mut total = 0.0_f32;
+        for (idx, info) in ctx.light_weights.iter().enumerate() {
+            let weight = eval_light_importance(info, surf.point);
+            if weight.is_finite() && weight > 0.0 {
+                total += weight;
+            }
+            cdf[idx] = total;
+        }
+        if total <= 1e-12 || !total.is_finite() {
+            return Vec3::ZERO;
+        }
+        let inv_total = 1.0 / total;
+        let samples_f = u32_to_f32(u32::try_from(NEE_STOCHASTIC_SAMPLES).unwrap_or(4));
+        let inv_samples = 1.0 / samples_f;
         let mut sum = Vec3::ZERO;
-        for light in lights.iter().take(MAX_SCENE_LIGHTS) {
-            sum += eval_single_light(ctx, surf, wo, light, rng, scratch, rays_traced);
+        for stratum in 0..NEE_STOCHASTIC_SAMPLES {
+            let stratum_f = u32_to_f32(u32::try_from(stratum).unwrap_or(0));
+            let u = (stratum_f + state.rng.next_f32()) * inv_samples;
+            let target = (u * total).min(total * (1.0 - f32::EPSILON));
+            let light_idx = cdf[..light_count]
+                .partition_point(|&acc| acc <= target)
+                .min(light_count - 1);
+            let prev_cdf = if light_idx == 0 {
+                0.0
+            } else {
+                cdf[light_idx - 1]
+            };
+            let p_sel = (cdf[light_idx] - prev_cdf) * inv_total;
+            if p_sel <= 1e-12 {
+                continue;
+            }
+            let eff_sel = samples_f * p_sel;
+            let opts = DirectSampleOpts {
+                eff_sel,
+                allow_area_mis,
+            };
+            let contrib = eval_single_light(ctx, surf, wo, light_idx, opts, state);
+            if contrib.is_finite() {
+                sum += contrib / eff_sel;
+            }
         }
         return sum;
     }
@@ -1372,14 +1973,21 @@ fn eval_direct_lighting(
 
     // Fallback studio key sun with soft penumbra disk when no explicit lights exist.
     let (tangent, bitangent) = build_onb(ctx.sun_dir);
-    let (dx, dy) = sample_concentric_disk(rng.next_f32(), rng.next_f32());
+    let (dx, dy) = sample_concentric_disk(state.rng.next_f32(), state.rng.next_f32());
     let wi = (ctx.sun_dir + (tangent * dx + bitangent * dy) * 0.035).normalize();
     let nl = surf.shading_n.dot(wi);
     if nl <= 0.0 || surf.geom_n.dot(wi) <= 0.0 {
         return Vec3::ZERO;
     }
     let shadow_origin = offset_ray_origin(surf.point, surf.geom_n);
-    let vis = trace_shadow_visibility(ctx, shadow_origin, wi, f32::INFINITY, scratch, rays_traced);
+    let vis = trace_shadow_visibility(
+        ctx,
+        shadow_origin,
+        wi,
+        f32::INFINITY,
+        state.scratch,
+        state.rays_traced,
+    );
     if vis.max_element() <= 0.0 {
         return Vec3::ZERO;
     }
@@ -1636,7 +2244,7 @@ fn trace_first_surface(
         *rays_traced += 1;
         let hit = ctx
             .bvh
-            .raycast_pathtrace(ctx.scene, origin, dir, f32::INFINITY, scratch)?;
+            .raycast_pathtrace(ctx.geom_scene, origin, dir, f32::INFINITY, scratch)?;
         let hit_point = Vec3::from_array(hit.point);
         if ctx.has_clip_planes && is_point_clipped(&ctx.scene.environment.clip_planes, hit_point) {
             origin = offset_ray_origin(hit_point, dir);
@@ -1652,50 +2260,107 @@ fn trace_first_surface(
     None
 }
 
+#[inline]
+fn area_light_mis_weight(
+    ctx: &RenderCtx<'_>,
+    prev_scatter: Option<PrevScatter>,
+    area_hit: AreaLightHit,
+) -> f32 {
+    let Some(prev) = prev_scatter else {
+        return 1.0;
+    };
+    let eff_sel = area_light_effective_selection(ctx, prev.point, area_hit.light_idx);
+    if eff_sel <= 0.0 {
+        return 1.0;
+    }
+    let safe_dist_sq = (area_hit.distance * area_hit.distance).max(1e-4);
+    let p_area_omega = safe_dist_sq / (area_hit.area * area_hit.cos_light).max(1e-8);
+    power_heuristic(prev.bsdf_pdf, eff_sel * p_area_omega)
+}
+
+/// First-hit primary G-buffer accumulator recorded once per traced path.
+#[derive(Clone, Copy, Default)]
+struct PathGbuf {
+    albedo: Vec3,
+    normal: Vec3,
+    hit_flag: f32,
+    recorded: bool,
+}
+
+impl PathGbuf {
+    #[inline]
+    fn record_surface(&mut self, surf: &SurfaceHit) {
+        if !self.recorded {
+            self.albedo = if surf.unlit {
+                (surf.base_color + surf.emissive).clamp(Vec3::ZERO, Vec3::ONE)
+            } else {
+                (surf.base_color * surf.occlusion).clamp(Vec3::ZERO, Vec3::ONE)
+            };
+            self.normal = surf.shading_n;
+            self.hit_flag = 1.0;
+            self.recorded = true;
+        }
+    }
+
+    #[inline]
+    fn record_area(&mut self, area_hit: AreaLightHit) {
+        if !self.recorded {
+            self.albedo = area_hit.radiance.clamp(Vec3::ZERO, Vec3::ONE);
+            self.normal = area_hit.normal;
+            self.hit_flag = 1.0;
+        }
+    }
+
+    #[inline]
+    fn record_sky(&mut self, sky: Vec3) {
+        if !self.recorded {
+            self.albedo = sky.clamp(Vec3::ZERO, Vec3::ONE);
+        }
+    }
+}
+
 /// Trace a single Monte Carlo path and return `(radiance, first_albedo, first_normal, hit_flag)`.
 fn trace_path(
     ctx: &RenderCtx<'_>,
     cam: &Camera,
     uv: [f32; 2],
     max_bounces: u32,
-    rng: &mut Rng,
-    scratch: &mut TraversalScratch,
-    rays_traced: &mut u64,
+    state: &mut TraceState<'_>,
 ) -> (Vec3, Vec3, Vec3, f32) {
-    let (mut ray_origin, mut ray_dir) = cam.generate_ray(uv, rng);
+    let (mut ray_origin, mut ray_dir) = cam.generate_ray(uv, state.rng);
     let mut throughput = Vec3::ONE;
     let mut medium_sigma = Vec3::ZERO;
     let mut radiance = Vec3::ZERO;
-    let mut first_albedo = Vec3::ZERO;
-    let mut first_normal = Vec3::ZERO;
-    let mut primary_hit = 0.0_f32;
-    let mut recorded_gbuf = false;
+    let mut gbuf = PathGbuf::default();
+    let mut prev_scatter: Option<PrevScatter> = None;
 
     for bounce in 0..max_bounces {
-        let Some(surf) = trace_first_surface(ctx, ray_origin, ray_dir, scratch, rays_traced) else {
-            let sky = eval_sky_miss(ctx, ray_dir, uv, cam.aspect, bounce == 0);
-            if !recorded_gbuf {
-                first_albedo = sky.clamp(Vec3::ZERO, Vec3::ONE);
+        let surf_opt =
+            trace_first_surface(ctx, ray_origin, ray_dir, state.scratch, state.rays_traced);
+        let max_light_t = surf_opt.map_or(f32::INFINITY, |s| {
+            (s.point - ray_origin).dot(ray_dir).max(0.0)
+        });
+        if !ctx.area_lights.is_empty()
+            && let Some(area_hit) = intersect_area_lights(ctx, ray_origin, ray_dir, max_light_t)
+        {
+            if attenuate_in_medium(&mut throughput, medium_sigma, ray_dir * area_hit.distance) {
+                gbuf.record_area(area_hit);
+                let mis_w = area_light_mis_weight(ctx, prev_scatter, area_hit);
+                radiance +=
+                    clamp_luminance(throughput * area_hit.radiance * mis_w, FIREFLY_MAX_LUMA);
             }
+            break;
+        }
+        let Some(surf) = surf_opt else {
+            let sky = eval_sky_miss(ctx, ray_dir, uv, cam.aspect, bounce == 0);
+            gbuf.record_sky(sky);
             radiance += clamp_luminance(throughput * sky, FIREFLY_MAX_LUMA);
             break;
         };
-
         if !attenuate_in_medium(&mut throughput, medium_sigma, surf.point - ray_origin) {
             break;
         }
-
-        if !recorded_gbuf {
-            first_albedo = if surf.unlit {
-                (surf.base_color + surf.emissive).clamp(Vec3::ZERO, Vec3::ONE)
-            } else {
-                (surf.base_color * surf.occlusion).clamp(Vec3::ZERO, Vec3::ONE)
-            };
-            first_normal = surf.shading_n;
-            primary_hit = 1.0;
-            recorded_gbuf = true;
-        }
-
+        gbuf.record_surface(&surf);
         if surf.unlit {
             radiance += clamp_luminance(
                 throughput * (surf.base_color + surf.emissive),
@@ -1708,15 +2373,15 @@ fn trace_path(
         }
 
         let wo = -ray_dir;
-        let direct = eval_direct_lighting(ctx, &surf, wo, rng, scratch, rays_traced);
+        let has_next_bounce = bounce + 1 < max_bounces;
+        let direct = eval_direct_lighting(ctx, &surf, wo, has_next_bounce, state);
         if direct.max_element() > 0.0 {
             radiance += clamp_luminance(throughput * direct, FIREFLY_MAX_LUMA);
         }
-        if bounce + 1 >= max_bounces {
+        if !has_next_bounce {
             break;
         }
-
-        let Some(sample) = sample_bsdf(&surf, wo, rng) else {
+        let Some(sample) = sample_bsdf(&surf, wo, state.rng) else {
             break;
         };
         throughput *= sample.weight;
@@ -1724,16 +2389,22 @@ fn trace_path(
             break;
         }
         update_medium_sigma(&mut medium_sigma, &surf, sample.transmitted);
-
+        prev_scatter = if sample.is_delta {
+            None
+        } else {
+            Some(PrevScatter {
+                point: surf.point,
+                bsdf_pdf: eval_bsdf_pdf(&surf, wo, sample.wi),
+            })
+        };
         // Russian roulette termination after bounce 2.
         if bounce >= 2 {
             let survive = throughput.max_element().clamp(0.05, 0.95);
-            if rng.next_f32() > survive {
+            if state.rng.next_f32() > survive {
                 break;
             }
             throughput /= survive;
         }
-
         let offset_n = if sample.transmitted {
             -surf.geom_n
         } else {
@@ -1745,9 +2416,9 @@ fn trace_path(
 
     (
         clamp_luminance(radiance, FIREFLY_MAX_LUMA),
-        first_albedo,
-        first_normal,
-        primary_hit,
+        gbuf.albedo,
+        gbuf.normal,
+        gbuf.hit_flag,
     )
 }
 
@@ -1952,17 +2623,9 @@ fn encode_rgba8(linear_pixels: &[Vec3], env: &EnvironmentConfig) -> Vec<u8> {
     rgba
 }
 
-/// Render `scene` with pure-Rust Monte Carlo global illumination using a
-/// prebuilt [`SceneBvh`].
-///
-/// Dimensions (`16..=2048`), sample count (`1..=512`), and bounce depth
-/// (`1..=8`) are clamped to safe operating ranges. Uses zero GPU/browser calls.
-///
-/// # Errors
-/// Returns an error if camera parameters (`eye`, `target`, `fov_deg`,
-/// `aperture`, `focus_dist`) are non-finite or degenerate.
-pub fn render_pathtraced(
+fn render_pathtraced_inner(
     scene: &Scene,
+    geom_scene: &Scene,
     bvh: &SceneBvh,
     cfg: &PathTraceConfig,
 ) -> Result<PathTraceResult> {
@@ -1972,7 +2635,7 @@ pub fn render_pathtraced(
     let max_bounces = cfg.max_bounces.clamp(MIN_BOUNCES, MAX_BOUNCES);
     let cam = Camera::from_config(cfg, width, height)?;
 
-    let ctx = RenderCtx::new(scene, bvh);
+    let ctx = RenderCtx::with_geometry(scene, geom_scene, bvh);
     let w_usize = width as usize;
     let h_usize = height as usize;
     let pixel_count = w_usize * h_usize;
@@ -2008,15 +2671,12 @@ pub fn render_pathtraced(
                 let jy = (shift_y + r2_y * s_f).fract();
                 let uv = [(x_f + jx) * inv_w, (y_f + jy) * inv_h];
 
-                let (rad, alb, nrm, hit) = trace_path(
-                    &ctx,
-                    &cam,
-                    uv,
-                    max_bounces,
-                    &mut rng,
-                    &mut scratch,
-                    &mut rays_traced,
-                );
+                let mut state = TraceState {
+                    rng: &mut rng,
+                    scratch: &mut scratch,
+                    rays_traced: &mut rays_traced,
+                };
+                let (rad, alb, nrm, hit) = trace_path(&ctx, &cam, uv, max_bounces, &mut state);
                 acc_rad += rad;
                 acc_alb += alb;
                 acc_nrm += nrm;
@@ -2046,14 +2706,43 @@ pub fn render_pathtraced(
     })
 }
 
+/// Render `scene` with pure-Rust Monte Carlo global illumination using a
+/// prebuilt [`SceneBvh`].
+///
+/// When any geometry in `scene` has active GPU [`MorphTargetData`] weights,
+/// morphed positions and normals are baked into an internal proxy BVH so CPU
+/// path tracing matches GPU-morphed frames 1:1.
+///
+/// Dimensions (`16..=2048`), sample count (`1..=512`), and bounce depth
+/// (`1..=8`) are clamped to safe operating ranges. Uses zero GPU/browser calls.
+///
+/// # Errors
+/// Returns an error if camera parameters (`eye`, `target`, `fov_deg`,
+/// `aperture`, `focus_dist`) are non-finite or degenerate.
+pub fn render_pathtraced(
+    scene: &Scene,
+    bvh: &SceneBvh,
+    cfg: &PathTraceConfig,
+) -> Result<PathTraceResult> {
+    if let Some((morphed_scene, morphed_bvh)) = build_morphed_proxy(scene) {
+        render_pathtraced_inner(scene, &morphed_scene, &morphed_bvh, cfg)
+    } else {
+        render_pathtraced_inner(scene, scene, bvh, cfg)
+    }
+}
+
 /// Convenience wrapper that builds a [`SceneBvh`] for `scene` automatically and
 /// invokes [`render_pathtraced`].
 ///
 /// # Errors
 /// Propagates camera validation errors from [`render_pathtraced`].
 pub fn render_pathtraced_scene(scene: &Scene, cfg: &PathTraceConfig) -> Result<PathTraceResult> {
-    let bvh = SceneBvh::build(scene);
-    render_pathtraced(scene, &bvh, cfg)
+    if let Some((morphed_scene, morphed_bvh)) = build_morphed_proxy(scene) {
+        render_pathtraced_inner(scene, &morphed_scene, &morphed_bvh, cfg)
+    } else {
+        let bvh = SceneBvh::build(scene);
+        render_pathtraced_inner(scene, scene, &bvh, cfg)
+    }
 }
 
 #[cfg(test)]
@@ -2888,5 +3577,453 @@ mod tests {
             tan_brdf.x > perp_brdf.x * 10.0,
             "anisotropic GGX must elongate highlight along tangent: tan={tan_brdf:?}, perp={perp_brdf:?}"
         );
+    }
+
+    #[test]
+    fn area_light_illumination_penumbra_gradient_one_sided_and_visible() {
+        let mut scene = Scene {
+            geometries: vec![plane_mesh(12.0, 12.0), box_mesh([6.0, 0.08, 6.0])],
+            materials: vec![
+                Material {
+                    base_color: [0.9, 0.9, 0.9, 1.0],
+                    roughness: 0.95,
+                    double_sided: true,
+                    ..Material::default()
+                },
+                Material {
+                    base_color: [0.02, 0.02, 0.02, 1.0],
+                    roughness: 0.95,
+                    ..Material::default()
+                },
+            ],
+            instances: vec![
+                Instance {
+                    geometry: 0,
+                    material: 0,
+                    transform: Mat4::IDENTITY,
+                },
+                // Occluder plank at y=1.5 covering x <= 0 casts soft penumbra across x in [-1.8, 0.6].
+                Instance {
+                    geometry: 1,
+                    material: 1,
+                    transform: Mat4::from_translation(Vec3::new(-3.0, 1.5, 0.0)),
+                },
+            ],
+            environment: EnvironmentConfig {
+                sky_mode: SkyMode::Solid,
+                sky_color: [0.0, 0.0, 0.0],
+                lights: vec![SceneLight::rect_area(
+                    [0.6, 3.0, 0.0],
+                    [0.0, -1.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    2.4,
+                    1.2,
+                    [1.0, 1.0, 1.0],
+                    5.0,
+                )],
+                ..EnvironmentConfig::default()
+            },
+            ..Scene::default()
+        };
+        scene.validate().expect("area light scene must validate");
+
+        let bvh = SceneBvh::build(&scene);
+        let cfg = PathTraceConfig {
+            width: 80,
+            height: 48,
+            samples_per_pixel: 32,
+            max_bounces: 2,
+            denoise: false,
+            seed: DEFAULT_SEED,
+            eye: [0.0, 0.9, 4.0],
+            target: [0.0, 0.0, 0.0],
+            fov_deg: 45.0,
+            aperture: 0.0,
+            focus_dist: 4.0,
+        };
+        let res = render_pathtraced(&scene, &bvh, &cfg).expect("area light render");
+        let umbra = mean_rgb_patch(&res.rgba, 80, 6, 12, 21, 27);
+        let pen_left = mean_rgb_patch(&res.rgba, 80, 20, 26, 21, 27);
+        let pen_mid = mean_rgb_patch(&res.rgba, 80, 29, 35, 21, 27);
+        let pen_right = mean_rgb_patch(&res.rgba, 80, 38, 44, 21, 27);
+        let lit = mean_rgb_patch(&res.rgba, 80, 48, 54, 21, 27);
+        assert!(lit[0] > 90.0 && umbra[0] < 10.0);
+        assert!(
+            umbra[0] + 15.0 < pen_left[0]
+                && pen_left[0] + 10.0 < pen_mid[0]
+                && pen_mid[0] + 10.0 < pen_right[0]
+                && pen_right[0] + 10.0 < lit[0],
+            "area light must form monotonic soft penumbra gradient: umbra={:.1}, left={:.1}, mid={:.1}, right={:.1}, lit={:.1}",
+            umbra[0],
+            pen_left[0],
+            pen_mid[0],
+            pen_right[0],
+            lit[0]
+        );
+
+        // One-sided emission: flipping direction to +Y (away from floor) leaves floor dark.
+        scene.environment.lights[0].direction = [0.0, 1.0, 0.0];
+        let flipped = render_pathtraced(&scene, &bvh, &cfg).expect("flipped area light render");
+        assert!(mean_rgb_patch(&flipped.rgba, 80, 48, 54, 21, 27)[0] < 2.0);
+
+        // Primary camera ray directly sees the emitting rectangle against dark sky.
+        scene.environment.lights[0].direction = [0.0, -1.0, 0.0];
+        scene.instances.truncate(1);
+        let vis_cfg = PathTraceConfig {
+            width: 32,
+            height: 32,
+            samples_per_pixel: 4,
+            max_bounces: 1,
+            eye: [0.6, 0.5, 0.0],
+            target: [0.6, 3.0, 0.0],
+            fov_deg: 65.0,
+            focus_dist: 2.5,
+            ..cfg
+        };
+        let visible = render_pathtraced_scene(&scene, &vis_cfg).expect("visible area light");
+        assert!(mean_rgb_patch(&visible.rgba, 32, 12, 20, 12, 20)[0] > 200.0);
+        assert!(mean_rgb_patch(&visible.rgba, 32, 0, 3, 0, 3)[0] < 5.0);
+    }
+
+    fn matte_floor_scene(lights: Vec<SceneLight>) -> Scene {
+        Scene {
+            geometries: vec![plane_mesh(14.0, 14.0)],
+            materials: vec![Material {
+                base_color: [0.9, 0.9, 0.9, 1.0],
+                roughness: 0.92,
+                double_sided: true,
+                ..Material::default()
+            }],
+            instances: vec![Instance {
+                geometry: 0,
+                material: 0,
+                transform: Mat4::IDENTITY,
+            }],
+            environment: EnvironmentConfig {
+                sky_mode: SkyMode::Solid,
+                sky_color: [0.0, 0.0, 0.0],
+                lights,
+                ..EnvironmentConfig::default()
+            },
+            ..Scene::default()
+        }
+    }
+
+    #[test]
+    fn stochastic_nee_32_and_128_lights_converge_in_o1_rays() {
+        let mut lights = Vec::with_capacity(MAX_SCENE_LIGHTS);
+        for idx in 0..32_u32 {
+            let side = if idx < 16 { -1.0_f32 } else { 1.0_f32 };
+            let local = u32_to_f32(idx % 16);
+            let x = side * (1.2 + (local % 4.0) * 0.45);
+            let z = ((local / 4.0).floor() - 1.5) * 0.9;
+            let color = if idx < 16 {
+                [1.0, 0.12, 0.08]
+            } else {
+                [0.08, 0.2, 1.0]
+            };
+            lights.push(match idx % 4 {
+                0 => SceneLight::rect_area(
+                    [x, 2.2, z],
+                    [0.0, -1.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    0.6,
+                    0.6,
+                    color,
+                    4.0,
+                ),
+                1 => SceneLight::spot([x, 2.4, z], [0.0, -1.0, 0.0], color, 3.5, 8.0, 0.4, 0.9),
+                _ => SceneLight::point([x, 1.8, z], color, 2.5, 6.0),
+            });
+        }
+        let mut scene = matte_floor_scene(lights);
+        scene.validate().expect("32-light scene must validate");
+
+        let bvh = SceneBvh::build(&scene);
+        let cfg32 = PathTraceConfig {
+            width: 48,
+            height: 32,
+            samples_per_pixel: 16,
+            max_bounces: 1,
+            denoise: true,
+            seed: DEFAULT_SEED,
+            eye: [0.0, 2.4, 5.2],
+            target: [0.0, 0.0, 0.0],
+            fov_deg: 46.0,
+            aperture: 0.0,
+            focus_dist: 5.2,
+        };
+        let res32 = render_pathtraced(&scene, &bvh, &cfg32).expect("32-light render");
+        let max_o1_32 = u64::from(cfg32.width)
+            * u64::from(cfg32.height)
+            * u64::from(cfg32.samples_per_pixel)
+            * 5;
+        assert!(res32.rays_traced <= max_o1_32);
+        let left_rgb = mean_rgb_patch(&res32.rgba, 48, 8, 18, 14, 24);
+        let right_rgb = mean_rgb_patch(&res32.rgba, 48, 30, 40, 14, 24);
+        assert!(
+            left_rgb[0] > left_rgb[2] + 30.0 && right_rgb[2] > right_rgb[0] + 30.0,
+            "32-light scene must resolve red left and blue right lighting: left={left_rgb:?}, right={right_rgb:?}"
+        );
+
+        while scene.environment.lights.len() < MAX_SCENE_LIGHTS {
+            let idx = u32::try_from(scene.environment.lights.len()).unwrap_or(0);
+            let (s, c) = (u32_to_f32(idx) * 0.41).sin_cos();
+            scene.environment.lights.push(SceneLight::point(
+                [c * 3.0, 1.8, s * 3.0],
+                [1.0, 0.9, 0.8],
+                0.8,
+                7.0,
+            ));
+        }
+        scene.validate().expect("128-light scene must validate");
+        let cfg128 = PathTraceConfig {
+            width: 32,
+            height: 24,
+            samples_per_pixel: 8,
+            max_bounces: 1,
+            denoise: false,
+            ..cfg32
+        };
+        let res128 = render_pathtraced(&scene, &bvh, &cfg128).expect("128-light render");
+        let max_o1_128 = u64::from(cfg128.width)
+            * u64::from(cfg128.height)
+            * u64::from(cfg128.samples_per_pixel)
+            * 5;
+        assert!(res128.rays_traced <= max_o1_128);
+    }
+
+    #[test]
+    fn stochastic_nee_16_lights_matches_exact_single_light_unbiased() {
+        let mut scene = matte_floor_scene(vec![SceneLight::point(
+            [0.0, 2.0, 0.0],
+            [1.0, 1.0, 1.0],
+            16.0,
+            10.0,
+        )]);
+        let bvh = SceneBvh::build(&scene);
+        let cfg = PathTraceConfig {
+            width: 32,
+            height: 24,
+            samples_per_pixel: 16,
+            max_bounces: 1,
+            denoise: false,
+            seed: DEFAULT_SEED,
+            eye: [0.0, 2.4, 5.2],
+            target: [0.0, 0.0, 0.0],
+            fov_deg: 46.0,
+            aperture: 0.0,
+            focus_dist: 5.2,
+        };
+        let single_res = render_pathtraced(&scene, &bvh, &cfg).expect("single light reference");
+        let single_mid = mean_rgb_patch(&single_res.rgba, 32, 10, 22, 10, 18);
+
+        scene.environment.lights =
+            vec![SceneLight::point([0.0, 2.0, 0.0], [1.0, 1.0, 1.0], 1.0, 10.0); 16];
+        let multi_res = render_pathtraced(&scene, &bvh, &cfg).expect("16-light stochastic");
+        let multi_mid = mean_rgb_patch(&multi_res.rgba, 32, 10, 22, 10, 18);
+        assert!(
+            (multi_mid[0] - single_mid[0]).abs() < 8.0,
+            "stochastic NEE must stay unbiased vs exact single light: single={single_mid:?}, multi={multi_mid:?}"
+        );
+    }
+
+    #[test]
+    fn morph_targets_deform_positions_identically_in_pathtrace() {
+        let red_mat = Material {
+            base_color: [0.92, 0.1, 0.08, 1.0],
+            roughness: 0.85,
+            ..Material::default()
+        };
+        let mut env = EnvironmentConfig {
+            sky_mode: SkyMode::Solid,
+            sky_color: [0.05, 0.2, 0.95],
+            ..EnvironmentConfig::default()
+        };
+        env.lights.push(SceneLight::directional(
+            [-0.2, -0.3, -0.95],
+            [1.0, 1.0, 1.0],
+            3.2,
+        ));
+        let base_box = box_mesh([1.2, 1.2, 1.2]);
+        let vcount = base_box.vertices.len();
+        let mut morphed_scene = Scene {
+            geometries: vec![base_box.clone()],
+            materials: vec![red_mat.clone()],
+            instances: vec![Instance {
+                geometry: 0,
+                material: 0,
+                transform: Mat4::from_translation(Vec3::new(-2.4, 0.0, 0.0)),
+            }],
+            environment: env.clone(),
+            ..Scene::default()
+        };
+        morphed_scene
+            .set_morph_targets(
+                0,
+                MorphTargetData {
+                    target_count: 1,
+                    position_deltas: vec![[2.4, 0.0, 0.0]; vcount],
+                    normal_deltas: Vec::new(),
+                    weights: vec![0.0],
+                },
+            )
+            .expect("attach morph targets");
+        let stale_bvh = SceneBvh::build(&morphed_scene);
+
+        let cfg = PathTraceConfig {
+            width: 32,
+            height: 32,
+            samples_per_pixel: 4,
+            max_bounces: 2,
+            denoise: false,
+            seed: DEFAULT_SEED,
+            eye: [0.0, 0.0, 4.0],
+            target: [0.0, 0.0, 0.0],
+            fov_deg: 40.0,
+            aperture: 0.0,
+            focus_dist: 4.0,
+        };
+        let unmorphed =
+            render_pathtraced(&morphed_scene, &stale_bvh, &cfg).expect("unmorphed render");
+        let unmorphed_mid = mean_rgb_patch(&unmorphed.rgba, 32, 12, 20, 12, 20);
+        assert!(unmorphed_mid[2] > unmorphed_mid[0] + 80.0);
+
+        morphed_scene
+            .set_morph_weights(0, &[1.0])
+            .expect("set morph weight");
+        let via_stale_bvh =
+            render_pathtraced(&morphed_scene, &stale_bvh, &cfg).expect("morphed via stale BVH");
+        let via_scene =
+            render_pathtraced_scene(&morphed_scene, &cfg).expect("morphed via scene wrapper");
+
+        let mut manual_box = base_box;
+        for v in &mut manual_box.vertices {
+            v.position[0] += 2.4;
+        }
+        let manual_scene = Scene {
+            geometries: vec![manual_box],
+            materials: vec![red_mat],
+            instances: vec![Instance {
+                geometry: 0,
+                material: 0,
+                transform: Mat4::from_translation(Vec3::new(-2.4, 0.0, 0.0)),
+            }],
+            environment: env,
+            ..Scene::default()
+        };
+        let manual_ref =
+            render_pathtraced_scene(&manual_scene, &cfg).expect("manual reference render");
+
+        let morphed_mid = mean_rgb_patch(&via_stale_bvh.rgba, 32, 12, 20, 12, 20);
+        assert!(morphed_mid[0] > morphed_mid[2] + 80.0);
+        assert_eq!(via_stale_bvh.rgba, manual_ref.rgba);
+        assert_eq!(via_scene.rgba, manual_ref.rgba);
+        assert!(
+            PathTraceConfig::framed_for_scene(&morphed_scene, 32, 32, 2).target[0].abs() < 1e-4
+        );
+    }
+
+    fn front_xy_quad(normal: [f32; 3]) -> Geometry {
+        let mk = |position, uv| Vertex {
+            position,
+            normal,
+            uv,
+            color: [1.0; 4],
+        };
+        Geometry {
+            vertices: vec![
+                mk([-1.0, -1.0, 0.0], [0.0, 0.0]),
+                mk([1.0, -1.0, 0.0], [1.0, 0.0]),
+                mk([1.0, 1.0, 0.0], [1.0, 1.0]),
+                mk([-1.0, 1.0, 0.0], [0.0, 1.0]),
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        }
+    }
+
+    #[test]
+    fn morph_targets_deform_normals_identically_in_pathtrace() {
+        let white_mat = Material {
+            base_color: [0.9, 0.9, 0.9, 1.0],
+            roughness: 0.95,
+            ..Material::default()
+        };
+        let side_env = EnvironmentConfig {
+            sky_mode: SkyMode::Solid,
+            sky_color: [0.0, 0.0, 0.0],
+            lights: vec![SceneLight::directional(
+                [-0.95, 0.0, -0.312],
+                [1.0, 1.0, 1.0],
+                4.0,
+            )],
+            ..EnvironmentConfig::default()
+        };
+        let mut normal_scene = Scene {
+            geometries: vec![front_xy_quad([0.0, 0.0, 1.0])],
+            materials: vec![white_mat.clone()],
+            instances: vec![Instance {
+                geometry: 0,
+                material: 0,
+                transform: Mat4::IDENTITY,
+            }],
+            environment: side_env.clone(),
+            ..Scene::default()
+        };
+        normal_scene
+            .set_morph_targets(
+                0,
+                MorphTargetData {
+                    target_count: 1,
+                    position_deltas: vec![[0.0; 3]; 4],
+                    normal_deltas: vec![[1.2, 0.0, 0.0]; 4],
+                    weights: vec![0.0],
+                },
+            )
+            .expect("attach normal morph");
+        let cfg = PathTraceConfig {
+            width: 32,
+            height: 32,
+            samples_per_pixel: 4,
+            max_bounces: 2,
+            denoise: false,
+            seed: DEFAULT_SEED,
+            eye: [0.0, 0.0, 4.0],
+            target: [0.0, 0.0, 0.0],
+            fov_deg: 40.0,
+            aperture: 0.0,
+            focus_dist: 4.0,
+        };
+        let base_quad = render_pathtraced_scene(&normal_scene, &cfg).expect("base normal quad");
+        normal_scene
+            .set_morph_weights(0, &[1.0])
+            .expect("enable normal morph");
+        let morphed_quad =
+            render_pathtraced_scene(&normal_scene, &cfg).expect("morphed normal quad");
+
+        let tilted = Vec3::new(1.2, 0.0, 1.0).normalize().to_array();
+        let manual_normal_scene = Scene {
+            geometries: vec![front_xy_quad(tilted)],
+            materials: vec![white_mat],
+            instances: vec![Instance {
+                geometry: 0,
+                material: 0,
+                transform: Mat4::IDENTITY,
+            }],
+            environment: side_env,
+            ..Scene::default()
+        };
+        let manual_ref =
+            render_pathtraced_scene(&manual_normal_scene, &cfg).expect("manual normal ref");
+
+        let base_luma = mean_rgb_patch(&base_quad.rgba, 32, 10, 22, 10, 22)[0];
+        let morphed_luma = mean_rgb_patch(&morphed_quad.rgba, 32, 10, 22, 10, 22)[0];
+        assert!(
+            morphed_luma > base_luma + 35.0,
+            "tilting normals toward +X light must brighten quad: base={base_luma:.1}, morphed={morphed_luma:.1}"
+        );
+        assert_eq!(morphed_quad.rgba, manual_ref.rgba);
     }
 }

@@ -1,8 +1,8 @@
 //! Combine independently posed characters and scenery into a single render pass.
 //! The world owns the data. A mounted world moves its buffers into the renderer.
 use crate::{
-    EnvironmentConfig, Instance, MAX_SCENE_LIGHTS, Rig, Scene, SceneLight, Texture, TextureSampler,
-    affine, from_glb,
+    EnvironmentConfig, Instance, MAX_SCENE_LIGHTS, MorphTargetData, Rig, Scene, SceneLight,
+    Texture, TextureSampler, affine, from_glb,
     glb::{Skinning, from_glb_with_images, rigged_glb_with_images},
     rigged_glb,
 };
@@ -101,8 +101,17 @@ impl Actor {
             "non-finite morph weights"
         );
         if self.morphs.is_empty() {
-            ensure!(weights.is_empty(), "actor has no morph targets");
-            return Ok(Vec::new());
+            let mut touched = Vec::new();
+            for geom_idx in self.geometry.clone() {
+                if scene.morph_targets_for(geom_idx).is_some() {
+                    scene.set_morph_weights(geom_idx, weights)?;
+                    touched.push(geom_idx);
+                }
+            }
+            if touched.is_empty() {
+                ensure!(weights.is_empty(), "actor has no morph targets");
+            }
+            return Ok(touched);
         }
         ensure!(
             self.morphs.end <= scene.morph_targets.len(),
@@ -111,7 +120,11 @@ impl Actor {
         let mut touched = Vec::with_capacity(self.morphs.len());
         for idx in self.morphs.clone() {
             scene.apply_morph_weights(idx, weights)?;
-            touched.push(scene.morph_targets[idx].geometry);
+            let geom_idx = scene.morph_targets[idx].geometry;
+            if scene.morph_targets_for(geom_idx).is_some() {
+                scene.set_morph_weights(geom_idx, weights)?;
+            }
+            touched.push(geom_idx);
         }
         Ok(touched)
     }
@@ -263,7 +276,7 @@ impl World {
         bytes: &[u8],
         root: Mat4,
         animated: bool,
-        mut bitmaps: Vec<Option<web_sys::ImageBitmap>>,
+        bitmaps: Vec<Option<web_sys::ImageBitmap>>,
     ) -> Result<usize> {
         let placeholders: Vec<Option<Texture>> = bitmaps
             .iter()
@@ -283,6 +296,18 @@ impl World {
             let (scene, sources) = crate::glb::from_glb_with_images_mapped(bytes, placeholders)?;
             (scene, None, sources)
         };
+        self.append_parsed_glb_with_bitmaps(scene, rig, sources, root, bitmaps)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn append_parsed_glb_with_bitmaps(
+        &mut self,
+        scene: Scene,
+        rig: Option<Rig>,
+        sources: Vec<Option<usize>>,
+        root: Mat4,
+        mut bitmaps: Vec<Option<web_sys::ImageBitmap>>,
+    ) -> Result<usize> {
         let tex_base = self.scene.textures.len();
         let id = self.append(scene, rig, root)?;
         for (local_tex, src_img) in sources.into_iter().enumerate() {
@@ -364,6 +389,10 @@ impl World {
         for mut morph in src.morph_targets {
             morph.geometry += g;
             dst.morph_targets.push(morph);
+        }
+        if !src.gpu_morph_targets.is_empty() {
+            dst.gpu_morph_targets.resize(g, None);
+            dst.gpu_morph_targets.extend(src.gpu_morph_targets);
         }
         if dst.environment.is_legacy_default() && !src.environment.is_legacy_default() {
             if let Some(hdr_idx) = &mut src.environment.hdr_env_texture {
@@ -501,14 +530,45 @@ impl World {
         let Some(actor) = self.actors.get(id) else {
             return 0;
         };
-        self.scene
+        let legacy = self
+            .scene
             .morph_targets
             .get(actor.morphs.clone())
             .into_iter()
             .flatten()
             .map(|m| m.targets.len())
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let gpu = actor
+            .geometry
+            .clone()
+            .filter_map(|geom_idx| self.scene.morph_targets_for(geom_idx))
+            .map(|m| m.target_count)
+            .max()
+            .unwrap_or(0);
+        legacy.max(gpu)
+    }
+
+    /// Attach GPU [`MorphTargetData`] to `self.scene.geometries[geom_idx]`.
+    ///
+    /// # Errors
+    /// Rejects out-of-range geometry indices or invalid morph target buffer sizes/values.
+    pub fn set_morph_targets(&mut self, geom_idx: usize, data: MorphTargetData) -> Result<()> {
+        self.scene.set_morph_targets(geom_idx, data)
+    }
+
+    /// Update active GPU morph target weights directly on `self.scene.geometries[geom_idx]`.
+    ///
+    /// # Errors
+    /// Rejects non-finite weights or a geometry without attached [`MorphTargetData`].
+    pub fn set_geometry_morph_weights(&mut self, geom_idx: usize, weights: &[f32]) -> Result<()> {
+        self.scene.set_morph_weights(geom_idx, weights)
+    }
+
+    /// Borrow GPU [`MorphTargetData`] attached to `geom_idx`, if present.
+    #[must_use]
+    pub fn morph_targets_for(&self, geom_idx: usize) -> Option<&MorphTargetData> {
+        self.scene.morph_targets_for(geom_idx)
     }
 
     /// Apply morph target weights to all morphable meshes of actor `id`.
@@ -863,6 +923,82 @@ mod tests {
                 })
                 .is_err()
         );
+        world.into_scene().validate().unwrap();
+    }
+
+    #[test]
+    fn world_gpu_morph_targets_forwarding_and_rebasing() {
+        let make_tri_scene = || Scene {
+            geometries: vec![Geometry {
+                vertices: vec![
+                    Vertex {
+                        position: [0.0, 0.0, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                        uv: [0.0; 2],
+                        color: [1.0; 4],
+                    },
+                    Vertex {
+                        position: [1.0, 0.0, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                        uv: [0.0; 2],
+                        color: [1.0; 4],
+                    },
+                    Vertex {
+                        position: [0.0, 0.0, 1.0],
+                        normal: [0.0, 1.0, 0.0],
+                        uv: [0.0; 2],
+                        color: [1.0; 4],
+                    },
+                ],
+                indices: vec![0, 1, 2],
+            }],
+            materials: vec![Material::default()],
+            instances: vec![Instance::default()],
+            ..Scene::default()
+        };
+
+        let mut world = World::default();
+        let a0 = world.add(make_tri_scene(), Mat4::IDENTITY).unwrap();
+
+        let mut morphed_scene = make_tri_scene();
+        morphed_scene
+            .set_morph_targets(
+                0,
+                MorphTargetData {
+                    target_count: 1,
+                    position_deltas: vec![[0.0, 2.0, 0.0]; 3],
+                    normal_deltas: Vec::new(),
+                    weights: vec![0.0],
+                },
+            )
+            .unwrap();
+        let a1 = world
+            .add(morphed_scene, Mat4::from_translation(Vec3::X))
+            .unwrap();
+
+        assert_eq!(world.morph_target_count(a0), 0);
+        assert_eq!(world.morph_target_count(a1), 1);
+        assert!(world.morph_targets_for(0).is_none());
+        assert!(world.morph_targets_for(1).is_some());
+
+        // Forward via World::set_morph_weights (actor id) and World::set_geometry_morph_weights.
+        world.set_morph_weights(a1, &[0.75]).unwrap();
+        assert!((world.morph_targets_for(1).unwrap().weights[0] - 0.75).abs() < 1e-6);
+
+        world
+            .set_morph_targets(
+                0,
+                MorphTargetData {
+                    target_count: 1,
+                    position_deltas: vec![[1.0, 0.0, 0.0]; 3],
+                    normal_deltas: Vec::new(),
+                    weights: vec![0.0],
+                },
+            )
+            .unwrap();
+        world.set_geometry_morph_weights(0, &[0.25]).unwrap();
+        assert_eq!(world.morph_target_count(a0), 1);
+        assert!((world.morph_targets_for(0).unwrap().weights[0] - 0.25).abs() < 1e-6);
         world.into_scene().validate().unwrap();
     }
 }

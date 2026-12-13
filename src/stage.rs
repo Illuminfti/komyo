@@ -7,19 +7,23 @@
 //! cleanly to a standard [`Scene`] or [`World`] with zero GPU or browser
 //! dependencies.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
+use crate::assets::load_asset_by_format;
 use crate::bvh::{RayHit, SceneBvh};
 use crate::curves::{
     CatmullRom3, extrude_polygon_mesh, lathe_mesh, rounded_box_mesh, terrain_heightfield_mesh,
     torus_knot_mesh, tube_mesh,
 };
-use crate::hdr::{decode_rgbe_hdr, generate_studio_hdr};
-use crate::mesh_ops::{CsgOp, csg_boolean, simplify_mesh, smooth_mesh, subdivide_mesh};
+use crate::hdr::{IblPrefilter, PMREM_MIPS, decode_exr_hdr, decode_rgbe_hdr, generate_studio_hdr};
+use crate::ksl::{CompiledKslMaterial, CompiledKslPost, KslGraph, KslKind};
+use crate::mesh_ops::{
+    CsgOp, csg_boolean, generate_text_3d, project_decal, simplify_mesh, smooth_mesh, subdivide_mesh,
+};
 use crate::pathtrace::{PathTraceConfig, PathTraceResult, render_pathtraced_scene};
 use crate::physics::{ColliderShape, PhysicsConfig, PhysicsStats, PhysicsWorld, RigidBodyDesc};
 use crate::primitives::{
@@ -29,9 +33,9 @@ use crate::primitives::{
 use crate::textures::{ProceduralTexture, generate_pbr_textures};
 use crate::{
     Bounds, EnvironmentConfig, FogMode, Geometry, IBL_NIGHT, Instance, LineVertex, MAX_CLIP_PLANES,
-    MAX_SCENE_LIGHTS, Material, STYLIZED_DISSOLVE, STYLIZED_HOLOGRAM, STYLIZED_PBR, STYLIZED_TOON,
-    STYLIZED_WATER, Scene, SceneLight, SkyMode, Texture, TextureRef, TextureSampler, TonemapMode,
-    Vertex, World, affine,
+    MAX_CUSTOM_SHADERS, MAX_SCENE_LIGHTS, Material, STYLIZED_DISSOLVE, STYLIZED_HOLOGRAM,
+    STYLIZED_PBR, STYLIZED_TOON, STYLIZED_WATER, Scene, SceneLight, SkyMode, Texture, TextureRef,
+    TextureSampler, TonemapMode, Vertex, World, affine,
 };
 
 const DEFAULT_FOV_DEG: f32 = 38.0;
@@ -184,6 +188,33 @@ const fn default_true() -> bool {
 }
 const fn default_one() -> f32 {
     1.0
+}
+const fn default_text3d_height() -> f32 {
+    1.0
+}
+const fn default_text3d_depth() -> f32 {
+    0.2
+}
+const fn default_text3d_bevel() -> f32 {
+    0.02
+}
+const fn default_decal_normal() -> [f32; 3] {
+    [0.0, 0.0, 1.0]
+}
+const fn default_decal_up() -> [f32; 3] {
+    [0.0, 1.0, 0.0]
+}
+const fn default_decal_size() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+const fn default_decal_offset() -> f32 {
+    0.005
+}
+const fn default_area_dir() -> [f32; 3] {
+    [0.0, -1.0, 0.0]
+}
+const fn default_white_rgb() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
 }
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_true(v: &bool) -> bool {
@@ -428,6 +459,29 @@ pub enum ShapeSpec {
         #[serde(default = "default_csg_resolution")]
         resolution: u32,
     },
+    #[serde(alias = "text_3d")]
+    Text3d {
+        text: String,
+        #[serde(default = "default_text3d_height")]
+        height: f32,
+        #[serde(default = "default_text3d_depth")]
+        depth: f32,
+        #[serde(default = "default_text3d_bevel")]
+        bevel: f32,
+    },
+    Decal {
+        target: String,
+        #[serde(default)]
+        center: [f32; 3],
+        #[serde(default = "default_decal_normal")]
+        normal: [f32; 3],
+        #[serde(default = "default_decal_up")]
+        up: [f32; 3],
+        #[serde(default = "default_decal_size")]
+        size: [f32; 3],
+        #[serde(default = "default_decal_offset")]
+        offset: f32,
+    },
 }
 
 impl Default for ShapeSpec {
@@ -616,6 +670,37 @@ impl ShapeSpec {
         }
     }
 
+    /// Shorthand for a watertight 3D extruded geometric vector text mesh.
+    #[must_use]
+    pub fn text_3d(text: impl Into<String>, height: f32, depth: f32, bevel: f32) -> Self {
+        Self::Text3d {
+            text: text.into(),
+            height,
+            depth,
+            bevel,
+        }
+    }
+
+    /// Shorthand for an oriented-bounding-box surface decal projected onto `target`.
+    #[must_use]
+    pub fn decal(
+        target: impl Into<String>,
+        center: [f32; 3],
+        normal: [f32; 3],
+        up: [f32; 3],
+        size: [f32; 3],
+        offset: f32,
+    ) -> Self {
+        Self::Decal {
+            target: target.into(),
+            center,
+            normal,
+            up,
+            size,
+            offset,
+        }
+    }
+
     fn validate(&self, path: &str) -> Result<(), StageError> {
         match self {
             Self::Box { size } => validate_box_size(*size, path),
@@ -713,7 +798,9 @@ impl ShapeSpec {
             | Self::Lathe { .. }
             | Self::Extrude { .. }
             | Self::Terrain { .. }
-            | Self::Csg { .. } => self.validate_procedural(path),
+            | Self::Csg { .. }
+            | Self::Text3d { .. }
+            | Self::Decal { .. } => self.validate_procedural(path),
         }
     }
 
@@ -789,6 +876,20 @@ impl ShapeSpec {
                 b.validate(&format!("{path}.b"))?;
                 validate_csg_resolution(*resolution, &format!("{path}.resolution"))
             }
+            Self::Text3d {
+                text,
+                height,
+                depth,
+                bevel,
+            } => validate_text_3d(text, *height, *depth, *bevel, path),
+            Self::Decal {
+                target,
+                center,
+                normal,
+                up,
+                size,
+                offset,
+            } => validate_decal(target, *center, *normal, *up, *size, *offset, path),
             _ => unreachable!(),
         }
     }
@@ -837,6 +938,20 @@ impl ShapeSpec {
             ),
             Self::Octahedron { radius } => octahedron_mesh(*radius),
             Self::Icosahedron { radius } => icosahedron_mesh(*radius),
+            Self::RoundedBox { .. }
+            | Self::TorusKnot { .. }
+            | Self::Tube { .. }
+            | Self::Lathe { .. }
+            | Self::Extrude { .. }
+            | Self::Terrain { .. }
+            | Self::Csg { .. }
+            | Self::Text3d { .. }
+            | Self::Decal { .. } => self.build_procedural_geometry(),
+        }
+    }
+
+    fn build_procedural_geometry(&self) -> Geometry {
+        match self {
             Self::RoundedBox {
                 size,
                 radius,
@@ -889,6 +1004,15 @@ impl ShapeSpec {
                 csg_boolean(&ga, &gb, *op, *resolution)
                     .unwrap_or_else(|_| box_mesh([1.0, 1.0, 1.0]))
             }
+            Self::Text3d {
+                text,
+                height,
+                depth,
+                bevel,
+            } => generate_text_3d(text, *height, *depth, *bevel)
+                .unwrap_or_else(|_| box_mesh([1.0, 1.0, 1.0])),
+            Self::Decal { .. } => box_mesh([1.0, 1.0, 1.0]),
+            _ => unreachable!(),
         }
     }
 
@@ -947,7 +1071,9 @@ impl ShapeSpec {
             | Self::Lathe { .. }
             | Self::Extrude { .. }
             | Self::Terrain { .. }
-            | Self::Csg { .. } => self.procedural_key(),
+            | Self::Csg { .. }
+            | Self::Text3d { .. }
+            | Self::Decal { .. } => self.procedural_key(),
         }
     }
 
@@ -1019,6 +1145,32 @@ impl ShapeSpec {
                 b,
                 resolution,
             } => ShapeKey::Csg(*op, Box::new(a.key()), Box::new(b.key()), *resolution),
+            Self::Text3d {
+                text,
+                height,
+                depth,
+                bevel,
+            } => ShapeKey::Text3d(
+                text.clone(),
+                f32_bits(*height),
+                f32_bits(*depth),
+                f32_bits(*bevel),
+            ),
+            Self::Decal {
+                target,
+                center,
+                normal,
+                up,
+                size,
+                offset,
+            } => ShapeKey::Decal(
+                target.clone(),
+                center.map(f32_bits),
+                normal.map(f32_bits),
+                up.map(f32_bits),
+                size.map(f32_bits),
+                f32_bits(*offset),
+            ),
             _ => unreachable!(),
         }
     }
@@ -1044,6 +1196,8 @@ enum ShapeKey {
     Extrude(Vec<[u32; 2]>, u32, u32, u32),
     Terrain(u32, u32, u32, u64, u32),
     Csg(CsgOp, Box<Self>, Box<Self>, u32),
+    Text3d(String, u32, u32, u32),
+    Decal(String, [u32; 3], [u32; 3], [u32; 3], [u32; 3], u32),
 }
 
 /// Declarative mesh modifier applied sequentially when building an entity mesh.
@@ -1121,6 +1275,213 @@ fn validate_csg_resolution(resolution: u32, path: &str) -> Result<(), StageError
             "set CSG resolution between 16 and 96 (default 36)",
         ))
     }
+}
+
+fn validate_text_3d(
+    text: &str,
+    height: f32,
+    depth: f32,
+    bevel: f32,
+    path: &str,
+) -> Result<(), StageError> {
+    if text.trim().is_empty() {
+        return Err(StageError::new(
+            "INVALID_DIMENSION",
+            format!("{path}.text"),
+            "text3d text must contain at least one visible glyph",
+            "provide non-empty ASCII text such as \"KOMYO\"",
+        ));
+    }
+    require_positive(height, &format!("{path}.height"), "text3d height", "1.0")?;
+    require_positive(depth, &format!("{path}.depth"), "text3d depth", "0.2")?;
+    require_non_negative(bevel, &format!("{path}.bevel"), "text3d bevel", "0.02")?;
+    generate_text_3d(text, height, depth, bevel).map_err(|err| {
+        StageError::new(
+            "INVALID_DIMENSION",
+            path,
+            err.to_string(),
+            "use supported ASCII characters (A-Z, 0-9, punctuation) and finite positive height/depth",
+        )
+    })?;
+    Ok(())
+}
+
+fn validate_decal(
+    target: &str,
+    center: [f32; 3],
+    normal: [f32; 3],
+    up: [f32; 3],
+    size: [f32; 3],
+    offset: f32,
+    path: &str,
+) -> Result<(), StageError> {
+    if target.trim().is_empty() {
+        return Err(StageError::new(
+            "INVALID_ID",
+            format!("{path}.target"),
+            "decal target entity id must be non-empty",
+            "pass the id of an existing target entity",
+        ));
+    }
+    if !Vec3::from_array(center).is_finite() {
+        return Err(StageError::new(
+            "INVALID_DIMENSION",
+            format!("{path}.center"),
+            format!("decal center must be finite, got {center:?}"),
+            "provide finite [x, y, z] coordinates",
+        ));
+    }
+    let n = Vec3::from_array(normal);
+    if !(n.is_finite() && n.length_squared() > 1e-12) {
+        return Err(StageError::new(
+            "INVALID_DIMENSION",
+            format!("{path}.normal"),
+            format!("decal normal must be finite and non-zero, got {normal:?}"),
+            "provide a non-zero normal such as [0.0, 0.0, 1.0]",
+        ));
+    }
+    let u = Vec3::from_array(up);
+    if !(u.is_finite() && u.length_squared() > 1e-12) {
+        return Err(StageError::new(
+            "INVALID_DIMENSION",
+            format!("{path}.up"),
+            format!("decal up must be finite and non-zero, got {up:?}"),
+            "provide a non-zero up vector such as [0.0, 1.0, 0.0]",
+        ));
+    }
+    if !size.into_iter().all(|v| v.is_finite() && v > 0.0) {
+        return Err(StageError::new(
+            "INVALID_DIMENSION",
+            format!("{path}.size"),
+            format!("decal size components must be finite and positive, got {size:?}"),
+            "provide positive [width, height, depth] values such as [1.0, 1.0, 0.5]",
+        ));
+    }
+    if !offset.is_finite() {
+        return Err(StageError::new(
+            "INVALID_DIMENSION",
+            format!("{path}.offset"),
+            format!("decal offset must be finite, got {offset}"),
+            "provide a small finite surface offset such as 0.005",
+        ));
+    }
+    Ok(())
+}
+
+/// Compute an orthonormal `(right, up)` tangent basis for a rectangular area light emitting
+/// along `dir`, preserving explicit `right`/`up` overrides when supplied.
+#[must_use]
+pub fn area_light_basis(
+    dir: [f32; 3],
+    right: Option<[f32; 3]>,
+    up: Option<[f32; 3]>,
+) -> ([f32; 3], [f32; 3]) {
+    if let (Some(r), Some(u)) = (right, up) {
+        return (r, u);
+    }
+    let d_vec = Vec3::from_array(dir);
+    let fwd = if d_vec.is_finite() && d_vec.length_squared() > 1e-12 {
+        d_vec.normalize()
+    } else {
+        Vec3::NEG_Y
+    };
+    let ref_up = if fwd.y.abs() > 0.99 {
+        if fwd.y < 0.0 { Vec3::NEG_Z } else { Vec3::Z }
+    } else {
+        Vec3::Y
+    };
+    match (right, up) {
+        (Some(r_raw), None) => {
+            let r_v = Vec3::from_array(r_raw);
+            let r = if r_v.is_finite() && r_v.length_squared() > 1e-12 {
+                r_v.normalize()
+            } else {
+                fwd.cross(ref_up).normalize()
+            };
+            let u = r.cross(fwd);
+            let u_norm = if u.length_squared() > 1e-12 {
+                u.normalize()
+            } else {
+                ref_up
+            };
+            (r.to_array(), u_norm.to_array())
+        }
+        (None, Some(u_raw)) => {
+            let u_v = Vec3::from_array(u_raw);
+            let u_cand = if u_v.is_finite() && u_v.length_squared() > 1e-12 {
+                u_v.normalize()
+            } else {
+                ref_up
+            };
+            let r_raw = fwd.cross(u_cand);
+            let r = if r_raw.length_squared() > 1e-12 {
+                r_raw.normalize()
+            } else {
+                fwd.cross(ref_up).normalize()
+            };
+            let u = r.cross(fwd).normalize();
+            (r.to_array(), u.to_array())
+        }
+        _ => {
+            let r = fwd.cross(ref_up).normalize();
+            let u = r.cross(fwd).normalize();
+            (r.to_array(), u.to_array())
+        }
+    }
+}
+
+fn validate_custom_shader_graph(slot: u32, graph: &KslGraph, path: &str) -> Result<(), StageError> {
+    if slot >= MAX_CUSTOM_SHADERS {
+        return Err(StageError::new(
+            "INVALID_SHADER",
+            path,
+            format!("custom shader slot must be in 0..{MAX_CUSTOM_SHADERS}, got {slot}"),
+            "choose a custom shader slot between 0 and 15",
+        ));
+    }
+    if graph.kind != KslKind::Material {
+        return Err(StageError::new(
+            "INVALID_SHADER",
+            path,
+            format!(
+                "custom shader slot {slot} requires a material KSL graph, got {:?}",
+                graph.kind
+            ),
+            "use KslKind::Material for surface shaders or Stage::set_post_shader for post graphs",
+        ));
+    }
+    graph.validate().map_err(|err| {
+        StageError::new(
+            "INVALID_SHADER",
+            format!("{path}.{}", err.code),
+            err.message,
+            err.hint,
+        )
+    })?;
+    Ok(())
+}
+
+fn validate_post_shader_graph(graph: &KslGraph, path: &str) -> Result<(), StageError> {
+    if graph.kind != KslKind::Post {
+        return Err(StageError::new(
+            "INVALID_SHADER",
+            path,
+            format!(
+                "post_shader requires a post-process KSL graph, got {:?}",
+                graph.kind
+            ),
+            "set graph.kind = KslKind::Post (e.g. ksl::preset_graph(\"retro_crt\"))",
+        ));
+    }
+    graph.validate().map_err(|err| {
+        StageError::new(
+            "INVALID_SHADER",
+            format!("{path}.{}", err.code),
+            err.message,
+            err.hint,
+        )
+    })?;
+    Ok(())
 }
 
 fn validate_subdivide_levels(levels: u32, path: &str) -> Result<(), StageError> {
@@ -1704,6 +2065,10 @@ pub struct CustomMaterialSpec {
     pub texture: Option<String>,
     #[serde(alias = "tex_scale")]
     pub texture_scale: Option<f32>,
+    #[serde(alias = "shader")]
+    pub custom_shader: Option<u32>,
+    #[serde(alias = "params")]
+    pub custom_params: Option<[f32; 8]>,
 }
 
 /// Either a named preset string or a [`CustomMaterialSpec`] object.
@@ -2072,6 +2437,28 @@ fn apply_volume_and_stylized_spec(
         }
         mat.time_phase = phase;
     }
+    if let Some(slot) = spec.custom_shader {
+        if slot >= MAX_CUSTOM_SHADERS {
+            return Err(StageError::new(
+                "INVALID_MATERIAL",
+                format!("{path}.custom_shader"),
+                format!("custom_shader slot must be in 0..{MAX_CUSTOM_SHADERS}, got {slot}"),
+                "assign a custom shader slot between 0 and 15",
+            ));
+        }
+        mat.custom_shader = Some(slot);
+    }
+    if let Some(params) = spec.custom_params {
+        if !params.iter().all(|v| v.is_finite()) {
+            return Err(StageError::new(
+                "INVALID_MATERIAL",
+                format!("{path}.custom_params"),
+                format!("custom_params must contain finite floats, got {params:?}"),
+                "pass up to 8 finite float parameters",
+            ));
+        }
+        mat.custom_params = params;
+    }
     Ok(())
 }
 
@@ -2204,10 +2591,15 @@ pub struct SceneSpec {
     pub environment: EnvironmentConfig,
     #[serde(default, skip_serializing_if = "is_false")]
     pub hdr_studio: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_shaders: BTreeMap<u32, KslGraph>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_shader: Option<KslGraph>,
     pub entities: Vec<EntitySpec>,
 }
 
 /// Atomic mutation operation applied via [`Stage::apply_ops`].
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StageOp {
@@ -2278,6 +2670,55 @@ pub enum StageOp {
     },
     ShadowSize {
         size: u32,
+    },
+    AreaLight {
+        #[serde(alias = "pos", alias = "at")]
+        position: [f32; 3],
+        #[serde(default = "default_area_dir", alias = "dir")]
+        direction: [f32; 3],
+        #[serde(default, alias = "area_right")]
+        right: Option<[f32; 3]>,
+        #[serde(default, alias = "area_up")]
+        up: Option<[f32; 3]>,
+        #[serde(default = "default_one", alias = "area_width")]
+        width: f32,
+        #[serde(default = "default_one", alias = "area_height")]
+        height: f32,
+        #[serde(default = "default_white_rgb")]
+        color: [f32; 3],
+        #[serde(default = "default_one")]
+        intensity: f32,
+    },
+    ShadowCascades {
+        #[serde(alias = "cascades")]
+        count: u8,
+    },
+    PointShadow {
+        #[serde(default)]
+        index: Option<u32>,
+    },
+    Ssr {
+        intensity: f32,
+        #[serde(default)]
+        max_steps: Option<u32>,
+    },
+    Oit {
+        enabled: bool,
+    },
+    BloomMipLevels {
+        #[serde(alias = "mips")]
+        levels: u8,
+    },
+    SetCustomShader {
+        slot: u32,
+        graph: KslGraph,
+    },
+    ClearCustomShader {
+        slot: u32,
+    },
+    SetPostShader {
+        #[serde(default)]
+        graph: Option<KslGraph>,
     },
 }
 
@@ -2442,6 +2883,7 @@ struct StageSnapshot {
     lod_base_meshes: HashMap<String, Geometry>,
     lod_applied: HashSet<String>,
     hdr_env_data: Option<(Texture, TextureSampler)>,
+    ibl_prefilter: Option<IblPrefilter>,
     lines: Vec<LineVertex>,
 }
 
@@ -2454,6 +2896,7 @@ pub struct Stage {
     lod_base_meshes: HashMap<String, Geometry>,
     lod_applied: HashSet<String>,
     hdr_env_data: Option<(Texture, TextureSampler)>,
+    ibl_prefilter: Option<IblPrefilter>,
     pub lines: Vec<LineVertex>,
     revs: Vec<StageRevision>,
     snapshots: HashMap<String, StageSnapshot>,
@@ -2508,17 +2951,24 @@ impl Stage {
     /// Returns a structured [`StageError`] if any entity, transform, material, or camera is invalid.
     pub fn from_spec(mut spec: SceneSpec) -> Result<Self, StageError> {
         validate_spec(&spec)?;
-        let hdr_env_data = if spec.hdr_studio {
+        let (hdr_env_data, ibl_prefilter) = if spec.hdr_studio {
             spec.environment.hdr_env_texture = Some(0);
-            Some(generate_studio_hdr(128, 64).to_rgbm_texture_with_sampler())
+            let studio = generate_studio_hdr(128, 64);
+            (
+                Some(studio.to_rgbm_texture_with_sampler()),
+                Some(studio.build_pmrem_atlas(128, 64, PMREM_MIPS)),
+            )
         } else {
-            None
+            (None, None)
         };
-        Ok(Self {
+        let stage = Self {
             spec,
             hdr_env_data,
+            ibl_prefilter,
             ..Self::default()
-        })
+        };
+        validate_decal_projections(&stage.spec.entities, &stage.mesh_overrides)?;
+        Ok(stage)
     }
 
     /// Parse and validate a stage from a `JSON` [`SceneSpec`].
@@ -2548,6 +2998,7 @@ impl Stage {
         self.lod_base_meshes.clear();
         self.lod_applied.clear();
         self.hdr_env_data = parsed.hdr_env_data;
+        self.ibl_prefilter = parsed.ibl_prefilter;
         self.lines.clear();
         Ok(())
     }
@@ -2721,6 +3172,7 @@ impl Stage {
         validate_environment(&env, "environment")?;
         if env.hdr_env_texture.is_none() {
             self.hdr_env_data = None;
+            self.ibl_prefilter = None;
             self.spec.hdr_studio = false;
         }
         self.spec.environment = env;
@@ -2737,7 +3189,7 @@ impl Stage {
                 "INVALID_ENVIRONMENT",
                 "environment.lights",
                 err.to_string(),
-                "ensure direction is non-zero, colors/intensity are >= 0, point/spot range > 0, and 0 <= inner_cone <= outer_cone <= pi/2",
+                "ensure direction is non-zero, colors/intensity are >= 0, point/spot range > 0, area width/height > 0, and 0 <= inner_cone <= outer_cone <= pi/2",
             )
         })?;
         if self.spec.environment.lights.len() >= MAX_SCENE_LIGHTS {
@@ -2745,12 +3197,35 @@ impl Stage {
                 "INVALID_ENVIRONMENT",
                 "environment.lights",
                 format!("too many scene lights (max {MAX_SCENE_LIGHTS})"),
-                "remove or clear lights before adding more than 16 dynamic lights",
+                format!(
+                    "remove or clear lights before adding more than {MAX_SCENE_LIGHTS} dynamic lights"
+                ),
             ));
         }
         let idx = self.spec.environment.lights.len();
         self.spec.environment.lights.push(light);
         Ok(idx)
+    }
+
+    /// Validate and append a rectangular area light (`LightKind::Area`), returning its light index.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if any vector/scalar is invalid or [`MAX_SCENE_LIGHTS`] is exceeded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_area_light(
+        &mut self,
+        pos: [f32; 3],
+        dir: [f32; 3],
+        right: [f32; 3],
+        up: [f32; 3],
+        width: f32,
+        height: f32,
+        color: [f32; 3],
+        intensity: f32,
+    ) -> Result<usize, StageError> {
+        self.add_light(SceneLight::rect_area(
+            pos, dir, right, up, width, height, color, intensity,
+        ))
     }
 
     /// Clear all dynamic lights from the stage environment.
@@ -3004,7 +3479,13 @@ impl Stage {
             } else if let Some(existing) = self.mesh_overrides.get(&entity.id) {
                 existing.clone()
             } else {
-                build_entity_geometry(entity, &format!("entities[{idx}]"))?
+                build_entity_geometry_for_stage(
+                    &self.spec.entities,
+                    &self.mesh_overrides,
+                    &hier,
+                    entity,
+                    &format!("entities[{idx}]"),
+                )?
             };
             let (wmin, wmax) = transformed_vertex_aabb(&base_mesh, hier.world_transforms[idx]);
             let center = (wmin + wmax) * 0.5;
@@ -3055,8 +3536,8 @@ impl Stage {
         Ok(self)
     }
 
-    /// Decode a Radiance `RGBE` (`.hdr`) buffer, pack it as an `RGBM` environment texture,
-    /// and mount it on the stage environment.
+    /// Decode a Radiance `RGBE` (`.hdr`) buffer, prefilter `SH9` + `GGX` `PMREM`,
+    /// pack it as an `RGBM` environment texture, and mount it on the stage environment.
     ///
     /// # Errors
     /// Returns `INVALID_ENVIRONMENT` for invalid intensity/rotation or `INVALID_HDR` for malformed `.hdr` data.
@@ -3076,6 +3557,7 @@ impl Stage {
             )
         })?;
         self.hdr_env_data = Some(img.to_rgbm_texture_with_sampler());
+        self.ibl_prefilter = Some(img.build_pmrem_atlas(128, 64, PMREM_MIPS));
         self.spec.hdr_studio = false;
         self.spec.environment.hdr_env_texture = Some(0);
         self.spec.environment.hdr_env_intensity = intensity;
@@ -3083,7 +3565,37 @@ impl Stage {
         Ok(self)
     }
 
-    /// Generate and mount the built-in procedural studio `HDR` (`128x64`) environment panorama.
+    /// Decode an `OpenEXR` (`.exr`) environment buffer, prefilter `SH9` + `GGX` `PMREM`,
+    /// pack it as an `RGBM` environment texture, and mount it on the stage environment.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` for invalid intensity/rotation or `INVALID_HDR` for malformed `.exr` data.
+    pub fn load_exr_bytes(
+        &mut self,
+        bytes: &[u8],
+        intensity: f32,
+        rotation: f32,
+    ) -> Result<(), StageError> {
+        validate_hdr_params(intensity, rotation, "exr")?;
+        let img = decode_exr_hdr(bytes).map_err(|err| {
+            StageError::new(
+                "INVALID_HDR",
+                "exr",
+                err.to_string(),
+                "provide a valid uncompressed or RLE scanline OpenEXR (.exr) environment image",
+            )
+        })?;
+        self.hdr_env_data = Some(img.to_rgbm_texture_with_sampler());
+        self.ibl_prefilter = Some(img.build_pmrem_atlas(128, 64, PMREM_MIPS));
+        self.spec.hdr_studio = false;
+        self.spec.environment.hdr_env_texture = Some(0);
+        self.spec.environment.hdr_env_intensity = intensity;
+        self.spec.environment.hdr_env_rotation = rotation;
+        Ok(())
+    }
+
+    /// Generate and mount the built-in procedural studio `HDR` (`128x64`) environment panorama
+    /// along with its prefiltered `SH9` + `GGX` `PMREM` atlas.
     ///
     /// # Errors
     /// Returns `INVALID_ENVIRONMENT` if `intensity` is outside `0.0..=10.0` or `rotation` is non-finite.
@@ -3093,12 +3605,20 @@ impl Stage {
         rotation: f32,
     ) -> Result<&mut Self, StageError> {
         validate_hdr_params(intensity, rotation, "hdr_studio")?;
-        self.hdr_env_data = Some(generate_studio_hdr(128, 64).to_rgbm_texture_with_sampler());
+        let studio = generate_studio_hdr(128, 64);
+        self.hdr_env_data = Some(studio.to_rgbm_texture_with_sampler());
+        self.ibl_prefilter = Some(studio.build_pmrem_atlas(128, 64, PMREM_MIPS));
         self.spec.hdr_studio = true;
         self.spec.environment.hdr_env_texture = Some(0);
         self.spec.environment.hdr_env_intensity = intensity;
         self.spec.environment.hdr_env_rotation = rotation;
         Ok(self)
+    }
+
+    /// Return the prefiltered `SH9` + `GGX` `PMREM` probe for the active `HDR`/`EXR` environment, if any.
+    #[must_use]
+    pub const fn ibl_prefilter(&self) -> Option<&IblPrefilter> {
+        self.ibl_prefilter.as_ref()
     }
 
     /// Replace world-space clipping planes (up to [`MAX_CLIP_PLANES`] = `4`, each `[nx, ny, nz, d]`).
@@ -3147,14 +3667,329 @@ impl Stage {
         self.set_environment(env)
     }
 
-    /// Select an optional [`SceneLight`] index (`0..16`) for perspective spot shadow casting.
+    /// Select an optional [`SceneLight`] index (`0..128`) for perspective spot shadow casting.
     ///
     /// # Errors
-    /// Returns `INVALID_ENVIRONMENT` if `index` is `>= 16`.
+    /// Returns `INVALID_ENVIRONMENT` if `index` is `>= 128`.
     pub fn set_spot_shadow(&mut self, index: Option<u8>) -> Result<&mut Self, StageError> {
         let mut env = self.spec.environment.clone();
         env.spot_shadow_index = index;
         self.set_environment(env)
+    }
+
+    /// Configure directional cascaded shadow map count (`1` or `3`).
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if `count` is not `1` or `3`.
+    pub fn set_shadow_cascades(&mut self, count: u8) -> Result<&mut Self, StageError> {
+        let mut env = self.spec.environment.clone();
+        env.shadow_cascades = count;
+        self.set_environment(env)
+    }
+
+    /// Select an optional [`SceneLight`] index (`0..128`) for omnidirectional point-light shadow casting.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if `index` is `>= 128`.
+    pub fn set_point_shadow(&mut self, index: Option<u32>) -> Result<&mut Self, StageError> {
+        let mut env = self.spec.environment.clone();
+        env.point_shadow_index = index;
+        self.set_environment(env)
+    }
+
+    /// Configure screen-space reflections (`SSR`) intensity (`0.0..=1.0`) and optional raymarch step count (`4..=64`).
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if `intensity` or `max_steps` is out of range or non-finite.
+    pub fn set_ssr(
+        &mut self,
+        intensity: f32,
+        max_steps: Option<u32>,
+    ) -> Result<&mut Self, StageError> {
+        let mut env = self.spec.environment.clone();
+        env.ssr_intensity = intensity;
+        if let Some(steps) = max_steps {
+            env.ssr_max_steps = steps;
+        }
+        self.set_environment(env)
+    }
+
+    /// Enable or disable weighted blended order-independent transparency (`WBOIT`).
+    pub fn set_oit(&mut self, enabled: bool) -> &mut Self {
+        self.spec.environment.oit_enabled = enabled;
+        self
+    }
+
+    /// Configure Dual-Kawase HDR bloom mip pyramid depth (`1..=5`).
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if `levels` is outside `1..=5`.
+    pub fn set_bloom_mip_levels(&mut self, levels: u8) -> Result<&mut Self, StageError> {
+        let mut env = self.spec.environment.clone();
+        env.bloom_mip_levels = levels;
+        self.set_environment(env)
+    }
+
+    /// Validate and register a custom `KSL` material shader graph in `slot` (`0..16`).
+    ///
+    /// # Errors
+    /// Returns `INVALID_SHADER` if `slot >= 16`, `graph.kind != KslKind::Material`, or KSL validation fails.
+    pub fn set_custom_shader(&mut self, slot: u32, graph: KslGraph) -> Result<(), StageError> {
+        validate_custom_shader_graph(slot, &graph, "custom_shaders")?;
+        self.spec.custom_shaders.insert(slot, graph);
+        Ok(())
+    }
+
+    /// Remove any custom `KSL` material shader registered in `slot`.
+    pub fn clear_custom_shader(&mut self, slot: u32) -> &mut Self {
+        self.spec.custom_shaders.remove(&slot);
+        self
+    }
+
+    /// Register a validated `KSL` material graph in an existing identical slot or the lowest free slot (`0..16`).
+    ///
+    /// # Errors
+    /// Returns `INVALID_SHADER` if validation fails or all 16 custom shader slots are occupied.
+    pub fn register_custom_shader_auto(&mut self, graph: KslGraph) -> Result<u32, StageError> {
+        validate_custom_shader_graph(0, &graph, "custom_shaders")?;
+        for (&slot, existing) in &self.spec.custom_shaders {
+            if *existing == graph {
+                return Ok(slot);
+            }
+        }
+        for slot in 0..MAX_CUSTOM_SHADERS {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                self.spec.custom_shaders.entry(slot)
+            {
+                entry.insert(graph);
+                return Ok(slot);
+            }
+        }
+        Err(StageError::new(
+            "INVALID_SHADER",
+            "custom_shaders",
+            format!("all {MAX_CUSTOM_SHADERS} custom shader slots are full"),
+            "reuse an existing slot number or clear a custom shader slot before registering another",
+        ))
+    }
+
+    /// Read-only view of registered custom `KSL` material shader graphs keyed by slot (`0..16`).
+    #[must_use]
+    pub const fn custom_shaders(&self) -> &BTreeMap<u32, KslGraph> {
+        &self.spec.custom_shaders
+    }
+
+    /// Look up the custom `KSL` material graph bound to `slot`, if any.
+    #[must_use]
+    pub fn custom_shader(&self, slot: u32) -> Option<&KslGraph> {
+        self.spec.custom_shaders.get(&slot)
+    }
+
+    /// Compile all registered custom `KSL` material graphs to dual-target `GLSL 300 es` + `WGSL`.
+    ///
+    /// # Errors
+    /// Returns `INVALID_SHADER` if any stored graph fails KSL compilation.
+    pub fn compiled_custom_shaders(
+        &self,
+    ) -> Result<BTreeMap<u32, CompiledKslMaterial>, StageError> {
+        let mut out = BTreeMap::new();
+        for (&slot, graph) in &self.spec.custom_shaders {
+            let compiled = graph.compile_material().map_err(|err| {
+                StageError::new(
+                    "INVALID_SHADER",
+                    format!("custom_shaders[{slot}].{}", err.code),
+                    err.message,
+                    err.hint,
+                )
+            })?;
+            out.insert(slot, compiled);
+        }
+        Ok(out)
+    }
+
+    /// Validate and set (or clear when `None`) the stage's custom `KSL` post-process shader graph.
+    ///
+    /// # Errors
+    /// Returns `INVALID_SHADER` if `graph.kind != KslKind::Post` or KSL validation fails.
+    pub fn set_post_shader(&mut self, graph: Option<KslGraph>) -> Result<(), StageError> {
+        if let Some(ref g) = graph {
+            validate_post_shader_graph(g, "post_shader")?;
+        }
+        self.spec.post_shader = graph;
+        Ok(())
+    }
+
+    /// Borrow the active custom `KSL` post-process shader graph, if any.
+    #[must_use]
+    pub const fn post_shader(&self) -> Option<&KslGraph> {
+        self.spec.post_shader.as_ref()
+    }
+
+    /// Compile the active custom `KSL` post-process graph to `GLSL 300 es` + `WGSL`, if set.
+    ///
+    /// # Errors
+    /// Returns `INVALID_SHADER` if KSL compilation fails.
+    pub fn compiled_post_shader(&self) -> Result<Option<CompiledKslPost>, StageError> {
+        self.spec
+            .post_shader
+            .as_ref()
+            .map(|graph| {
+                graph.compile_post().map_err(|err| {
+                    StageError::new(
+                        "INVALID_SHADER",
+                        format!("post_shader.{}", err.code),
+                        err.message,
+                        err.hint,
+                    )
+                })
+            })
+            .transpose()
+    }
+
+    /// Load an `.obj`, `.stl`, `.ply`, or `.glb` asset buffer and spawn it on the stage under `id`.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ID`, `DUPLICATE_ID`, `INVALID_ARGUMENT`, or `LOAD_FAILED` on invalid input.
+    pub fn load_asset_bytes(
+        &mut self,
+        id: &str,
+        bytes: &[u8],
+        format: &str,
+    ) -> Result<(), StageError> {
+        if id.trim().is_empty() {
+            return Err(StageError::new(
+                "INVALID_ID",
+                "load_asset_bytes.id",
+                "entity id must be non-empty",
+                "provide a unique non-empty entity id such as \"model\"",
+            ));
+        }
+        if self.has_entity(id) {
+            return Err(StageError::new(
+                "DUPLICATE_ID",
+                "load_asset_bytes.id",
+                format!("entity '{id}' already exists"),
+                "choose a unique entity id or remove the existing entity first",
+            ));
+        }
+        let fmt = format.trim().trim_start_matches('.').to_ascii_lowercase();
+        let scene = match fmt.as_str() {
+            "obj" | "stl" | "ply" => load_asset_by_format(bytes, &fmt),
+            "glb" => crate::from_glb(bytes),
+            _ => {
+                return Err(StageError::new(
+                    "INVALID_ARGUMENT",
+                    "load_asset_bytes.format",
+                    format!("unsupported 3D asset format '{format}'"),
+                    "use one of: \"obj\", \"stl\", \"ply\", or \"glb\"",
+                ));
+            }
+        }
+        .map_err(|err| {
+            StageError::new(
+                "LOAD_FAILED",
+                format!("load_asset_bytes('{id}')"),
+                err.to_string(),
+                "ensure the byte buffer is a valid OBJ, STL, PLY, or GLB mesh asset",
+            )
+        })?;
+        let (merged, mat_spec) = merge_scene_to_stage_mesh(&scene, "load_asset_bytes")?;
+        let mut entity = EntitySpec::new(id, ShapeSpec::cube(1.0));
+        if let Some(m) = mat_spec {
+            entity.material = m;
+        }
+        self.spawn_mesh(entity, merged)?;
+        Ok(())
+    }
+
+    /// Project an oriented-bounding-box surface decal onto `target_id` and spawn it under `id`.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ID`, `DUPLICATE_ID`, `UNKNOWN_ENTITY`, `INVALID_DIMENSION`, or `MESH_OP_FAILED`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_decal_entity(
+        &mut self,
+        id: &str,
+        target_id: &str,
+        center: [f32; 3],
+        normal: [f32; 3],
+        up: [f32; 3],
+        size: [f32; 3],
+        offset: f32,
+    ) -> Result<&mut Self, StageError> {
+        if id.trim().is_empty() {
+            return Err(StageError::new(
+                "INVALID_ID",
+                "project_decal_entity.id",
+                "decal entity id must be non-empty",
+                "provide a unique non-empty entity id such as \"badge\"",
+            ));
+        }
+        if id == target_id {
+            return Err(StageError::new(
+                "INVALID_ARGUMENT",
+                "project_decal_entity.target",
+                format!("decal entity '{id}' cannot target itself"),
+                "choose a fresh entity id distinct from target_id",
+            ));
+        }
+        if self.has_entity(id) {
+            return Err(StageError::new(
+                "DUPLICATE_ID",
+                "project_decal_entity.id",
+                format!("entity '{id}' already exists"),
+                "choose a unique entity id for the projected decal",
+            ));
+        }
+        validate_decal(
+            target_id,
+            center,
+            normal,
+            up,
+            size,
+            offset,
+            "project_decal_entity",
+        )?;
+        let target_world = self.entity_world_mesh(target_id)?;
+        let decal_geom = project_decal(
+            &target_world,
+            Vec3::from_array(center),
+            Vec3::from_array(normal),
+            Vec3::from_array(up),
+            Vec3::from_array(size),
+            offset,
+        )
+        .map_err(|err| {
+            StageError::new(
+                "MESH_OP_FAILED",
+                format!("project_decal_entity('{id}')"),
+                err.to_string(),
+                "position the decal OBB so it overlaps front-facing triangles on target_id",
+            )
+        })?;
+        let entity = EntitySpec::new(
+            id,
+            ShapeSpec::decal(target_id, center, normal, up, size, offset),
+        );
+        self.spawn_mesh(entity, decal_geom)
+    }
+
+    /// Spawn a watertight extruded 3D vector text entity (`ShapeSpec::Text3d`) grounded at `y = 0`.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ID`, `DUPLICATE_ID`, or `INVALID_DIMENSION` on invalid text or dimensions.
+    pub fn spawn_text_3d(
+        &mut self,
+        id: &str,
+        text: &str,
+        height: f32,
+        depth: f32,
+        bevel: f32,
+    ) -> Result<&mut Self, StageError> {
+        self.spawn(EntitySpec::new(
+            id,
+            ShapeSpec::text_3d(text, height, depth, bevel),
+        ))
     }
 
     /// Append raw [`LineVertex`] pairs to the stage debug line buffer.
@@ -3445,6 +4280,16 @@ impl Stage {
         };
         if let Some(custom) = self.mesh_overrides.get(id) {
             return Ok(custom.clone());
+        }
+        if matches!(entity.shape, ShapeSpec::Decal { .. }) {
+            let hier = resolve_hierarchy(&self.spec.entities)?;
+            return build_entity_geometry_for_stage(
+                &self.spec.entities,
+                &self.mesh_overrides,
+                &hier,
+                entity,
+                &format!("entity('{id}')"),
+            );
         }
         build_entity_geometry(entity, &format!("entity('{id}')"))
     }
@@ -3862,6 +4707,7 @@ impl Stage {
                 lod_base_meshes: self.lod_base_meshes.clone(),
                 lod_applied: self.lod_applied.clone(),
                 hdr_env_data: self.hdr_env_data.clone(),
+                ibl_prefilter: self.ibl_prefilter.clone(),
                 lines: self.lines.clone(),
             },
         );
@@ -3914,6 +4760,7 @@ impl Stage {
             self.lod_base_meshes = snap.lod_base_meshes;
             self.lod_applied = snap.lod_applied;
             self.hdr_env_data = snap.hdr_env_data;
+            self.ibl_prefilter = snap.ibl_prefilter;
             self.lines = snap.lines;
         }
         self.head_rev = Some(full_rev.clone());
@@ -3955,20 +4802,24 @@ impl Stage {
         let mut staged = self.spec.clone();
         let mut staged_meshes = self.mesh_overrides.clone();
         let mut staged_hdr = self.hdr_env_data.clone();
+        let mut staged_ibl = self.ibl_prefilter.clone();
         for (idx, op) in ops.iter().enumerate() {
             let prefix = format!("ops[{idx}]");
             apply_single_op(
                 &mut staged,
                 &mut staged_meshes,
                 &mut staged_hdr,
+                &mut staged_ibl,
                 op,
                 &prefix,
             )?;
         }
         validate_spec(&staged)?;
+        validate_decal_projections(&staged.entities, &staged_meshes)?;
         self.spec = staged;
         self.mesh_overrides = staged_meshes;
         self.hdr_env_data = staged_hdr;
+        self.ibl_prefilter = staged_ibl;
         let active_ids: HashSet<&str> = self.spec.entities.iter().map(|e| e.id.as_str()).collect();
         self.lod_base_meshes
             .retain(|id, _| active_ids.contains(id.as_str()));
@@ -4109,13 +4960,44 @@ impl Stage {
 
     /// Compile this stage into a deduplicated, validated [`Scene`] ready for rendering.
     ///
-    /// Identical procedural shapes and identical materials are automatically shared across
-    /// instances so the renderer batches them with zero overhead.
+    /// Identical procedural shapes and identical materials (including `custom_shader` and
+    /// `custom_params`) are automatically shared across instances so the renderer batches them
+    /// with zero overhead.
     ///
     /// # Errors
     /// Returns `EMPTY_STAGE` if there are no entities, or a validation [`StageError`].
     pub fn to_scene(&self) -> Result<Scene, StageError> {
         self.compile_scene_with_map().map(|(scene, _)| scene)
+    }
+
+    /// Alias for [`Stage::to_scene`], compiling the validated [`Scene`] with wired `HDR`
+    /// environment, `custom_shader` material slots, and deduplicated geometry.
+    ///
+    /// # Errors
+    /// Propagates any error from [`Stage::to_scene`].
+    pub fn build_scene(&self) -> Result<Scene, StageError> {
+        self.to_scene()
+    }
+
+    /// Compile the validated [`Scene`] together with the active prefiltered `SH9` + `GGX` `PMREM`
+    /// [`IblPrefilter`] (auto-generated when `hdr_studio` is enabled) and compiled custom `KSL`
+    /// material shaders.
+    ///
+    /// # Errors
+    /// Propagates any error from [`Stage::to_scene`] or `KSL` shader compilation.
+    pub fn build_scene_with_ibl(&self) -> Result<BuiltStageScene, StageError> {
+        let scene = self.to_scene()?;
+        let ibl_prefilter = self.ibl_prefilter.clone().or_else(|| {
+            self.spec
+                .hdr_studio
+                .then(|| generate_studio_hdr(128, 64).build_pmrem_atlas(128, 64, PMREM_MIPS))
+        });
+        let custom_shaders = self.compiled_custom_shaders()?;
+        Ok(BuiltStageScene {
+            scene,
+            ibl_prefilter,
+            custom_shaders,
+        })
     }
 
     fn compile_scene_with_map(&self) -> Result<(Scene, Vec<usize>), StageError> {
@@ -4161,7 +5043,9 @@ impl Stage {
             let geometry_idx = resolve_compiled_geometry(
                 &mut scene,
                 &mut geom_map,
+                &self.spec.entities,
                 &self.mesh_overrides,
+                &hier,
                 entity,
                 &path,
             )?;
@@ -4221,6 +5105,14 @@ impl Stage {
     }
 }
 
+/// Compiled [`Scene`] bundled with optional prefiltered `IBL` probe and compiled `KSL` shaders.
+#[derive(Clone, Debug)]
+pub struct BuiltStageScene {
+    pub scene: Scene,
+    pub ibl_prefilter: Option<IblPrefilter>,
+    pub custom_shaders: BTreeMap<u32, CompiledKslMaterial>,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct GeometryKey {
     shape: ShapeKey,
@@ -4239,19 +5131,34 @@ fn attach_stage_hdr_env(
         let (tex, sampler) = generate_studio_hdr(128, 64).to_rgbm_texture_with_sampler();
         let hdr_idx = scene.push_texture_with_sampler(tex, sampler);
         scene.environment.hdr_env_texture = Some(hdr_idx);
+    } else {
+        scene.environment.hdr_env_texture = None;
     }
 }
 
 fn resolve_compiled_geometry(
     scene: &mut Scene,
     geom_map: &mut HashMap<GeometryKey, usize>,
+    entities: &[EntitySpec],
     mesh_overrides: &HashMap<String, Geometry>,
+    hier: &ResolvedHierarchy,
     entity: &EntitySpec,
     path: &str,
 ) -> Result<usize, StageError> {
     if let Some(override_mesh) = mesh_overrides.get(&entity.id) {
         let next = scene.geometries.len();
         scene.geometries.push(override_mesh.clone());
+        return Ok(next);
+    }
+    if matches!(entity.shape, ShapeSpec::Decal { .. }) {
+        let next = scene.geometries.len();
+        scene.geometries.push(build_entity_geometry_for_stage(
+            entities,
+            mesh_overrides,
+            hier,
+            entity,
+            path,
+        )?);
         return Ok(next);
     }
     let geom_key = entity_geometry_key(entity);
@@ -4304,6 +5211,190 @@ fn build_entity_geometry(entity: &EntitySpec, path: &str) -> Result<Geometry, St
         geom = modifier.apply(&geom, &format!("{path}.modifiers[{idx}]"))?;
     }
     Ok(geom)
+}
+
+fn build_entity_geometry_for_stage(
+    entities: &[EntitySpec],
+    mesh_overrides: &HashMap<String, Geometry>,
+    hier: &ResolvedHierarchy,
+    entity: &EntitySpec,
+    path: &str,
+) -> Result<Geometry, StageError> {
+    if let ShapeSpec::Decal {
+        target,
+        center,
+        normal,
+        up,
+        size,
+        offset,
+    } = &entity.shape
+    {
+        if target == &entity.id {
+            return Err(StageError::new(
+                "INVALID_ARGUMENT",
+                format!("{path}.shape.target"),
+                format!("decal entity '{}' cannot target itself", entity.id),
+                "reference a different entity id as decal target",
+            ));
+        }
+        let Some(target_idx) = entities.iter().position(|e| e.id == *target) else {
+            return Err(StageError::new(
+                "UNKNOWN_ENTITY",
+                format!("{path}.shape.target"),
+                format!("decal '{}' references unknown target '{target}'", entity.id),
+                available_ids_hint_slice(entities, target),
+            ));
+        };
+        let target_entity = &entities[target_idx];
+        let target_local = if let Some(ov) = mesh_overrides.get(target) {
+            ov.clone()
+        } else if matches!(target_entity.shape, ShapeSpec::Decal { .. }) {
+            return Err(StageError::new(
+                "INVALID_ARGUMENT",
+                format!("{path}.shape.target"),
+                format!(
+                    "decal '{}' cannot project onto another declarative decal '{target}'",
+                    entity.id
+                ),
+                "project decals onto a solid or procedural target mesh",
+            ));
+        } else {
+            build_entity_geometry(target_entity, &format!("entities[{target_idx}]"))?
+        };
+        let target_world = transform_geometry(&target_local, hier.world_transforms[target_idx]);
+        let mut geom = project_decal(
+            &target_world,
+            Vec3::from_array(*center),
+            Vec3::from_array(*normal),
+            Vec3::from_array(*up),
+            Vec3::from_array(*size),
+            *offset,
+        )
+        .map_err(|err| {
+            StageError::new(
+                "MESH_OP_FAILED",
+                format!("{path}.shape"),
+                err.to_string(),
+                "position the decal OBB so it intersects front-facing triangles on target",
+            )
+        })?;
+        for (idx, modifier) in entity.modifiers.iter().enumerate() {
+            geom = modifier.apply(&geom, &format!("{path}.modifiers[{idx}]"))?;
+        }
+        return Ok(geom);
+    }
+    build_entity_geometry(entity, path)
+}
+
+fn validate_decal_projections(
+    entities: &[EntitySpec],
+    mesh_overrides: &HashMap<String, Geometry>,
+) -> Result<(), StageError> {
+    let has_unbaked_decal = entities
+        .iter()
+        .any(|e| matches!(e.shape, ShapeSpec::Decal { .. }) && !mesh_overrides.contains_key(&e.id));
+    if !has_unbaked_decal {
+        return Ok(());
+    }
+    let hier = resolve_hierarchy(entities)?;
+    for (idx, entity) in entities.iter().enumerate() {
+        if matches!(entity.shape, ShapeSpec::Decal { .. })
+            && !mesh_overrides.contains_key(&entity.id)
+        {
+            let _ = build_entity_geometry_for_stage(
+                entities,
+                mesh_overrides,
+                &hier,
+                entity,
+                &format!("entities[{idx}]"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn material_to_stage_custom_spec(mat: &Material) -> CustomMaterialSpec {
+    CustomMaterialSpec {
+        preset: None,
+        name: (!mat.name.is_empty()).then(|| mat.name.clone()),
+        color: Some(ColorSpec::Rgba(mat.base_color)),
+        metallic: Some(mat.metallic),
+        roughness: Some(mat.roughness),
+        emissive: Some(mat.emissive),
+        unlit: Some(mat.unlit),
+        blend: Some(mat.blend),
+        double_sided: Some(mat.double_sided),
+        clearcoat: Some(mat.clearcoat),
+        clearcoat_roughness: Some(mat.clearcoat_roughness),
+        sheen: Some(SheenSpec::from(mat.sheen_color)),
+        sheen_roughness: Some(mat.sheen_roughness),
+        transmission: Some(mat.transmission),
+        ior: Some(mat.ior),
+        iridescence: Some(mat.iridescence),
+        anisotropy: Some(mat.anisotropy),
+        anisotropy_rotation: Some(mat.anisotropy_rotation),
+        specular_intensity: Some(mat.specular_intensity),
+        specular_color: Some(ColorSpec::Rgb(mat.specular_color)),
+        thickness: Some(mat.thickness),
+        attenuation_color: Some(ColorSpec::Rgb(mat.attenuation_color)),
+        attenuation_distance: Some(mat.attenuation_distance),
+        stylized_mode: Some(stylized_mode_name(mat.stylized_mode).to_owned()),
+        stylized_param: Some(mat.stylized_param),
+        time_phase: Some(mat.time_phase),
+        texture: None,
+        texture_scale: None,
+        custom_shader: mat.custom_shader,
+        custom_params: mat
+            .custom_params
+            .iter()
+            .any(|&v| v.abs() > 0.0)
+            .then_some(mat.custom_params),
+    }
+}
+
+fn merge_scene_to_stage_mesh(
+    scene: &Scene,
+    path: &str,
+) -> Result<(Geometry, Option<MaterialSpec>), StageError> {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut first_mat: Option<MaterialSpec> = None;
+
+    for inst in &scene.instances {
+        let Some(geom) = scene.geometries.get(inst.geometry) else {
+            continue;
+        };
+        if first_mat.is_none()
+            && let Some(m) = scene.materials.get(inst.material)
+        {
+            first_mat = Some(MaterialSpec::Custom(material_to_stage_custom_spec(m)));
+        }
+
+        let base = u32::try_from(vertices.len()).map_err(|_| {
+            StageError::new(
+                "LOAD_FAILED",
+                path,
+                "loaded mesh vertex count exceeds u32 index range",
+                "decimate the mesh before loading into Stage",
+            )
+        })?;
+        let transformed = transform_geometry(geom, inst.transform);
+        vertices.extend_from_slice(&transformed.vertices);
+        for tri in transformed.indices.chunks_exact(3) {
+            indices.extend([base + tri[0], base + tri[1], base + tri[2]]);
+        }
+    }
+
+    if vertices.is_empty() || indices.is_empty() {
+        return Err(StageError::new(
+            "LOAD_FAILED",
+            path,
+            "loaded asset contains no mesh triangles",
+            "verify the asset contains at least one triangle primitive",
+        ));
+    }
+
+    Ok((Geometry { vertices, indices }, first_mat))
 }
 
 fn transform_geometry(geom: &Geometry, mat: Mat4) -> Geometry {
@@ -4460,7 +5551,10 @@ fn build_settle_world(stage: &Stage) -> Result<SettleWorldBuilt, StageError> {
         let wmax = Vec3::from_array(max_a);
         let is_ground = matches!(
             entity.shape,
-            ShapeSpec::Plane { .. } | ShapeSpec::Grid { .. } | ShapeSpec::Terrain { .. }
+            ShapeSpec::Plane { .. }
+                | ShapeSpec::Grid { .. }
+                | ShapeSpec::Terrain { .. }
+                | ShapeSpec::Decal { .. }
         ) && !stage.mesh_overrides.contains_key(&entity.id);
         if !is_ground {
             let ext = wmax - wmin;
@@ -4690,6 +5784,8 @@ struct MaterialKey {
     stylized_mode: u8,
     stylized_param: u32,
     time_phase: u32,
+    custom_shader: Option<u32>,
+    custom_params: [u32; 8],
     texture: Option<ProceduralTexture>,
     texture_scale: Option<u32>,
 }
@@ -4721,6 +5817,8 @@ fn material_key(m: &Material, proc_tex: Option<(ProceduralTexture, f32)>) -> Mat
         stylized_mode: m.stylized_mode,
         stylized_param: f32_bits(m.stylized_param),
         time_phase: f32_bits(m.time_phase),
+        custom_shader: m.custom_shader,
+        custom_params: m.custom_params.map(f32_bits),
         texture: proc_tex.map(|(kind, _)| kind),
         texture_scale: proc_tex.map(|(_, scale)| f32_bits(scale)),
     }
@@ -4889,8 +5987,13 @@ fn evaluate_entities(
         let mat_path = format!("{path}.material");
         let material = entity.material.resolve(&mat_path)?;
         let proc_tex = resolve_procedural_texture(&entity.material, &mat_path)?;
+        let owned_decal;
         let geom: &Geometry = if let Some(custom) = mesh_overrides.get(&entity.id) {
             custom
+        } else if matches!(entity.shape, ShapeSpec::Decal { .. }) {
+            owned_decal =
+                build_entity_geometry_for_stage(entities, mesh_overrides, &hier, entity, &path)?;
+            &owned_decal
         } else {
             let key = entity_geometry_key(entity);
             match cache.entry(key) {
@@ -5172,7 +6275,9 @@ fn validate_environment(env: &EnvironmentConfig, path: &str) -> Result<(), Stage
             "INVALID_ENVIRONMENT",
             path,
             err.to_string(),
-            "verify lights (<= 16), non-negative colors/exposure/bloom/fog, IBL preset in 0..=3, and linear fog far > near",
+            format!(
+                "verify lights (<= {MAX_SCENE_LIGHTS}), shadow_cascades (1|3), ssr_intensity (0..=1), bloom_mip_levels (1..=5), non-negative colors/exposure/bloom/fog, IBL preset in 0..=3, and linear fog far > near"
+            ),
         )
     })
 }
@@ -5180,10 +6285,26 @@ fn validate_environment(env: &EnvironmentConfig, path: &str) -> Result<(), Stage
 fn validate_spec(spec: &SceneSpec) -> Result<(), StageError> {
     validate_camera(spec.camera, "camera")?;
     validate_environment(&spec.environment, "environment")?;
+    for (&slot, graph) in &spec.custom_shaders {
+        validate_custom_shader_graph(slot, graph, &format!("custom_shaders[{slot}]"))?;
+    }
+    if let Some(ref post) = spec.post_shader {
+        validate_post_shader_graph(post, "post_shader")?;
+    }
     let mut seen = HashSet::with_capacity(spec.entities.len());
     for (idx, entity) in spec.entities.iter().enumerate() {
         let path = format!("entities[{idx}]");
         validate_entity(entity, &path)?;
+        if let ShapeSpec::Decal { target, .. } = &entity.shape
+            && target == &entity.id
+        {
+            return Err(StageError::new(
+                "INVALID_ARGUMENT",
+                format!("{path}.shape.target"),
+                format!("decal entity '{}' cannot target itself", entity.id),
+                "reference a different target entity id",
+            ));
+        }
         if !seen.insert(entity.id.as_str()) {
             return Err(StageError::new(
                 "DUPLICATE_ID",
@@ -5253,6 +6374,7 @@ fn apply_single_op(
     spec: &mut SceneSpec,
     meshes: &mut HashMap<String, Geometry>,
     hdr_env: &mut Option<(Texture, TextureSampler)>,
+    ibl_prefilter: &mut Option<IblPrefilter>,
     op: &StageOp,
     path: &str,
 ) -> Result<(), StageError> {
@@ -5321,7 +6443,16 @@ fn apply_single_op(
         | StageOp::ClearLights
         | StageOp::ClipPlanes { .. }
         | StageOp::HdrStudio { .. }
-        | StageOp::ShadowSize { .. } => apply_env_op(spec, hdr_env, op, path)?,
+        | StageOp::ShadowSize { .. }
+        | StageOp::AreaLight { .. }
+        | StageOp::ShadowCascades { .. }
+        | StageOp::PointShadow { .. }
+        | StageOp::Ssr { .. }
+        | StageOp::Oit { .. }
+        | StageOp::BloomMipLevels { .. }
+        | StageOp::SetCustomShader { .. }
+        | StageOp::ClearCustomShader { .. }
+        | StageOp::SetPostShader { .. } => apply_env_op(spec, hdr_env, ibl_prefilter, op, path)?,
     }
     Ok(())
 }
@@ -5329,6 +6460,7 @@ fn apply_single_op(
 fn apply_env_op(
     spec: &mut SceneSpec,
     hdr_env: &mut Option<(Texture, TextureSampler)>,
+    ibl_prefilter: &mut Option<IblPrefilter>,
     op: &StageOp,
     path: &str,
 ) -> Result<(), StageError> {
@@ -5337,6 +6469,7 @@ fn apply_env_op(
             validate_environment(environment, path)?;
             if environment.hdr_env_texture.is_none() {
                 *hdr_env = None;
+                *ibl_prefilter = None;
                 spec.hdr_studio = false;
             }
             spec.environment = environment.clone();
@@ -5354,7 +6487,9 @@ fn apply_env_op(
             rotation,
         } => {
             validate_hdr_params(*intensity, *rotation, path)?;
-            *hdr_env = Some(generate_studio_hdr(128, 64).to_rgbm_texture_with_sampler());
+            let studio = generate_studio_hdr(128, 64);
+            *hdr_env = Some(studio.to_rgbm_texture_with_sampler());
+            *ibl_prefilter = Some(studio.build_pmrem_atlas(128, 64, PMREM_MIPS));
             spec.hdr_studio = true;
             spec.environment.hdr_env_texture = Some(0);
             spec.environment.hdr_env_intensity = *intensity;
@@ -5365,6 +6500,66 @@ fn apply_env_op(
             env.shadow_map_size = *size;
             validate_environment(&env, path)?;
             spec.environment = env;
+        }
+        StageOp::AreaLight {
+            position,
+            direction,
+            right,
+            up,
+            width,
+            height,
+            color,
+            intensity,
+        } => {
+            let (r, u) = area_light_basis(*direction, *right, *up);
+            let light = SceneLight::rect_area(
+                *position, *direction, r, u, *width, *height, *color, *intensity,
+            );
+            append_validated_light(spec, light, path)?;
+        }
+        StageOp::ShadowCascades { count } => {
+            let mut env = spec.environment.clone();
+            env.shadow_cascades = *count;
+            validate_environment(&env, path)?;
+            spec.environment = env;
+        }
+        StageOp::PointShadow { index } => {
+            let mut env = spec.environment.clone();
+            env.point_shadow_index = *index;
+            validate_environment(&env, path)?;
+            spec.environment = env;
+        }
+        StageOp::Ssr {
+            intensity,
+            max_steps,
+        } => {
+            let mut env = spec.environment.clone();
+            env.ssr_intensity = *intensity;
+            if let Some(steps) = *max_steps {
+                env.ssr_max_steps = steps;
+            }
+            validate_environment(&env, path)?;
+            spec.environment = env;
+        }
+        StageOp::Oit { enabled } => spec.environment.oit_enabled = *enabled,
+        StageOp::BloomMipLevels { levels } => {
+            let mut env = spec.environment.clone();
+            env.bloom_mip_levels = *levels;
+            validate_environment(&env, path)?;
+            spec.environment = env;
+        }
+        StageOp::SetCustomShader { slot, graph } => {
+            validate_custom_shader_graph(*slot, graph, path)?;
+            spec.custom_shaders.insert(*slot, graph.clone());
+        }
+        StageOp::ClearCustomShader { slot } => {
+            spec.custom_shaders.remove(slot);
+        }
+        StageOp::SetPostShader { graph } => {
+            if let Some(g) = graph {
+                validate_post_shader_graph(g, path)?;
+            }
+            spec.post_shader.clone_from(graph);
         }
         _ => {}
     }
@@ -5381,7 +6576,7 @@ fn append_validated_light(
             "INVALID_ENVIRONMENT",
             format!("{path}.light"),
             err.to_string(),
-            "provide valid finite light parameters with non-zero direction and positive range/cone",
+            "provide valid finite light parameters with non-zero direction and positive range/cone/area",
         )
     })?;
     if spec.environment.lights.len() >= MAX_SCENE_LIGHTS {
@@ -5389,7 +6584,7 @@ fn append_validated_light(
             "INVALID_ENVIRONMENT",
             format!("{path}.light"),
             format!("too many scene lights (max {MAX_SCENE_LIGHTS})"),
-            "limit dynamic lights to 16 or call ClearLights first",
+            format!("limit dynamic lights to {MAX_SCENE_LIGHTS} or call ClearLights first"),
         ));
     }
     spec.environment.lights.push(light);
@@ -5428,7 +6623,7 @@ fn apply_focus_op(
     let geom = if let Some(custom) = meshes.get(id) {
         custom
     } else {
-        owned_geom = build_entity_geometry(entity, path)?;
+        owned_geom = build_entity_geometry_for_stage(&spec.entities, meshes, &hier, entity, path)?;
         &owned_geom
     };
     let (world_min, world_max) = transformed_vertex_aabb(geom, transform);
@@ -6931,5 +8126,189 @@ mod tests {
         assert!((scene_hdr.environment.hdr_env_intensity - 1.8).abs() < 1e-5);
         stage.clear_clip_planes();
         assert!(stage.environment().clip_planes.is_empty());
+    }
+
+    #[test]
+    fn apex_v1_text3d_decal_area_ksl_and_stage_ops_work() {
+        let mut stage = Stage::new();
+        stage
+            .spawn(EntitySpec::new("wall", ShapeSpec::box_xyz(2.0, 2.0, 0.5)).at([0.0, 1.0, 0.0]))
+            .expect("wall")
+            .spawn_text_3d("logo", "KOMYO", 1.0, 0.2, 0.02)
+            .expect("text3d");
+
+        let logo_mesh = stage.entity_mesh("logo").expect("logo mesh");
+        assert!(crate::mesh_ops::check_manifold(&logo_mesh).watertight);
+        let (logo_min, _) = stage.entity_world_bounds("logo").expect("logo bounds");
+        assert!(logo_min[1].abs() < 1e-4, "text3d must be grounded at y=0");
+
+        stage
+            .project_decal_entity(
+                "badge",
+                "wall",
+                [0.0, 1.0, 0.25],
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0],
+                [0.8, 0.8, 0.2],
+                0.005,
+            )
+            .expect("decal");
+        let badge = stage.entity_mesh("badge").expect("badge mesh");
+        assert!(!badge.indices.is_empty());
+
+        let area_idx = stage
+            .add_area_light(
+                [0.0, 3.0, 2.0],
+                [0.0, -1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0],
+                3.0,
+                1.0,
+                [1.0, 0.95, 0.9],
+                6.0,
+            )
+            .expect("area light");
+        assert_eq!(area_idx, 0);
+        assert_eq!(stage.environment().lights[0].kind, crate::LightKind::Area);
+
+        stage
+            .set_shadow_cascades(3)
+            .expect("cascades")
+            .set_point_shadow(Some(0))
+            .expect("point shadow")
+            .set_ssr(0.65, Some(32))
+            .expect("ssr")
+            .set_oit(true)
+            .set_bloom_mip_levels(4)
+            .expect("bloom mips");
+
+        let plasma = crate::ksl::preset_graph("plasma").expect("plasma");
+        let crt = crate::ksl::preset_graph("retro_crt").expect("retro_crt");
+        stage.set_custom_shader(2, plasma).expect("custom shader");
+        stage.set_post_shader(Some(crt)).expect("post shader");
+        let custom_mat = CustomMaterialSpec {
+            custom_shader: Some(2),
+            custom_params: Some([1.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            ..CustomMaterialSpec::default()
+        };
+        stage
+            .apply_ops(&[StageOp::SetMaterial {
+                id: "logo".into(),
+                material: MaterialSpec::Custom(custom_mat),
+            }])
+            .expect("apply custom shader material");
+
+        let crt_as_mat = crate::ksl::preset_graph("retro_crt").expect("retro_crt");
+        let bad_err = stage
+            .set_custom_shader(3, crt_as_mat)
+            .expect_err("post graph in material slot must fail");
+        assert_eq!(bad_err.code, "INVALID_SHADER");
+
+        let built = stage.build_scene_with_ibl().expect("build_scene_with_ibl");
+        built.scene.validate().expect("scene validates");
+        assert!(built.custom_shaders.contains_key(&2));
+        let has_shader_mat = built
+            .scene
+            .materials
+            .iter()
+            .any(|m| m.custom_shader == Some(2) && (m.custom_params[0] - 1.5).abs() < 1e-5);
+        assert!(has_shader_mat);
+        let env = &built.scene.environment;
+        assert_eq!(env.shadow_cascades, 3);
+        assert_eq!(env.point_shadow_index, Some(0));
+        assert!((env.ssr_intensity - 0.65).abs() < 1e-5);
+        assert!(env.oit_enabled);
+        assert_eq!(env.bloom_mip_levels, 4);
+
+        let json = stage.to_json().expect("to_json");
+        let reparsed = Stage::from_json(&json).expect("from_json");
+        assert_eq!(reparsed.custom_shaders().len(), 1);
+        assert!(reparsed.post_shader().is_some());
+        let reparsed_badge = reparsed.entity_mesh("badge").expect("reparsed decal");
+        assert!(!reparsed_badge.indices.is_empty());
+        reparsed.build_scene().expect("reparsed build_scene");
+    }
+
+    #[test]
+    fn apex_v1_exr_assets_128_lights_and_ops_json_work() {
+        let mut stage = Stage::new();
+
+        // Load OpenEXR HDR environment -> populates RGBM texture + SH9 + 5-mip PMREM.
+        let exr_bytes = crate::hdr::encode_exr_hdr(&generate_studio_hdr(16, 8));
+        stage
+            .load_exr_bytes(&exr_bytes, 1.4, 0.2)
+            .expect("load_exr_bytes");
+        let prefilter = stage.ibl_prefilter().expect("ibl prefilter populated");
+        assert_eq!(prefilter.mip_count, PMREM_MIPS);
+
+        // Load OBJ, ASCII STL, and ASCII PLY assets via load_asset_bytes.
+        let obj = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        let stl = b"solid tri\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid tri\n";
+        let ply = b"ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+        stage
+            .load_asset_bytes("mesh_obj", obj, "obj")
+            .expect("load obj");
+        stage
+            .load_asset_bytes("mesh_stl", stl, ".stl")
+            .expect("load stl");
+        stage
+            .load_asset_bytes("mesh_ply", ply, "PLY")
+            .expect("load ply");
+
+        let built = stage.build_scene_with_ibl().expect("build_scene_with_ibl");
+        built.scene.validate().expect("scene validates");
+        assert!(built.ibl_prefilter.is_some());
+
+        // JSON round-trip clears dangling binary HDR texture index cleanly.
+        let reparsed = Stage::from_json(&stage.to_json().expect("to_json")).expect("from_json");
+        reparsed.build_scene().expect("reparsed build_scene");
+
+        // Verify 128-light capacity (MAX_SCENE_LIGHTS = 128) and 129th light rejection.
+        for idx in 0..MAX_SCENE_LIGHTS {
+            #[allow(clippy::cast_precision_loss)]
+            let x = (idx as f32) * 0.25;
+            stage
+                .add_light(SceneLight::point([x, 2.0, 0.0], [1.0, 1.0, 1.0], 1.0, 5.0))
+                .expect("add light within 128 budget");
+        }
+        assert_eq!(stage.environment().lights.len(), MAX_SCENE_LIGHTS);
+        assert_eq!(
+            stage
+                .add_light(SceneLight::point(
+                    [0.0, 2.0, 0.0],
+                    [1.0, 1.0, 1.0],
+                    1.0,
+                    5.0
+                ))
+                .expect_err("129th light must fail")
+                .code,
+            "INVALID_ENVIRONMENT"
+        );
+
+        // Verify new StageOp JSON variants.
+        let mut ops_stage = Stage::new();
+        ops_stage
+            .apply_ops_json(
+                r#"[
+                    { "op": "spawn", "id": "t", "shape": { "type": "text3d", "text": "HI", "height": 1.0, "depth": 0.2, "bevel": 0.01 } },
+                    { "op": "area_light", "position": [0, 3, 2], "direction": [0, -1, 0], "width": 2.0, "height": 1.0, "color": [1, 1, 1], "intensity": 5.0 },
+                    { "op": "shadow_cascades", "count": 3 },
+                    { "op": "point_shadow", "index": 0 },
+                    { "op": "ssr", "intensity": 0.5, "max_steps": 24 },
+                    { "op": "oit", "enabled": true },
+                    { "op": "bloom_mip_levels", "levels": 5 }
+                ]"#,
+            )
+            .expect("apex StageOps");
+        assert_eq!(ops_stage.environment().lights.len(), 1);
+        assert_eq!(
+            ops_stage.environment().lights[0].kind,
+            crate::LightKind::Area
+        );
+        assert_eq!(ops_stage.environment().shadow_cascades, 3);
+        assert_eq!(ops_stage.environment().point_shadow_index, Some(0));
+        assert!((ops_stage.environment().ssr_intensity - 0.5).abs() < 1e-5);
+        assert!(ops_stage.environment().oit_enabled);
+        assert_eq!(ops_stage.environment().bloom_mip_levels, 5);
     }
 }

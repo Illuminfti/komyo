@@ -621,12 +621,15 @@ export function importThree(viewer, scene) {
   const canPhysical = typeof viewer.setMaterialPhysical === 'function';
   const canLines = typeof viewer.setLineBatch === 'function';
   const canSprites = typeof viewer.setSpriteBatch === 'function';
+  const canGpuMorph = typeof viewer.setMorphTargets === 'function' && typeof viewer.setMorphWeights === 'function';
   const description = { geometries: [], materials: [], textures: [], instances: [] };
   const images = maps(description, warn);
   const material = materials(description, images, warn, canPhysical);
   const geometry = new Map(), parts = [];
   const simpleMeshes = [], simpleOffsets = [];
   const instancedMeshes = [], instancedOffsets = [], instancedCounts = [];
+  const batchedMeshes = [];
+  const gpuMorphEntries = [];
   const poseMeshes = [], poseSources = [], poseStarts = [];
   const lineObjects = [], spriteEntries = [], pointsEntries = [];
   const extractedLights = [];
@@ -717,9 +720,9 @@ export function importThree(viewer, scene) {
           ambientGround[1] += Math.max(0, g?.g ?? 1) * intensity;
           ambientGround[2] += Math.max(0, g?.b ?? 1) * intensity;
           hasAmbient = true;
-        } else if (mesh.isDirectionalLight || mesh.isPointLight || mesh.isSpotLight) {
-          if (extractedLights.length >= 16) {
-            warn('Scene has more than 16 lights; extra lights were ignored.');
+        } else if (mesh.isDirectionalLight || mesh.isPointLight || mesh.isSpotLight || mesh.isRectAreaLight) {
+          if (extractedLights.length >= 128) {
+            warn('Scene has more than 128 lights; extra lights were ignored.');
           } else {
             mesh.updateWorldMatrix(true, false);
             const pe = mesh.matrixWorld.elements;
@@ -739,6 +742,27 @@ export function importThree(viewer, scene) {
                 color: rgb,
                 intensity,
                 range,
+              });
+            } else if (mesh.isRectAreaLight) {
+              const sx = Math.hypot(pe[0], pe[1], pe[2]) || 1;
+              const sy = Math.hypot(pe[4], pe[5], pe[6]) || 1;
+              const sz = Math.hypot(pe[8], pe[9], pe[10]) || 1;
+              const areaRight = [pe[0] / sx, pe[1] / sx, pe[2] / sx];
+              const areaUp = [pe[4] / sy, pe[5] / sy, pe[6] / sy];
+              const direction = [-pe[8] / sz, -pe[9] / sz, -pe[10] / sz];
+              const areaWidth = Math.max(1e-3, (Number.isFinite(mesh.width) ? mesh.width : 1) * sx);
+              const areaHeight = Math.max(1e-3, (Number.isFinite(mesh.height) ? mesh.height : 1) * sy);
+              extractedLights.push({
+                kind: 'area',
+                position: [pe[12], pe[13], pe[14]],
+                direction,
+                color: rgb,
+                intensity,
+                range: 50,
+                area_width: areaWidth,
+                area_height: areaHeight,
+                area_right: areaRight,
+                area_up: areaUp,
               });
             } else {
               mesh.target?.updateWorldMatrix(true, false);
@@ -764,7 +788,56 @@ export function importThree(viewer, scene) {
       return;
     }
     if (mesh.isBatchedMesh) {
-      warn('Lines, sprites, points and BatchedMesh are skipped.');
+      const g = mesh.geometry;
+      const attr = g?.attributes;
+      const overrideMat = canEnv && scene.overrideMaterial ? scene.overrideMaterial : null;
+      const matSource = overrideMat || (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material);
+      const instInfo = mesh._instanceInfo;
+      const geomInfo = mesh._geometryInfo;
+      if (!attr?.position || !matSource || matSource.visible === false || !Array.isArray(instInfo) || !Array.isArray(geomInfo)) {
+        return;
+      }
+      const colors = matSource.vertexColors ? attr.color : null;
+      const colorData = mesh._colorsTexture?.image?.data || null;
+      const colorTint = colorData ? {
+        getX: idx => colorData[idx * 4],
+        getY: idx => colorData[idx * 4 + 1],
+        getZ: idx => colorData[idx * 4 + 2],
+      } : null;
+      const sharedMatId = colorTint ? null : material(matSource);
+      const localGeomIds = new Map();
+      const activeIds = [];
+      const baseOffset = description.instances.length * 16;
+      for (let instId = 0; instId < instInfo.length; instId++) {
+        const info = instInfo[instId];
+        if (!info || !info.active || !info.visible) continue;
+        const gIdx = info.geometryIndex;
+        const gi = geomInfo[gIdx];
+        if (!gi || gi.active === false) continue;
+        let mappedGeomId = localGeomIds.get(gIdx);
+        if (mappedGeomId === undefined) {
+          const rawStart = g.index ? gi.start : gi.vertexStart;
+          const rawCount = g.index ? gi.count : gi.vertexCount;
+          const length = rawCount - (rawCount % 3);
+          if (length <= 0) continue;
+          const part = primitive(mesh, rawStart, length, colors, false, warn);
+          parts.push(part);
+          numFloats += part.vertices.length;
+          numIndices += length;
+          mappedGeomId = description.geometries.push({
+            vertex_count: part.source.length,
+            index_count: length,
+          }) - 1;
+          localGeomIds.set(gIdx, mappedGeomId);
+        }
+        if (description.instances.length + 1 > 1_000_000) throw Error('Too many instances.');
+        const matId = sharedMatId !== null ? sharedMatId : material(matSource, colorTint, instId);
+        description.instances.push({ geometry: mappedGeomId, material: matId });
+        activeIds.push(instId);
+      }
+      if (activeIds.length > 0) {
+        batchedMeshes.push({ mesh, instanceIds: Uint32Array.from(activeIds), offset: baseOffset });
+      }
       return;
     }
     if (mesh.isLine) {
@@ -801,8 +874,10 @@ export function importThree(viewer, scene) {
       throw Error('Invalid instance count.');
     }
     if (mesh.morphTexture) warn('Per-instance morph weights are ignored.');
-    const animated = mesh.isSkinnedMesh || (!mesh.isInstancedMesh && g.morphAttributes?.position?.length > 0);
-    const owner = animated ? mesh : g;
+    const morphPosAttrs = (!mesh.isInstancedMesh && g.morphAttributes?.position?.length > 0) ? g.morphAttributes.position : null;
+    const useGpuMorph = Boolean(canGpuMorph && !mesh.isSkinnedMesh && morphPosAttrs && morphPosAttrs.length <= 8);
+    const animated = mesh.isSkinnedMesh || Boolean(morphPosAttrs && !useGpuMorph);
+    const owner = (animated || useGpuMorph) ? mesh : g;
     if (!geometry.has(owner)) geometry.set(owner, new Map());
     const variants = geometry.get(owner);
     const total = g.index?.count ?? attr.position.count;
@@ -831,9 +906,45 @@ export function importThree(viewer, scene) {
         parts.push(part);
         numFloats += part.vertices.length;
         numIndices += length;
-        variants.set(key, description.geometries.push({
+        const gId = description.geometries.push({
           vertex_count: part.source.length, index_count: length,
-        }) - 1);
+        }) - 1;
+        variants.set(key, gId);
+        if (useGpuMorph) {
+          const targetCount = morphPosAttrs.length;
+          const vCount = part.source.length;
+          const rel = Boolean(g.morphTargetsRelative);
+          const basePos = attr.position;
+          const baseNorm = attr.normal;
+          const posDeltas = new Float32Array(targetCount * vCount * 3);
+          const morphNormAttrs = g.morphAttributes?.normal?.length === targetCount && baseNorm ? g.morphAttributes.normal : null;
+          const normalDeltas = morphNormAttrs ? new Float32Array(targetCount * vCount * 3) : new Float32Array(0);
+          for (let t = 0; t < targetCount; t++) {
+            const mp = morphPosAttrs[t];
+            const mn = morphNormAttrs ? morphNormAttrs[t] : null;
+            const tOff = t * vCount * 3;
+            for (let vi = 0; vi < vCount; vi++) {
+              const srcIdx = part.source[vi];
+              const o = tOff + vi * 3;
+              posDeltas[o] = mp.getX(srcIdx) - (rel ? 0 : basePos.getX(srcIdx));
+              posDeltas[o + 1] = mp.getY(srcIdx) - (rel ? 0 : basePos.getY(srcIdx));
+              posDeltas[o + 2] = mp.getZ(srcIdx) - (rel ? 0 : basePos.getZ(srcIdx));
+              if (mn) {
+                normalDeltas[o] = mn.getX(srcIdx) - (rel ? 0 : baseNorm.getX(srcIdx));
+                normalDeltas[o + 1] = mn.getY(srcIdx) - (rel ? 0 : baseNorm.getY(srcIdx));
+                normalDeltas[o + 2] = mn.getZ(srcIdx) - (rel ? 0 : baseNorm.getZ(srcIdx));
+              }
+            }
+          }
+          gpuMorphEntries.push({
+            mesh,
+            geomId: gId,
+            targetCount,
+            posDeltas,
+            normalDeltas,
+            weights: new Float32Array(targetCount),
+          });
+        }
       }
       if (description.instances.length + count > 1_000_000) throw Error('Too many instances.');
       const offset = description.instances.length * 16;
@@ -882,11 +993,13 @@ export function importThree(viewer, scene) {
     j += part.indices.length;
   }
   const matrices = new Float32Array(description.instances.length * 16);
-  if (simpleMeshes.length === 0 && instancedMeshes.length === 0 && description.instances.length === 1) {
+  if (simpleMeshes.length === 0 && instancedMeshes.length === 0 && batchedMeshes.length === 0 && description.instances.length === 1) {
     matrices[0] = 1; matrices[5] = 1; matrices[10] = 1; matrices[15] = 1;
   }
   const simpleCount = simpleMeshes.length;
   const instancedCount = instancedMeshes.length;
+  const batchedCount = batchedMeshes.length;
+  const gpuMorphCount = gpuMorphEntries.length;
   const poseCount = poseMeshes.length;
   const simpleOffsetArr = Uint32Array.from(simpleOffsets);
   const instancedOffsetArr = Uint32Array.from(instancedOffsets);
@@ -918,6 +1031,7 @@ export function importThree(viewer, scene) {
     simpleNodeIdx = new Int32Array(simpleCount);
     for (let i = 0; i < simpleCount; i++) simpleNodeIdx[i] = registerNode(simpleMeshes[i]);
     for (let i = 0; i < instancedCount; i++) registerNode(instancedMeshes[i]);
+    for (let i = 0; i < batchedCount; i++) registerNode(batchedMeshes[i].mesh);
     const nodeCount = nodes.length;
     nodeParents = Int32Array.from(parentIdxList);
     hasChild = new Uint8Array(nodeCount);
@@ -926,7 +1040,7 @@ export function importThree(viewer, scene) {
       if (typeof nodes[k].quaternion?._x !== 'number') hasPrivateQuat = false;
       if (k > 0 && nodeParents[k] >= 0) hasChild[nodeParents[k]] = 1;
     }
-    if (instancedCount === 0 && !hasOverlays && simpleCount === nodeCount - 1 && hasPrivateQuat) {
+    if (instancedCount === 0 && batchedCount === 0 && gpuMorphCount === 0 && !hasOverlays && simpleCount === nodeCount - 1 && hasPrivateQuat) {
       isFlatDirect = true;
       for (let i = 0; i < simpleCount; i++) {
         if (simpleMeshes[i] !== nodes[i + 1] || simpleMeshes[i].parent !== scene || simpleOffsetArr[i] !== i * 16) {
@@ -990,6 +1104,57 @@ export function importThree(viewer, scene) {
           const b4 = src[s + 4], b5 = src[s + 5], b6 = src[s + 6], b7 = src[s + 7];
           const b8 = src[s + 8], b9 = src[s + 9], b10 = src[s + 10], b11 = src[s + 11];
           const b12 = src[s + 12], b13 = src[s + 13], b14 = src[s + 14], b15 = src[s + 15];
+          matrices[o] = w0 * b0 + w4 * b1 + w8 * b2 + w12 * b3;
+          matrices[o + 1] = w1 * b0 + w5 * b1 + w9 * b2 + w13 * b3;
+          matrices[o + 2] = w2 * b0 + w6 * b1 + w10 * b2 + w14 * b3;
+          matrices[o + 3] = w3 * b0 + w7 * b1 + w11 * b2 + w15 * b3;
+          matrices[o + 4] = w0 * b4 + w4 * b5 + w8 * b6 + w12 * b7;
+          matrices[o + 5] = w1 * b4 + w5 * b5 + w9 * b6 + w13 * b7;
+          matrices[o + 6] = w2 * b4 + w6 * b5 + w10 * b6 + w14 * b7;
+          matrices[o + 7] = w3 * b4 + w7 * b5 + w11 * b6 + w15 * b7;
+          matrices[o + 8] = w0 * b8 + w4 * b9 + w8 * b10 + w12 * b11;
+          matrices[o + 9] = w1 * b8 + w5 * b9 + w9 * b10 + w13 * b11;
+          matrices[o + 10] = w2 * b8 + w6 * b9 + w10 * b10 + w14 * b11;
+          matrices[o + 11] = w3 * b8 + w7 * b9 + w11 * b10 + w15 * b11;
+          matrices[o + 12] = w0 * b12 + w4 * b13 + w8 * b14 + w12 * b15;
+          matrices[o + 13] = w1 * b12 + w5 * b13 + w9 * b14 + w13 * b15;
+          matrices[o + 14] = w2 * b12 + w6 * b13 + w10 * b14 + w14 * b15;
+          matrices[o + 15] = w3 * b12 + w7 * b13 + w11 * b14 + w15 * b15;
+        }
+      }
+    }
+  }
+
+  function writeBatched() {
+    const tmpMat = { elements: new Float32Array(16) };
+    for (let k = 0; k < batchedCount; k++) {
+      const { mesh, instanceIds, offset } = batchedMeshes[k];
+      const texData = mesh._matricesTexture?.image?.data || null;
+      const w = mesh.matrixWorld.elements;
+      const wIdent = isIdentityMatrix(w);
+      const w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+      const w4 = w[4], w5 = w[5], w6 = w[6], w7 = w[7];
+      const w8 = w[8], w9 = w[9], w10 = w[10], w11 = w[11];
+      const w12 = w[12], w13 = w[13], w14 = w[14], w15 = w[15];
+      for (let i = 0; i < instanceIds.length; i++) {
+        const instId = instanceIds[i];
+        const o = offset + i * 16;
+        let b, s;
+        if (texData && (instId + 1) * 16 <= texData.length) {
+          b = texData;
+          s = instId * 16;
+        } else {
+          mesh.getMatrixAt(instId, tmpMat);
+          b = tmpMat.elements;
+          s = 0;
+        }
+        if (wIdent) {
+          for (let j = 0; j < 16; j++) matrices[o + j] = b[s + j];
+        } else {
+          const b0 = b[s], b1 = b[s + 1], b2 = b[s + 2], b3 = b[s + 3];
+          const b4 = b[s + 4], b5 = b[s + 5], b6 = b[s + 6], b7 = b[s + 7];
+          const b8 = b[s + 8], b9 = b[s + 9], b10 = b[s + 10], b11 = b[s + 11];
+          const b12 = b[s + 12], b13 = b[s + 13], b14 = b[s + 14], b15 = b[s + 15];
           matrices[o] = w0 * b0 + w4 * b1 + w8 * b2 + w12 * b3;
           matrices[o + 1] = w1 * b0 + w5 * b1 + w9 * b2 + w13 * b3;
           matrices[o + 2] = w2 * b0 + w6 * b1 + w10 * b2 + w14 * b3;
@@ -1128,6 +1293,7 @@ export function importThree(viewer, scene) {
         }
       }
       if (instancedCount > 0) writeInstanced();
+      if (batchedCount > 0) writeBatched();
       initialized = true;
       return;
     }
@@ -1137,6 +1303,7 @@ export function importThree(viewer, scene) {
       copyMatrix(simpleMeshes[i].matrixWorld.elements, matrices, simpleOffsetArr[i]);
     }
     if (instancedCount > 0) writeInstanced();
+    if (batchedCount > 0) writeBatched();
     for (let k = 0; k < poseCount; k++) {
       const mesh = poseMeshes[k], source = poseSources[k], start = poseStarts[k];
       for (let i = 0; i < source.length; i++) {
@@ -1236,7 +1403,32 @@ export function importThree(viewer, scene) {
       }
     }
   }
+  function syncGpuMorphs(force = false) {
+    if (gpuMorphCount === 0) return;
+    for (let k = 0; k < gpuMorphCount; k++) {
+      const entry = gpuMorphEntries[k];
+      const inf = entry.mesh.morphTargetInfluences;
+      let changed = force;
+      for (let t = 0; t < entry.targetCount; t++) {
+        const w = (inf && Number.isFinite(inf[t])) ? inf[t] : 0;
+        if (entry.weights[t] !== w) {
+          entry.weights[t] = w;
+          changed = true;
+        }
+      }
+      if (changed) {
+        viewer.setMorphWeights(entry.geomId, entry.weights);
+      }
+    }
+  }
   viewer.upload(JSON.stringify(description), vertices, indices, images.pack(), matrices);
+  if (gpuMorphCount > 0) {
+    for (let k = 0; k < gpuMorphCount; k++) {
+      const entry = gpuMorphEntries[k];
+      viewer.setMorphTargets(entry.geomId, entry.targetCount, entry.posDeltas, entry.normalDeltas);
+    }
+    syncGpuMorphs(true);
+  }
   if (hasOverlays) syncOverlays();
   if (canEnv && (extractedLights.length > 0 || hasAmbient || fogConfig !== null || bgConfig !== null || hdrEnvConfig !== null)) {
     const env = {};
@@ -1255,6 +1447,7 @@ export function importThree(viewer, scene) {
     update();
     viewer.setTransforms(matrices);
     if (poseCount > 0) viewer.setVertices(vertices);
+    if (gpuMorphCount > 0) syncGpuMorphs(false);
     if (hasOverlays) syncOverlays();
   }
   function syncFlat() {

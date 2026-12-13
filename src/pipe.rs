@@ -12,15 +12,18 @@ use std::f32::consts::TAU;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
+use crate::ksl::{KslGraph, KslKind, preset_graph};
 use crate::mesh_ops::{self, CsgOp, TopologyReport};
 use crate::primitives::MaterialPreset;
 use crate::stage::{
     CameraSpec, ColorSpec, CustomMaterialSpec, EntitySpec, MaterialSpec, ScaleSpec, ShapeSpec,
-    SheenSpec, Stage, StageError, StageOp, parse_stylized_mode, stylized_mode_name,
+    SheenSpec, Stage, StageError, StageOp, area_light_basis, parse_stylized_mode,
+    stylized_mode_name,
 };
 use crate::textures::ProceduralTexture;
 use crate::{
-    FogMode, IBL_NIGHT, IBL_SKY, IBL_STUDIO, IBL_SUNSET, SceneLight, SkyMode, TonemapMode,
+    FogMode, IBL_NIGHT, IBL_SKY, IBL_STUDIO, IBL_SUNSET, MAX_CUSTOM_SHADERS, SceneLight, SkyMode,
+    TonemapMode,
 };
 
 const DEFAULT_VIEWPORT: [u32; 2] = [1024, 768];
@@ -30,37 +33,29 @@ const DEFAULT_FRAME_AZ: f32 = 32.0;
 const DEFAULT_FRAME_EL: f32 = 20.0;
 const MAX_INSTANCING_COUNT: usize = 10_000;
 
-const COMPACT_SPEC: &str = r#"# Komyo-Pipe DSL (Declarative 3D Staging)
-Coords: RH, +Y up, +Z toward viewer, CCW front, YXZ Euler deg (unit="rad" for rad).
-Syntax: newline/`;` separates stmts; `#`/`//` comments; pipes wrap across newlines; `id = head | verb | ...` or standalone stmts.
-
+const COMPACT_SPEC: &str = r#"# Komyo-Pipe DSL (RH, +Y up, +Z viewer, CCW, YXZ deg; `;`/nl stmts; `#`/`//` comments; `id = head | verb`)
 Heads:
-- box(w=1,h=1,d=1) | rounded_box(w,h,d,r=0.1) | sphere(r=0.5,segs=32,rings=16) | capsule(r=0.35,h=1.6)
-- cylinder(r=0.5,h=1|r_top,r_bottom,h) | cone(r=0.5,h=1) | octahedron(r=0.5) | icosahedron(r=0.5)
-- torus(major=0.6,minor=0.2) | torus_knot(p=2,q=3,r=0.8,tube=0.2) | plane(w=10,d=10) | grid(size=10,divs=10) | ring(inner=0.3,outer=0.6)
-- tube(pts,r=0.1,closed=false) | lathe(pts,segs=32) | extrude(pts,depth=0.4,bevel=0.05) | terrain(size=20,divs=64,height=3,seed=1)
-- load("path.glb") | clone(id) | id
+- box(w,h,d) rounded_box(w,h,d,r) sphere(r,segs,rings) capsule(r,h) cylinder(r,h|rt,rb,h) cone(r,h) octahedron(r) icosahedron(r)
+- torus(major,minor) torus_knot(p,q,r,tube) plane(w,d) grid(size,divs) ring(in,out) tube(pts,r,closed) lathe(pts,segs) extrude(pts,d,bevel) terrain(size,divs,h,seed)
+- text3d("KOMYO",height=1,depth=0.2,bevel=0.02) decal(target,pos,normal,size) load("f.glb|obj|stl|ply") clone(id) id
 
-Placement & Instancing:
-- place(x,y,z) | rot(rx,ry,rz,unit="deg") | scale(s|sx,sy,sz) | look_at(x,y,z|target)
-- align_y0() | place_on(target) | snap_to(target,side="top"|"bottom"|"left"|"right"|"front"|"back",gap=0)
-- parent(target) | visible(bool) | lod(dist=10,ratio=0.4) | array(nx,ny,nz,step=(dx,dy,dz)) | scatter(count=8,radius=3,seed=1)
+Placement:
+- place(x,y,z) rot(rx,ry,rz,unit="deg|rad") scale(s|x,y,z) look_at(x,y,z|id) align_y0() place_on(id) snap_to(id,side="top|bottom|left|right|front|back",gap)
+- parent(id) visible(bool) lod(dist,ratio) array(nx,ny,nz,step) scatter(count,r,seed)
+- subdivide(n) simplify(ratio) smooth(iters,lambda) csg_union/csg_subtract/csg_intersect(other,res) weld(eps) recompute_normals() center() normalize_scale(s) check_manifold() play(clip,speed)
 
-Materials, Textures & Mesh Ops:
-- mat("preset"): brushed_titanium, matte_clay, anodized_dark, gold, chrome, glass, obsidian, ceramic, neon_cyan, neon_amber, car_paint, velvet, crystal, holographic
-- mat(color,metal,rough,emissive,alpha,clearcoat,clearcoat_roughness,sheen,sheen_roughness,transmission,ior,iridescence,anisotropy,specular,thickness,attenuation,attenuation_dist,style="pbr"|"toon"|"hologram"|"water"|"dissolve",style_param,time,double_sided,unlit,tex,tex_scale=1)
-- tex: carbon_fiber, wood, brick, marble, brushed_metal, hex_grid, concrete, checker
-- subdivide(levels=1) | simplify(ratio=0.5) | smooth(iters=3,lambda=0.4) | csg_union(other,res=36) | csg_subtract(other,res=36) | csg_intersect(other,res=36)
-- weld(eps=1e-5) | recompute_normals() | center() | normalize_scale(size=1) | check_manifold() | play(clip,speed=1)
+Materials & Shaders:
+- mat("preset"): brushed_titanium matte_clay anodized_dark gold chrome glass obsidian ceramic neon_cyan neon_amber car_paint velvet crystal holographic
+- mat(color,metal,rough,emissive,alpha,clearcoat,sheen,transmission,ior,iridescence,anisotropy,specular,thickness,attenuation,attenuation_dist,style="pbr|toon|hologram|water|dissolve",style_param,time,shader="plasma|energy_shield|lava"|slot,params=(...),tex,tex_scale,double_sided,unlit)
+- tex: carbon_fiber wood brick marble brushed_metal hex_grid concrete checker
 
-Lights, Env, Post-FX, Physics & Asserts:
-- light("studio"|"sunset"|"moon"|"ink") | dir_light(dir,color,intensity) | point_light(x,y,z,color,intensity,range) | spot_light(pos,dir,color,intensity,range,inner,outer)
-- sky("atmospheric"|"sunset"|"night"|"solid"|"studio",color) | fog("linear"|"exp2"|"none",color,near,far,density,height_falloff)
-- bloom(intensity=0.6,threshold=1,radius=1) | tonemap("agx"|"aces"|"neutral"|"reinhard",exposure=1,vignette=0,chromatic=0) | ibl("studio"|"sky"|"sunset"|"night",intensity=1)
-- ssao(intensity=0.7,radius=0.5) | dof(focus=5,aperture=0.25,max_blur=4) | grade(saturation=1.1,contrast=1.05,temperature=0.05) | fxaa(true) | shadow_softness(1.5) | settle_physics(steps=60)
-- clip_plane(nx,ny,nz,d) | hdr_studio(intensity=1,rot=0) | shadow_size(2048) | axes(size=1) | grid_lines(size=10,divs=10)
-- viewport(w,h) | camera(fov=38,eye,target) | frame(target,fill=0.62,az=32,el=20)
-- assert(...): in_view, clipped, grounded, watertight, manifold, healthy(), coverage, triangles, min_y, max_y, height, raycast_hits(origin,dir,entity). Ops: == != >= <= > < !
+Env, FX & Asserts:
+- light("studio|sunset|moon|ink") dir_light(dir,color,int) point_light(x,y,z,color,int,range) spot_light(pos,dir,color,int,range,in,out) area_light(pos,dir,width,height,color,intensity)
+- sky("atmospheric|sunset|night|solid|studio",color) fog("linear|exp2|none",color,near,far,density,height_falloff) ibl("studio|sky|sunset|night",int) hdr_studio(int,rot)
+- bloom(int,thresh,r) tonemap("agx|aces|neutral|reinhard",exp,vig,chrom) ssao(int,r) ssr(intensity=0.6) oit(true) dof(focus,ap,blur) grade(sat,con,temp) fxaa(true) post_shader("retro_crt")
+- shadow_softness(1.5) shadow_size(2048) shadow_cascades(3) point_shadow(0) clip_plane(nx,ny,nz,d) axes(size) grid_lines(size,divs) settle_physics(steps=60)
+- viewport(w,h) camera(fov=38,eye,target) frame(target,fill=0.62,az=32,el=20)
+- assert(...): in_view clipped grounded watertight manifold healthy() coverage triangles min_y max_y height raycast_hits(origin,dir,id); ops: == != >= <= > < !
 "#;
 
 /// Summary returned after evaluating a `Komyo-Pipe` script against a [`Stage`].
@@ -1701,7 +1696,7 @@ impl EvalContext {
         match call.name.as_str() {
             "box" | "sphere" | "cylinder" | "capsule" | "cone" | "torus" | "plane" | "grid"
             | "ring" | "octahedron" | "icosahedron" | "rounded_box" | "torus_knot" | "tube"
-            | "lathe" | "extrude" | "terrain" => {
+            | "lathe" | "extrude" | "terrain" | "text3d" | "text_3d" => {
                 let id = binding.map_or_else(|| self.next_anon_id(), ToOwned::to_owned);
                 let shape = parse_primitive_shape(call)?;
                 stage
@@ -1713,9 +1708,13 @@ impl EvalContext {
                     ids: vec![id],
                 })
             }
+            "decal" => {
+                let id = binding.map_or_else(|| self.next_anon_id(), ToOwned::to_owned);
+                self.spawn_decal(stage, &id, call)
+            }
             "load" => {
                 let id = binding.map_or_else(|| self.next_anon_id(), ToOwned::to_owned);
-                self.spawn_glb(stage, &id, call)
+                self.spawn_loaded_asset(stage, &id, call)
             }
             "clone" => {
                 let id = binding.map_or_else(|| self.next_anon_id(), ToOwned::to_owned);
@@ -1742,9 +1741,10 @@ impl EvalContext {
                 self.eval_light(stage, call)?;
                 Ok(PipeValue::Unit)
             }
-            "dir_light" | "point_light" | "spot_light" | "sky" | "fog" | "bloom" | "tonemap"
-            | "ibl" | "ssao" | "dof" | "grade" | "fxaa" | "shadow_softness" | "clip_plane"
-            | "hdr_studio" | "shadow_size" | "axes" | "grid_lines" => {
+            "dir_light" | "point_light" | "spot_light" | "area_light" | "sky" | "fog" | "bloom"
+            | "tonemap" | "ibl" | "ssao" | "ssr" | "oit" | "dof" | "grade" | "fxaa"
+            | "shadow_softness" | "shadow_cascades" | "point_shadow" | "clip_plane"
+            | "hdr_studio" | "shadow_size" | "post_shader" | "axes" | "grid_lines" => {
                 require_unbound(
                     binding,
                     call,
@@ -1787,7 +1787,7 @@ impl EvalContext {
                 "UNKNOWN_VERB",
                 call.span,
                 format!("unknown head verb '{other}()'"),
-                "use a primitive (box, rounded_box, sphere, cylinder, capsule, cone, torus, torus_knot, tube, lathe, extrude, terrain, plane, grid, ring, octahedron, icosahedron), load, clone, light, dir_light, point_light, spot_light, sky, fog, bloom, tonemap, ibl, ssao, dof, grade, fxaa, shadow_softness, clip_plane, hdr_studio, shadow_size, axes, grid_lines, settle_physics, camera, frame, or assert",
+                "use a primitive (box, rounded_box, sphere, cylinder, capsule, cone, torus, torus_knot, tube, lathe, extrude, terrain, text3d, plane, grid, ring, octahedron, icosahedron), decal, load, clone, light, dir_light, point_light, spot_light, area_light, sky, fog, bloom, tonemap, ibl, ssao, ssr, oit, dof, grade, fxaa, post_shader, shadow_softness, shadow_cascades, point_shadow, clip_plane, hdr_studio, shadow_size, axes, grid_lines, settle_physics, camera, frame, or assert",
             )),
         }
     }
@@ -1837,7 +1837,76 @@ impl EvalContext {
     // Asset loading and cloning
     // -----------------------------------------------------------------------
 
-    fn spawn_glb(
+    fn spawn_decal(
+        &mut self,
+        stage: &mut Stage,
+        id: &str,
+        call: &Call,
+    ) -> Result<PipeValue, StageError> {
+        let mut av = ArgView::new(call)?;
+        let target = av
+            .str_or_ident_opt(Some(0), &["target", "on", "entity"])?
+            .ok_or_else(|| {
+                pipe_err(
+                    "INVALID_ARGUMENT",
+                    call.span,
+                    "decal() requires a target entity id",
+                    "call decal(wall, pos=(0, 1, 0.5), normal=(0, 0, 1), size=(0.8, 0.8, 0.2))",
+                )
+            })?;
+        let center = if let Some(arg) = av.take_arg(Some(1), &["pos", "center", "at"]) {
+            expr_as_vec3_exact(&arg.value, "decal")?
+        } else {
+            self.group_center(stage, &target, call.span)?
+        };
+        let normal = if let Some(arg) = av.take_arg(Some(2), &["normal", "n", "dir"]) {
+            expr_as_vec3_exact(&arg.value, "decal")?
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let size = if let Some(arg) = av.take_arg(Some(3), &["size", "scale"]) {
+            expr_as_vec3(&arg.value, "decal")?
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        let up = if let Some(u) = av.vec3_named(&["up"])? {
+            u
+        } else if Vec3::from_array(normal).normalize_or_zero().y.abs() > 0.99 {
+            [0.0, 0.0, -1.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let offset = av
+            .f32_opt(None, &["offset", "surface_offset", "bias"])?
+            .unwrap_or(0.005);
+        av.finish(&[
+            "target",
+            "on",
+            "entity",
+            "pos",
+            "center",
+            "at",
+            "normal",
+            "n",
+            "dir",
+            "size",
+            "scale",
+            "up",
+            "offset",
+            "surface_offset",
+            "bias",
+        ])?;
+        stage
+            .project_decal_entity(id, &target, center, normal, up, size, offset)
+            .map_err(|e| attach_span(e, call.span))?;
+        self.report.entities_created.push(id.to_owned());
+        Ok(PipeValue::Entities {
+            anchor: id.to_owned(),
+            ids: vec![id.to_owned()],
+        })
+    }
+
+    fn spawn_loaded_asset(
         &mut self,
         stage: &mut Stage,
         id: &str,
@@ -1850,20 +1919,21 @@ impl EvalContext {
                 pipe_err(
                     "INVALID_ARGUMENT",
                     call.span,
-                    "load() requires a GLB file path",
-                    "pass a quoted path such as load(\"assets/hero.glb\")",
+                    "load() requires a 3D asset file path (.glb, .obj, .stl, or .ply)",
+                    "pass a quoted path such as load(\"assets/hero.glb\") or load(\"part.obj\")",
                 )
             })?;
-        av.finish(&["path", "file", "src"])?;
+        let fmt_override = av.str_or_ident_opt(None, &["format", "fmt", "type"])?;
+        av.finish(&["path", "file", "src", "format", "fmt", "type"])?;
 
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (self, stage, id, path);
+            let _ = (self, stage, id, path, fmt_override);
             Err(pipe_err(
                 "UNSUPPORTED_IN_WASM",
                 call.span,
                 "load() filesystem access is unavailable on wasm32",
-                "preload the GLB in JS via stage.addGlb(...) before invoking Pipe verbs",
+                "preload the asset in JS via stage.addGlb(...) or stage.loadAsset(...) before invoking Pipe verbs",
             ))
         }
 
@@ -1873,26 +1943,57 @@ impl EvalContext {
                 pipe_err(
                     "LOAD_FAILED",
                     call.span,
-                    format!("failed to read GLB '{path}': {err}"),
+                    format!("failed to read asset '{path}': {err}"),
                     "check that the file path exists and is readable",
                 )
             })?;
-            let scene = crate::from_glb(&bytes).map_err(|err| {
-                pipe_err(
-                    "LOAD_FAILED",
-                    call.span,
-                    format!("failed to parse GLB '{path}': {err}"),
-                    "ensure the file is a valid binary glTF 2.0 (.glb) asset",
-                )
-            })?;
-            let (merged, mat_spec) = merge_scene_to_geometry(&scene, call.span)?;
-            let mut entity = EntitySpec::new(id, ShapeSpec::cube(1.0));
-            if let Some(m) = mat_spec {
-                entity.material = m;
+            let ext = fmt_override
+                .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                .or_else(|| {
+                    std::path::Path::new(&path)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase)
+                });
+            let format = match ext.as_deref() {
+                Some(f @ ("glb" | "obj" | "stl" | "ply")) => f,
+                _ if bytes.starts_with(b"glTF") => "glb",
+                other => {
+                    return Err(pipe_err(
+                        "LOAD_FAILED",
+                        call.span,
+                        format!(
+                            "unsupported asset extension '{}' for '{path}'",
+                            other.unwrap_or("none")
+                        ),
+                        "load a .glb, .obj, .stl, or .ply file (or specify format=\"obj\"|\"stl\"|\"ply\"|\"glb\")",
+                    ));
+                }
+            };
+            if format == "obj"
+                && let Some(mtl_bytes) = read_sibling_mtl(&path, &bytes)
+            {
+                let scene = crate::assets::load_obj(&bytes, Some(&mtl_bytes)).map_err(|err| {
+                    pipe_err(
+                        "LOAD_FAILED",
+                        call.span,
+                        format!("failed to parse OBJ '{path}': {err}"),
+                        "verify the OBJ/MTL syntax is valid",
+                    )
+                })?;
+                let (merged, mat_spec) = merge_scene_to_geometry(&scene, call.span)?;
+                let mut entity = EntitySpec::new(id, ShapeSpec::cube(1.0));
+                if let Some(m) = mat_spec {
+                    entity.material = m;
+                }
+                stage
+                    .spawn_mesh(entity, merged)
+                    .map_err(|e| attach_span(e, call.span))?;
+            } else {
+                stage
+                    .load_asset_bytes(id, &bytes, format)
+                    .map_err(|e| attach_span(e, call.span))?;
             }
-            stage
-                .spawn_mesh(entity, merged)
-                .map_err(|e| attach_span(e, call.span))?;
             self.report.entities_created.push(id.to_owned());
             Ok(PipeValue::Entities {
                 anchor: id.to_owned(),
@@ -1931,7 +2032,7 @@ impl EvalContext {
     ) -> Result<PipeValue, StageError> {
         match call.name.as_str() {
             "mat" => {
-                let mat_spec = parse_material_call(call)?;
+                let mat_spec = parse_material_call(stage, call)?;
                 let ops: Vec<StageOp> = ids
                     .iter()
                     .map(|id| StageOp::SetMaterial {
@@ -2979,6 +3080,7 @@ fn parse_primitive_shape(call: &Call) -> Result<ShapeSpec, StageError> {
         "lathe" => parse_lathe_shape(&mut av, call.span),
         "extrude" => parse_extrude_shape(&mut av, call.span),
         "terrain" => parse_terrain_shape(&mut av),
+        "text3d" | "text_3d" => parse_text3d_shape(&mut av, call.span),
         "sphere" => {
             let radius = av.f32_opt(Some(0), &["r", "radius"])?.unwrap_or(0.5);
             let segments = av.u32_opt(Some(1), &["segments", "segs"])?.unwrap_or(32);
@@ -3297,6 +3399,31 @@ fn parse_terrain_shape(av: &mut ArgView<'_>) -> Result<ShapeSpec, StageError> {
         height,
         seed,
         octaves,
+    })
+}
+
+fn parse_text3d_shape(av: &mut ArgView<'_>, span: Span) -> Result<ShapeSpec, StageError> {
+    let text = av
+        .str_or_ident_opt(Some(0), &["text", "str", "label"])?
+        .ok_or_else(|| {
+            pipe_err(
+                "INVALID_ARGUMENT",
+                span,
+                "text3d() requires a text string",
+                "call text3d(\"KOMYO\", height=1, depth=0.2, bevel=0.02)",
+            )
+        })?;
+    let height = av.f32_opt(Some(1), &["height", "h"])?.unwrap_or(1.0);
+    let depth = av.f32_opt(Some(2), &["depth", "d"])?.unwrap_or(0.2);
+    let bevel = av.f32_opt(Some(3), &["bevel", "b"])?.unwrap_or(0.02);
+    av.finish(&[
+        "text", "str", "label", "height", "h", "depth", "d", "bevel", "b",
+    ])?;
+    Ok(ShapeSpec::Text3d {
+        text,
+        height,
+        depth,
+        bevel,
     })
 }
 
@@ -3672,6 +3799,8 @@ struct MatOverrides<'a> {
     time: Option<f32>,
     tex: Option<String>,
     tex_scale: Option<f32>,
+    shader: Option<&'a Arg>,
+    params: Option<&'a Arg>,
 }
 
 const MAT_ALLOWED_NAMED: &[&str] = &[
@@ -3726,6 +3855,10 @@ const MAT_ALLOWED_NAMED: &[&str] = &[
     "tex_scale",
     "texture_scale",
     "uv_scale",
+    "shader",
+    "custom_shader",
+    "params",
+    "custom_params",
 ];
 
 impl MatOverrides<'_> {
@@ -3758,6 +3891,8 @@ impl MatOverrides<'_> {
             && self.time.is_none()
             && self.tex.is_none()
             && self.tex_scale.is_none()
+            && self.shader.is_none()
+            && self.params.is_none()
     }
 }
 
@@ -3795,6 +3930,12 @@ fn material_to_custom_spec(
         time_phase: Some(mat.time_phase),
         texture: tex,
         texture_scale: tex_scale,
+        custom_shader: mat.custom_shader,
+        custom_params: mat
+            .custom_params
+            .iter()
+            .any(|&v| v.abs() > 0.0)
+            .then_some(mat.custom_params),
     }
 }
 
@@ -3988,7 +4129,99 @@ fn validate_procedural_tex_override(ov: &MatOverrides<'_>, span: Span) -> Result
     Ok(())
 }
 
+fn apply_custom_shader_overrides(
+    stage: &mut Stage,
+    mat: &mut crate::Material,
+    ov: &MatOverrides<'_>,
+) -> Result<(), StageError> {
+    if let Some(arg) = ov.shader {
+        match &arg.value {
+            Expr::Number(n, s) => {
+                let slot = f64_to_u32(*n, *s, "mat shader slot")?;
+                if slot >= MAX_CUSTOM_SHADERS {
+                    return Err(pipe_err(
+                        "INVALID_MATERIAL",
+                        *s,
+                        format!("mat shader slot must be in 0..{MAX_CUSTOM_SHADERS}, got {slot}"),
+                        "use an integer shader slot in 0..15 or a preset name (\"plasma\", \"energy_shield\", \"lava\")",
+                    ));
+                }
+                mat.custom_shader = Some(slot);
+            }
+            Expr::Str(raw, s) | Expr::Ident(raw, s) => {
+                let key = raw.trim().to_ascii_lowercase();
+                if matches!(key.as_str(), "none" | "off" | "clear") {
+                    mat.custom_shader = None;
+                } else {
+                    let graph = preset_graph(&key).ok_or_else(|| {
+                        pipe_err(
+                            "INVALID_MATERIAL",
+                            *s,
+                            format!("unknown mat shader preset '{raw}'"),
+                            "use \"plasma\", \"energy_shield\", \"lava\", or an integer slot 0..15",
+                        )
+                    })?;
+                    if graph.kind != KslKind::Material {
+                        return Err(pipe_err(
+                            "INVALID_MATERIAL",
+                            *s,
+                            format!(
+                                "shader preset '{raw}' is a post-process shader, not a material shader"
+                            ),
+                            "use post_shader(\"retro_crt\") for post-process shaders, or \"plasma\"|\"energy_shield\"|\"lava\" for mat()",
+                        ));
+                    }
+                    let slot = stage
+                        .register_custom_shader_auto(graph)
+                        .map_err(|e| attach_span(e, *s))?;
+                    mat.custom_shader = Some(slot);
+                }
+            }
+            _ => {
+                return Err(pipe_err(
+                    "INVALID_MATERIAL",
+                    arg.span,
+                    "mat shader expects a preset name or integer slot (0..15)",
+                    "pass shader=\"plasma\", shader=\"energy_shield\", shader=\"lava\", or shader=0",
+                ));
+            }
+        }
+    }
+    if let Some(arg) = ov.params {
+        let mut params = [0.0_f32; 8];
+        match &arg.value {
+            Expr::Number(_, _) => {
+                params[0] = expr_as_f32(&arg.value, "mat")?;
+            }
+            Expr::Tuple(items, s) => {
+                if items.len() > 8 {
+                    return Err(pipe_err(
+                        "INVALID_MATERIAL",
+                        *s,
+                        format!("mat params accepts at most 8 floats, got {}", items.len()),
+                        "pass up to 8 floats in params=(p0, p1, ...)",
+                    ));
+                }
+                for (slot, item) in params.iter_mut().zip(items) {
+                    *slot = expr_as_f32(item, "mat")?;
+                }
+            }
+            _ => {
+                return Err(pipe_err(
+                    "INVALID_MATERIAL",
+                    arg.span,
+                    "mat params expects a number or tuple of up to 8 floats",
+                    "pass e.g. params=(1.5, 0.5, 0.0, 1.0)",
+                ));
+            }
+        }
+        mat.custom_params = params;
+    }
+    Ok(())
+}
+
 fn apply_material_overrides(
+    stage: &mut Stage,
     mut mat: crate::Material,
     ov: &MatOverrides<'_>,
     span: Span,
@@ -4047,6 +4280,7 @@ fn apply_material_overrides(
         mat.blend = b;
     }
     apply_physical_overrides(&mut mat, ov, span)?;
+    apply_custom_shader_overrides(stage, &mut mat, ov)?;
     validate_procedural_tex_override(ov, span)?;
     Ok(MaterialSpec::Custom(material_to_custom_spec(
         &mat,
@@ -4055,7 +4289,7 @@ fn apply_material_overrides(
     )))
 }
 
-fn parse_material_call(call: &Call) -> Result<MaterialSpec, StageError> {
+fn parse_material_call(stage: &mut Stage, call: &Call) -> Result<MaterialSpec, StageError> {
     let mut av = ArgView::new(call)?;
     let preset_name = av.str_or_ident_opt(Some(0), &["preset"])?;
     let ov = MatOverrides {
@@ -4090,6 +4324,8 @@ fn parse_material_call(call: &Call) -> Result<MaterialSpec, StageError> {
         time: av.f32_opt(None, &["time", "time_phase"])?,
         tex: av.str_or_ident_opt(None, &["tex", "texture"])?,
         tex_scale: av.f32_opt(None, &["tex_scale", "texture_scale", "uv_scale"])?,
+        shader: av.take_named(&["shader", "custom_shader"]),
+        params: av.take_named(&["params", "custom_params"]),
     };
     av.finish(MAT_ALLOWED_NAMED)?;
 
@@ -4116,7 +4352,7 @@ fn parse_material_call(call: &Call) -> Result<MaterialSpec, StageError> {
         crate::Material::default()
     };
 
-    apply_material_overrides(base_mat, &ov, call.span)
+    apply_material_overrides(stage, base_mat, &ov, call.span)
 }
 
 fn require_unit_f32(val: f32, span: Span, field: &str, range_desc: &str) -> Result<(), StageError> {
@@ -4199,23 +4435,200 @@ fn eval_environment_call(stage: &mut Stage, call: &Call) -> Result<(), StageErro
         "dir_light" => eval_dir_light(stage, call),
         "point_light" => eval_point_light(stage, call),
         "spot_light" => eval_spot_light(stage, call),
+        "area_light" => eval_area_light(stage, call),
         "sky" => eval_sky(stage, call),
         "fog" => eval_fog(stage, call),
         "bloom" => eval_bloom(stage, call),
         "tonemap" => eval_tonemap(stage, call),
         "ibl" => eval_ibl(stage, call),
         "ssao" => eval_ssao(stage, call),
+        "ssr" => eval_ssr(stage, call),
+        "oit" => eval_oit(stage, call),
         "dof" => eval_dof(stage, call),
         "grade" => eval_grade(stage, call),
         "fxaa" => eval_fxaa(stage, call),
         "shadow_softness" => eval_shadow_softness(stage, call),
+        "shadow_cascades" => eval_shadow_cascades(stage, call),
+        "point_shadow" => eval_point_shadow(stage, call),
         "clip_plane" => eval_clip_plane(stage, call),
         "hdr_studio" => eval_hdr_studio(stage, call),
         "shadow_size" => eval_shadow_size(stage, call),
+        "post_shader" => eval_post_shader(stage, call),
         "axes" => eval_axes(stage, call),
         "grid_lines" => eval_grid_lines(stage, call),
         _ => unreachable!(),
     }
+}
+
+fn eval_area_light(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let pos = if let Some(arg) = av.take_arg(Some(0), &["pos", "position", "at"]) {
+        expr_as_vec3_exact(&arg.value, "area_light")?
+    } else {
+        [0.0, 3.0, 0.0]
+    };
+    let dir = if let Some(arg) = av.take_arg(Some(1), &["dir", "direction"]) {
+        expr_as_vec3_exact(&arg.value, "area_light")?
+    } else {
+        [0.0, -1.0, 0.0]
+    };
+    let width = av.f32_opt(Some(2), &["width", "w"])?.unwrap_or(2.0);
+    let height = av.f32_opt(Some(3), &["height", "h"])?.unwrap_or(1.0);
+    let color = if let Some(arg) = av.take_arg(Some(4), &["color"]) {
+        expr_as_linear_rgb(&arg.value, "area_light")?
+    } else {
+        [1.0, 1.0, 1.0]
+    };
+    let intensity = av
+        .f32_opt(Some(5), &["intensity", "strength"])?
+        .unwrap_or(5.0);
+    let right_opt = av.vec3_named(&["right", "area_right"])?;
+    let up_opt = av.vec3_named(&["up", "area_up"])?;
+    av.finish(&[
+        "pos",
+        "position",
+        "at",
+        "dir",
+        "direction",
+        "width",
+        "w",
+        "height",
+        "h",
+        "color",
+        "intensity",
+        "strength",
+        "right",
+        "area_right",
+        "up",
+        "area_up",
+    ])?;
+    let (right, up) = area_light_basis(dir, right_opt, up_opt);
+    stage
+        .add_area_light(pos, dir, right, up, width, height, color, intensity)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_shadow_cascades(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let count_u32 = av
+        .u32_opt(Some(0), &["count", "cascades", "n"])?
+        .unwrap_or(3);
+    av.finish(&["count", "cascades", "n"])?;
+    let count = u8::try_from(count_u32).map_err(|_| {
+        pipe_err(
+            "INVALID_ENVIRONMENT",
+            call.span,
+            format!("shadow_cascades must be 1 or 3, got {count_u32}"),
+            "pass shadow_cascades(1) or shadow_cascades(3)",
+        )
+    })?;
+    stage
+        .set_shadow_cascades(count)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_point_shadow(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let index = if let Some(arg) = av.take_arg(Some(0), &["index", "light", "idx"]) {
+        match &arg.value {
+            Expr::Number(n, s) => Some(f64_to_u32(*n, *s, "point_shadow")?),
+            Expr::Bool(false, _) => None,
+            Expr::Str(raw, _) | Expr::Ident(raw, _)
+                if matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "none" | "off" | "null"
+                ) =>
+            {
+                None
+            }
+            _ => {
+                return Err(pipe_err(
+                    "INVALID_ARGUMENT",
+                    arg.span,
+                    "point_shadow() expects a non-negative light index (0..127) or \"none\"",
+                    "pass e.g. point_shadow(0) or point_shadow(\"none\")",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    av.finish(&["index", "light", "idx"])?;
+    stage
+        .set_point_shadow(index)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_ssr(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let intensity = av
+        .f32_opt(Some(0), &["intensity", "strength"])?
+        .unwrap_or(0.6);
+    let max_steps = av.u32_opt(Some(1), &["max_steps", "steps"])?;
+    av.finish(&["intensity", "strength", "max_steps", "steps"])?;
+    stage
+        .set_ssr(intensity, max_steps)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_oit(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let enabled = av.bool_opt(Some(0), &["enabled", "on"])?.unwrap_or(true);
+    av.finish(&["enabled", "on"])?;
+    stage.set_oit(enabled);
+    Ok(())
+}
+
+fn eval_post_shader(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let arg = av.take_arg(Some(0), &["preset", "name", "shader", "graph"]);
+    av.finish(&["preset", "name", "shader", "graph"])?;
+    let Some(arg) = arg else {
+        stage
+            .set_post_shader(None)
+            .map_err(|e| attach_span(e, call.span))?;
+        return Ok(());
+    };
+    let graph = match &arg.value {
+        Expr::Bool(false, _) => None,
+        Expr::Str(raw, s) | Expr::Ident(raw, s) => {
+            let trimmed = raw.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if matches!(lower.as_str(), "none" | "off" | "clear" | "null") || trimmed.is_empty() {
+                None
+            } else if trimmed.starts_with('{') {
+                let parsed = KslGraph::from_json(trimmed)
+                    .map_err(|err| pipe_err("INVALID_SHADER", *s, err.message, err.hint))?;
+                Some(parsed)
+            } else {
+                let g = preset_graph(&lower).ok_or_else(|| {
+                    pipe_err(
+                        "INVALID_SHADER",
+                        *s,
+                        format!("unknown post_shader preset '{raw}'"),
+                        "use post_shader(\"retro_crt\"), post_shader(\"none\"), or a KSL post JSON string",
+                    )
+                })?;
+                Some(g)
+            }
+        }
+        _ => {
+            return Err(pipe_err(
+                "INVALID_ARGUMENT",
+                arg.span,
+                "post_shader() expects a preset name (\"retro_crt\"), KSL JSON string, or \"none\"",
+                "call post_shader(\"retro_crt\") or post_shader(\"none\")",
+            ));
+        }
+    };
+    stage
+        .set_post_shader(graph)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
 }
 
 fn eval_clip_plane(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
@@ -4648,10 +5061,32 @@ fn eval_bloom(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
         .unwrap_or(0.6);
     let threshold = av.f32_opt(Some(1), &["threshold"])?.unwrap_or(1.0);
     let radius = av.f32_opt(Some(2), &["radius"])?.unwrap_or(1.0);
-    av.finish(&["intensity", "strength", "threshold", "radius"])?;
+    let mips = av.u32_opt(None, &["mips", "mip_levels", "levels"])?;
+    av.finish(&[
+        "intensity",
+        "strength",
+        "threshold",
+        "radius",
+        "mips",
+        "mip_levels",
+        "levels",
+    ])?;
     stage
         .set_bloom(intensity, threshold, radius)
         .map_err(|e| attach_span(e, call.span))?;
+    if let Some(m) = mips {
+        let m_u8 = u8::try_from(m).map_err(|_| {
+            pipe_err(
+                "INVALID_ENVIRONMENT",
+                call.span,
+                format!("bloom mips must be in 1..=5, got {m}"),
+                "pass mips between 1 and 5",
+            )
+        })?;
+        stage
+            .set_bloom_mip_levels(m_u8)
+            .map_err(|e| attach_span(e, call.span))?;
+    }
     Ok(())
 }
 
@@ -5032,6 +5467,25 @@ fn align_entity_y0(stage: &mut Stage, id: &str, span: Span) -> Result<(), StageE
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn read_sibling_mtl(obj_path: &str, obj_bytes: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(obj_bytes).ok()?;
+    let parent = std::path::Path::new(obj_path).parent()?;
+    for line in text.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = trimmed.strip_prefix("mtllib") {
+            let name = rest.trim();
+            if !name.is_empty() {
+                let mtl_path = parent.join(name);
+                if let Ok(bytes) = std::fs::read(mtl_path) {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn merge_scene_to_geometry(
     scene: &crate::Scene,
     span: Span,
@@ -5125,8 +5579,8 @@ mod tests {
             "spec must contain zero em-dashes"
         );
         assert!(
-            (1400..=3200).contains(&spec.len()),
-            "expected concise compact spec (~1400-3200 chars), got {}",
+            (1400..=2500).contains(&spec.len()),
+            "expected concise compact spec (1400..=2500 chars), got {}",
             spec.len()
         );
         for keyword in [
@@ -5144,11 +5598,14 @@ mod tests {
             "rounded_box",
             "torus_knot",
             "terrain",
+            "text3d",
+            "decal",
             "car_paint",
             "holographic",
             "dir_light",
             "point_light",
             "spot_light",
+            "area_light",
             "tonemap",
             "raycast_hits",
             "subdivide",
@@ -5159,11 +5616,18 @@ mod tests {
             "csg_intersect",
             "carbon_fiber",
             "tex_scale",
+            "shader=",
+            "params=",
             "ssao",
+            "ssr",
+            "oit",
             "dof",
             "grade",
             "fxaa",
+            "post_shader",
             "shadow_softness",
+            "shadow_cascades",
+            "point_shadow",
             "settle_physics",
             "parent(",
             "visible(",
@@ -5756,5 +6220,97 @@ mod tests {
             .expect_err("parent cycle must be rejected");
         assert_eq!(err.code, "CYCLE_DETECTED");
         assert_eq!(stage, snap);
+    }
+
+    #[test]
+    fn apex_v1_text3d_decal_shaders_area_light_and_env_verbs_work() {
+        let mut stage = Stage::new();
+        let script = r#"
+            area_light(pos=(0, 4, 2), dir=(0, -1, 0), width=3, height=1.5, color=#fff8e8, intensity=6)
+            point_light(2, 3, 2, color=#ffaa44, intensity=4, range=12)
+            shadow_cascades(3)
+            point_shadow(1)
+            ssr(intensity=0.6, max_steps=32)
+            oit(true)
+            bloom(intensity=0.5, threshold=1.0, radius=1.0, mips=4)
+            post_shader("retro_crt")
+
+            wall = box(2, 2, 0.5) | place(0, 1, 0) | mat("matte_clay")
+            badge = decal(wall, pos=(0, 1, 0.25), normal=(0, 0, 1), size=(0.8, 0.8, 0.2)) | mat(color=#ff3366)
+            title = text3d("KOMYO", height=1, depth=0.2, bevel=0.02) | mat(shader="plasma", params=(1.5, 0.4)) | place(0, 0, 1.5)
+            shield = sphere(0.5) | mat(shader="energy_shield", params=(2.0)) | place(2.5, 0.5, 0)
+            rock = octahedron(0.4) | mat(shader="lava") | place(-2.5, 0.5, 0)
+            assert(watertight(title), grounded(title), entities() == 5)
+        "#;
+        let rep = eval_pipe(&mut stage, script).expect("apex v1 pipe script should pass");
+        assert_eq!(rep.entities_created.len(), 5);
+        assert_eq!(rep.assertions_passed, 3);
+        assert_eq!(stage.environment().lights.len(), 2);
+        assert_eq!(stage.environment().lights[0].kind, crate::LightKind::Area);
+        assert_eq!(stage.environment().shadow_cascades, 3);
+        assert_eq!(stage.environment().point_shadow_index, Some(1));
+        assert!((stage.environment().ssr_intensity - 0.6).abs() < 1e-5);
+        assert_eq!(stage.environment().ssr_max_steps, 32);
+        assert!(stage.environment().oit_enabled);
+        assert_eq!(stage.environment().bloom_mip_levels, 4);
+        assert_eq!(stage.custom_shaders().len(), 3);
+        assert!(stage.post_shader().is_some());
+
+        let scene = stage.build_scene().expect("scene compiles");
+        scene.validate().expect("scene validates");
+        assert!(
+            scene
+                .materials
+                .iter()
+                .any(|m| m.custom_shader == Some(0) && (m.custom_params[0] - 1.5).abs() < 1e-5)
+        );
+
+        // Post shader preset rejected on material shader= kwarg.
+        let err = eval_pipe(&mut stage, "bad = box(1) | mat(shader=\"retro_crt\")")
+            .expect_err("post shader on mat() must fail");
+        assert_eq!(err.code, "INVALID_MATERIAL");
+
+        // Clearing post shader and point shadow works cleanly.
+        eval_pipe(&mut stage, "post_shader(\"none\")\npoint_shadow(\"none\")")
+            .expect("clear post_shader and point_shadow");
+        assert!(stage.post_shader().is_none());
+        assert_eq!(stage.environment().point_shadow_index, None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn load_verb_supports_obj_stl_and_ply_assets() {
+        let pid = std::process::id();
+        let tmp_dir = std::env::temp_dir();
+        let obj_path = tmp_dir.join(format!("komyo_pipe_load_{pid}.obj"));
+        let stl_path = tmp_dir.join(format!("komyo_pipe_load_{pid}.stl"));
+        let ply_path = tmp_dir.join(format!("komyo_pipe_load_{pid}.ply"));
+
+        std::fs::write(&obj_path, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").expect("write obj");
+        std::fs::write(
+            &stl_path,
+            "solid s\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid s\n",
+        )
+        .expect("write stl");
+        std::fs::write(
+            &ply_path,
+            "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n",
+        )
+        .expect("write ply");
+
+        let script = format!(
+            "a = load(\"{}\")\nb = load(\"{}\")\nc = load(\"{}\")\nassert(entities() == 3)",
+            obj_path.to_string_lossy().replace('\\', "/"),
+            stl_path.to_string_lossy().replace('\\', "/"),
+            ply_path.to_string_lossy().replace('\\', "/"),
+        );
+        let mut stage = Stage::new();
+        let result = eval_pipe(&mut stage, &script);
+        let _ = std::fs::remove_file(&obj_path);
+        let _ = std::fs::remove_file(&stl_path);
+        let _ = std::fs::remove_file(&ply_path);
+        let rep = result.expect("load obj/stl/ply should succeed");
+        assert_eq!(rep.entities_created, vec!["a", "b", "c"]);
+        stage.build_scene().expect("scene compiles");
     }
 }

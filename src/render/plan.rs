@@ -5,12 +5,26 @@ use bytemuck::{Pod, Zeroable};
 use glam::{EulerRot, Mat4, Vec3, Vec4};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use std::arch::wasm32::{
-    f32x4, f32x4_abs, f32x4_add, f32x4_extract_lane, f32x4_mul, f32x4_nearest, f32x4_neg,
-    f32x4_pmax, f32x4_pmin, f32x4_splat, f32x4_sub, i32x4_add, i32x4_eq, i32x4_shl, i32x4_splat,
-    i32x4_trunc_sat_f32x4, u32x4_extract_lane, u32x4_max, u32x4_shuffle, u32x4_splat, v128,
-    v128_and, v128_bitselect, v128_or, v128_xor,
+    f32x4, f32x4_abs, f32x4_add, f32x4_extract_lane, f32x4_ge, f32x4_mul, f32x4_nearest, f32x4_neg,
+    f32x4_pmax, f32x4_pmin, f32x4_splat, f32x4_sub, i32x4_add, i32x4_bitmask, i32x4_eq, i32x4_shl,
+    i32x4_splat, i32x4_trunc_sat_f32x4, u32x4_extract_lane, u32x4_max, u32x4_shuffle, u32x4_splat,
+    v128, v128_and, v128_bitselect, v128_or, v128_xor,
 };
+use std::collections::HashMap;
 use std::ops::Range;
+
+/// Minimum distinct single-instance opaque geometries sharing one material to auto-merge
+/// into a single unified mega-buffer draw call.
+#[allow(dead_code)]
+pub(crate) const MEGA_BATCH_MIN_GEOMS: usize = 8;
+
+/// Maximum submeshes packed into one mega-buffer group (bounded by texture height).
+#[allow(dead_code)]
+pub(crate) const MEGA_BATCH_MAX_PER_GROUP: usize = 4096;
+
+/// Maximum merged vertices per mega-buffer group.
+#[allow(dead_code)]
+const MEGA_BATCH_MAX_VERTS: usize = 1_500_000;
 
 /// Fast bitwise affine validation returning `(is_valid, has_positive_det)`.
 /// Checks row 3 == `[0, 0, 0, 1]`, bitwise IEEE-754 finiteness via max-abs bits,
@@ -97,6 +111,28 @@ pub(crate) struct Batch {
     pub range: Range<u32>,
     pub front: bool,
 }
+
+/// Static opaque heterogeneous geometry group merged into a single mega-buffer draw call.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct MegaBatchGroup {
+    pub material: usize,
+    pub instances: Vec<usize>,
+    pub total_vertices: usize,
+    pub total_indices: usize,
+    pub bounds: Bounds,
+    pub all_front: bool,
+}
+
+/// Active visible draw for one [`MegaBatchGroup`] emitted during [`Plan::collect_inner`].
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub(crate) struct MegaDraw {
+    pub group: usize,
+    pub material: usize,
+    pub front: bool,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Plan {
     opaque: Vec<usize>,
@@ -112,6 +148,10 @@ pub(crate) struct Plan {
     pub single_models: Vec<Mat4>,
     pub single_models_dirty_scene: bool,
     pub batches: Vec<Batch>,
+    #[allow(dead_code)]
+    pub mega_groups: Vec<MegaBatchGroup>,
+    #[allow(dead_code)]
+    pub mega_draws: Vec<MegaDraw>,
     pub poses: Vec<Pose>,
     pub unlit_models: Vec<Mat4>,
     pub triangles: usize,
@@ -177,6 +217,8 @@ impl Plan {
             single_models,
             single_models_dirty_scene: false,
             batches: Vec::with_capacity(scene.instances.len()),
+            mega_groups: Vec::new(),
+            mega_draws: Vec::new(),
             poses: Vec::with_capacity(scene.instances.len()),
             unlit_models: Vec::new(),
             triangles: 0,
@@ -213,6 +255,167 @@ impl Plan {
     #[allow(dead_code)]
     pub fn use_compact_models(&self) -> bool {
         !self.unlit_models.is_empty()
+    }
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn has_mega_groups(&self) -> bool {
+        !self.mega_groups.is_empty()
+    }
+    /// Detect static non-skinned, non-morphed opaque material groups with at least
+    /// [`MEGA_BATCH_MIN_GEOMS`] distinct single-instance geometries and partition them
+    /// out of `self.opaque` into [`Self::mega_groups`] so each group draws in one call.
+    #[allow(dead_code, clippy::too_many_lines)]
+    pub fn enable_mega_batching(
+        &mut self,
+        scene: &Scene,
+        excluded_geoms: &[bool],
+        max_group_instances: usize,
+    ) {
+        let had_mega = !self.mega_groups.is_empty();
+        self.mega_groups.clear();
+        self.mega_draws.clear();
+        if had_mega {
+            self.opaque.clear();
+            for (idx, inst) in scene.instances.iter().enumerate() {
+                let mat = &scene.materials[inst.material];
+                if mat.transmission <= 0.01 && !mat.blend {
+                    self.opaque.push(idx);
+                }
+            }
+            self.opaque.sort_unstable_by_key(|i| {
+                let x = scene.instances[*i];
+                let m = &scene.materials[x.material];
+                (
+                    m.unlit,
+                    m.double_sided,
+                    m.alpha_cutoff > 0.,
+                    x.geometry,
+                    x.material,
+                )
+            });
+        }
+        let eligible_count = self
+            .opaque
+            .iter()
+            .filter(|&&idx| {
+                let inst = scene.instances[idx];
+                !excluded_geoms.get(inst.geometry).copied().unwrap_or(false)
+                    && scene.materials[inst.material].custom_shader.is_none()
+            })
+            .count();
+        if eligible_count < MEGA_BATCH_MIN_GEOMS {
+            return;
+        }
+
+        let mut pair_counts: HashMap<(usize, usize), usize> = HashMap::new();
+        for &idx in &self.opaque {
+            let inst = scene.instances[idx];
+            *pair_counts
+                .entry((inst.geometry, inst.material))
+                .or_insert(0) += 1;
+        }
+        let mut cpu_morphed = vec![false; scene.geometries.len()];
+        for morph in &scene.morph_targets {
+            if let Some(slot) = cpu_morphed.get_mut(morph.geometry) {
+                *slot = true;
+            }
+        }
+
+        let mut by_material: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &idx in &self.opaque {
+            let inst = scene.instances[idx];
+            let mat = &scene.materials[inst.material];
+            if mat.custom_shader.is_some() {
+                continue;
+            }
+            if excluded_geoms.get(inst.geometry).copied().unwrap_or(false)
+                || cpu_morphed.get(inst.geometry).copied().unwrap_or(false)
+                || scene.morph_targets_for(inst.geometry).is_some()
+            {
+                continue;
+            }
+            if pair_counts.get(&(inst.geometry, inst.material)) != Some(&1) {
+                continue;
+            }
+            by_material.entry(inst.material).or_default().push(idx);
+        }
+
+        let cap = max_group_instances.clamp(MEGA_BATCH_MIN_GEOMS, MEGA_BATCH_MAX_PER_GROUP);
+        let mut mat_ids: Vec<usize> = by_material
+            .iter()
+            .filter_map(|(&mat_idx, list)| (list.len() >= MEGA_BATCH_MIN_GEOMS).then_some(mat_idx))
+            .collect();
+        mat_ids.sort_unstable();
+        if mat_ids.is_empty() {
+            return;
+        }
+
+        let mut in_mega = vec![false; scene.instances.len()];
+        for mat_idx in mat_ids {
+            let list = &by_material[&mat_idx];
+            let mut cur_instances = Vec::new();
+            let mut cur_verts = 0usize;
+            let mut cur_indices = 0usize;
+            for &inst_idx in list {
+                let geom = &scene.geometries[scene.instances[inst_idx].geometry];
+                let vlen = geom.vertices.len();
+                let ilen = geom.indices.len();
+                if vlen > MEGA_BATCH_MAX_VERTS {
+                    continue;
+                }
+                if !cur_instances.is_empty()
+                    && (cur_instances.len() >= cap || cur_verts + vlen > MEGA_BATCH_MAX_VERTS)
+                {
+                    let (bounds, all_front) =
+                        compute_instance_group_bounds(scene, &self.bounds, &cur_instances);
+                    for &id in &cur_instances {
+                        in_mega[id] = true;
+                    }
+                    self.mega_groups.push(MegaBatchGroup {
+                        material: mat_idx,
+                        instances: std::mem::take(&mut cur_instances),
+                        total_vertices: cur_verts,
+                        total_indices: cur_indices,
+                        bounds,
+                        all_front,
+                    });
+                    cur_verts = 0;
+                    cur_indices = 0;
+                }
+                cur_instances.push(inst_idx);
+                cur_verts += vlen;
+                cur_indices += ilen;
+            }
+            if !cur_instances.is_empty() {
+                let (bounds, all_front) =
+                    compute_instance_group_bounds(scene, &self.bounds, &cur_instances);
+                for &id in &cur_instances {
+                    in_mega[id] = true;
+                }
+                self.mega_groups.push(MegaBatchGroup {
+                    material: mat_idx,
+                    instances: cur_instances,
+                    total_vertices: cur_verts,
+                    total_indices: cur_indices,
+                    bounds,
+                    all_front,
+                });
+            }
+        }
+        if !self.mega_groups.is_empty() {
+            self.opaque.retain(|&idx| !in_mega[idx]);
+            self.single_opaque_pair = None;
+        }
+    }
+    /// Refresh world AABBs and handedness flags for every active [`MegaBatchGroup`].
+    #[allow(dead_code)]
+    pub fn refresh_mega_bounds(&mut self, scene: &Scene) {
+        for group in &mut self.mega_groups {
+            let (bounds, all_front) =
+                compute_instance_group_bounds(scene, &self.bounds, &group.instances);
+            group.bounds = bounds;
+            group.all_front = all_front;
+        }
     }
     fn is_all_white(&mut self, scene: &Scene) -> bool {
         *self.all_white.get_or_insert_with(|| {
@@ -435,6 +638,9 @@ impl Plan {
         let Some((geom, mat_idx)) = self.single_opaque_pair else {
             self.single_scene_bounds = None;
             self.single_all_front = None;
+            if !self.mega_groups.is_empty() {
+                self.refresh_mega_bounds(scene);
+            }
             return;
         };
         if scene.instances.is_empty() {
@@ -513,6 +719,7 @@ impl Plan {
             return false;
         };
         self.batches.clear();
+        self.mega_draws.clear();
         self.poses.clear();
         self.unlit_models.clear();
         self.triangles = 0;
@@ -691,6 +898,7 @@ impl Plan {
         planes: &[FrustumPlane; 6],
     ) -> bool {
         self.batches.clear();
+        self.mega_draws.clear();
         self.poses.clear();
         self.unlit_models.clear();
         self.triangles = 0;
@@ -805,12 +1013,28 @@ impl Plan {
                 .sort_unstable_by(|a, b| distance(*b).total_cmp(&distance(*a)).then(a.cmp(b)));
         }
         self.batches.clear();
+        self.mega_draws.clear();
         self.poses.clear();
         self.unlit_models.clear();
         self.triangles = 0;
         self.has_lit = false;
         self.has_transmissive = false;
         self.transmissive_range = 0..0;
+        if !self.mega_groups.is_empty() {
+            for (group_idx, group) in self.mega_groups.iter().enumerate() {
+                if !visible_aabb(group.bounds, &planes) {
+                    continue;
+                }
+                let mat = &scene.materials[group.material];
+                self.has_lit |= !mat.unlit;
+                self.triangles += group.total_indices / 3;
+                self.mega_draws.push(MegaDraw {
+                    group: group_idx,
+                    material: group.material,
+                    front: group.all_front,
+                });
+            }
+        }
         let all_unlit = scene.materials.iter().all(|mat| mat.unlit);
         let allow_skip = !projected_geoms.is_empty() && !force_normals && all_unlit;
         let active_compact = if all_unlit && !force_normals && self.transmissive.is_empty() {
@@ -1217,6 +1441,7 @@ fn validate_and_bounds_raw(
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
+#[allow(clippy::many_single_char_names)]
 fn sin_cos_f32x4(x: v128) -> (v128, v128) {
     // 3-part Cody-Waite split of PI/2 exact to f64 precision.
     const FRAC_2_PI: f32 = std::f32::consts::FRAC_2_PI;
@@ -1698,6 +1923,161 @@ fn visible_origin_bounds(half_extent: Vec3, m: Mat4, planes: &[FrustumPlane; 6])
     planes
         .iter()
         .all(|p| p.normal.dot(center) + p.d + p.abs_normal.dot(half) >= 0.)
+}
+
+#[allow(dead_code)]
+fn compute_instance_group_bounds(
+    scene: &Scene,
+    geom_bounds: &[Bounds],
+    instances: &[usize],
+) -> (Bounds, bool) {
+    let mut min_v = Vec3::splat(f32::INFINITY);
+    let mut max_v = Vec3::splat(f32::NEG_INFINITY);
+    let mut all_front = true;
+    for &idx in instances {
+        let inst = scene.instances[idx];
+        let b = geom_bounds[inst.geometry];
+        let m = inst.transform;
+        let center = m.transform_point3(b.center);
+        let ext = m.x_axis.truncate().abs() * b.half.x
+            + m.y_axis.truncate().abs() * b.half.y
+            + m.z_axis.truncate().abs() * b.half.z;
+        min_v = min_v.min(center - ext);
+        max_v = max_v.max(center + ext);
+        let ax = m.x_axis.truncate();
+        let ay = m.y_axis.truncate();
+        let az = m.z_axis.truncate();
+        all_front &= ax.dot(ay.cross(az)) > 0.0;
+    }
+    if !min_v.is_finite() || !max_v.is_finite() {
+        return (
+            Bounds {
+                center: Vec3::ZERO,
+                half: Vec3::ZERO,
+            },
+            all_front,
+        );
+    }
+    (
+        Bounds {
+            center: (min_v + max_v) * 0.5,
+            half: (max_v - min_v) * 0.5,
+        },
+        all_front,
+    )
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn visible_4_aabb_simd(
+    cx: v128,
+    cy: v128,
+    cz: v128,
+    hx: v128,
+    hy: v128,
+    hz: v128,
+    planes: &[FrustumPlane; 6],
+) -> u8 {
+    let zero = f32x4_splat(0.0);
+    let mut mask = i32x4_splat(-1);
+    for p in planes {
+        let dot_c = f32x4_add(
+            f32x4_add(
+                f32x4_mul(cx, f32x4_splat(p.normal.x)),
+                f32x4_mul(cy, f32x4_splat(p.normal.y)),
+            ),
+            f32x4_add(f32x4_mul(cz, f32x4_splat(p.normal.z)), f32x4_splat(p.d)),
+        );
+        let rad = f32x4_add(
+            f32x4_add(
+                f32x4_mul(hx, f32x4_splat(p.abs_normal.x)),
+                f32x4_mul(hy, f32x4_splat(p.abs_normal.y)),
+            ),
+            f32x4_mul(hz, f32x4_splat(p.abs_normal.z)),
+        );
+        mask = v128_and(mask, f32x4_ge(f32x4_add(dot_c, rad), zero));
+    }
+    i32x4_bitmask(mask)
+}
+
+/// Safe 4-wide `wasm32::simd128` (with scalar fallback) AABB frustum culling helper.
+/// Appends indices of all world-space AABBs intersecting `vp`'s frustum into `out_visible`.
+#[allow(dead_code)]
+pub(crate) fn frustum_cull_aabbs(
+    centers: &[[f32; 3]],
+    halves: &[[f32; 3]],
+    vp: Mat4,
+    out_visible: &mut Vec<u32>,
+) {
+    out_visible.clear();
+    let len = centers.len().min(halves.len());
+    if len == 0 {
+        return;
+    }
+    let planes = frustum_planes(vp);
+    let mut i = 0usize;
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let simd_end = len & !3;
+        while i < simd_end {
+            let cx = f32x4(
+                centers[i][0],
+                centers[i + 1][0],
+                centers[i + 2][0],
+                centers[i + 3][0],
+            );
+            let cy = f32x4(
+                centers[i][1],
+                centers[i + 1][1],
+                centers[i + 2][1],
+                centers[i + 3][1],
+            );
+            let cz = f32x4(
+                centers[i][2],
+                centers[i + 1][2],
+                centers[i + 2][2],
+                centers[i + 3][2],
+            );
+            let hx = f32x4(
+                halves[i][0],
+                halves[i + 1][0],
+                halves[i + 2][0],
+                halves[i + 3][0],
+            );
+            let hy = f32x4(
+                halves[i][1],
+                halves[i + 1][1],
+                halves[i + 2][1],
+                halves[i + 3][1],
+            );
+            let hz = f32x4(
+                halves[i][2],
+                halves[i + 1][2],
+                halves[i + 2][2],
+                halves[i + 3][2],
+            );
+            let bits = visible_4_aabb_simd(cx, cy, cz, hx, hy, hz, &planes);
+            for lane in 0..4usize {
+                if (bits & (1u8 << lane)) != 0 {
+                    out_visible
+                        .push(u32::try_from(i + lane).expect("frustum cull index fits in u32"));
+                }
+            }
+            i += 4;
+        }
+    }
+
+    while i < len {
+        let b = Bounds {
+            center: Vec3::from_array(centers[i]),
+            half: Vec3::from_array(halves[i]),
+        };
+        if visible_aabb(b, &planes) {
+            out_visible.push(u32::try_from(i).expect("frustum cull index fits in u32"));
+        }
+        i += 1;
+    }
 }
 
 #[cfg(test)]
@@ -2265,5 +2645,85 @@ mod tests {
         plan.collect(&scene, Mat4::IDENTITY, Vec3::ZERO);
         assert!(!plan.has_transmissive);
         assert_eq!(plan.transmissive_range, 1..1);
+    }
+
+    #[test]
+    fn mega_batching_merges_heterogeneous_opaque_and_preserves_exclusions() {
+        let tri = Geometry {
+            vertices: vec![
+                crate::Vertex {
+                    position: [0.0, 0.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.0, 0.0],
+                    color: [1.0; 4],
+                },
+                crate::Vertex {
+                    position: [0.2, 0.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [1.0, 0.0],
+                    color: [1.0; 4],
+                },
+                crate::Vertex {
+                    position: [0.0, 0.2, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.0, 1.0],
+                    color: [1.0; 4],
+                },
+            ],
+            indices: vec![0, 1, 2],
+        };
+        let mut scene = Scene {
+            materials: vec![Material::default()],
+            ..Default::default()
+        };
+        for i in 0_u16..16 {
+            scene.geometries.push(tri.clone());
+            scene.instances.push(Instance {
+                geometry: usize::from(i),
+                material: 0,
+                transform: Mat4::from_translation(Vec3::new((f32::from(i) - 8.0) * 0.05, 0.0, 0.5)),
+            });
+        }
+        // Add a repeated instanced geometry (2 instances) that must stay in normal instancing.
+        let shared_geom = scene.geometries.len();
+        scene.geometries.push(tri);
+        for x in [-0.1, 0.1] {
+            scene.instances.push(Instance {
+                geometry: shared_geom,
+                material: 0,
+                transform: Mat4::from_translation(Vec3::new(x, 0.2, 0.5)),
+            });
+        }
+        let bounds: Vec<Bounds> = scene.geometries.iter().map(Geometry::bounds).collect();
+        let mut excluded = vec![false; scene.geometries.len()];
+        excluded[0] = true; // Simulate skinned geometry 0.
+
+        let mut plan = Plan::new(&scene, bounds);
+        plan.enable_mega_batching(&scene, &excluded, MEGA_BATCH_MAX_PER_GROUP);
+        assert_eq!(plan.mega_groups.len(), 1);
+        assert_eq!(plan.mega_groups[0].instances.len(), 15);
+        assert_eq!(plan.mega_groups[0].total_vertices, 45);
+        assert_eq!(plan.mega_groups[0].total_indices, 45);
+
+        plan.collect(&scene, Mat4::IDENTITY, Vec3::ZERO);
+        assert_eq!(plan.mega_draws.len(), 1);
+        // Excluded geom 0 + repeated shared_geom (1 instanced batch) = 2 regular batches.
+        assert_eq!(plan.batches.len(), 2);
+        assert_eq!(plan.triangles, 18);
+    }
+
+    #[test]
+    fn frustum_cull_aabbs_filters_visible_boxes() {
+        let centers = [
+            [0.0, 0.0, 0.5],
+            [5.0, 0.0, 0.5],
+            [-0.5, 0.5, 0.5],
+            [0.0, 0.0, -2.0],
+            [0.2, -0.2, 0.8],
+        ];
+        let halves = [[0.1; 3]; 5];
+        let mut visible = Vec::new();
+        frustum_cull_aabbs(&centers, &halves, Mat4::IDENTITY, &mut visible);
+        assert_eq!(visible, vec![0, 2, 4]);
     }
 }

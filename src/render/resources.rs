@@ -1,9 +1,12 @@
+use super::plan::Pose;
 use crate::{
-    EnvironmentConfig, Geometry, MAX_CLIP_PLANES, MAX_SCENE_LIGHTS, Material, SamplerFilter,
-    SamplerWrap, Scene, Texture, TextureRef, TextureSampler, Vertex,
+    EnvironmentConfig, Geometry, MAX_CLIP_PLANES, MAX_SCENE_LIGHTS, Material, MorphTargetData,
+    SamplerFilter, SamplerWrap, Scene, TILE_GRID_X, TILE_GRID_Y, Texture, TextureRef,
+    TextureSampler, Vertex, build_tile_light_grid,
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 use wgpu::{
     AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
@@ -13,6 +16,10 @@ use wgpu::{
     TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
     TextureView, TextureViewDescriptor, TextureViewDimension, util, util::DeviceExt,
 };
+
+pub(super) const MEGA_BATCH_MIN_GEOMS: usize = 8;
+const MAX_MEGA_VERTICES: usize = 2_000_000;
+const MAX_MEGA_INDICES: usize = 6_000_000;
 
 pub(super) struct Mesh {
     pub vertices: Buffer,
@@ -122,6 +129,33 @@ pub(super) fn uniform_entry_at(binding: u32, visibility: ShaderStages) -> BindGr
 pub(super) fn uniform_entry() -> BindGroupLayoutEntry {
     uniform_entry_at(0, ShaderStages::VERTEX_FRAGMENT)
 }
+
+pub(super) fn storage_ro_entry(binding: u32, visibility: ShaderStages) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: BindingType::Buffer {
+            ty: BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+pub(super) fn storage_rw_entry(binding: u32, visibility: ShaderStages) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: BindingType::Buffer {
+            ty: BufferBindingType::Storage { read_only: false },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
 pub(super) fn texture_entry(binding: u32, shadow: bool) -> BindGroupLayoutEntry {
     let sample_type = if shadow {
         TextureSampleType::Depth
@@ -139,6 +173,20 @@ pub(super) fn texture_entry(binding: u32, shadow: bool) -> BindGroupLayoutEntry 
         count: None,
     }
 }
+
+pub(super) fn texture_array_entry(binding: u32) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::Texture {
+            sample_type: TextureSampleType::Float { filterable: true },
+            view_dimension: TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
 pub(super) fn unfilterable_texture_entry(binding: u32) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
         binding,
@@ -151,6 +199,7 @@ pub(super) fn unfilterable_texture_entry(binding: u32) -> BindGroupLayoutEntry {
         count: None,
     }
 }
+
 pub(super) fn depth_msaa_entry(binding: u32) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
         binding,
@@ -163,6 +212,7 @@ pub(super) fn depth_msaa_entry(binding: u32) -> BindGroupLayoutEntry {
         count: None,
     }
 }
+
 pub(super) fn sampler_entry(binding: u32, shadow: bool) -> BindGroupLayoutEntry {
     let mode = if shadow {
         SamplerBindingType::Comparison
@@ -176,12 +226,14 @@ pub(super) fn sampler_entry(binding: u32, shadow: bool) -> BindGroupLayoutEntry 
         count: None,
     }
 }
+
 pub(super) fn layout(d: &Device, entries: &[BindGroupLayoutEntry]) -> BindGroupLayout {
     d.create_bind_group_layout(&BindGroupLayoutDescriptor {
         label: None,
         entries,
     })
 }
+
 pub(super) fn bind(
     d: &Device,
     layout: &BindGroupLayout,
@@ -202,6 +254,7 @@ pub(super) fn bind(
         entries: &entries,
     })
 }
+
 pub(super) fn image_view(
     d: &Device,
     size: [u32; 2],
@@ -229,10 +282,12 @@ pub(super) fn image_view(
     })
     .create_view(&TextureViewDescriptor::default())
 }
+
 struct UploadedTexture {
     texture: wgpu::Texture,
     view: TextureView,
     size: [u32; 2],
+    render_target: bool,
 }
 
 fn write_texture_data(q: &Queue, tex: &wgpu::Texture, t: &Texture) {
@@ -280,12 +335,49 @@ fn upload_texture_owned(
         texture,
         view,
         size: [t.width, t.height],
+        render_target: false,
     }
+}
+
+fn create_render_target_texture(
+    d: &Device,
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+) -> UploadedTexture {
+    let texture = d.create_texture(&TextureDescriptor {
+        label: Some("rtt texture"),
+        size: Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format,
+        usage: TextureUsages::RENDER_ATTACHMENT
+            | TextureUsages::TEXTURE_BINDING
+            | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&TextureViewDescriptor::default());
+    UploadedTexture {
+        texture,
+        view,
+        size: [width, height],
+        render_target: true,
+    }
+}
+
+pub(super) fn upload_rgbm_view(d: &Device, q: &Queue, t: &Texture) -> TextureView {
+    upload_texture_owned(d, q, t, TextureFormat::Rgba8Unorm).view
 }
 
 fn upload_texture(d: &Device, q: &Queue, t: &Texture, format: TextureFormat) -> TextureView {
     upload_texture_owned(d, q, t, format).view
 }
+
 pub(super) fn black_view(d: &Device, q: &Queue) -> TextureView {
     let black = Texture {
         width: 1,
@@ -301,13 +393,64 @@ pub(super) struct GpuLight {
     pub pos_kind: [f32; 4],
     pub dir_range: [f32; 4],
     pub color_intensity: [f32; 4],
-    pub cone: [f32; 4],
+    pub cone_area: [f32; 4],
+    pub area_right: [f32; 4],
+    pub area_up: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, PartialEq)]
+pub(super) struct LightCluster {
+    pub lights: [GpuLight; MAX_SCENE_LIGHTS],
+    pub tile_masks: [[u32; 4]; TILE_GRID_X * TILE_GRID_Y],
+}
+
+impl LightCluster {
+    pub fn from_env(env: &EnvironmentConfig, view: Mat4, proj: Mat4) -> Self {
+        let mut lights = [GpuLight::zeroed(); MAX_SCENE_LIGHTS];
+        for (dst, src) in lights.iter_mut().zip(&env.lights) {
+            let dir = src.normalized_direction();
+            let right = src.normalized_area_right();
+            let up = src.normalized_area_up();
+            *dst = GpuLight {
+                pos_kind: [
+                    src.position[0],
+                    src.position[1],
+                    src.position[2],
+                    f32::from(src.kind as u8),
+                ],
+                dir_range: [dir[0], dir[1], dir[2], src.range],
+                color_intensity: [
+                    src.color[0] * src.intensity,
+                    src.color[1] * src.intensity,
+                    src.color[2] * src.intensity,
+                    src.intensity,
+                ],
+                cone_area: [
+                    src.inner_cone.cos(),
+                    src.outer_cone.cos(),
+                    src.area_width,
+                    src.area_height,
+                ],
+                area_right: [right[0], right[1], right[2], 0.0],
+                area_up: [up[0], up[1], up[2], 0.0],
+            };
+        }
+        let tile_masks = if env.lights.len() > 8 {
+            build_tile_light_grid(&env.lights, view, proj).masks
+        } else {
+            [[0; 4]; TILE_GRID_X * TILE_GRID_Y]
+        };
+        Self { lights, tile_masks }
+    }
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, PartialEq)]
 pub(super) struct EnvBlock {
     pub inv_vp: [[f32; 4]; 4],
+    pub csm_vp: [[[f32; 4]; 4]; 3],
+    pub sh9: [[f32; 4]; 9],
     pub lighting: [f32; 4],
     pub ambient_sky: [f32; 4],
     pub ambient_ground: [f32; 4],
@@ -324,32 +467,63 @@ pub(super) struct EnvBlock {
     pub depth_flags: [f32; 4],
     pub hdr_env_params: [f32; 4],
     pub clip_info: [f32; 4],
+    pub csm_splits: [f32; 4],
+    pub point_shadow_pos_range: [f32; 4],
+    pub point_shadow_meta: [f32; 4],
+    pub pmrem_info: [f32; 4],
+    pub post_ksl_p0: [f32; 4],
+    pub post_ksl_p1: [f32; 4],
     pub clip_planes: [[f32; 4]; MAX_CLIP_PLANES],
-    pub lights: [GpuLight; MAX_SCENE_LIGHTS],
 }
 
 #[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct EnvPackOpts {
     pub has_bloom_tex: bool,
     pub has_depth_tex: bool,
     pub hdr_mode: f32,
     pub shadow_light_idx: f32,
     pub shadow_map_size: u32,
+    pub time_sec: f32,
+    pub has_custom_post: bool,
+    pub csm_vp: [[[f32; 4]; 4]; 3],
+    pub csm_splits: [f32; 4],
+    pub point_shadow_pos_range: [f32; 4],
+    pub point_shadow_idx: f32,
+    pub point_shadow_near: f32,
+    pub sh9: [[f32; 3]; 9],
+    pub pmrem_mip_count: u32,
+    pub pmrem_band_h: u32,
+    pub pmrem_active: bool,
+    pub gpu_probe_diffuse: bool,
 }
 
 impl Default for EnvPackOpts {
     fn default() -> Self {
+        let ident = Mat4::IDENTITY.to_cols_array_2d();
         Self {
             has_bloom_tex: false,
             has_depth_tex: false,
             hdr_mode: 0.0,
             shadow_light_idx: -1.0,
             shadow_map_size: 1024,
+            time_sec: 0.0,
+            has_custom_post: false,
+            csm_vp: [ident; 3],
+            csm_splits: [0.0, 0.0, 0.0, 1.0],
+            point_shadow_pos_range: [0.0, 0.0, 0.0, 10.0],
+            point_shadow_idx: -1.0,
+            point_shadow_near: 0.05,
+            sh9: [[0.0; 3]; 9],
+            pmrem_mip_count: 1,
+            pmrem_band_h: 1,
+            pmrem_active: false,
+            gpu_probe_diffuse: false,
         }
     }
 }
 
-fn unproject(inv_vp: Mat4, ndc: Vec3) -> Option<Vec3> {
+pub(super) fn unproject(inv_vp: Mat4, ndc: Vec3) -> Option<Vec3> {
     let p = inv_vp * ndc.extend(1.0);
     if p.w.is_finite() && p.w.abs() > 1e-6 {
         let xyz = Vec3::new(p.x, p.y, p.z) / p.w;
@@ -359,7 +533,7 @@ fn unproject(inv_vp: Mat4, ndc: Vec3) -> Option<Vec3> {
     }
 }
 
-fn camera_basis(inv_vp: Mat4) -> (Vec3, Vec3, Vec3) {
+pub(super) fn camera_basis(inv_vp: Mat4) -> (Vec3, Vec3, Vec3) {
     let right = match (
         unproject(inv_vp, Vec3::new(-1.0, 0.0, 0.5)),
         unproject(inv_vp, Vec3::new(1.0, 0.0, 0.5)),
@@ -389,30 +563,6 @@ fn camera_basis(inv_vp: Mat4) -> (Vec3, Vec3, Vec3) {
     (right, up, fwd)
 }
 
-fn pack_lights(env: &EnvironmentConfig) -> [GpuLight; MAX_SCENE_LIGHTS] {
-    let mut lights = [GpuLight::zeroed(); MAX_SCENE_LIGHTS];
-    for (dst, src) in lights.iter_mut().zip(&env.lights) {
-        let dir = src.normalized_direction();
-        *dst = GpuLight {
-            pos_kind: [
-                src.position[0],
-                src.position[1],
-                src.position[2],
-                f32::from(src.kind as u8),
-            ],
-            dir_range: [dir[0], dir[1], dir[2], src.range],
-            color_intensity: [
-                src.color[0] * src.intensity,
-                src.color[1] * src.intensity,
-                src.color[2] * src.intensity,
-                src.intensity,
-            ],
-            cone: [src.inner_cone.cos(), src.outer_cone.cos(), 0.0, 0.0],
-        };
-    }
-    lights
-}
-
 fn vec4(rgb: [f32; 3], w: f32) -> [f32; 4] {
     [rgb[0], rgb[1], rgb[2], w]
 }
@@ -428,16 +578,18 @@ fn pack_clip_planes(env: &EnvironmentConfig) -> (f32, [[f32; 4]; MAX_CLIP_PLANES
 }
 
 impl EnvBlock {
-    #[allow(clippy::cast_precision_loss)]
-    pub fn from_env(env: &EnvironmentConfig, vp: Mat4, opts: EnvPackOpts) -> Self {
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    pub fn from_env(env: &EnvironmentConfig, vp: Mat4, opts: &EnvPackOpts) -> Self {
         let inv = vp.inverse();
         let inv_mat = if inv.is_finite() { inv } else { Mat4::IDENTITY };
         let (cam_right, cam_up, cam_fwd) = camera_basis(inv_mat);
-        let count_u8 = u8::try_from(env.lights.len().min(MAX_SCENE_LIGHTS)).expect("max 16 lights");
+        let count_u8 =
+            u8::try_from(env.lights.len().min(MAX_SCENE_LIGHTS)).expect("max 128 lights");
         let use_env = !env.lights.is_empty()
             || env.ambient_intensity > 0.0
             || env.ibl_intensity > 0.0
-            || opts.hdr_mode > 0.5;
+            || opts.hdr_mode > 0.5
+            || opts.pmrem_active;
         let sun = env.normalized_sun_direction();
         let (clip_count, clip_planes) = pack_clip_planes(env);
         let shadow_dim = if opts.shadow_map_size > 0 {
@@ -446,8 +598,12 @@ impl EnvBlock {
             env.shadow_map_size
         };
         let inv_shadow = 1.0 / (shadow_dim.max(1) as f32);
+        let sh9 = std::array::from_fn(|i| [opts.sh9[i][0], opts.sh9[i][1], opts.sh9[i][2], 0.0]);
+        let needs_pro = env.needs_finish_pro() || opts.has_custom_post;
         Self {
             inv_vp: inv_mat.to_cols_array_2d(),
+            csm_vp: opts.csm_vp,
+            sh9,
             lighting: [
                 f32::from(count_u8),
                 f32::from(use_env),
@@ -473,8 +629,8 @@ impl EnvBlock {
             ],
             post_extra: [
                 env.chromatic_aberration,
-                f32::from(env.is_legacy_default()),
-                f32::from(env.needs_finish_pro()),
+                f32::from(env.is_legacy_default() && !opts.has_custom_post && !opts.pmrem_active),
+                f32::from(needs_pro),
                 f32::from(opts.has_bloom_tex),
             ],
             cam_right_shadow: [cam_right.x, cam_right.y, cam_right.z, env.shadow_softness],
@@ -503,9 +659,29 @@ impl EnvBlock {
                 env.hdr_env_rotation,
                 opts.shadow_light_idx,
             ],
-            clip_info: [clip_count, inv_shadow, 0.0, 0.0],
+            clip_info: [
+                clip_count,
+                inv_shadow,
+                opts.time_sec,
+                f32::from(opts.has_custom_post),
+            ],
+            csm_splits: opts.csm_splits,
+            point_shadow_pos_range: opts.point_shadow_pos_range,
+            point_shadow_meta: [
+                opts.point_shadow_idx,
+                opts.point_shadow_near,
+                env.ssr_intensity,
+                env.ssr_max_steps as f32,
+            ],
+            pmrem_info: [
+                opts.pmrem_mip_count.max(1) as f32,
+                opts.pmrem_band_h.max(1) as f32,
+                f32::from(opts.pmrem_active),
+                f32::from(opts.gpu_probe_diffuse),
+            ],
+            post_ksl_p0: [0.0; 4],
+            post_ksl_p1: [0.0; 4],
             clip_planes,
-            lights: pack_lights(env),
         }
     }
 }
@@ -524,6 +700,8 @@ struct SurfaceParams {
     spec_color_att_dist: [f32; 4],
     attenuation_style: [f32; 4],
     stylized: [f32; 4],
+    custom_p0: [f32; 4],
+    custom_p1: [f32; 4],
     uv: [[f32; 4]; 10],
 }
 impl From<&Material> for SurfaceParams {
@@ -587,10 +765,23 @@ impl From<&Material> for SurfaceParams {
                 f32::from(m.stylized_mode),
             ],
             stylized: [m.stylized_param, m.time_phase, 0.0, 0.0],
+            custom_p0: [
+                m.custom_params[0],
+                m.custom_params[1],
+                m.custom_params[2],
+                m.custom_params[3],
+            ],
+            custom_p1: [
+                m.custom_params[4],
+                m.custom_params[5],
+                m.custom_params[6],
+                m.custom_params[7],
+            ],
             uv,
         }
     }
 }
+
 pub(super) struct SurfaceGroups {
     pub full: BindGroup,
     pub base: Option<BindGroup>,
@@ -695,7 +886,7 @@ fn bind_sprite(
     })
 }
 
-fn material_uses_texture(m: &Material, index: usize) -> bool {
+pub(super) fn material_uses_texture(m: &Material, index: usize) -> bool {
     m.maps()
         .into_iter()
         .chain(std::iter::once(m.occlusion))
@@ -757,6 +948,63 @@ impl Surfaces {
     pub fn push_texture_slot(&mut self) {
         self.slots.push(TextureSlot::default());
         self.sprite_groups.push(None);
+    }
+
+    pub fn install_probe_linear_texture(
+        &mut self,
+        index: usize,
+        texture: wgpu::Texture,
+        size: [u32; 2],
+    ) {
+        let view = texture.create_view(&TextureViewDescriptor::default());
+        self.slots[index].linear = Some(UploadedTexture {
+            texture,
+            view,
+            size,
+            render_target: true,
+        });
+    }
+
+    /// Ensure texture slot `index` has an `Rgba8UnormSrgb` render-target texture of
+    /// `[width, height]`. Rebuilds dependent material and sprite bind groups when
+    /// recreated. Returns the `TextureView` to render into.
+    pub fn ensure_render_target(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        layout: &MaterialLayout,
+        scene: &Scene,
+        index: usize,
+        target_size: [u32; 2],
+    ) -> bool {
+        let needs_create = self.slots[index]
+            .srgb
+            .as_ref()
+            .is_none_or(|up| !up.render_target || up.size != target_size);
+        if needs_create {
+            self.slots[index].srgb = Some(create_render_target_texture(
+                d,
+                target_size[0],
+                target_size[1],
+                TextureFormat::Rgba8UnormSrgb,
+            ));
+            if self.sprite_groups[index].is_some() {
+                self.sprite_groups[index] = None;
+                self.ensure_sprite_group(d, q, layout, scene, index);
+            }
+            for (mat_idx, mat) in scene.materials.iter().enumerate() {
+                if material_uses_texture(mat, index) {
+                    let group =
+                        self.make(d, q, layout, &scene.textures, &scene.texture_samplers, mat);
+                    self.groups[mat_idx] = group;
+                }
+            }
+        }
+        needs_create
+    }
+
+    pub fn srgb_view(&self, index: usize) -> Option<&TextureView> {
+        self.slots.get(index)?.srgb.as_ref().map(|u| &u.view)
     }
 
     fn sampler_for(samplers: &[TextureSampler], map: Option<TextureRef>) -> TextureSampler {
@@ -993,6 +1241,314 @@ pub(super) fn skin_layout(d: &Device) -> BindGroupLayout {
     layout(d, &[uniform_entry(), vertex_only(1), vertex_only(2)])
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct MorphParams {
+    pub weights0: [f32; 4],
+    pub weights1: [f32; 4],
+    pub meta: [u32; 4],
+}
+
+impl MorphParams {
+    pub fn new(
+        weights: &[f32],
+        vertex_count: usize,
+        target_count: usize,
+        has_normals: bool,
+    ) -> Self {
+        let mut w = [0.0_f32; 8];
+        for (dst, &src) in w.iter_mut().zip(weights.iter().take(8)) {
+            *dst = src;
+        }
+        Self {
+            weights0: [w[0], w[1], w[2], w[3]],
+            weights1: [w[4], w[5], w[6], w[7]],
+            meta: [
+                u32::try_from(vertex_count).unwrap_or(0),
+                u32::try_from(target_count).unwrap_or(0),
+                u32::from(has_normals),
+                0,
+            ],
+        }
+    }
+}
+
+pub(super) struct MorphGpu {
+    pub params: Buffer,
+    pub group: BindGroup,
+    pub vertex_count: usize,
+    pub target_count: usize,
+    pub has_normals: bool,
+}
+
+impl MorphGpu {
+    pub fn new(
+        d: &Device,
+        morph_layout: &BindGroupLayout,
+        data: &MorphTargetData,
+        vertex_count: usize,
+    ) -> Self {
+        let has_normals = !data.normal_deltas.is_empty();
+        let mut packed: Vec<[f32; 4]> =
+            Vec::with_capacity(data.position_deltas.len() + data.normal_deltas.len() + 1);
+        for &dp in &data.position_deltas {
+            packed.push([dp[0], dp[1], dp[2], 0.0]);
+        }
+        for &dn in &data.normal_deltas {
+            packed.push([dn[0], dn[1], dn[2], 0.0]);
+        }
+        if packed.is_empty() {
+            packed.push([0.0; 4]);
+        }
+        let deltas = d.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("morph deltas"),
+            contents: bytemuck::cast_slice(&packed),
+            usage: BufferUsages::STORAGE,
+        });
+        let init_params =
+            MorphParams::new(&data.weights, vertex_count, data.target_count, has_normals);
+        let params = d.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("morph params"),
+            contents: bytemuck::bytes_of(&init_params),
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        });
+        let group = bind(
+            d,
+            morph_layout,
+            &[deltas.as_entire_binding(), params.as_entire_binding()],
+        );
+        Self {
+            params,
+            group,
+            vertex_count,
+            target_count: data.target_count,
+            has_normals,
+        }
+    }
+
+    pub fn write_weights(&self, q: &Queue, weights: &[f32]) {
+        let p = MorphParams::new(
+            weights,
+            self.vertex_count,
+            self.target_count,
+            self.has_normals,
+        );
+        q.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
+    }
+}
+
+pub(super) fn morph_layout(d: &Device) -> BindGroupLayout {
+    layout(
+        d,
+        &[
+            storage_ro_entry(0, ShaderStages::VERTEX),
+            uniform_entry_at(1, ShaderStages::VERTEX),
+        ],
+    )
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct MegaVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+    pub draw_id: u32,
+}
+
+pub(super) struct MegaBatch {
+    pub material: usize,
+    pub vertices: Buffer,
+    pub indices: Buffer,
+    pub index_count: u32,
+    pub poses_buf: Buffer,
+    pub pose_group: BindGroup,
+    pub instances: Vec<usize>,
+    pub has_lit: bool,
+}
+
+#[derive(Default)]
+pub(super) struct BatchArena {
+    pub batches: Vec<MegaBatch>,
+    pub covered_material: Vec<bool>,
+    pub poses_dirty: bool,
+}
+
+fn build_material_mega_batch(
+    d: &Device,
+    mega_layout: &BindGroupLayout,
+    scene: &Scene,
+    mat_idx: usize,
+    inst_list: Vec<usize>,
+) -> Option<MegaBatch> {
+    let distinct_geoms: HashSet<usize> = inst_list
+        .iter()
+        .map(|&idx| scene.instances[idx].geometry)
+        .collect();
+    if distinct_geoms.len() < MEGA_BATCH_MIN_GEOMS {
+        return None;
+    }
+    let total_verts: usize = inst_list
+        .iter()
+        .map(|&idx| {
+            scene.geometries[scene.instances[idx].geometry]
+                .vertices
+                .len()
+        })
+        .sum();
+    let total_indices: usize = inst_list
+        .iter()
+        .map(|&idx| {
+            scene.geometries[scene.instances[idx].geometry]
+                .indices
+                .len()
+        })
+        .sum();
+    if total_verts == 0
+        || total_indices == 0
+        || total_verts > MAX_MEGA_VERTICES
+        || total_indices > MAX_MEGA_INDICES
+    {
+        return None;
+    }
+
+    let mut verts = Vec::with_capacity(total_verts);
+    let mut indices = Vec::with_capacity(total_indices);
+    let mut poses = Vec::with_capacity(inst_list.len());
+    for (draw_slot, &inst_idx) in inst_list.iter().enumerate() {
+        let inst = &scene.instances[inst_idx];
+        let geom = &scene.geometries[inst.geometry];
+        let base_vert = u32::try_from(verts.len()).expect("mega vertex budget");
+        let draw_id = u32::try_from(draw_slot).expect("mega draw budget");
+        for v in &geom.vertices {
+            verts.push(MegaVertex {
+                position: v.position,
+                normal: v.normal,
+                uv: v.uv,
+                color: v.color,
+                draw_id,
+            });
+        }
+        indices.extend(geom.indices.iter().map(|&idx| idx + base_vert));
+        poses.push(Pose::from_lit_with_front(inst.transform).0);
+    }
+
+    let vertices = d.create_buffer_init(&util::BufferInitDescriptor {
+        label: Some("mega vertices"),
+        contents: bytemuck::cast_slice(&verts),
+        usage: BufferUsages::VERTEX,
+    });
+    let indices_buf = d.create_buffer_init(&util::BufferInitDescriptor {
+        label: Some("mega indices"),
+        contents: bytemuck::cast_slice(&indices),
+        usage: BufferUsages::INDEX,
+    });
+    let poses_buf = d.create_buffer_init(&util::BufferInitDescriptor {
+        label: Some("mega poses"),
+        contents: bytemuck::cast_slice(&poses),
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+    });
+    let pose_group = d.create_bind_group(&BindGroupDescriptor {
+        label: Some("mega poses"),
+        layout: mega_layout,
+        entries: &[BindGroupEntry {
+            binding: 2,
+            resource: poses_buf.as_entire_binding(),
+        }],
+    });
+    Some(MegaBatch {
+        material: mat_idx,
+        vertices,
+        indices: indices_buf,
+        index_count: u32::try_from(indices.len()).expect("mega index budget"),
+        poses_buf,
+        pose_group,
+        instances: inst_list,
+        has_lit: !scene.materials[mat_idx].unlit,
+    })
+}
+
+impl BatchArena {
+    pub fn build(
+        d: &Device,
+        mega_layout: &BindGroupLayout,
+        scene: &Scene,
+        skinned_geoms: &[bool],
+    ) -> Self {
+        let mut covered_material = vec![false; scene.materials.len()];
+        if d.limits().max_storage_buffers_per_shader_stage == 0
+            || scene.instances.len() < MEGA_BATCH_MIN_GEOMS
+        {
+            return Self {
+                batches: Vec::new(),
+                covered_material,
+                poses_dirty: false,
+            };
+        }
+        let mut by_mat: Vec<Vec<usize>> = vec![Vec::new(); scene.materials.len()];
+        let mut disqualified = vec![false; scene.materials.len()];
+        for (inst_idx, inst) in scene.instances.iter().enumerate() {
+            let mat = &scene.materials[inst.material];
+            let is_skinned = skinned_geoms.get(inst.geometry).copied().unwrap_or(false);
+            let is_morphed = scene.morph_targets_for(inst.geometry).is_some();
+            if mat.blend
+                || mat.transmission > 0.01
+                || mat.custom_shader.is_some()
+                || is_skinned
+                || is_morphed
+            {
+                disqualified[inst.material] = true;
+                continue;
+            }
+            by_mat[inst.material].push(inst_idx);
+        }
+
+        let mut batches = Vec::new();
+        for (mat_idx, inst_list) in by_mat.into_iter().enumerate() {
+            if disqualified[mat_idx] || inst_list.len() < MEGA_BATCH_MIN_GEOMS {
+                continue;
+            }
+            if let Some(batch) =
+                build_material_mega_batch(d, mega_layout, scene, mat_idx, inst_list)
+            {
+                covered_material[mat_idx] = true;
+                batches.push(batch);
+            }
+        }
+
+        Self {
+            batches,
+            covered_material,
+            poses_dirty: false,
+        }
+    }
+
+    pub fn covers_material(&self, mat: usize) -> bool {
+        self.covered_material.get(mat).copied().unwrap_or(false)
+    }
+
+    pub fn sync_poses(&mut self, q: &Queue, scene: &Scene) {
+        if !self.poses_dirty || self.batches.is_empty() {
+            return;
+        }
+        let mut scratch = Vec::new();
+        for batch in &self.batches {
+            scratch.clear();
+            scratch.reserve(batch.instances.len());
+            for &inst_idx in &batch.instances {
+                scratch.push(Pose::from_lit_with_front(scene.instances[inst_idx].transform).0);
+            }
+            q.write_buffer(&batch.poses_buf, 0, bytemuck::cast_slice(&scratch));
+        }
+        self.poses_dirty = false;
+    }
+}
+
+pub(super) fn mega_layout(d: &Device) -> BindGroupLayout {
+    layout(d, &[storage_ro_entry(2, ShaderStages::VERTEX)])
+}
+
 pub(super) fn index_buffer(
     d: &Device,
     indices: &[u32],
@@ -1036,15 +1592,20 @@ fn webgl_restart_index_uses_a_wider_buffer() {
 
 #[test]
 fn uniform_block_layouts_are_16_byte_aligned() {
-    assert_eq!(size_of::<GpuLight>(), 64);
-    assert_eq!(size_of::<EnvBlock>(), 1408);
-    assert_eq!(size_of::<SurfaceParams>(), 336);
+    assert_eq!(size_of::<GpuLight>(), 96);
+    assert_eq!(size_of::<LightCluster>(), 15_360);
+    assert_eq!(size_of::<EnvBlock>(), 816);
+    assert_eq!(size_of::<SurfaceParams>(), 368);
+    assert_eq!(size_of::<MorphParams>(), 48);
+    assert_eq!(size_of::<MegaVertex>(), 52);
+    assert_eq!(size_of::<LightCluster>() % 16, 0);
     assert_eq!(size_of::<EnvBlock>() % 16, 0);
     assert_eq!(size_of::<SurfaceParams>() % 16, 0);
+    assert_eq!(size_of::<MorphParams>() % 16, 0);
     let env = EnvironmentConfig::default();
     let vp = Mat4::perspective_rh(0.8, 1.5, 0.1, 100.0)
         * Mat4::look_at_rh(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y);
-    let block = EnvBlock::from_env(&env, vp, EnvPackOpts::default());
+    let block = EnvBlock::from_env(&env, vp, &EnvPackOpts::default());
     assert_eq!(block.lighting[0].to_bits(), 0.0_f32.to_bits());
     assert_eq!(block.lighting[1].to_bits(), 0.0_f32.to_bits());
     assert_eq!(block.post_extra[1].to_bits(), 1.0_f32.to_bits());

@@ -54,7 +54,7 @@
     },
     "LightKind": {
       "type": "string",
-      "enum": ["directional", "dir", "point", "spot"]
+      "enum": ["directional", "dir", "point", "spot", "area", "rect_area", "rect"]
     },
     "SkyMode": {
       "type": "string",
@@ -94,7 +94,19 @@
         "innerDeg": { "type": "number", "minimum": 0, "maximum": 90 },
         "outerCone": { "type": "number", "minimum": 0, "maximum": 1.5708 },
         "outer_cone": { "type": "number", "minimum": 0, "maximum": 1.5708 },
-        "outerDeg": { "type": "number", "minimum": 0, "maximum": 90 }
+        "outerDeg": { "type": "number", "minimum": 0, "maximum": 90 },
+        "width": { "type": "number", "exclusiveMinimum": 0 },
+        "areaWidth": { "type": "number", "exclusiveMinimum": 0 },
+        "area_width": { "type": "number", "exclusiveMinimum": 0 },
+        "height": { "type": "number", "exclusiveMinimum": 0 },
+        "areaHeight": { "type": "number", "exclusiveMinimum": 0 },
+        "area_height": { "type": "number", "exclusiveMinimum": 0 },
+        "right": { "$ref": "#/$defs/Vec3" },
+        "areaRight": { "$ref": "#/$defs/Vec3" },
+        "area_right": { "$ref": "#/$defs/Vec3" },
+        "up": { "$ref": "#/$defs/Vec3" },
+        "areaUp": { "$ref": "#/$defs/Vec3" },
+        "area_up": { "$ref": "#/$defs/Vec3" }
       }
     },
     "EnvironmentConfig": {
@@ -103,7 +115,7 @@
       "properties": {
         "lights": {
           "type": "array",
-          "maxItems": 16,
+          "maxItems": 128,
           "items": { "$ref": "#/$defs/SceneLight" }
         },
         "ambientSky": { "$ref": "#/$defs/ColorInput" },
@@ -172,8 +184,20 @@
         "hdr_env_rotation": { "type": "number" },
         "shadowMapSize": { "type": "integer", "enum": [512, 1024, 2048] },
         "shadow_map_size": { "type": "integer", "enum": [512, 1024, 2048] },
-        "spotShadowIndex": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 15 }, { "type": "null" }] },
-        "spot_shadow_index": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 15 }, { "type": "null" }] }
+        "spotShadowIndex": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 127 }, { "type": "null" }] },
+        "spot_shadow_index": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 127 }, { "type": "null" }] },
+        "shadowCascades": { "type": "integer", "enum": [1, 3] },
+        "shadow_cascades": { "type": "integer", "enum": [1, 3] },
+        "pointShadowIndex": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 127 }, { "type": "null" }] },
+        "point_shadow_index": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 127 }, { "type": "null" }] },
+        "ssrIntensity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "ssr_intensity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "ssrMaxSteps": { "type": "integer", "minimum": 4, "maximum": 64 },
+        "ssr_max_steps": { "type": "integer", "minimum": 4, "maximum": 64 },
+        "oitEnabled": { "type": "boolean" },
+        "oit_enabled": { "type": "boolean" },
+        "bloomMipLevels": { "type": "integer", "minimum": 1, "maximum": 5 },
+        "bloom_mip_levels": { "type": "integer", "minimum": 1, "maximum": 5 }
       }
     },
     "StylizedMode": {
@@ -328,7 +352,15 @@
         "texSeed": { "type": "integer", "minimum": 0 },
         "tex_seed": { "type": "integer", "minimum": 0 },
         "textureSeed": { "type": "integer", "minimum": 0 },
-        "texture_seed": { "type": "integer", "minimum": 0 }
+        "texture_seed": { "type": "integer", "minimum": 0 },
+        "baseMap": { "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "object" }, { "type": "null" }] },
+        "base_map": { "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "object" }, { "type": "null" }] },
+        "customShader": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 15 }, { "type": "null" }] },
+        "custom_shader": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 15 }, { "type": "null" }] },
+        "shader": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 15 }, { "type": "null" }] },
+        "customParams": { "type": "array", "maxItems": 8, "items": { "type": "number" } },
+        "custom_params": { "type": "array", "maxItems": 8, "items": { "type": "number" } },
+        "params": { "type": "array", "maxItems": 8, "items": { "type": "number" } }
       }
     },
     "MaterialSpec": {
@@ -625,6 +657,37 @@
             "seed": { "type": "integer", "minimum": 0 },
             "octaves": { "type": "integer", "minimum": 1, "maximum": 10 }
           }
+        },
+        {
+          "type": "object",
+          "required": ["type", "text"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "enum": ["text3d", "text_3d"] },
+            "text": { "type": "string", "minLength": 1 },
+            "height": { "type": "number", "exclusiveMinimum": 0 },
+            "depth": { "type": "number", "exclusiveMinimum": 0 },
+            "bevel": { "type": "number", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "target"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "decal" },
+            "target": { "type": "string", "minLength": 1 },
+            "at": { "$ref": "#/$defs/Vec3" },
+            "normal": { "$ref": "#/$defs/Vec3" },
+            "up": { "$ref": "#/$defs/Vec3" },
+            "size": {
+              "oneOf": [
+                { "type": "number", "exclusiveMinimum": 0 },
+                { "$ref": "#/$defs/Vec3" }
+              ]
+            },
+            "offset": { "type": "number", "minimum": 0 }
+          }
         }
       ]
     },
@@ -697,7 +760,7 @@
         "environment": { "$ref": "#/$defs/EnvironmentConfig" },
         "lights": {
           "type": "array",
-          "maxItems": 16,
+          "maxItems": 128,
           "items": { "$ref": "#/$defs/SceneLight" }
         },
         "sky": {
@@ -754,8 +817,29 @@
         "clip_planes": { "type": "array", "maxItems": 4, "items": { "$ref": "#/$defs/Vec4" } },
         "shadowMapSize": { "type": "integer", "enum": [512, 1024, 2048] },
         "shadow_map_size": { "type": "integer", "enum": [512, 1024, 2048] },
-        "spotShadowIndex": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 15 }, { "type": "null" }] },
-        "spot_shadow_index": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 15 }, { "type": "null" }] },
+        "spotShadowIndex": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 127 }, { "type": "null" }] },
+        "spot_shadow_index": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 127 }, { "type": "null" }] },
+        "shadowCascades": { "type": "integer", "enum": [1, 3] },
+        "shadow_cascades": { "type": "integer", "enum": [1, 3] },
+        "pointShadowIndex": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 127 }, { "type": "null" }] },
+        "point_shadow_index": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 127 }, { "type": "null" }] },
+        "ssr": {
+          "oneOf": [
+            { "type": "boolean" },
+            { "type": "number", "minimum": 0, "maximum": 1 },
+            { "type": "object" }
+          ]
+        },
+        "ssrIntensity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "ssr_intensity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "ssrMaxSteps": { "type": "integer", "minimum": 4, "maximum": 64 },
+        "ssr_max_steps": { "type": "integer", "minimum": 4, "maximum": 64 },
+        "oit": { "type": "boolean" },
+        "oitEnabled": { "type": "boolean" },
+        "oit_enabled": { "type": "boolean" },
+        "bloomMips": { "type": "integer", "minimum": 1, "maximum": 5 },
+        "bloomMipLevels": { "type": "integer", "minimum": 1, "maximum": 5 },
+        "bloom_mip_levels": { "type": "integer", "minimum": 1, "maximum": 5 },
         "hdrStudio": { "type": "boolean" },
         "hdr_studio": { "type": "boolean" },
         "entities": {
@@ -912,7 +996,10 @@
             "op": { "enum": ["bloom", "set_bloom"] },
             "intensity": { "type": "number", "minimum": 0 },
             "threshold": { "type": "number", "minimum": 0 },
-            "radius": { "type": "number", "minimum": 0 }
+            "radius": { "type": "number", "minimum": 0 },
+            "mipLevels": { "type": "integer", "minimum": 1, "maximum": 5 },
+            "mip_levels": { "type": "integer", "minimum": 1, "maximum": 5 },
+            "mips": { "type": "integer", "minimum": 1, "maximum": 5 }
           }
         },
         {
@@ -1178,7 +1265,142 @@
           "additionalProperties": false,
           "properties": {
             "op": { "enum": ["spot_shadow", "set_spot_shadow", "spotShadow"] },
-            "index": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 15 }, { "type": "null" }] }
+            "index": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 127 }, { "type": "null" }] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "properties": {
+            "op": { "enum": ["area_light", "add_area_light", "addAreaLight"] },
+            "at": { "$ref": "#/$defs/Vec3" },
+            "position": { "$ref": "#/$defs/Vec3" },
+            "dir": { "$ref": "#/$defs/Vec3" },
+            "direction": { "$ref": "#/$defs/Vec3" },
+            "right": { "$ref": "#/$defs/Vec3" },
+            "up": { "$ref": "#/$defs/Vec3" },
+            "width": { "type": "number", "exclusiveMinimum": 0 },
+            "height": { "type": "number", "exclusiveMinimum": 0 },
+            "color": { "$ref": "#/$defs/ColorInput" },
+            "intensity": { "type": "number", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["shadow_cascades", "set_shadow_cascades", "shadowCascades"] },
+            "count": { "type": "integer", "enum": [1, 3] },
+            "cascades": { "type": "integer", "enum": [1, 3] },
+            "value": { "type": "integer", "enum": [1, 3] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["point_shadow", "set_point_shadow", "pointShadow"] },
+            "index": { "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 127 }, { "type": "null" }] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["ssr", "set_ssr", "setSsr"] },
+            "intensity": { "type": "number", "minimum": 0, "maximum": 1 },
+            "maxSteps": { "type": "integer", "minimum": 4, "maximum": 64 },
+            "max_steps": { "type": "integer", "minimum": 4, "maximum": 64 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["oit", "set_oit", "setOit"] },
+            "enabled": { "type": "boolean" },
+            "value": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["bloom_mips", "bloom_mip_levels", "set_bloom_mips", "setBloomMips"] },
+            "levels": { "type": "integer", "minimum": 1, "maximum": 5 },
+            "mips": { "type": "integer", "minimum": 1, "maximum": 5 },
+            "value": { "type": "integer", "minimum": 1, "maximum": 5 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "slot", "graph"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["custom_shader", "set_custom_shader", "setCustomShader"] },
+            "slot": { "type": "integer", "minimum": 0, "maximum": 15 },
+            "graph": { "oneOf": [{ "type": "string" }, { "type": "object" }] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "slot"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["clear_custom_shader", "clearCustomShader"] },
+            "slot": { "type": "integer", "minimum": 0, "maximum": 15 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["post_shader", "set_post_shader", "setPostShader"] },
+            "graph": { "oneOf": [{ "type": "string" }, { "type": "object" }, { "type": "null" }] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "id", "target"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["decal", "project_decal", "projectDecal"] },
+            "id": { "type": "string", "minLength": 1 },
+            "target": { "type": "string", "minLength": 1 },
+            "at": { "$ref": "#/$defs/Vec3" },
+            "normal": { "$ref": "#/$defs/Vec3" },
+            "up": { "$ref": "#/$defs/Vec3" },
+            "size": {
+              "oneOf": [
+                { "type": "number", "exclusiveMinimum": 0 },
+                { "$ref": "#/$defs/Vec3" }
+              ]
+            },
+            "offset": { "type": "number", "minimum": 0 },
+            "material": { "$ref": "#/$defs/MaterialSpec" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "id", "text"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["text3d", "spawn_text3d", "spawnText3d"] },
+            "id": { "type": "string", "minLength": 1 },
+            "text": { "type": "string", "minLength": 1 },
+            "height": { "type": "number", "exclusiveMinimum": 0 },
+            "depth": { "type": "number", "exclusiveMinimum": 0 },
+            "bevel": { "type": "number", "minimum": 0 },
+            "at": { "$ref": "#/$defs/Vec3" },
+            "rotDeg": { "$ref": "#/$defs/Vec3" },
+            "scale": { "$ref": "#/$defs/ScaleSpec" },
+            "material": { "$ref": "#/$defs/MaterialSpec" }
           }
         },
         {

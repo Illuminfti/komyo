@@ -10,27 +10,41 @@ pub(crate) mod plan;
 pub(crate) mod webgl;
 #[cfg(all(target_arch = "wasm32", feature = "webgl"))]
 mod webgl_shaders;
-use pipelines::{Kind, Pipelines, PostPipelines};
+use pipelines::{
+    Kind, KslMaterialPipeline, KslPostPipeline, ParticleCompute, ParticleSimParams, Pipelines,
+    PostPipelines, ProbePipelines, SplatPipeline, SplatUniform,
+};
 mod resources;
 mod skin;
 use crate::particles::ParticleInstance;
 use crate::{
-    Armillary, Bounds, EnvironmentConfig, FogMode, LightKind, LineVertex, Material, Scene,
-    SpriteInstance, Texture, TextureSampler, Vertex,
+    Armillary, Bounds, CompiledKslMaterial, CompiledKslPost, EnvironmentConfig, FogMode,
+    IblPrefilter, LightKind, LineVertex, MAX_CUSTOM_SHADERS, Material, MorphTargetData, Scene,
+    SkyMode, SplatCloud, SplatGpuInstance, SplatInfo, SpriteInstance, Texture, TextureSampler,
+    Vertex,
 };
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use plan::{Plan, Pose};
 use resources::{
-    EnvBlock, EnvPackOpts, Mesh, Surfaces, bind, black_view, depth_msaa_entry, image_view, layout,
-    sampler_entry, texture_entry, unfilterable_texture_entry, uniform, uniform_entry,
-    uniform_entry_at,
+    BatchArena, EnvBlock, EnvPackOpts, LightCluster, Mesh, MorphGpu, Surfaces, bind, black_view,
+    camera_basis, depth_msaa_entry, image_view, layout, material_uses_texture, mega_layout,
+    morph_layout, sampler_entry, texture_entry, unfilterable_texture_entry, uniform, uniform_entry,
+    uniform_entry_at, unproject, upload_rgbm_view,
 };
 use wgpu::{self as gpu, BindingResource as Binding, TextureFormat as Format};
 
 const DEPTH: Format = Format::Depth24Plus;
 const SHADOW: u32 = 1024;
+const POINT_SHADOW_W: u32 = 768;
+const POINT_SHADOW_H: u32 = 512;
+const POINT_SHADOW_TILE: u32 = 256;
+const PROBE_EQUIRECT_W: u32 = 256;
+const PROBE_EQUIRECT_H: u32 = 128;
+const PROBE_PMREM_W: u32 = 128;
+const PROBE_PMREM_H: u32 = 64;
+const PROBE_PMREM_MIPS: u32 = 5;
 const MAX_PARTICLE_SLOTS: usize = 256;
 const MAX_PARTICLE_INSTANCES: usize = 1_000_000;
 const MAX_LINE_SLOTS: usize = 256;
@@ -150,14 +164,15 @@ impl Frame {
 }
 
 struct BloomTargets {
-    extract_view: gpu::TextureView,
-    extract_group: gpu::BindGroup,
-    quarter_view: gpu::TextureView,
-    quarter_group: gpu::BindGroup,
-    upsample_view: gpu::TextureView,
+    levels: usize,
+    down_views: Vec<gpu::TextureView>,
+    down_groups: Vec<gpu::BindGroup>,
+    up_views: Vec<gpu::TextureView>,
+    up_groups: Vec<gpu::BindGroup>,
     post_with_bloom: gpu::BindGroup,
 }
 impl BloomTargets {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         d: &gpu::Device,
         size: [u32; 2],
@@ -166,50 +181,78 @@ impl BloomTargets {
         resolved: &gpu::TextureView,
         sampler: &gpu::Sampler,
         black: &gpu::TextureView,
+        mip_levels: usize,
     ) -> Self {
-        let half = [(size[0] / 2).max(1), (size[1] / 2).max(1)];
-        let quarter = [(size[0] / 4).max(1), (size[1] / 4).max(1)];
-        let extract_view = image_view(d, half, color, 1, true);
-        let quarter_view = image_view(d, quarter, color, 1, true);
-        let upsample_view = image_view(d, half, color, 1, true);
-        let extract_group = bind(
-            d,
-            post_layout,
-            &[
-                Binding::TextureView(&extract_view),
-                Binding::Sampler(sampler),
-                Binding::TextureView(black),
-                Binding::TextureView(black),
-            ],
-        );
-        let quarter_group = bind(
-            d,
-            post_layout,
-            &[
-                Binding::TextureView(&quarter_view),
-                Binding::Sampler(sampler),
-                Binding::TextureView(black),
-                Binding::TextureView(black),
-            ],
-        );
+        let levels = mip_levels.clamp(1, 5);
+        let mut down_views = Vec::with_capacity(levels);
+        let mut cur = size;
+        for _ in 0..levels {
+            cur = [(cur[0] / 2).max(1), (cur[1] / 2).max(1)];
+            down_views.push(image_view(d, cur, color, 1, true));
+        }
+        let mut down_groups = Vec::with_capacity(levels);
+        for view in &down_views {
+            down_groups.push(bind(
+                d,
+                post_layout,
+                &[
+                    Binding::TextureView(view),
+                    Binding::Sampler(sampler),
+                    Binding::TextureView(black),
+                    Binding::TextureView(black),
+                ],
+            ));
+        }
+        let mut up_views = Vec::with_capacity(levels.saturating_sub(1));
+        if levels > 1 {
+            let mut dim = size;
+            for _ in 0..levels - 1 {
+                dim = [(dim[0] / 2).max(1), (dim[1] / 2).max(1)];
+                up_views.push(image_view(d, dim, color, 1, true));
+            }
+        }
+        // up_groups[k] renders into up_views[k], sampling coarser src + down_views[k].
+        let mut up_groups = Vec::with_capacity(up_views.len());
+        for k in 0..up_views.len() {
+            let src_view = if k + 1 == up_views.len() {
+                &down_views[levels - 1]
+            } else {
+                &up_views[k + 1]
+            };
+            up_groups.push(bind(
+                d,
+                post_layout,
+                &[
+                    Binding::TextureView(src_view),
+                    Binding::Sampler(sampler),
+                    Binding::TextureView(&down_views[k]),
+                    Binding::TextureView(black),
+                ],
+            ));
+        }
+        let final_view = up_views.first().unwrap_or(&down_views[0]);
         let post_with_bloom = bind(
             d,
             post_layout,
             &[
                 Binding::TextureView(resolved),
                 Binding::Sampler(sampler),
-                Binding::TextureView(&upsample_view),
+                Binding::TextureView(final_view),
                 Binding::TextureView(black),
             ],
         );
         Self {
-            extract_view,
-            extract_group,
-            quarter_view,
-            quarter_group,
-            upsample_view,
+            levels,
+            down_views,
+            down_groups,
+            up_views,
+            up_groups,
             post_with_bloom,
         }
+    }
+
+    fn final_view(&self) -> &gpu::TextureView {
+        self.up_views.first().unwrap_or(&self.down_views[0])
     }
 }
 
@@ -217,6 +260,84 @@ struct DepthTargets {
     resolved_view: gpu::TextureView,
     resolve_group: gpu::BindGroup,
     post_with_depth: gpu::BindGroup,
+}
+
+struct OitTargets {
+    accum_msaa: gpu::TextureView,
+    accum_view: gpu::TextureView,
+    reveal_msaa: gpu::TextureView,
+    reveal_view: gpu::TextureView,
+    compose_group: gpu::BindGroup,
+}
+
+impl OitTargets {
+    fn new(
+        d: &gpu::Device,
+        size: [u32; 2],
+        post_layout: &gpu::BindGroupLayout,
+        sampler: &gpu::Sampler,
+        black: &gpu::TextureView,
+    ) -> Self {
+        let accum_msaa = image_view(d, size, Format::Rgba16Float, 4, false);
+        let accum_view = image_view(d, size, Format::Rgba16Float, 1, true);
+        let reveal_msaa = image_view(d, size, Format::Rgba8Unorm, 4, false);
+        let reveal_view = image_view(d, size, Format::Rgba8Unorm, 1, true);
+        let compose_group = bind(
+            d,
+            post_layout,
+            &[
+                Binding::TextureView(&accum_view),
+                Binding::Sampler(sampler),
+                Binding::TextureView(&reveal_view),
+                Binding::TextureView(black),
+            ],
+        );
+        Self {
+            accum_msaa,
+            accum_view,
+            reveal_msaa,
+            reveal_view,
+            compose_group,
+        }
+    }
+}
+
+struct RttTargets {
+    size: [u32; 2],
+    msaa: gpu::TextureView,
+    depth: gpu::TextureView,
+    resolved: gpu::TextureView,
+    post: gpu::BindGroup,
+}
+
+impl RttTargets {
+    fn new(
+        d: &gpu::Device,
+        size: [u32; 2],
+        color: Format,
+        post_layout: &gpu::BindGroupLayout,
+        sampler: &gpu::Sampler,
+        black: &gpu::TextureView,
+    ) -> Self {
+        let resolved = image_view(d, size, color, 1, true);
+        let post = bind(
+            d,
+            post_layout,
+            &[
+                Binding::TextureView(&resolved),
+                Binding::Sampler(sampler),
+                Binding::TextureView(black),
+                Binding::TextureView(black),
+            ],
+        );
+        Self {
+            size,
+            msaa: image_view(d, size, color, 4, false),
+            depth: image_view(d, size, DEPTH, 4, false),
+            resolved,
+            post,
+        }
+    }
 }
 
 struct Targets {
@@ -229,6 +350,7 @@ struct Targets {
     bloom: Option<BloomTargets>,
     depth_rt: Option<DepthTargets>,
     post_bloom_depth: Option<gpu::BindGroup>,
+    oit: Option<OitTargets>,
     refraction_view: Option<gpu::TextureView>,
     refraction_group: Option<gpu::BindGroup>,
 }
@@ -267,6 +389,7 @@ impl Targets {
             bloom: None,
             depth_rt: None,
             post_bloom_depth: None,
+            oit: None,
             refraction_view: None,
             refraction_group: None,
         }
@@ -288,6 +411,9 @@ impl Targets {
         env_view: &gpu::TextureView,
         env_sampler: &gpu::Sampler,
         refraction_sampler: &gpu::Sampler,
+        cluster_buf: &gpu::Buffer,
+        pmrem_view: &gpu::TextureView,
+        point_shadow_view: &gpu::TextureView,
     ) {
         let view = self
             .refraction_view
@@ -304,6 +430,9 @@ impl Targets {
                     Binding::Sampler(env_sampler),
                     Binding::TextureView(view),
                     Binding::Sampler(refraction_sampler),
+                    cluster_buf.as_entire_binding(),
+                    Binding::TextureView(pmrem_view),
+                    Binding::TextureView(point_shadow_view),
                 ],
             ));
         }
@@ -315,14 +444,35 @@ impl Targets {
         color: Format,
         post_layout: &gpu::BindGroupLayout,
         black: &gpu::TextureView,
+        mip_levels: usize,
     ) {
-        if self.bloom.is_none() {
+        let levels = mip_levels.clamp(1, 5);
+        if self.bloom.as_ref().is_none_or(|b| b.levels != levels) {
             self.bloom = Some(BloomTargets::new(
                 d,
                 self.size,
                 color,
                 post_layout,
                 &self.resolved,
+                &self.sampler,
+                black,
+                levels,
+            ));
+            self.post_bloom_depth = None;
+        }
+    }
+
+    fn ensure_oit(
+        &mut self,
+        d: &gpu::Device,
+        post_layout: &gpu::BindGroupLayout,
+        black: &gpu::TextureView,
+    ) {
+        if self.oit.is_none() {
+            self.oit = Some(OitTargets::new(
+                d,
+                self.size,
+                post_layout,
                 &self.sampler,
                 black,
             ));
@@ -371,7 +521,7 @@ impl Targets {
                 &[
                     Binding::TextureView(&self.resolved),
                     Binding::Sampler(&self.sampler),
-                    Binding::TextureView(&bloom.upsample_view),
+                    Binding::TextureView(bloom.final_view()),
                     Binding::TextureView(&depth_rt.resolved_view),
                 ],
             ));
@@ -384,6 +534,8 @@ struct ParticleBatch {
     capacity: usize,
     count: u32,
     additive: bool,
+    vel_buffer: Option<gpu::Buffer>,
+    compute_group: Option<gpu::BindGroup>,
 }
 struct LineBatch {
     buffer: gpu::Buffer,
@@ -396,11 +548,106 @@ struct SpriteBatch {
     count: u32,
     texture: Option<usize>,
 }
+
+struct SplatGpuState {
+    cloud: SplatCloud,
+    uniform_buf: gpu::Buffer,
+    instance_buf: gpu::Buffer,
+    capacity: usize,
+    visible_count: u32,
+    group: gpu::BindGroup,
+    dirty: bool,
+}
+
+impl SplatGpuState {
+    fn new(d: &gpu::Device, layout: &gpu::BindGroupLayout, cloud: SplatCloud) -> Self {
+        let capacity = cloud.len().next_power_of_two().max(64);
+        let uniform_buf = uniform(d, size_of::<SplatUniform>());
+        let instance_buf = d.create_buffer(&gpu::BufferDescriptor {
+            label: Some("splat instances"),
+            size: (capacity * size_of::<SplatGpuInstance>()) as u64,
+            usage: gpu::BufferUsages::STORAGE | gpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let group = bind(
+            d,
+            layout,
+            &[
+                uniform_buf.as_entire_binding(),
+                instance_buf.as_entire_binding(),
+            ],
+        );
+        Self {
+            cloud,
+            uniform_buf,
+            instance_buf,
+            capacity,
+            visible_count: 0,
+            group,
+            dirty: true,
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn update_for_camera(
+        &mut self,
+        device: &gpu::Device,
+        queue: &gpu::Queue,
+        layout: &gpu::BindGroupLayout,
+        vp: Mat4,
+        eye: Vec3,
+        size: [u32; 2],
+    ) {
+        let inv = vp.inverse();
+        let inv_mat = if inv.is_finite() { inv } else { Mat4::IDENTITY };
+        let (_, cam_up, cam_fwd) = camera_basis(inv_mat);
+        let view_mat = Mat4::look_to_rh(eye, cam_fwd, cam_up);
+        let proj_mat = vp * view_mat.inverse();
+        let sorted = self.cloud.sort_for_camera(vp, eye, cam_fwd);
+        if sorted.len() > self.capacity {
+            let new_cap = sorted.len().next_power_of_two().max(64);
+            self.instance_buf = device.create_buffer(&gpu::BufferDescriptor {
+                label: Some("splat instances"),
+                size: (new_cap * size_of::<SplatGpuInstance>()) as u64,
+                usage: gpu::BufferUsages::STORAGE | gpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.capacity = new_cap;
+            self.group = bind(
+                device,
+                layout,
+                &[
+                    self.uniform_buf.as_entire_binding(),
+                    self.instance_buf.as_entire_binding(),
+                ],
+            );
+        }
+        self.visible_count = u32::try_from(sorted.len()).unwrap_or(u32::MAX);
+        if !sorted.is_empty() {
+            queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(sorted));
+        }
+        let width = size[0].max(1) as f32;
+        let height = size[1].max(1) as f32;
+        let fx = (0.5 * width * proj_mat.x_axis.x.abs()).max(1.0);
+        let fy = (0.5 * height * proj_mat.y_axis.y.abs()).max(1.0);
+        let splat_uniform = SplatUniform {
+            view: view_mat.to_cols_array_2d(),
+            proj: proj_mat.to_cols_array_2d(),
+            vp: vp.to_cols_array_2d(),
+            viewport: [width, height, fx, fy],
+        };
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&splat_uniform));
+        self.dirty = false;
+    }
+}
+
 struct Resident {
     previous: Option<Frame>,
     actors: Vec<crate::world::Actor>,
     skins: skin::Skins,
     projected_geoms: Vec<bool>,
+    morphs: Vec<Option<MorphGpu>>,
+    mega: BatchArena,
     scene: Scene,
     meshes: Vec<Mesh>,
     surfaces: Surfaces,
@@ -414,23 +661,28 @@ impl Resident {
         d: &gpu::Device,
         q: &gpu::Queue,
         layout: &resources::MaterialLayout,
+        morph_l: &gpu::BindGroupLayout,
+        mega_l: &gpu::BindGroupLayout,
         scene: Scene,
     ) -> Result<Self> {
         scene.validate()?;
-        Self::new_validated(d, q, layout, scene)
+        Self::new_validated(d, q, layout, morph_l, mega_l, scene)
     }
 
     fn new_validated(
         d: &gpu::Device,
         q: &gpu::Queue,
         layout: &resources::MaterialLayout,
+        morph_l: &gpu::BindGroupLayout,
+        mega_l: &gpu::BindGroupLayout,
         scene: Scene,
     ) -> Result<Self> {
         ensure!(!scene.instances.is_empty(), "scene has no mesh instances");
         let bounds = scene
             .geometries
             .iter()
-            .map(crate::Geometry::bounds)
+            .enumerate()
+            .map(|(i, g)| morph_expanded_bounds(g, scene.morph_targets_for(i)))
             .collect::<Vec<_>>();
         let extent = scene.extent(&bounds);
         ensure!(
@@ -447,6 +699,20 @@ impl Resident {
         let meshes = scene.geometries.iter().map(|g| Mesh::new(d, g)).collect();
         let surfaces = Surfaces::new(d, q, layout, &scene);
         let projected_geoms = vec![false; scene.geometries.len()];
+        let mut morphs = Vec::with_capacity(scene.geometries.len());
+        let has_storage = d.limits().max_storage_buffers_per_shader_stage > 0;
+        for (i, g) in scene.geometries.iter().enumerate() {
+            let gpu_morph = if has_storage {
+                scene
+                    .morph_targets_for(i)
+                    .map(|data| MorphGpu::new(d, morph_l, data, g.vertices.len()))
+            } else {
+                None
+            };
+            morphs.push(gpu_morph);
+        }
+        let no_skins = vec![false; scene.geometries.len()];
+        let mega = BatchArena::build(d, mega_l, &scene, &no_skins);
         Ok(Self {
             scene,
             plan,
@@ -458,25 +724,62 @@ impl Resident {
             actors: Vec::new(),
             skins: skin::Skins::default(),
             projected_geoms,
+            morphs,
+            mega,
             previous: None,
         })
+    }
+
+    fn rebuild_mega(&mut self, d: &gpu::Device, mega_l: &gpu::BindGroupLayout) {
+        let skinned_geoms: Vec<bool> = (0..self.scene.geometries.len())
+            .map(|g| self.skins.get(g).is_some())
+            .collect();
+        self.mega = BatchArena::build(d, mega_l, &self.scene, &skinned_geoms);
+    }
+}
+
+fn morph_expanded_bounds(g: &crate::Geometry, morph: Option<&MorphTargetData>) -> Bounds {
+    let base = g.bounds();
+    let Some(data) = morph else {
+        return base;
+    };
+    if data.target_count == 0 || data.position_deltas.is_empty() {
+        return base;
+    }
+    let mut pad = Vec3::ZERO;
+    for dp in &data.position_deltas {
+        pad = pad.max(Vec3::from_array(*dp).abs());
+    }
+    let extra = pad * 2.0;
+    Bounds {
+        center: base.center,
+        half: base.half + extra,
     }
 }
 
 /// The renderer retains the scene and GPU resources until a replacement is ready.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Renderer {
     device: gpu::Device,
     queue: gpu::Queue,
     frame: gpu::Buffer,
     env_buf: gpu::Buffer,
+    cluster_buf: gpu::Buffer,
     camera: gpu::BindGroup,
+    cascade_frames: [gpu::Buffer; 3],
+    cascade_groups: [gpu::BindGroup; 3],
+    point_face_frames: [gpu::Buffer; 6],
+    point_face_groups: [gpu::BindGroup; 6],
     env_layout: gpu::BindGroupLayout,
     env_group: gpu::BindGroup,
     env_sampler: gpu::Sampler,
     refraction_sampler: gpu::Sampler,
     empty_group: gpu::BindGroup,
     black_tex: gpu::TextureView,
+    dummy_depth: gpu::TextureView,
     mat_layout: resources::MaterialLayout,
+    morph_layout: gpu::BindGroupLayout,
+    mega_layout: gpu::BindGroupLayout,
     post_layout: gpu::BindGroupLayout,
     depth_resolve_layout: gpu::BindGroupLayout,
     depth_resolve_supported: bool,
@@ -484,15 +787,32 @@ pub struct Renderer {
     shadow_sampler: gpu::Sampler,
     shadow_map: gpu::TextureView,
     shadow_size: u32,
+    point_shadow_map: Option<gpu::TextureView>,
+    pmrem_tex: Option<gpu::TextureView>,
+    ibl_sh9: [[f32; 3]; 9],
+    pmrem_mip_count: u32,
+    pmrem_band_h: u32,
+    has_pmrem: bool,
+    gpu_probe_diffuse: bool,
     shadow_group: gpu::BindGroup,
+    shadow_pass_env_group: gpu::BindGroup,
     bound_env_tex: Option<(usize, bool)>,
     env_bindings_dirty: bool,
     skinned_globals: gpu::BindGroupLayout,
     regular: Pipelines,
     skinned: Pipelines,
     post: PostPipelines,
+    custom_shaders: [Option<KslMaterialPipeline>; MAX_CUSTOM_SHADERS as usize],
+    post_shader: Option<KslPostPipeline>,
+    splat_pipeline: SplatPipeline,
+    splats: Option<SplatGpuState>,
+    probe_pipelines: ProbePipelines,
+    particle_compute: Option<ParticleCompute>,
+    particle_sim_buf: Option<gpu::Buffer>,
+    rtt_targets: Option<RttTargets>,
     color: Format,
     srgb: bool,
+    last_seconds: f32,
     targets: Targets,
     content: Resident,
     particle_batches: Vec<Option<ParticleBatch>>,
@@ -515,27 +835,42 @@ impl Renderer {
         check_size(d.limits().max_texture_dimension_2d, size)?;
         let frame = uniform(d, size_of::<Frame>());
         let env_buf = uniform(d, size_of::<EnvBlock>());
+        let cluster_buf = uniform(d, size_of::<LightCluster>());
         let globals = layout(d, &[uniform_entry()]);
         let camera = bind(d, &globals, &[frame.as_entire_binding()]);
+        let cascade_frames: [gpu::Buffer; 3] =
+            std::array::from_fn(|_| uniform(d, size_of::<Frame>()));
+        let cascade_groups: [gpu::BindGroup; 3] =
+            std::array::from_fn(|i| bind(d, &globals, &[cascade_frames[i].as_entire_binding()]));
+        let point_face_frames: [gpu::Buffer; 6] =
+            std::array::from_fn(|_| uniform(d, size_of::<Frame>()));
+        let point_face_groups: [gpu::BindGroup; 6] =
+            std::array::from_fn(|i| bind(d, &globals, &[point_face_frames[i].as_entire_binding()]));
         let black_tex = black_view(d, &queue);
+        let dummy_depth = image_view(d, [4, 4], DEPTH, 1, true);
         let (env_sampler, refraction_sampler, env_layout, env_group) =
             create_env_resources(d, &env_buf, &black_tex);
         let empty_layout = layout(d, &[]);
         let empty_group = bind(d, &empty_layout, &[]);
         let mat_layout = resources::material_layout(d);
-        let content = Resident::new(d, &queue, &mat_layout, scene)?;
+        let morph_l = morph_layout(d);
+        let mega_l = mega_layout(d);
+        let content = Resident::new(d, &queue, &mat_layout, &morph_l, &mega_l, scene)?;
         let shadow_size = match content.scene.environment.shadow_map_size {
             512 | 1024 | 2048 => content.scene.environment.shadow_map_size,
             _ => SHADOW,
         };
-        let (shadow_layout, shadow_sampler, shadow_map, shadow_group) = create_shadow_resources(
-            d,
-            &env_buf,
-            shadow_size,
-            &black_tex,
-            &env_sampler,
-            &refraction_sampler,
-        );
+        let (shadow_layout, shadow_sampler, shadow_map, shadow_group, shadow_pass_env_group) =
+            create_shadow_resources(
+                d,
+                &env_buf,
+                &cluster_buf,
+                shadow_size,
+                &black_tex,
+                &dummy_depth,
+                &env_sampler,
+                &refraction_sampler,
+            );
         let post_layout = create_post_layout(d);
         let depth_resolve_layout = layout(d, &[depth_msaa_entry(0)]);
         let skinned_globals = resources::skin_layout(d);
@@ -554,6 +889,8 @@ impl Renderer {
             &mat_layout,
             &shadow_layout,
             &empty_layout,
+            &morph_l,
+            &mega_l,
             &shader,
             color,
             false,
@@ -564,6 +901,8 @@ impl Renderer {
             &mat_layout,
             &shadow_layout,
             &empty_layout,
+            &morph_l,
+            &mega_l,
             &shader,
             color,
             true,
@@ -577,6 +916,12 @@ impl Renderer {
             format,
             color,
         );
+        let splat_pipeline = SplatPipeline::new(d, color);
+        let probe_pipelines = ProbePipelines::new(d);
+        let has_compute = d.limits().max_compute_workgroups_per_dimension > 0
+            && d.limits().max_storage_buffers_per_shader_stage >= 2;
+        let particle_compute = has_compute.then(|| ParticleCompute::new(d));
+        let particle_sim_buf = has_compute.then(|| uniform(d, size_of::<ParticleSimParams>()));
         let targets = Targets::new(
             d,
             size,
@@ -591,14 +936,22 @@ impl Renderer {
             queue,
             frame,
             env_buf,
+            cluster_buf,
             camera,
+            cascade_frames,
+            cascade_groups,
+            point_face_frames,
+            point_face_groups,
             env_layout,
             env_group,
             env_sampler,
             refraction_sampler,
             empty_group,
             black_tex,
+            dummy_depth,
             mat_layout,
+            morph_layout: morph_l,
+            mega_layout: mega_l,
             post_layout,
             depth_resolve_layout,
             depth_resolve_supported,
@@ -606,15 +959,32 @@ impl Renderer {
             shadow_sampler,
             shadow_map,
             shadow_size,
+            point_shadow_map: None,
+            pmrem_tex: None,
+            ibl_sh9: [[0.0; 3]; 9],
+            pmrem_mip_count: 1,
+            pmrem_band_h: 1,
+            has_pmrem: false,
+            gpu_probe_diffuse: false,
             shadow_group,
+            shadow_pass_env_group,
             bound_env_tex: None,
             env_bindings_dirty,
             skinned_globals,
             regular,
             skinned,
             post,
+            custom_shaders: std::array::from_fn(|_| None),
+            post_shader: None,
+            splat_pipeline,
+            splats: None,
+            probe_pipelines,
+            particle_compute,
+            particle_sim_buf,
+            rtt_targets: None,
             color,
             srgb: format.is_srgb(),
+            last_seconds: 0.0,
             targets,
             content,
             particle_batches: Vec::new(),
@@ -656,7 +1026,7 @@ impl Renderer {
     /// without recompiling shaders or rebuilding scene resources.
     ///
     /// # Errors
-    /// Rejects invalid environment parameters or more than 16 dynamic lights.
+    /// Rejects invalid environment parameters or more than 128 dynamic lights.
     pub fn set_environment(&mut self, env: EnvironmentConfig) -> Result<()> {
         env.validate()?;
         if let Some(tex_idx) = env.hdr_env_texture {
@@ -665,9 +1035,179 @@ impl Renderer {
                 "invalid hdr_env_texture index"
             );
         }
+        let cleared_hdr = env.hdr_env_texture.is_none()
+            && self.content.scene.environment.hdr_env_texture.is_some();
+        if cleared_hdr {
+            self.has_pmrem = false;
+            self.gpu_probe_diffuse = false;
+            self.env_bindings_dirty = true;
+        }
         self.content.scene.environment = env;
         self.content.previous = None;
         Ok(())
+    }
+    /// Update positions of active scene lights from a flat `[x, y, z, ...]` slice with zero JSON.
+    ///
+    /// # Errors
+    /// Rejects malformed lengths, out-of-range counts, or non-finite coordinates.
+    pub fn set_light_positions(&mut self, positions: &[f32]) -> Result<()> {
+        ensure!(
+            positions.len().is_multiple_of(3),
+            "light positions length must be a multiple of 3"
+        );
+        let count = positions.len() / 3;
+        let active = self
+            .content
+            .scene
+            .environment
+            .lights
+            .len()
+            .min(crate::MAX_SCENE_LIGHTS);
+        ensure!(
+            count <= active,
+            "light positions count ({count}) exceeds active lights ({active})"
+        );
+        ensure!(
+            positions.iter().all(|v| v.is_finite()),
+            "non-finite light position"
+        );
+        let lights = &mut self.content.scene.environment.lights;
+        let mut changed = false;
+        for (i, chunk) in positions.chunks_exact(3).enumerate() {
+            let p = [chunk[0], chunk[1], chunk[2]];
+            if lights[i].position.map(f32::to_bits) != p.map(f32::to_bits) {
+                lights[i].position = p;
+                changed = true;
+            }
+        }
+        if changed {
+            self.content.previous = None;
+        }
+        Ok(())
+    }
+    /// Upload a pre-integrated `SH9` diffuse + 5-mip split-sum `GGX` `PMREM` `RGBM` atlas
+    /// for physically accurate image-based lighting.
+    ///
+    /// # Errors
+    /// Rejects invalid PMREM atlas dimensions or mismatched `RGBA8` payload lengths.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn set_ibl_prefilter(&mut self, prefilter: IblPrefilter) -> Result<()> {
+        let tex = &prefilter.pmrem_atlas;
+        ensure!(
+            (1..=4096).contains(&tex.width) && (1..=4096).contains(&tex.height),
+            "invalid PMREM atlas dimensions"
+        );
+        let expected = usize::try_from(u64::from(tex.width) * u64::from(tex.height) * 4)
+            .context("PMREM atlas size overflow")?;
+        ensure!(
+            tex.rgba.len() == expected,
+            "invalid PMREM atlas byte length"
+        );
+        ensure!(prefilter.mip_count >= 1, "PMREM mip_count must be >= 1");
+        let view = upload_rgbm_view(&self.device, &self.queue, tex);
+        self.pmrem_tex = Some(view);
+        self.ibl_sh9 = prefilter.sh9;
+        self.pmrem_mip_count = prefilter.mip_count;
+        self.pmrem_band_h = prefilter.base_height.max(1);
+        self.has_pmrem = true;
+        self.gpu_probe_diffuse = false;
+        self.env_bindings_dirty = true;
+        self.content.previous = None;
+        Ok(())
+    }
+    /// Disable the active `PMREM` + `SH9` prefilter.
+    pub fn clear_ibl_prefilter(&mut self) {
+        self.pmrem_tex = None;
+        self.ibl_sh9 = [[0.0; 3]; 9];
+        self.has_pmrem = false;
+        self.gpu_probe_diffuse = false;
+        self.env_bindings_dirty = true;
+        self.content.previous = None;
+    }
+    /// Compile and cache a `KSL` custom material shader pipeline in `slot` (`0..16`).
+    ///
+    /// # Errors
+    /// Rejects out-of-range shader slots.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn set_custom_shader(&mut self, slot: usize, compiled: CompiledKslMaterial) -> Result<()> {
+        ensure!(
+            slot < MAX_CUSTOM_SHADERS as usize,
+            "custom shader slot out of range (max {MAX_CUSTOM_SHADERS})"
+        );
+        if self.custom_shaders[slot]
+            .as_ref()
+            .is_some_and(|existing| existing.hash == compiled.hash)
+        {
+            return Ok(());
+        }
+        let pipe = KslMaterialPipeline::new(&self.device, &compiled);
+        self.custom_shaders[slot] = Some(pipe);
+        self.content.previous = None;
+        Ok(())
+    }
+    /// Remove any compiled `KSL` custom material shader bound to `slot`.
+    pub fn clear_custom_shader(&mut self, slot: usize) {
+        if let Some(entry) = self.custom_shaders.get_mut(slot) {
+            *entry = None;
+            self.content.previous = None;
+        }
+    }
+    /// Compile and cache an optional `KSL` custom post-process shader, or clear when `None`.
+    ///
+    /// # Errors
+    /// Currently infallible once validated by `KslGraph::compile_post`.
+    pub fn set_post_shader(&mut self, compiled: Option<CompiledKslPost>) -> Result<()> {
+        match compiled {
+            None => {
+                self.post_shader = None;
+                self.content.previous = None;
+            }
+            Some(c) => {
+                if self
+                    .post_shader
+                    .as_ref()
+                    .is_some_and(|existing| existing.hash == c.hash)
+                {
+                    return Ok(());
+                }
+                let pipe = KslPostPipeline::new(&self.device, &self.post, &c);
+                self.post_shader = Some(pipe);
+                self.content.previous = None;
+            }
+        }
+        Ok(())
+    }
+    /// Mount a native 3D Gaussian Splatting cloud for GPU `EWA` instanced rendering.
+    ///
+    /// # Errors
+    /// Requires storage buffer support on the active GPU device.
+    pub fn set_splats(&mut self, cloud: SplatCloud) -> Result<()> {
+        ensure!(
+            self.device.limits().max_storage_buffers_per_shader_stage >= 1,
+            "GPU device does not support storage buffers required for 3D Gaussian splatting"
+        );
+        if cloud.is_empty() {
+            self.splats = None;
+            self.content.previous = None;
+            return Ok(());
+        }
+        self.splats = Some(SplatGpuState::new(
+            &self.device,
+            &self.splat_pipeline.bind_layout,
+            cloud,
+        ));
+        self.content.previous = None;
+        Ok(())
+    }
+    /// Remove the active 3D Gaussian splat cloud.
+    pub fn clear_splats(&mut self) {
+        self.splats = None;
+        self.content.previous = None;
+    }
+    /// Summary metadata for the currently mounted 3D Gaussian splat cloud, if any.
+    #[must_use]
+    pub fn splat_info(&self) -> Option<SplatInfo> {
+        self.splats.as_ref().map(|s| s.cloud.info())
     }
     /// Upload a contiguous 32-byte instanced billboard particle batch into `slot`.
     /// Reuses existing GPU vertex buffer capacity when possible for zero per-frame allocations.
@@ -709,10 +1249,14 @@ impl Renderer {
             .len()
             .next_power_of_two()
             .clamp(64, MAX_PARTICLE_INSTANCES);
+        let mut usage = gpu::BufferUsages::VERTEX | gpu::BufferUsages::COPY_DST;
+        if self.particle_compute.is_some() {
+            usage |= gpu::BufferUsages::STORAGE;
+        }
         let buffer = self.device.create_buffer(&gpu::BufferDescriptor {
             label: Some("particle instances"),
             size: (capacity * size_of::<ParticleInstance>()) as u64,
-            usage: gpu::BufferUsages::VERTEX | gpu::BufferUsages::COPY_DST,
+            usage,
             mapped_at_creation: false,
         });
         self.queue
@@ -722,7 +1266,137 @@ impl Renderer {
             capacity,
             count,
             additive,
+            vel_buffer: None,
+            compute_group: None,
         });
+        Ok(())
+    }
+    /// Upload per-particle `[vx, vy, vz, damping]` velocities for GPU compute stepping in `slot`.
+    ///
+    /// # Errors
+    /// Rejects uninitialized slots, oversized arrays, or devices without compute support.
+    pub fn set_particle_velocities(&mut self, slot: usize, velocities: &[[f32; 4]]) -> Result<()> {
+        let compute = self
+            .particle_compute
+            .as_ref()
+            .context("compute shaders unavailable on this GPU device")?;
+        let sim_buf = self
+            .particle_sim_buf
+            .as_ref()
+            .context("particle sim uniform unavailable")?;
+        let batch = self
+            .particle_batches
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .context("particle slot not initialized")?;
+        ensure!(
+            velocities.len() <= batch.capacity,
+            "velocity count exceeds particle batch capacity"
+        );
+        if batch.vel_buffer.is_none() {
+            let vel_buffer = self.device.create_buffer(&gpu::BufferDescriptor {
+                label: Some("particle velocities"),
+                size: (batch.capacity * size_of::<[f32; 4]>()) as u64,
+                usage: gpu::BufferUsages::STORAGE | gpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let group = bind(
+                &self.device,
+                &compute.bind_layout,
+                &[
+                    sim_buf.as_entire_binding(),
+                    batch.buffer.as_entire_binding(),
+                    vel_buffer.as_entire_binding(),
+                ],
+            );
+            batch.vel_buffer = Some(vel_buffer);
+            batch.compute_group = Some(group);
+        }
+        if let Some(vel_buf) = &batch.vel_buffer
+            && !velocities.is_empty()
+        {
+            self.queue
+                .write_buffer(vel_buf, 0, bytemuck::cast_slice(velocities));
+        }
+        Ok(())
+    }
+    /// Advance GPU-resident particles in `slot` directly on the GPU via WebGPU compute.
+    ///
+    /// # Errors
+    /// Rejects uninitialized slots, non-finite parameters, or devices without compute support.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn step_gpu_particles(
+        &mut self,
+        slot: usize,
+        dt: f32,
+        gravity: Vec3,
+        floor_y: f32,
+        bounce: f32,
+    ) -> Result<()> {
+        ensure!(
+            dt.is_finite()
+                && dt >= 0.0
+                && gravity.is_finite()
+                && floor_y.is_finite()
+                && bounce.is_finite(),
+            "invalid GPU particle step parameters"
+        );
+        let compute = self
+            .particle_compute
+            .as_ref()
+            .context("compute shaders unavailable on this GPU device")?;
+        let sim_buf = self
+            .particle_sim_buf
+            .as_ref()
+            .context("particle sim uniform unavailable")?;
+        let batch = self
+            .particle_batches
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .context("particle slot not initialized")?;
+        if batch.count == 0 {
+            return Ok(());
+        }
+        if batch.compute_group.is_none() {
+            let vel_buffer = self.device.create_buffer(&gpu::BufferDescriptor {
+                label: Some("particle velocities"),
+                size: (batch.capacity * size_of::<[f32; 4]>()) as u64,
+                usage: gpu::BufferUsages::STORAGE | gpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let group = bind(
+                &self.device,
+                &compute.bind_layout,
+                &[
+                    sim_buf.as_entire_binding(),
+                    batch.buffer.as_entire_binding(),
+                    vel_buffer.as_entire_binding(),
+                ],
+            );
+            batch.vel_buffer = Some(vel_buffer);
+            batch.compute_group = Some(group);
+        }
+        let params = ParticleSimParams {
+            gravity_dt: [gravity.x, gravity.y, gravity.z, dt],
+            floor_bounce_count: [floor_y, bounce.clamp(0.0, 1.0), batch.count as f32, 0.0],
+        };
+        self.queue
+            .write_buffer(sim_buf, 0, bytemuck::bytes_of(&params));
+        let mut encoder = self
+            .device
+            .create_command_encoder(&gpu::CommandEncoderDescriptor {
+                label: Some("particle compute"),
+            });
+        if let Some(group) = &batch.compute_group {
+            let mut cpass = encoder.begin_compute_pass(&gpu::ComputePassDescriptor {
+                label: Some("step particles"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(compute.get(&self.device));
+            cpass.set_bind_group(0, group, &[]);
+            cpass.dispatch_workgroups(batch.count.div_ceil(64), 1, 1);
+        }
+        self.queue.submit([encoder.finish()]);
         Ok(())
     }
     /// Remove all active GPU instanced particle batches.
@@ -902,8 +1576,17 @@ impl Renderer {
     /// # Errors
     /// Validation failure leaves the resident scene intact.
     pub fn load(&mut self, scene: Scene) -> Result<()> {
-        self.content = Resident::new(&self.device, &self.queue, &self.mat_layout, scene)?;
+        self.content = Resident::new(
+            &self.device,
+            &self.queue,
+            &self.mat_layout,
+            &self.morph_layout,
+            &self.mega_layout,
+            scene,
+        )?;
         self.bound_env_tex = None;
+        self.has_pmrem = false;
+        self.gpu_probe_diffuse = false;
         self.env_bindings_dirty = true;
         Ok(())
     }
@@ -913,7 +1596,14 @@ impl Renderer {
     /// Invalid or empty scenes leave the current world mounted.
     pub fn mount(&mut self, world: crate::World) -> Result<()> {
         let (scene, actors) = world.into_parts();
-        self.content = Resident::new_validated(&self.device, &self.queue, &self.mat_layout, scene)?;
+        self.content = Resident::new_validated(
+            &self.device,
+            &self.queue,
+            &self.mat_layout,
+            &self.morph_layout,
+            &self.mega_layout,
+            scene,
+        )?;
         let c = &mut self.content;
         c.actors = actors;
         c.skins = skin::Skins::new(
@@ -933,7 +1623,10 @@ impl Renderer {
             .collect();
         c.skins
             .flush_poses(&mut c.actors, &mut c.scene, &mut c.plan);
+        c.rebuild_mega(&self.device, &self.mega_layout);
         self.bound_env_tex = None;
+        self.has_pmrem = false;
+        self.gpu_probe_diffuse = false;
         self.env_bindings_dirty = true;
         Ok(())
     }
@@ -947,6 +1640,7 @@ impl Renderer {
             .context("unknown actor")?
             .place(&mut c.scene, root)?;
         c.skins.mark_moved(id);
+        c.mega.poses_dirty = true;
         c.plan.invalidate_scene_bounds();
         c.previous = None;
         Ok(())
@@ -983,18 +1677,76 @@ impl Renderer {
         }
         Ok(())
     }
-    /// Evaluate glTF 2.0 morph target weights on actor `id` and upload modified vertex buffers.
+    /// Upload GPU morph target delta buffers for geometry `geom_idx`.
     ///
     /// # Errors
-    /// Rejects unknown actors, non-finite weights, or actors without morph targets.
+    /// Rejects out-of-range geometries, mismatched delta buffer sizes, or non-finite values.
+    pub fn set_morph_targets(&mut self, geom_idx: usize, data: MorphTargetData) -> Result<()> {
+        let c = &mut self.content;
+        c.scene.set_morph_targets(geom_idx, data)?;
+        let geom = &c.scene.geometries[geom_idx];
+        let vcount = geom.vertices.len();
+        c.meshes[geom_idx].restore_indices(&self.device, geom);
+        if c.morphs.len() <= geom_idx {
+            c.morphs.resize_with(geom_idx + 1, || None);
+        }
+        if let Some(stored) = c.scene.morph_targets_for(geom_idx) {
+            if self.device.limits().max_storage_buffers_per_shader_stage > 0 {
+                c.morphs[geom_idx] = Some(MorphGpu::new(
+                    &self.device,
+                    &self.morph_layout,
+                    stored,
+                    vcount,
+                ));
+            }
+            let expanded = morph_expanded_bounds(geom, Some(stored));
+            c.plan.update_bound(geom_idx, expanded);
+        }
+        c.rebuild_mega(&self.device, &self.mega_layout);
+        c.previous = None;
+        Ok(())
+    }
+    /// Update GPU morph target weights for geometry `geom_idx` in O(1) without vertex re-upload.
+    ///
+    /// # Errors
+    /// Rejects out-of-range geometry indices, missing morph targets, or non-finite weights.
+    pub fn set_geometry_morph_weights(&mut self, geom_idx: usize, weights: &[f32]) -> Result<()> {
+        let c = &mut self.content;
+        c.scene.set_morph_weights(geom_idx, weights)?;
+        if let Some(gpu_morph) = c.morphs.get(geom_idx).and_then(Option::as_ref) {
+            gpu_morph.write_weights(&self.queue, weights);
+        }
+        c.previous = None;
+        Ok(())
+    }
+    /// Update GPU morph target weights for geometry `id` when GPU morph targets are mounted on it,
+    /// or evaluate glTF 2.0 morph target weights on actor `id`.
+    ///
+    /// # Errors
+    /// Rejects unknown indices, non-finite weights, or geometries/actors without morph targets.
     pub fn set_morph_weights(&mut self, id: usize, weights: &[f32]) -> Result<()> {
+        let has_gpu_morph = self.content.scene.morph_targets_for(id).is_some();
+        let has_legacy_actor = self
+            .content
+            .actors
+            .get(id)
+            .is_some_and(|a| !a.morphs.is_empty());
+        if has_gpu_morph && !has_legacy_actor {
+            return self.set_geometry_morph_weights(id, weights);
+        }
         let c = &mut self.content;
         let touched = c
             .actors
             .get_mut(id)
-            .context("unknown actor")?
+            .context("unknown actor or geometry morph target")?
             .set_morph_weights(&mut c.scene, weights)?;
         for geom in touched {
+            if let Some(gpu_morph) = c.morphs.get(geom).and_then(Option::as_ref) {
+                gpu_morph.write_weights(&self.queue, weights);
+                if c.actors[id].morphs.is_empty() {
+                    continue;
+                }
+            }
             let target = &c.scene.geometries[geom];
             let mesh = &mut c.meshes[geom];
             mesh.restore_indices(&self.device, target);
@@ -1024,7 +1776,15 @@ impl Renderer {
     }
     #[must_use]
     pub fn draws(&self) -> usize {
-        self.content.plan.batches.len()
+        let c = &self.content;
+        let non_mega = c
+            .plan
+            .batches
+            .iter()
+            .filter(|b| !c.mega.covers_material(b.material))
+            .count();
+        let splat_draw = usize::from(self.splats.as_ref().is_some_and(|s| s.visible_count > 0));
+        non_mega + c.mega.batches.len() + splat_draw
     }
     #[must_use]
     pub fn triangles(&self) -> usize {
@@ -1041,7 +1801,8 @@ impl Renderer {
             || material.unlit != old.unlit
             || material.double_sided != old.double_sided
             || (material.alpha_cutoff > 0.) != (old.alpha_cutoff > 0.)
-            || (material.transmission > 0.01) != (old.transmission > 0.01);
+            || (material.transmission > 0.01) != (old.transmission > 0.01)
+            || material.custom_shader != old.custom_shader;
         let group = c.surfaces.make(
             &self.device,
             &self.queue,
@@ -1060,12 +1821,14 @@ impl Renderer {
                 c.scene
                     .geometries
                     .iter()
-                    .map(crate::Geometry::bounds)
+                    .enumerate()
+                    .map(|(i, g)| morph_expanded_bounds(g, c.scene.morph_targets_for(i)))
                     .collect(),
             );
             c.skins
                 .flush_poses(&mut c.actors, &mut c.scene, &mut c.plan);
             c.skins.refresh_all_bounds(&c.actors, &mut c.plan);
+            c.rebuild_mega(&self.device, &self.mega_layout);
         }
         Ok(())
     }
@@ -1128,7 +1891,12 @@ impl Renderer {
         target.vertices.copy_from_slice(vertices);
         self.queue
             .write_buffer(&mesh.vertices, 0, bytemuck::cast_slice(vertices));
-        c.plan.update_bound(geom, target.bounds());
+        let expanded =
+            morph_expanded_bounds(&c.scene.geometries[geom], c.scene.morph_targets_for(geom));
+        c.plan.update_bound(geom, expanded);
+        if !c.mega.batches.is_empty() {
+            c.rebuild_mega(&self.device, &self.mega_layout);
+        }
         c.previous = None;
         Ok(())
     }
@@ -1144,6 +1912,7 @@ impl Renderer {
         if changed {
             c.previous = None;
             c.skins.independent = true;
+            c.mega.poses_dirty = true;
         }
         Ok(())
     }
@@ -1159,6 +1928,7 @@ impl Renderer {
         if changed {
             c.previous = None;
             c.skins.independent = true;
+            c.mega.poses_dirty = true;
         }
         Ok(())
     }
@@ -1178,6 +1948,7 @@ impl Renderer {
             if changed {
                 c.previous = None;
                 c.skins.independent = true;
+                c.mega.poses_dirty = true;
             }
             return Ok(());
         }
@@ -1201,6 +1972,7 @@ impl Renderer {
         };
         c.previous = None;
         c.skins.independent = true;
+        c.mega.poses_dirty = true;
         for (instance, raw) in c.scene.instances[start..]
             .iter_mut()
             .zip(&raw_mats[start..])
@@ -1243,6 +2015,9 @@ impl Renderer {
         }
         c.plan.sync_single_models_to_scene(&mut c.scene);
         c.plan.refresh_bounds(&c.scene);
+        if !c.mega.batches.is_empty() {
+            c.rebuild_mega(&self.device, &self.mega_layout);
+        }
         c.previous = None;
         Ok(())
     }
@@ -1266,12 +2041,650 @@ impl Renderer {
         c.previous = None;
         Ok(())
     }
+    /// Render the live scene off-screen into `scene.textures[tex_id]`, skipping any instances
+    /// referencing `tex_id` to prevent feedback loops.
+    ///
+    /// # Errors
+    /// Rejects unknown texture indices or invalid target dimensions.
+    #[allow(clippy::too_many_lines)]
+    pub fn render_to_texture(
+        &mut self,
+        tex_id: usize,
+        view: &View,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        ensure!(
+            tex_id < self.content.scene.textures.len(),
+            "render_to_texture index out of range"
+        );
+        let max_dim = self.device.limits().max_texture_dimension_2d.min(4096);
+        ensure!(
+            (1..=max_dim).contains(&width) && (1..=max_dim).contains(&height),
+            "invalid render_to_texture dimensions"
+        );
+        let target_size = [width, height];
+        self.content.surfaces.ensure_render_target(
+            &self.device,
+            &self.queue,
+            &self.mat_layout,
+            &self.content.scene,
+            tex_id,
+            target_size,
+        );
+        self.sync_env_and_shadow_bindings();
+        if self
+            .rtt_targets
+            .as_ref()
+            .is_none_or(|r| r.size != target_size)
+        {
+            self.rtt_targets = Some(RttTargets::new(
+                &self.device,
+                target_size,
+                self.color,
+                &self.post_layout,
+                &self.targets.sampler,
+                &self.black_tex,
+            ));
+        }
+
+        let camera = Camera::default();
+        let hdr_mode = self.active_hdr_mode();
+        let shadow_size = self.shadow_size;
+        let has_custom_post = self.post_shader.is_some();
+        let force_main;
+        {
+            let c = &mut self.content;
+            c.plan.sync_single_models_to_scene(&mut c.scene);
+            c.skins
+                .flush_poses(&mut c.actors, &mut c.scene, &mut c.plan);
+            c.mega.sync_poses(&self.queue, &c.scene);
+            force_main = c.scene.environment.fog_mode != FogMode::None
+                || !c.scene.environment.clip_planes.is_empty();
+            let mut frame = Frame::new(camera, c.extent, target_size, true);
+            frame.view_proj = view.view_projection().to_cols_array_2d();
+            frame.eye[..3].copy_from_slice(&view.eye().to_array());
+            let vp = view.view_projection();
+            let eye = view.eye();
+            let (shadow_light_idx, _) =
+                apply_shadow_projection(&c.scene.environment, c.extent, false, &mut frame);
+            c.plan
+                .collect_with_options(&c.scene, vp, eye, &[], force_main);
+            let inv = vp.inverse();
+            let inv_mat = if inv.is_finite() { inv } else { Mat4::IDENTITY };
+            let (_, cam_up, cam_fwd) = camera_basis(inv_mat);
+            let view_mat = Mat4::look_to_rh(eye, cam_fwd, cam_up);
+            let proj_mat = vp * view_mat.inverse();
+            let env_block = EnvBlock::from_env(
+                &c.scene.environment,
+                vp,
+                &EnvPackOpts {
+                    has_bloom_tex: false,
+                    has_depth_tex: false,
+                    hdr_mode,
+                    shadow_light_idx,
+                    shadow_map_size: shadow_size,
+                    time_sec: self.last_seconds,
+                    has_custom_post,
+                    csm_vp: [Mat4::IDENTITY.to_cols_array_2d(); 3],
+                    csm_splits: [0.0, 0.0, 0.0, 1.0],
+                    point_shadow_pos_range: [0.0, 0.0, 0.0, 10.0],
+                    point_shadow_idx: -1.0,
+                    point_shadow_near: 0.05,
+                    sh9: self.ibl_sh9,
+                    pmrem_mip_count: self.pmrem_mip_count,
+                    pmrem_band_h: self.pmrem_band_h,
+                    pmrem_active: self.has_pmrem,
+                    gpu_probe_diffuse: self.gpu_probe_diffuse,
+                },
+            );
+            let cluster = LightCluster::from_env(&c.scene.environment, view_mat, proj_mat);
+            self.queue
+                .write_buffer(&self.frame, 0, bytemuck::bytes_of(&frame));
+            self.queue
+                .write_buffer(&self.env_buf, 0, bytemuck::bytes_of(&env_block));
+            self.queue
+                .write_buffer(&self.cluster_buf, 0, bytemuck::bytes_of(&cluster));
+            if c.plan.need_poses {
+                self.queue
+                    .write_buffer(&c.poses, 0, bytemuck::cast_slice(&c.plan.poses));
+            }
+            c.skins.upload_visible(
+                &self.queue,
+                &c.actors,
+                &c.scene,
+                &c.meshes,
+                &c.plan,
+                camera,
+                vp,
+                false,
+            );
+            if let Some(splats) = &mut self.splats {
+                splats.update_for_camera(
+                    &self.device,
+                    &self.queue,
+                    &self.splat_pipeline.bind_layout,
+                    vp,
+                    eye,
+                    target_size,
+                );
+            }
+            c.previous = None;
+        }
+        let rtt = self.rtt_targets.as_ref().context("rtt targets missing")?;
+        let dst_view = self
+            .content
+            .surfaces
+            .srgb_view(tex_id)
+            .context("render target view missing")?;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&gpu::CommandEncoderDescriptor {
+                label: Some("render_to_texture"),
+            });
+        {
+            let mut spass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                label: Some("rtt shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(gpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_map,
+                    depth_ops: Some(gpu::Operations {
+                        load: gpu::LoadOp::Clear(1.0),
+                        store: gpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            spass.set_bind_group(2, &self.shadow_pass_env_group, &[]);
+            draw_mesh_batches(
+                &self.device,
+                &mut spass,
+                &self.content,
+                &self.regular,
+                &self.skinned,
+                &self.custom_shaders,
+                &self.camera,
+                camera,
+                true,
+                force_main,
+                BatchFilter::Shadow,
+                Some(tex_id),
+                false,
+            );
+            draw_mega_batches(
+                &self.device,
+                &mut spass,
+                &self.content,
+                &self.regular,
+                &self.camera,
+                true,
+                Some(tex_id),
+            );
+        }
+        {
+            let color = [Some(gpu::RenderPassColorAttachment {
+                view: &rtt.msaa,
+                depth_slice: None,
+                resolve_target: Some(&rtt.resolved),
+                ops: gpu::Operations {
+                    load: gpu::LoadOp::Clear(gpu::Color::TRANSPARENT),
+                    store: gpu::StoreOp::Discard,
+                },
+            })];
+            let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                label: Some("rtt geometry"),
+                color_attachments: &color,
+                depth_stencil_attachment: Some(gpu::RenderPassDepthStencilAttachment {
+                    view: &rtt.depth,
+                    depth_ops: Some(gpu::Operations {
+                        load: gpu::LoadOp::Clear(1.0),
+                        store: gpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_bind_group(2, &self.shadow_group, &[]);
+            draw_mesh_batches(
+                &self.device,
+                &mut pass,
+                &self.content,
+                &self.regular,
+                &self.skinned,
+                &self.custom_shaders,
+                &self.camera,
+                camera,
+                false,
+                force_main,
+                BatchFilter::All,
+                Some(tex_id),
+                false,
+            );
+            draw_mega_batches(
+                &self.device,
+                &mut pass,
+                &self.content,
+                &self.regular,
+                &self.camera,
+                false,
+                Some(tex_id),
+            );
+            draw_lines(
+                &self.device,
+                &mut pass,
+                &self.regular,
+                &self.camera,
+                &self.empty_group,
+                &self.shadow_group,
+                &self.line_batches,
+            );
+            draw_sprites(
+                &self.device,
+                &mut pass,
+                &self.regular,
+                &self.camera,
+                &self.shadow_group,
+                &self.content.surfaces,
+                &self.sprite_batches,
+                Some(tex_id),
+            );
+            draw_particles(
+                &self.device,
+                &mut pass,
+                &self.regular,
+                &self.camera,
+                &self.empty_group,
+                &self.shadow_group,
+                &self.particle_batches,
+            );
+            draw_splats(
+                &self.device,
+                &mut pass,
+                &self.splat_pipeline,
+                self.splats.as_ref(),
+            );
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                label: Some("rtt finish"),
+                color_attachments: &[Some(gpu::RenderPassColorAttachment {
+                    view: dst_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: gpu::Operations {
+                        load: gpu::LoadOp::Clear(gpu::Color::BLACK),
+                        store: gpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            let pipe = self.post_shader.as_ref().map_or_else(
+                || self.post.rtt_finish(&self.device),
+                |p| p.rtt_finish(&self.device, &self.post),
+            );
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &self.camera, &[]);
+            pass.set_bind_group(1, &rtt.post, &[]);
+            pass.set_bind_group(2, &self.env_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+    /// Capture a 6-face GPU reflection probe around `center` and convert it directly on the GPU
+    /// into a live `RGBM` equirectangular environment + 5-mip split-sum `GGX` `PMREM` atlas
+    /// (zero synchronous CPU readback, works identically on native and `wasm32` WebGPU).
+    ///
+    /// Returns the newly registered scene texture ID mounted as `hdr_env_texture`.
+    ///
+    /// # Errors
+    /// Rejects non-finite probe center coordinates.
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    pub fn capture_reflection_probe(&mut self, center: Vec3, resolution: u32) -> Result<usize> {
+        ensure!(center.is_finite(), "non-finite reflection probe center");
+        let res = resolution.clamp(32, 128);
+        self.sync_env_and_shadow_bindings();
+        let near = 0.05_f32;
+        let far = (self.content.extent.half.length() * 6.0).clamp(50.0, 500.0);
+        let face_vps = cube_face_views(center, near, far);
+        let camera = Camera::default();
+        let hdr_mode = self.active_hdr_mode();
+
+        // Collect all non-self scene instances once so all 6 cube faces share one pose upload.
+        let mut self_excluded = Vec::new();
+        let mut probe_batches: Vec<(usize, usize, std::ops::Range<u32>, bool)> = Vec::new();
+        let mut probe_poses: Vec<Pose> = Vec::new();
+        let force_main;
+        {
+            let c = &mut self.content;
+            c.plan.sync_single_models_to_scene(&mut c.scene);
+            c.skins
+                .flush_poses(&mut c.actors, &mut c.scene, &mut c.plan);
+            force_main = c.scene.environment.fog_mode != FogMode::None
+                || !c.scene.environment.clip_planes.is_empty();
+            self_excluded.resize(c.scene.instances.len(), false);
+            for (i, inst) in c.scene.instances.iter().enumerate() {
+                let gb = c.scene.geometries[inst.geometry].bounds();
+                let world_c = inst.transform.transform_point3(gb.center);
+                let col_max = inst
+                    .transform
+                    .x_axis
+                    .truncate()
+                    .length()
+                    .max(inst.transform.y_axis.truncate().length())
+                    .max(inst.transform.z_axis.truncate().length());
+                let max_half = gb.half.max_element() * col_max;
+                if world_c.distance(center) < 0.15 && max_half < 2.5 {
+                    self_excluded[i] = true;
+                }
+            }
+            for (i, inst) in c.scene.instances.iter().enumerate() {
+                if self_excluded[i] {
+                    continue;
+                }
+                let mat = &c.scene.materials[inst.material];
+                if mat.transmission > 0.01 {
+                    continue;
+                }
+                let (pose, front) = Pose::from_lit_with_front(inst.transform);
+                let start = u32::try_from(probe_poses.len()).context("probe pose overflow")?;
+                probe_poses.push(pose);
+                probe_batches.push((inst.geometry, inst.material, start..start + 1, front));
+            }
+            if !probe_poses.is_empty() {
+                self.queue
+                    .write_buffer(&c.poses, 0, bytemuck::cast_slice(&probe_poses));
+            }
+            let base_frame = Frame::new(camera, c.extent, [res, res], false);
+            for (f, &fvp) in face_vps.iter().enumerate() {
+                let mut ff = base_frame;
+                ff.view_proj = fvp.to_cols_array_2d();
+                ff.eye = [center.x, center.y, center.z, 0.0];
+                ff.options = [1.0 / (res as f32), 1.0 / (res as f32), 0.0, 1.0];
+                self.queue
+                    .write_buffer(&self.point_face_frames[f], 0, bytemuck::bytes_of(&ff));
+            }
+            let env_block = EnvBlock::from_env(
+                &c.scene.environment,
+                face_vps[0],
+                &EnvPackOpts {
+                    has_bloom_tex: false,
+                    has_depth_tex: false,
+                    hdr_mode,
+                    shadow_light_idx: -1.0,
+                    shadow_map_size: self.shadow_size,
+                    time_sec: self.last_seconds,
+                    has_custom_post: false,
+                    csm_vp: [Mat4::IDENTITY.to_cols_array_2d(); 3],
+                    csm_splits: [0.0, 0.0, 0.0, 1.0],
+                    point_shadow_pos_range: [0.0, 0.0, 0.0, 10.0],
+                    point_shadow_idx: -1.0,
+                    point_shadow_near: 0.05,
+                    sh9: self.ibl_sh9,
+                    pmrem_mip_count: self.pmrem_mip_count,
+                    pmrem_band_h: self.pmrem_band_h,
+                    pmrem_active: self.has_pmrem,
+                    gpu_probe_diffuse: self.gpu_probe_diffuse,
+                },
+            );
+            // Pass degenerate Mat4::ZERO so every tile mask enables all lights for all 6 faces.
+            let cluster = LightCluster::from_env(&c.scene.environment, Mat4::ZERO, Mat4::ZERO);
+            self.queue
+                .write_buffer(&self.env_buf, 0, bytemuck::bytes_of(&env_block));
+            self.queue
+                .write_buffer(&self.cluster_buf, 0, bytemuck::bytes_of(&cluster));
+        }
+
+        let cube_tex = self.device.create_texture(&gpu::TextureDescriptor {
+            label: Some("reflection probe cube"),
+            size: gpu::Extent3d {
+                width: res,
+                height: res,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: gpu::TextureDimension::D2,
+            format: self.color,
+            usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let face_msaa = image_view(&self.device, [res, res], self.color, 4, false);
+        let face_depth = image_view(&self.device, [res, res], DEPTH, 4, false);
+        let layer_views: [gpu::TextureView; 6] = std::array::from_fn(|layer| {
+            cube_tex.create_view(&gpu::TextureViewDescriptor {
+                dimension: Some(gpu::TextureViewDimension::D2),
+                base_array_layer: u32::try_from(layer).unwrap_or(0),
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        });
+        let cube_array_view = cube_tex.create_view(&gpu::TextureViewDescriptor {
+            dimension: Some(gpu::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(6),
+            ..Default::default()
+        });
+        let probe_group = bind(
+            &self.device,
+            &self.probe_pipelines.bind_layout,
+            &[
+                Binding::TextureView(&cube_array_view),
+                Binding::Sampler(&self.refraction_sampler),
+            ],
+        );
+
+        let equirect_tex = self.device.create_texture(&gpu::TextureDescriptor {
+            label: Some("probe equirect rgbm"),
+            size: gpu::Extent3d {
+                width: PROBE_EQUIRECT_W,
+                height: PROBE_EQUIRECT_H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: gpu::TextureDimension::D2,
+            format: Format::Rgba8Unorm,
+            usage: gpu::TextureUsages::RENDER_ATTACHMENT
+                | gpu::TextureUsages::TEXTURE_BINDING
+                | gpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let equirect_view = equirect_tex.create_view(&gpu::TextureViewDescriptor::default());
+
+        let pmrem_tex = self.device.create_texture(&gpu::TextureDescriptor {
+            label: Some("probe pmrem atlas"),
+            size: gpu::Extent3d {
+                width: PROBE_PMREM_W,
+                height: PROBE_PMREM_H * PROBE_PMREM_MIPS,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: gpu::TextureDimension::D2,
+            format: Format::Rgba8Unorm,
+            usage: gpu::TextureUsages::RENDER_ATTACHMENT
+                | gpu::TextureUsages::TEXTURE_BINDING
+                | gpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let pmrem_view = pmrem_tex.create_view(&gpu::TextureViewDescriptor::default());
+
+        let bg_clear = probe_clear_color(&self.content.scene.environment);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&gpu::CommandEncoderDescriptor {
+                label: Some("capture_reflection_probe"),
+            });
+        // Ensure shadow map depth is cleared to 1.0 (unoccluded) even if probe runs before first render().
+        {
+            let _clear_shadow = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                label: Some("probe clear shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(gpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_map,
+                    depth_ops: Some(gpu::Operations {
+                        load: gpu::LoadOp::Clear(1.0),
+                        store: gpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+        }
+        for (face, layer_view) in layer_views.iter().enumerate() {
+            let color = [Some(gpu::RenderPassColorAttachment {
+                view: &face_msaa,
+                depth_slice: None,
+                resolve_target: Some(layer_view),
+                ops: gpu::Operations {
+                    load: gpu::LoadOp::Clear(bg_clear),
+                    store: gpu::StoreOp::Discard,
+                },
+            })];
+            let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                label: Some("probe face"),
+                color_attachments: &color,
+                depth_stencil_attachment: Some(gpu::RenderPassDepthStencilAttachment {
+                    view: &face_depth,
+                    depth_ops: Some(gpu::Operations {
+                        load: gpu::LoadOp::Clear(1.0),
+                        store: gpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.point_face_groups[face], &[]);
+            pass.set_bind_group(2, &self.shadow_group, &[]);
+            let c = &self.content;
+            for &(geom_idx, mat_idx, ref range, front) in &probe_batches {
+                let m = &c.scene.materials[mat_idx];
+                let mesh = &c.meshes[geom_idx];
+                let kind = Kind::choose_with_fog(m, camera, false, mesh, front, false, force_main);
+                let pipe = if let Some(slot) = m.custom_shader
+                    && let Some(ksl) = self
+                        .custom_shaders
+                        .get(slot as usize)
+                        .and_then(Option::as_ref)
+                {
+                    if m.blend {
+                        ksl.blend(&self.device, &self.regular)
+                    } else {
+                        ksl.solid(&self.device, &self.regular)
+                    }
+                } else {
+                    self.regular.get(&self.device, kind)
+                };
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(1, c.surfaces.groups[mat_idx].select(kind.projected()), &[]);
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                pass.set_vertex_buffer(
+                    1,
+                    c.poses
+                        .slice(u64::from(range.start) * size_of::<Pose>() as u64..),
+                );
+                pass.set_index_buffer(mesh.solid.slice(..), mesh.format);
+                pass.draw_indexed(0..mesh.count, 0, 0..range.end - range.start);
+            }
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                label: Some("probe cube to equirect"),
+                color_attachments: &[Some(gpu::RenderPassColorAttachment {
+                    view: &equirect_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: gpu::Operations {
+                        load: gpu::LoadOp::Clear(gpu::Color::BLACK),
+                        store: gpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(self.probe_pipelines.equirect(&self.device));
+            pass.set_bind_group(0, &probe_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                label: Some("probe cube to pmrem"),
+                color_attachments: &[Some(gpu::RenderPassColorAttachment {
+                    view: &pmrem_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: gpu::Operations {
+                        load: gpu::LoadOp::Clear(gpu::Color::BLACK),
+                        store: gpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(self.probe_pipelines.pmrem(&self.device));
+            pass.set_bind_group(0, &probe_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([encoder.finish()]);
+
+        // Register GPU probe equirect texture into scene textures with zero CPU readback.
+        let stub_tex = Texture {
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 0, 255],
+        };
+        let tex_id = self
+            .content
+            .scene
+            .push_texture_with_sampler(stub_tex, TextureSampler::hdr_rgbm());
+        self.content.surfaces.push_texture_slot();
+        self.content.surfaces.install_probe_linear_texture(
+            tex_id,
+            equirect_tex,
+            [PROBE_EQUIRECT_W, PROBE_EQUIRECT_H],
+        );
+        self.content.scene.environment.hdr_env_texture = Some(tex_id);
+        if self.content.scene.environment.hdr_env_intensity <= 0.0 {
+            self.content.scene.environment.hdr_env_intensity = 1.0;
+        }
+        self.pmrem_tex = Some(pmrem_view);
+        self.pmrem_mip_count = PROBE_PMREM_MIPS;
+        self.pmrem_band_h = PROBE_PMREM_H;
+        self.has_pmrem = true;
+        self.gpu_probe_diffuse = true;
+        self.env_bindings_dirty = true;
+        self.content.previous = None;
+        Ok(tex_id)
+    }
     /// Render using automatic orbit framing.
     pub fn render(&mut self, out: &gpu::TextureView, camera: Camera, seconds: f32) {
         self.render_from(out, camera, seconds, None);
     }
+    fn active_hdr_mode(&self) -> f32 {
+        match self.bound_env_tex {
+            Some((_, true)) => 2.0,
+            Some((_, false)) => 1.0,
+            None => 0.0,
+        }
+    }
+    fn has_any_custom_shader(&self) -> bool {
+        self.custom_shaders.iter().any(Option::is_some)
+    }
     fn sync_env_and_shadow_bindings(&mut self) {
         let desired_shadow = self.content.scene.environment.shadow_map_size;
+        let want_point_shadow = self.content.scene.environment.point_shadow_index.is_some();
+        let point_shadow_created = if want_point_shadow && self.point_shadow_map.is_none() {
+            self.point_shadow_map = Some(image_view(
+                &self.device,
+                [POINT_SHADOW_W, POINT_SHADOW_H],
+                DEPTH,
+                1,
+                true,
+            ));
+            true
+        } else {
+            false
+        };
         let desired_env = self
             .content
             .scene
@@ -1280,7 +2693,8 @@ impl Renderer {
             .filter(|&idx| idx < self.content.scene.textures.len())
             .map(|idx| (idx, self.content.scene.texture_sampler(idx).is_hdr_rgbm));
         let shadow_changed = desired_shadow != self.shadow_size;
-        let env_changed = desired_env != self.bound_env_tex || self.env_bindings_dirty;
+        let env_changed =
+            desired_env != self.bound_env_tex || self.env_bindings_dirty || point_shadow_created;
         if !shadow_changed && !env_changed {
             return;
         }
@@ -1301,6 +2715,8 @@ impl Renderer {
         let env_view = desired_env
             .and_then(|(idx, is_rgbm)| self.content.surfaces.env_view(idx, is_rgbm))
             .unwrap_or(&self.black_tex);
+        let pmrem_view = self.pmrem_tex.as_ref().unwrap_or(&self.black_tex);
+        let point_view = self.point_shadow_map.as_ref().unwrap_or(&self.dummy_depth);
         self.env_group = bind(
             &self.device,
             &self.env_layout,
@@ -1321,6 +2737,25 @@ impl Renderer {
                 Binding::Sampler(&self.env_sampler),
                 Binding::TextureView(&self.black_tex),
                 Binding::Sampler(&self.refraction_sampler),
+                self.cluster_buf.as_entire_binding(),
+                Binding::TextureView(pmrem_view),
+                Binding::TextureView(point_view),
+            ],
+        );
+        self.shadow_pass_env_group = bind(
+            &self.device,
+            &self.shadow_layout,
+            &[
+                Binding::TextureView(&self.dummy_depth),
+                Binding::Sampler(&self.shadow_sampler),
+                self.env_buf.as_entire_binding(),
+                Binding::TextureView(&self.black_tex),
+                Binding::Sampler(&self.env_sampler),
+                Binding::TextureView(&self.black_tex),
+                Binding::Sampler(&self.refraction_sampler),
+                self.cluster_buf.as_entire_binding(),
+                Binding::TextureView(&self.black_tex),
+                Binding::TextureView(&self.dummy_depth),
             ],
         );
         self.bound_env_tex = desired_env;
@@ -1330,7 +2765,7 @@ impl Renderer {
 
     /// Supply a game's own view and projection while keeping the selected light and wireframe settings.
     // Keep the commands in execution order so attachment lifetimes remain explicit.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
     pub fn render_from(
         &mut self,
         out: &gpu::TextureView,
@@ -1340,11 +2775,18 @@ impl Renderer {
     ) {
         self.sync_env_and_shadow_bindings();
         let has_bloom = self.content.scene.environment.bloom_intensity > 0.0;
-        let has_depth =
-            self.content.scene.environment.needs_depth_resolve() && self.depth_resolve_supported;
+        let bloom_levels = usize::from(self.content.scene.environment.bloom_mip_levels).clamp(1, 5);
+        let has_custom_post = self.post_shader.is_some();
+        let has_depth = (self.content.scene.environment.needs_depth_resolve() || has_custom_post)
+            && self.depth_resolve_supported;
         if has_bloom {
-            self.targets
-                .ensure_bloom(&self.device, self.color, &self.post_layout, &self.black_tex);
+            self.targets.ensure_bloom(
+                &self.device,
+                self.color,
+                &self.post_layout,
+                &self.black_tex,
+                bloom_levels,
+            );
         }
         if has_depth {
             self.targets.ensure_depth(
@@ -1359,14 +2801,15 @@ impl Renderer {
                 .ensure_bloom_depth(&self.device, &self.post_layout);
         }
         let target_size = self.targets.size;
-        let hdr_mode = match self.bound_env_tex {
-            Some((_, true)) => 2.0,
-            Some((_, false)) => 1.0,
-            None => 0.0,
-        };
+        let hdr_mode = self.active_hdr_mode();
         let shadow_size = self.shadow_size;
+        let time_changed = self.last_seconds.to_bits() != seconds.to_bits()
+            && (self.has_any_custom_shader() || has_custom_post);
+        self.last_seconds = seconds;
         let force_main;
         let mut need_shadow = false;
+        let mut use_csm = false;
+        let mut need_point_shadow = false;
         {
             let c = &mut self.content;
             let has_fog = c.scene.environment.fog_mode != FogMode::None;
@@ -1376,6 +2819,7 @@ impl Renderer {
                 c.plan.sync_single_models_to_scene(&mut c.scene);
                 motion.pose(&mut c.scene, seconds);
                 c.plan.invalidate_scene_bounds();
+                c.mega.poses_dirty = true;
                 c.previous = None;
             }
             let mut frame = Frame::new(
@@ -1397,13 +2841,13 @@ impl Renderer {
                 camera.wireframe,
                 &mut frame,
             );
-            // A static view can reuse the previous draw list, uniforms and shadow map.
-            // The color pass still runs for every new surface texture.
-            let changed = c.previous != Some(frame);
+            let splat_dirty = self.splats.as_ref().is_some_and(|s| s.dirty);
+            let changed = c.previous != Some(frame) || time_changed || splat_dirty;
             if changed {
                 c.plan.sync_single_models_to_scene(&mut c.scene);
                 c.skins
                     .flush_poses(&mut c.actors, &mut c.scene, &mut c.plan);
+                c.mega.sync_poses(&self.queue, &c.scene);
                 let vp = Mat4::from_cols_array_2d(&frame.view_proj);
                 let eye = Vec3::new(frame.eye[0], frame.eye[1], frame.eye[2]);
                 let skip_poses = if !camera.wireframe
@@ -1422,23 +2866,104 @@ impl Renderer {
                     skip_poses,
                     camera.light == 3 || force_main,
                 );
-                need_shadow = !camera.wireframe
-                    && (camera.light == 3 || (has_shadow_light && c.plan.has_lit));
+                let has_any_lit = c.plan.has_lit || c.mega.batches.iter().any(|b| b.has_lit);
+                need_shadow =
+                    !camera.wireframe && (camera.light == 3 || (has_shadow_light && has_any_lit));
+                let inv = vp.inverse();
+                let inv_mat = if inv.is_finite() { inv } else { Mat4::IDENTITY };
+                let (_, cam_up, cam_fwd) = camera_basis(inv_mat);
+                let view_mat = Mat4::look_to_rh(eye, cam_fwd, cam_up);
+                let proj_mat = vp * view_mat.inverse();
+
+                let mut csm_vp = [Mat4::IDENTITY.to_cols_array_2d(); 3];
+                let mut csm_splits = [0.0, 0.0, 0.0, 1.0];
+                if need_shadow
+                    && c.scene.environment.shadow_cascades == 3
+                    && shadow_light_idx < -0.5
+                {
+                    use_csm = true;
+                    let sun = Vec3::from_slice(&frame.sun[..3]);
+                    let (vps, splits) = compute_csm_cascades(
+                        inv_mat,
+                        eye,
+                        cam_fwd,
+                        c.extent,
+                        sun,
+                        (shadow_size / 2).max(1),
+                    );
+                    csm_vp = vps;
+                    csm_splits = splits;
+                    for (ci, &cvp) in csm_vp.iter().enumerate() {
+                        let mut cf = frame;
+                        cf.light_proj = cvp;
+                        self.queue.write_buffer(
+                            &self.cascade_frames[ci],
+                            0,
+                            bytemuck::bytes_of(&cf),
+                        );
+                    }
+                    frame.light_proj = csm_vp[0];
+                }
+
+                let mut point_shadow_pos_range = [0.0, 0.0, 0.0, 10.0];
+                let mut point_shadow_idx = -1.0_f32;
+                let mut point_shadow_near = 0.05_f32;
+                if !camera.wireframe
+                    && let Some(p_idx) = c.scene.environment.point_shadow_index
+                    && let Some(pl) = c.scene.environment.lights.get(p_idx as usize)
+                    && pl.kind == LightKind::Point
+                {
+                    let pos = Vec3::from_array(pl.position);
+                    let far = pl.range.max(0.5);
+                    let near = (far * 0.005).clamp(0.02, 0.25).min(far * 0.25);
+                    point_shadow_pos_range = [pos.x, pos.y, pos.z, far];
+                    point_shadow_idx = p_idx as f32;
+                    point_shadow_near = near;
+                    need_point_shadow = self.point_shadow_map.is_some();
+                    if need_point_shadow {
+                        let face_vps = cube_face_views(pos, near, far);
+                        for (fi, &fvp) in face_vps.iter().enumerate() {
+                            let mut pf = frame;
+                            pf.light_proj = fvp.to_cols_array_2d();
+                            self.queue.write_buffer(
+                                &self.point_face_frames[fi],
+                                0,
+                                bytemuck::bytes_of(&pf),
+                            );
+                        }
+                    }
+                }
+
                 let env_block = EnvBlock::from_env(
                     &c.scene.environment,
                     vp,
-                    EnvPackOpts {
+                    &EnvPackOpts {
                         has_bloom_tex: has_bloom,
                         has_depth_tex: has_depth,
                         hdr_mode,
                         shadow_light_idx,
                         shadow_map_size: shadow_size,
+                        time_sec: seconds,
+                        has_custom_post,
+                        csm_vp,
+                        csm_splits,
+                        point_shadow_pos_range,
+                        point_shadow_idx,
+                        point_shadow_near,
+                        sh9: self.ibl_sh9,
+                        pmrem_mip_count: self.pmrem_mip_count,
+                        pmrem_band_h: self.pmrem_band_h,
+                        pmrem_active: self.has_pmrem,
+                        gpu_probe_diffuse: self.gpu_probe_diffuse,
                     },
                 );
+                let cluster = LightCluster::from_env(&c.scene.environment, view_mat, proj_mat);
                 self.queue
                     .write_buffer(&self.frame, 0, bytemuck::bytes_of(&frame));
                 self.queue
                     .write_buffer(&self.env_buf, 0, bytemuck::bytes_of(&env_block));
+                self.queue
+                    .write_buffer(&self.cluster_buf, 0, bytemuck::bytes_of(&cluster));
                 if c.plan.need_poses {
                     self.queue
                         .write_buffer(&c.poses, 0, bytemuck::cast_slice(&c.plan.poses));
@@ -1456,8 +2981,18 @@ impl Renderer {
                     &c.plan,
                     skin_cam,
                     vp,
-                    need_shadow,
+                    need_shadow || need_point_shadow,
                 );
+                if let Some(splats) = &mut self.splats {
+                    splats.update_for_camera(
+                        &self.device,
+                        &self.queue,
+                        &self.splat_pipeline.bind_layout,
+                        vp,
+                        eye,
+                        target_size,
+                    );
+                }
                 c.previous = Some(frame);
             }
         }
@@ -1468,11 +3003,24 @@ impl Renderer {
                 .batches
                 .iter()
                 .any(|b| self.content.scene.materials[b.material].transmission > 0.01);
+        let has_blend = !camera.wireframe
+            && self.content.plan.batches.iter().any(|b| {
+                let m = &self.content.scene.materials[b.material];
+                m.blend && m.transmission <= 0.01
+            });
+        let use_wboit =
+            !camera.wireframe && self.content.scene.environment.oit_enabled && has_blend;
+        if use_wboit {
+            self.targets
+                .ensure_oit(&self.device, &self.post_layout, &self.black_tex);
+        }
         if has_transmissive {
             let env_view = self
                 .bound_env_tex
                 .and_then(|(idx, is_rgbm)| self.content.surfaces.env_view(idx, is_rgbm))
                 .unwrap_or(&self.black_tex);
+            let pmrem_view = self.pmrem_tex.as_ref().unwrap_or(&self.black_tex);
+            let point_view = self.point_shadow_map.as_ref().unwrap_or(&self.dummy_depth);
             self.targets.ensure_refraction(
                 &self.device,
                 self.color,
@@ -1483,6 +3031,9 @@ impl Renderer {
                 env_view,
                 &self.env_sampler,
                 &self.refraction_sampler,
+                &self.cluster_buf,
+                pmrem_view,
+                point_view,
             );
         }
         let t = &self.targets;
@@ -1504,23 +3055,123 @@ impl Renderer {
                 }),
                 ..Default::default()
             });
-            draw_mesh_batches(
-                &self.device,
-                &mut pass,
-                c,
-                &self.regular,
-                &self.skinned,
-                &self.camera,
-                camera,
-                true,
-                force_main,
-                BatchFilter::Shadow,
-            );
+            pass.set_bind_group(2, &self.shadow_pass_env_group, &[]);
+            if use_csm {
+                let half = (shadow_size / 2).max(1);
+                let quads = [(0, 0), (half, 0), (0, half)];
+                for (ci, &(qx, qy)) in quads.iter().enumerate() {
+                    pass.set_viewport(qx as f32, qy as f32, half as f32, half as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(qx, qy, half, half);
+                    draw_mesh_batches(
+                        &self.device,
+                        &mut pass,
+                        c,
+                        &self.regular,
+                        &self.skinned,
+                        &self.custom_shaders,
+                        &self.cascade_groups[ci],
+                        camera,
+                        true,
+                        force_main,
+                        BatchFilter::Shadow,
+                        None,
+                        false,
+                    );
+                    draw_mega_batches(
+                        &self.device,
+                        &mut pass,
+                        c,
+                        &self.regular,
+                        &self.cascade_groups[ci],
+                        true,
+                        None,
+                    );
+                }
+            } else {
+                draw_mesh_batches(
+                    &self.device,
+                    &mut pass,
+                    c,
+                    &self.regular,
+                    &self.skinned,
+                    &self.custom_shaders,
+                    &self.camera,
+                    camera,
+                    true,
+                    force_main,
+                    BatchFilter::Shadow,
+                    None,
+                    false,
+                );
+                draw_mega_batches(
+                    &self.device,
+                    &mut pass,
+                    c,
+                    &self.regular,
+                    &self.camera,
+                    true,
+                    None,
+                );
+            }
         }
+        if need_point_shadow && let Some(point_view) = &self.point_shadow_map {
+            let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                label: Some("point shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(gpu::RenderPassDepthStencilAttachment {
+                    view: point_view,
+                    depth_ops: Some(gpu::Operations {
+                        load: gpu::LoadOp::Clear(1.0),
+                        store: gpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_bind_group(2, &self.shadow_pass_env_group, &[]);
+            let tiles = [
+                (0, 0),
+                (POINT_SHADOW_TILE, 0),
+                (POINT_SHADOW_TILE * 2, 0),
+                (0, POINT_SHADOW_TILE),
+                (POINT_SHADOW_TILE, POINT_SHADOW_TILE),
+                (POINT_SHADOW_TILE * 2, POINT_SHADOW_TILE),
+            ];
+            let ts = POINT_SHADOW_TILE as f32;
+            for (fi, &(tx, ty)) in tiles.iter().enumerate() {
+                pass.set_viewport(tx as f32, ty as f32, ts, ts, 0.0, 1.0);
+                pass.set_scissor_rect(tx, ty, POINT_SHADOW_TILE, POINT_SHADOW_TILE);
+                draw_mesh_batches(
+                    &self.device,
+                    &mut pass,
+                    c,
+                    &self.regular,
+                    &self.skinned,
+                    &self.custom_shaders,
+                    &self.point_face_groups[fi],
+                    camera,
+                    true,
+                    force_main,
+                    BatchFilter::Shadow,
+                    None,
+                    false,
+                );
+                draw_mega_batches(
+                    &self.device,
+                    &mut pass,
+                    c,
+                    &self.regular,
+                    &self.point_face_groups[fi],
+                    true,
+                    None,
+                );
+            }
+        }
+
+        let keep_depth_after_geom = has_depth || use_wboit;
         if has_transmissive
             && let (Some(refr_view), Some(refr_group)) = (&t.refraction_view, &t.refraction_group)
         {
-            // Pass 1: draw opaque geometry into MSAA color + depth, resolving into refraction_tex.
             {
                 let opaque_color = [Some(gpu::RenderPassColorAttachment {
                     view: &t.msaa,
@@ -1551,15 +3202,27 @@ impl Renderer {
                     c,
                     &self.regular,
                     &self.skinned,
+                    &self.custom_shaders,
                     &self.camera,
                     camera,
                     false,
                     force_main,
                     BatchFilter::OpaqueOnly,
+                    None,
+                    false,
                 );
+                if !camera.wireframe {
+                    draw_mega_batches(
+                        &self.device,
+                        &mut pass,
+                        c,
+                        &self.regular,
+                        &self.camera,
+                        false,
+                        None,
+                    );
+                }
             }
-            // Pass 2: resume MSAA color + depth, draw transmissive meshes sampling refraction_tex,
-            // then draw blended meshes, lines, sprites, and particles, resolving to final target.
             {
                 let trans_color = [Some(gpu::RenderPassColorAttachment {
                     view: &t.msaa,
@@ -1577,7 +3240,7 @@ impl Renderer {
                         view: &t.depth,
                         depth_ops: Some(gpu::Operations {
                             load: gpu::LoadOp::Load,
-                            store: if has_depth {
+                            store: if keep_depth_after_geom {
                                 gpu::StoreOp::Store
                             } else {
                                 gpu::StoreOp::Discard
@@ -1594,24 +3257,32 @@ impl Renderer {
                     c,
                     &self.regular,
                     &self.skinned,
+                    &self.custom_shaders,
                     &self.camera,
                     camera,
                     false,
                     force_main,
                     BatchFilter::TransmissiveOnly,
-                );
-                draw_mesh_batches(
-                    &self.device,
-                    &mut pass,
-                    c,
-                    &self.regular,
-                    &self.skinned,
-                    &self.camera,
-                    camera,
+                    None,
                     false,
-                    force_main,
-                    BatchFilter::BlendOnly,
                 );
+                if !use_wboit {
+                    draw_mesh_batches(
+                        &self.device,
+                        &mut pass,
+                        c,
+                        &self.regular,
+                        &self.skinned,
+                        &self.custom_shaders,
+                        &self.camera,
+                        camera,
+                        false,
+                        force_main,
+                        BatchFilter::BlendOnly,
+                        None,
+                        false,
+                    );
+                }
                 draw_lines(
                     &self.device,
                     &mut pass,
@@ -1629,6 +3300,7 @@ impl Renderer {
                     refr_group,
                     &c.surfaces,
                     &self.sprite_batches,
+                    None,
                 );
                 draw_particles(
                     &self.device,
@@ -1638,6 +3310,12 @@ impl Renderer {
                     &self.empty_group,
                     refr_group,
                     &self.particle_batches,
+                );
+                draw_splats(
+                    &self.device,
+                    &mut pass,
+                    &self.splat_pipeline,
+                    self.splats.as_ref(),
                 );
             }
         } else {
@@ -1657,7 +3335,7 @@ impl Renderer {
                     view: &t.depth,
                     depth_ops: Some(gpu::Operations {
                         load: gpu::LoadOp::Clear(1.),
-                        store: if has_depth {
+                        store: if keep_depth_after_geom {
                             gpu::StoreOp::Store
                         } else {
                             gpu::StoreOp::Discard
@@ -1668,18 +3346,37 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_bind_group(2, &self.shadow_group, &[]);
+            let filter = if use_wboit {
+                BatchFilter::OpaqueOnly
+            } else {
+                BatchFilter::All
+            };
             draw_mesh_batches(
                 &self.device,
                 &mut pass,
                 c,
                 &self.regular,
                 &self.skinned,
+                &self.custom_shaders,
                 &self.camera,
                 camera,
                 false,
                 force_main,
-                BatchFilter::All,
+                filter,
+                None,
+                false,
             );
+            if !camera.wireframe {
+                draw_mega_batches(
+                    &self.device,
+                    &mut pass,
+                    c,
+                    &self.regular,
+                    &self.camera,
+                    false,
+                    None,
+                );
+            }
             draw_lines(
                 &self.device,
                 &mut pass,
@@ -1697,6 +3394,7 @@ impl Renderer {
                 &self.shadow_group,
                 &c.surfaces,
                 &self.sprite_batches,
+                None,
             );
             draw_particles(
                 &self.device,
@@ -1707,6 +3405,89 @@ impl Renderer {
                 &self.shadow_group,
                 &self.particle_batches,
             );
+            draw_splats(
+                &self.device,
+                &mut pass,
+                &self.splat_pipeline,
+                self.splats.as_ref(),
+            );
+        }
+        if use_wboit && let Some(oit) = &t.oit {
+            {
+                let oit_attachments = [
+                    Some(gpu::RenderPassColorAttachment {
+                        view: &oit.accum_msaa,
+                        depth_slice: None,
+                        resolve_target: Some(&oit.accum_view),
+                        ops: gpu::Operations {
+                            load: gpu::LoadOp::Clear(gpu::Color::TRANSPARENT),
+                            store: gpu::StoreOp::Discard,
+                        },
+                    }),
+                    Some(gpu::RenderPassColorAttachment {
+                        view: &oit.reveal_msaa,
+                        depth_slice: None,
+                        resolve_target: Some(&oit.reveal_view),
+                        ops: gpu::Operations {
+                            load: gpu::LoadOp::Clear(gpu::Color::WHITE),
+                            store: gpu::StoreOp::Discard,
+                        },
+                    }),
+                ];
+                let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                    label: Some("wboit accum"),
+                    color_attachments: &oit_attachments,
+                    depth_stencil_attachment: Some(gpu::RenderPassDepthStencilAttachment {
+                        view: &t.depth,
+                        depth_ops: Some(gpu::Operations {
+                            load: gpu::LoadOp::Load,
+                            store: if has_depth {
+                                gpu::StoreOp::Store
+                            } else {
+                                gpu::StoreOp::Discard
+                            },
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                pass.set_bind_group(2, &self.shadow_group, &[]);
+                draw_mesh_batches(
+                    &self.device,
+                    &mut pass,
+                    c,
+                    &self.regular,
+                    &self.skinned,
+                    &self.custom_shaders,
+                    &self.camera,
+                    camera,
+                    false,
+                    force_main,
+                    BatchFilter::BlendOnly,
+                    None,
+                    true,
+                );
+            }
+            {
+                let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                    label: Some("wboit compose"),
+                    color_attachments: &[Some(gpu::RenderPassColorAttachment {
+                        view: &t.resolved,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: gpu::Operations {
+                            load: gpu::LoadOp::Load,
+                            store: gpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_pipeline(self.post.wboit_compose(&self.device));
+                pass.set_bind_group(0, &self.camera, &[]);
+                pass.set_bind_group(1, &oit.compose_group, &[]);
+                pass.set_bind_group(2, &self.env_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
         }
         if has_depth && let Some(depth_rt) = &t.depth_rt {
             encode_depth_resolve(&self.device, &mut encoder, &self.post, depth_rt);
@@ -1742,7 +3523,11 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(self.post.finish());
+            let finish_pipe = self
+                .post_shader
+                .as_ref()
+                .map_or_else(|| self.post.finish(), KslPostPipeline::finish);
+            pass.set_pipeline(finish_pipe);
             pass.set_bind_group(0, &self.camera, &[]);
             pass.set_bind_group(1, finish_group, &[]);
             pass.set_bind_group(2, &self.env_group, &[]);
@@ -1771,6 +3556,141 @@ impl BatchFilter {
             Self::BlendOnly => m.blend && m.transmission <= 0.01,
         }
     }
+}
+
+fn probe_clear_color(env: &EnvironmentConfig) -> gpu::Color {
+    match env.sky_mode {
+        SkyMode::Solid => gpu::Color {
+            r: f64::from(env.sky_color[0]),
+            g: f64::from(env.sky_color[1]),
+            b: f64::from(env.sky_color[2]),
+            a: 1.0,
+        },
+        SkyMode::Atmospheric => gpu::Color {
+            r: 0.25,
+            g: 0.45,
+            b: 0.80,
+            a: 1.0,
+        },
+        SkyMode::Sunset => gpu::Color {
+            r: 0.55,
+            g: 0.22,
+            b: 0.14,
+            a: 1.0,
+        },
+        SkyMode::NightStars => gpu::Color {
+            r: 0.01,
+            g: 0.015,
+            b: 0.035,
+            a: 1.0,
+        },
+        SkyMode::Backdrop => gpu::Color {
+            r: 0.03,
+            g: 0.035,
+            b: 0.05,
+            a: 1.0,
+        },
+    }
+}
+
+fn cube_face_views(center: Vec3, near: f32, far: f32) -> [Mat4; 6] {
+    let proj = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1.0, near, far);
+    let dirs: [(Vec3, Vec3); 6] = [
+        (Vec3::X, Vec3::Y),
+        (Vec3::NEG_X, Vec3::Y),
+        (Vec3::Y, Vec3::Z),
+        (Vec3::NEG_Y, Vec3::NEG_Z),
+        (Vec3::Z, Vec3::Y),
+        (Vec3::NEG_Z, Vec3::Y),
+    ];
+    dirs.map(|(fwd, up)| proj * Mat4::look_to_rh(center, fwd, up))
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn compute_csm_cascades(
+    inv_vp: Mat4,
+    eye: Vec3,
+    cam_fwd: Vec3,
+    extent: Bounds,
+    sun_in: Vec3,
+    quad_res: u32,
+) -> ([[[f32; 4]; 4]; 3], [f32; 4]) {
+    let sun = sun_in.try_normalize().unwrap_or(Vec3::Y);
+    let up = if sun.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+    let near_d = unproject(inv_vp, Vec3::new(0.0, 0.0, 0.0))
+        .map_or(0.1, |p| (p - eye).dot(cam_fwd))
+        .clamp(0.05, 5.0);
+    let cam_far = unproject(inv_vp, Vec3::new(0.0, 0.0, 1.0))
+        .map_or(100.0, |p| (p - eye).dot(cam_fwd))
+        .max(near_d + 2.0);
+    let extent_r = extent.half.length().max(1.0);
+    let scene_far = (extent.center - eye).length() + extent_r * 1.4;
+    let effective_far = cam_far
+        .min(scene_far.max(near_d + 6.0))
+        .clamp(near_d + 2.0, 300.0);
+
+    let lambda = 0.65_f32;
+    let ratio = effective_far / near_d;
+    let mut splits = [near_d, 0.0, 0.0, effective_far];
+    for (i, slot) in splits.iter_mut().enumerate().skip(1).take(2) {
+        let frac = (i as f32) / 3.0;
+        let c_log = near_d * ratio.powf(frac);
+        let c_uni = near_d + (effective_far - near_d) * frac;
+        *slot = lambda * c_log + (1.0 - lambda) * c_uni;
+    }
+
+    let ndc_corners = [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)];
+    let mut ray_dirs = [cam_fwd; 4];
+    let mut ray_cos = [1.0_f32; 4];
+    for (k, &(nx, ny)) in ndc_corners.iter().enumerate() {
+        if let (Some(p0), Some(p1)) = (
+            unproject(inv_vp, Vec3::new(nx, ny, 0.0)),
+            unproject(inv_vp, Vec3::new(nx, ny, 0.99)),
+        ) && let Some(dir) = (p1 - p0).try_normalize()
+        {
+            ray_dirs[k] = dir;
+            ray_cos[k] = dir.dot(cam_fwd).max(0.15);
+        }
+    }
+
+    let mut vps = [Mat4::IDENTITY.to_cols_array_2d(); 3];
+    for c in 0..3 {
+        let d0 = splits[c];
+        let d1 = splits[c + 1];
+        let mut corners = [Vec3::ZERO; 8];
+        let mut center = Vec3::ZERO;
+        for k in 0..4 {
+            let near_c = eye + ray_dirs[k] * (d0 / ray_cos[k]);
+            let far_c = eye + ray_dirs[k] * (d1 / ray_cos[k]);
+            corners[k] = near_c;
+            corners[k + 4] = far_c;
+            center += near_c + far_c;
+        }
+        center *= 0.125;
+        let mut radius = 0.5_f32;
+        for pt in &corners {
+            radius = radius.max((*pt - center).length());
+        }
+        radius *= 1.06;
+        let z_pull = radius.max(extent_r).max(2.0) * 2.5;
+        let light_view = Mat4::look_at_rh(center + sun * z_pull, center, up);
+        let texel = (2.0 * radius) / (quad_res.max(1) as f32);
+        let ls = light_view.transform_point3(center);
+        let shift_horiz = (ls.x / texel).round() * texel - ls.x;
+        let shift_vert = (ls.y / texel).round() * texel - ls.y;
+        let snapped = Mat4::from_translation(Vec3::new(shift_horiz, shift_vert, 0.0)) * light_view;
+        let vp = Mat4::orthographic_rh(
+            -radius,
+            radius,
+            -radius,
+            radius,
+            0.01 * z_pull,
+            z_pull + radius * 2.5 + extent_r,
+        ) * snapped;
+        vps[c] = vp.to_cols_array_2d();
+    }
+
+    (vps, [splits[1], splits[2], splits[3], 3.0])
 }
 
 fn apply_shadow_projection(
@@ -1813,45 +3733,143 @@ fn apply_shadow_projection(
     (-1.0, env.lights.is_empty())
 }
 
-#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundPipe {
+    Standard(bool, Kind),
+    Custom(usize, u8),
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_lines
+)]
 fn draw_mesh_batches(
     d: &gpu::Device,
     pass: &mut gpu::RenderPass<'_>,
     c: &Resident,
     regular: &Pipelines,
     skinned: &Pipelines,
+    custom_shaders: &[Option<KslMaterialPipeline>; MAX_CUSTOM_SHADERS as usize],
     camera_group: &gpu::BindGroup,
     camera: Camera,
     shadow: bool,
     force_main: bool,
     filter: BatchFilter,
+    skip_tex: Option<usize>,
+    wboit: bool,
 ) {
     let mut bound_actor = None;
-    let mut bound_pipeline = None;
+    let mut bound_pipeline: Option<BoundPipe> = None;
     let mut bound_group0 = None;
     let mut bound_mat = None;
+    let mut bound_morph: Option<usize> = None;
     for batch in &c.plan.batches {
+        if !camera.wireframe && c.mega.covers_material(batch.material) {
+            continue;
+        }
         let m = &c.scene.materials[batch.material];
         if !filter.matches(m) {
+            continue;
+        }
+        if let Some(skip_id) = skip_tex
+            && material_uses_texture(m, skip_id)
+        {
             continue;
         }
         let mesh = &c.meshes[batch.geometry];
         let stream = c.skins.get(batch.geometry);
         let is_skinned = stream.is_some();
+        let morph = if is_skinned {
+            None
+        } else {
+            c.morphs.get(batch.geometry).and_then(Option::as_ref)
+        };
+        let ksl = if is_skinned || morph.is_some() || camera.wireframe {
+            None
+        } else {
+            m.custom_shader
+                .and_then(|s| custom_shaders.get(s as usize).and_then(Option::as_ref))
+        };
+
+        if let Some(ksl_pipe) = ksl
+            && let Some(slot) = m.custom_shader
+        {
+            if shadow && !ksl_pipe.has_vertex_offset {
+                // Fall through to fast standard shadow pipeline when KSL does not displace vertices.
+            } else {
+                let variant = if shadow {
+                    3
+                } else if wboit {
+                    2
+                } else {
+                    u8::from(m.blend)
+                };
+                let key = BoundPipe::Custom(slot as usize, variant);
+                if bound_pipeline != Some(key) {
+                    let pipe = match variant {
+                        3 => ksl_pipe.shadow(d, regular),
+                        2 => ksl_pipe.wboit(d, regular),
+                        1 => ksl_pipe.blend(d, regular),
+                        _ => ksl_pipe.solid(d, regular),
+                    };
+                    pass.set_pipeline(pipe);
+                    bound_pipeline = Some(key);
+                }
+                if bound_group0 != Some(Group0::Camera) {
+                    pass.set_bind_group(0, camera_group, &[]);
+                    bound_group0 = Some(Group0::Camera);
+                }
+                let mat_key = (batch.material, false);
+                if bound_mat != Some(mat_key) {
+                    pass.set_bind_group(1, c.surfaces.groups[batch.material].select(false), &[]);
+                    bound_mat = Some(mat_key);
+                }
+                bound_actor = None;
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                pass.set_vertex_buffer(
+                    1,
+                    c.poses
+                        .slice(u64::from(batch.range.start) * size_of::<Pose>() as u64..),
+                );
+                pass.set_index_buffer(mesh.solid.slice(..), mesh.format);
+                pass.draw_indexed(0..mesh.count, 0, 0..batch.range.end - batch.range.start);
+                continue;
+            }
+        }
+
         let pipelines = if is_skinned { skinned } else { regular };
-        let kind = Kind::choose_with_fog(
-            m,
-            camera,
-            shadow,
-            mesh,
-            batch.front,
-            is_skinned && !c.skins.independent,
-            force_main,
-        );
+        let kind = if morph.is_some() && !camera.wireframe {
+            if shadow {
+                if m.alpha_cutoff > 0. {
+                    Kind::MorphShadow
+                } else {
+                    Kind::MorphShadowOpaque
+                }
+            } else if wboit {
+                Kind::MorphWboit
+            } else if m.blend {
+                Kind::MorphBlend
+            } else {
+                Kind::MorphSolid
+            }
+        } else if wboit && !shadow && !camera.wireframe {
+            Kind::Wboit
+        } else {
+            Kind::choose_with_fog(
+                m,
+                camera,
+                shadow,
+                mesh,
+                batch.front,
+                is_skinned && !c.skins.independent,
+                force_main,
+            )
+        };
         let project = kind.projected();
-        if bound_pipeline != Some((is_skinned, kind)) {
+        if bound_pipeline != Some(BoundPipe::Standard(is_skinned, kind)) {
             pass.set_pipeline(pipelines.get(d, kind));
-            bound_pipeline = Some((is_skinned, kind));
+            bound_pipeline = Some(BoundPipe::Standard(is_skinned, kind));
         }
         if kind != Kind::ShadowOpaque {
             let mat_key = (batch.material, project);
@@ -1860,6 +3878,13 @@ fn draw_mesh_batches(
                 pass.set_bind_group(1, groups.select(project), &[]);
                 bound_mat = Some(mat_key);
             }
+        }
+        if let Some(morph_gpu) = morph
+            && !camera.wireframe
+            && bound_morph != Some(batch.geometry)
+        {
+            pass.set_bind_group(3, &morph_gpu.group, &[]);
+            bound_morph = Some(batch.geometry);
         }
         if let Some(stream) = stream {
             let g0 = Group0::Skin(stream.actor, stream.palette);
@@ -1905,6 +3930,66 @@ fn draw_mesh_batches(
         pass.set_index_buffer(indices.slice(..), format);
         pass.draw_indexed(0..count, 0, 0..batch.range.end - batch.range.start);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_mega_batches(
+    d: &gpu::Device,
+    pass: &mut gpu::RenderPass<'_>,
+    c: &Resident,
+    regular: &Pipelines,
+    camera_group: &gpu::BindGroup,
+    shadow: bool,
+    skip_tex: Option<usize>,
+) {
+    if c.mega.batches.is_empty() {
+        return;
+    }
+    pass.set_bind_group(0, camera_group, &[]);
+    let mut bound_kind: Option<Kind> = None;
+    for mb in &c.mega.batches {
+        let m = &c.scene.materials[mb.material];
+        if let Some(skip_id) = skip_tex
+            && material_uses_texture(m, skip_id)
+        {
+            continue;
+        }
+        let kind = if shadow {
+            if m.alpha_cutoff > 0. {
+                Kind::MegaShadow
+            } else {
+                Kind::MegaShadowOpaque
+            }
+        } else {
+            Kind::MegaSolid
+        };
+        if bound_kind != Some(kind) {
+            pass.set_pipeline(regular.get(d, kind));
+            bound_kind = Some(kind);
+        }
+        pass.set_bind_group(1, c.surfaces.groups[mb.material].select(false), &[]);
+        pass.set_bind_group(3, &mb.pose_group, &[]);
+        pass.set_vertex_buffer(0, mb.vertices.slice(..));
+        pass.set_index_buffer(mb.indices.slice(..), gpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..mb.index_count, 0, 0..1);
+    }
+}
+
+fn draw_splats(
+    d: &gpu::Device,
+    pass: &mut gpu::RenderPass<'_>,
+    splat_pipe: &SplatPipeline,
+    splats: Option<&SplatGpuState>,
+) {
+    let Some(s) = splats else {
+        return;
+    };
+    if s.visible_count == 0 {
+        return;
+    }
+    pass.set_pipeline(splat_pipe.get(d));
+    pass.set_bind_group(0, &s.group, &[]);
+    pass.draw(0..4, 0..s.visible_count);
 }
 
 fn create_post_layout(d: &gpu::Device) -> gpu::BindGroupLayout {
@@ -1963,17 +4048,21 @@ fn create_env_resources(
     (env_sampler, refraction_sampler, env_layout, env_group)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_shadow_resources(
     d: &gpu::Device,
     env_buf: &gpu::Buffer,
+    cluster_buf: &gpu::Buffer,
     shadow_size: u32,
     black_tex: &gpu::TextureView,
+    dummy_depth: &gpu::TextureView,
     env_sampler: &gpu::Sampler,
     refraction_sampler: &gpu::Sampler,
 ) -> (
     gpu::BindGroupLayout,
     gpu::Sampler,
     gpu::TextureView,
+    gpu::BindGroup,
     gpu::BindGroup,
 ) {
     let shadow_layout = layout(
@@ -1986,6 +4075,9 @@ fn create_shadow_resources(
             sampler_entry(4, false),
             texture_entry(5, false),
             sampler_entry(6, false),
+            uniform_entry_at(7, gpu::ShaderStages::FRAGMENT),
+            texture_entry(8, false),
+            texture_entry(9, true),
         ],
     );
     let shadow_map = image_view(d, [shadow_size; 2], DEPTH, 1, true);
@@ -2006,9 +4098,34 @@ fn create_shadow_resources(
             Binding::Sampler(env_sampler),
             Binding::TextureView(black_tex),
             Binding::Sampler(refraction_sampler),
+            cluster_buf.as_entire_binding(),
+            Binding::TextureView(black_tex),
+            Binding::TextureView(dummy_depth),
         ],
     );
-    (shadow_layout, sampler, shadow_map, shadow_group)
+    let shadow_pass_env_group = bind(
+        d,
+        &shadow_layout,
+        &[
+            Binding::TextureView(dummy_depth),
+            Binding::Sampler(&sampler),
+            env_buf.as_entire_binding(),
+            Binding::TextureView(black_tex),
+            Binding::Sampler(env_sampler),
+            Binding::TextureView(black_tex),
+            Binding::Sampler(refraction_sampler),
+            cluster_buf.as_entire_binding(),
+            Binding::TextureView(black_tex),
+            Binding::TextureView(dummy_depth),
+        ],
+    );
+    (
+        shadow_layout,
+        sampler,
+        shadow_map,
+        shadow_group,
+        shadow_pass_env_group,
+    )
 }
 
 fn draw_lines(
@@ -2037,6 +4154,7 @@ fn draw_lines(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_sprites(
     d: &gpu::Device,
     pass: &mut gpu::RenderPass<'_>,
@@ -2045,11 +4163,15 @@ fn draw_sprites(
     shadow_group: &gpu::BindGroup,
     surfaces: &Surfaces,
     batches: &[Option<SpriteBatch>],
+    skip_tex: Option<usize>,
 ) {
     let mut bound_pipe = false;
     let mut bound_tex: Option<Option<usize>> = None;
     for batch in batches.iter().flatten() {
         if batch.count == 0 {
+            continue;
+        }
+        if skip_tex.is_some() && batch.texture == skip_tex {
             continue;
         }
         if !bound_pipe {
@@ -2167,30 +4289,34 @@ fn encode_bloom_passes(
     run_fullscreen(
         encoder,
         "bloom extract",
-        &bloom.extract_view,
+        &bloom.down_views[0],
         post.bloom_extract(d),
         camera,
         scene_group,
         env_group,
     );
-    run_fullscreen(
-        encoder,
-        "bloom down",
-        &bloom.quarter_view,
-        post.bloom_down(d),
-        camera,
-        &bloom.extract_group,
-        env_group,
-    );
-    run_fullscreen(
-        encoder,
-        "bloom up",
-        &bloom.upsample_view,
-        post.bloom_up(d),
-        camera,
-        &bloom.quarter_group,
-        env_group,
-    );
+    for k in 1..bloom.levels {
+        run_fullscreen(
+            encoder,
+            "bloom down",
+            &bloom.down_views[k],
+            post.bloom_down(d),
+            camera,
+            &bloom.down_groups[k - 1],
+            env_group,
+        );
+    }
+    for k in (0..bloom.up_views.len()).rev() {
+        run_fullscreen(
+            encoder,
+            "bloom up",
+            &bloom.up_views[k],
+            post.bloom_up(d),
+            camera,
+            &bloom.up_groups[k],
+            env_group,
+        );
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Group0 {
@@ -2209,11 +4335,310 @@ pub(crate) fn check_size(max_texture_size: u32, size: [u32; 2]) -> Result<()> {
 /// # Errors
 /// Propagates device request errors from the selected adapter.
 pub async fn request_device(adapter: &gpu::Adapter) -> Result<(gpu::Device, gpu::Queue)> {
-    let limits = gpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+    let avail = adapter.limits();
+    let mut limits = gpu::Limits::downlevel_webgl2_defaults().using_resolution(avail.clone());
+    limits.max_storage_buffers_per_shader_stage = avail.max_storage_buffers_per_shader_stage.min(8);
+    limits.max_storage_buffer_binding_size =
+        avail.max_storage_buffer_binding_size.min(128 * 1024 * 1024);
+    limits.max_uniform_buffer_binding_size = avail.max_uniform_buffer_binding_size.min(65_536);
+    limits.max_uniform_buffers_per_shader_stage =
+        avail.max_uniform_buffers_per_shader_stage.min(12);
+    limits.max_sampled_textures_per_shader_stage =
+        avail.max_sampled_textures_per_shader_stage.min(16);
+    limits.max_samplers_per_shader_stage = avail.max_samplers_per_shader_stage.min(16);
+    limits.max_bindings_per_bind_group = avail.max_bindings_per_bind_group.min(1000);
+    limits.max_bind_groups_plus_vertex_buffers = avail.max_bind_groups_plus_vertex_buffers.min(24);
+    limits.max_buffers_and_acceleration_structures_per_shader_stage = avail
+        .max_buffers_and_acceleration_structures_per_shader_stage
+        .min(24);
+    limits.max_inter_stage_shader_variables = avail.max_inter_stage_shader_variables.min(16);
+    limits.max_color_attachments = avail.max_color_attachments.min(8);
+    limits.max_compute_workgroup_storage_size =
+        avail.max_compute_workgroup_storage_size.min(16_384);
+    limits.max_compute_invocations_per_workgroup =
+        avail.max_compute_invocations_per_workgroup.min(256);
+    limits.max_compute_workgroup_size_x = avail.max_compute_workgroup_size_x.min(256);
+    limits.max_compute_workgroup_size_y = avail.max_compute_workgroup_size_y.min(256);
+    limits.max_compute_workgroup_size_z = avail.max_compute_workgroup_size_z.min(64);
+    limits.max_compute_workgroups_per_dimension =
+        avail.max_compute_workgroups_per_dimension.min(65_535);
     Ok(adapter
         .request_device(&gpu::DeviceDescriptor {
             required_limits: limits,
             ..Default::default()
         })
         .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cube_face_views_center_all_six_cardinal_directions() {
+        let center = Vec3::new(1.0, 2.0, -3.0);
+        let views = cube_face_views(center, 0.1, 50.0);
+        let dirs = [
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+        ];
+        for (vp, dir) in views.iter().zip(dirs) {
+            assert!(vp.is_finite() && vp.inverse().is_finite());
+            let clip = *vp * (center + dir * 5.0).extend(1.0);
+            assert!(clip.w > 0.0);
+            let ndc = clip.truncate() / clip.w;
+            assert!(ndc.x.abs() < 1e-4, "expected ndc.x ~ 0, got {}", ndc.x);
+            assert!(ndc.y.abs() < 1e-4, "expected ndc.y ~ 0, got {}", ndc.y);
+            assert!(ndc.z > 0.0 && ndc.z < 1.0);
+        }
+    }
+
+    #[test]
+    fn csm_cascades_produce_monotonic_splits_and_finite_matrices() {
+        let eye = Vec3::new(0.0, 6.0, 12.0);
+        let vp =
+            Mat4::perspective_rh(0.8, 1.5, 0.2, 120.0) * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
+        let inv_vp = vp.inverse();
+        let (_, _, fwd) = camera_basis(inv_vp);
+        let extent = Bounds {
+            center: Vec3::ZERO,
+            half: Vec3::splat(30.0),
+        };
+        let (vps, splits) = compute_csm_cascades(
+            inv_vp,
+            eye,
+            fwd,
+            extent,
+            Vec3::new(-0.4, 0.9, 0.3).normalize(),
+            512,
+        );
+        assert!((splits[3] - 3.0).abs() < 1e-5);
+        assert!(splits[0] > 0.2 && splits[1] > splits[0] && splits[2] > splits[1]);
+        for m in vps {
+            let mat = Mat4::from_cols_array_2d(&m);
+            assert!(mat.is_finite());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn apex_wgpu_features_render_without_validation_error_when_adapter_present() {
+        use crate::hdr::generate_studio_hdr;
+        use crate::ksl::preset_graph;
+        use crate::{Instance, SceneLight};
+
+        let instance =
+            gpu::Instance::new(gpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&gpu::RequestAdapterOptions::default()))
+        else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(request_device(&adapter)) else {
+            return;
+        };
+        // Build 16 distinct heterogeneous geometries sharing 1 PBR material + 1 translucent mesh.
+        let mut geometries = Vec::with_capacity(17);
+        let mut instances = Vec::with_capacity(17);
+        for i in 0..16_u32 {
+            let s = 0.25 + f32::from(u16::try_from(i).unwrap_or(0)) * 0.02;
+            let g = crate::primitives::box_mesh([s, s * 1.1, s * 0.9]);
+            let col = f32::from(u16::try_from(i % 4).unwrap_or(0)) - 1.5;
+            let row = f32::from(u16::try_from(i / 4).unwrap_or(0)) - 1.5;
+            geometries.push(g);
+            instances.push(Instance {
+                geometry: i as usize,
+                material: 0,
+                transform: Mat4::from_translation(Vec3::new(col, 0.0, row)),
+            });
+        }
+        geometries.push(crate::primitives::box_mesh([0.8, 0.8, 0.1]));
+        instances.push(Instance {
+            geometry: 16,
+            material: 1,
+            transform: Mat4::from_translation(Vec3::new(0.0, 0.5, 0.5)),
+        });
+        let scene = Scene {
+            geometries,
+            materials: vec![
+                Material {
+                    base_color: [0.8, 0.6, 0.4, 1.0],
+                    roughness: 0.35,
+                    metallic: 0.2,
+                    ..Material::default()
+                },
+                Material {
+                    base_color: [0.2, 0.4, 1.0, 0.5],
+                    blend: true,
+                    ..Material::default()
+                },
+            ],
+            instances,
+            ..Scene::default()
+        };
+        let mut r = Renderer::new(device, queue, Format::Rgba8UnormSrgb, [64, 64], scene)
+            .expect("create renderer");
+        let target = r.device().create_texture(&gpu::TextureDescriptor {
+            label: Some("test out"),
+            size: gpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: gpu::TextureDimension::D2,
+            format: Format::Rgba8UnormSrgb,
+            usage: gpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&gpu::TextureViewDescriptor::default());
+
+        // 1. Mega-buffer batching reduces 16 heterogeneous geometries to <= 4 draws.
+        r.render(&view, Camera::default(), 0.0);
+        if r.device().limits().max_storage_buffers_per_shader_stage > 0 {
+            assert!(
+                r.draws() <= 4,
+                "expected mega-batched draws <= 4, got {}",
+                r.draws()
+            );
+        }
+
+        // 2. 32 dynamic lights + RectAreaLight + CSM 3 + Point shadow + SSR + WBOIT + Kawase 3.
+        let mut env = EnvironmentConfig {
+            shadow_map_size: 512,
+            shadow_cascades: 3,
+            point_shadow_index: Some(1),
+            ssr_intensity: 0.75,
+            ssr_max_steps: 4,
+            oit_enabled: true,
+            bloom_intensity: 0.4,
+            bloom_mip_levels: 3,
+            ..EnvironmentConfig::default()
+        };
+        env.lights.push(SceneLight::directional(
+            [-0.4, -1.0, -0.3],
+            [1.0, 0.95, 0.9],
+            2.0,
+        ));
+        env.lights.push(SceneLight::point(
+            [0.0, 2.0, 0.0],
+            [1.0, 0.4, 0.2],
+            5.0,
+            12.0,
+        ));
+        env.lights.push(SceneLight::rect_area(
+            [0.0, 3.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            4.0,
+            0.5,
+            [1.0, 1.0, 1.0],
+            4.0,
+        ));
+        for k in 0..29_u32 {
+            let ang = f32::from(u16::try_from(k).unwrap_or(0)) * 0.25;
+            env.lights.push(SceneLight::point(
+                [ang.cos() * 3.0, 1.0, ang.sin() * 3.0],
+                [0.4, 0.8, 1.0],
+                1.2,
+                4.0,
+            ));
+        }
+        r.set_environment(env).expect("set env");
+
+        // 3. PMREM + SH9 IBL prefilter.
+        let prefilter = generate_studio_hdr(32, 16).build_pmrem_atlas(32, 16, 5);
+        r.set_ibl_prefilter(prefilter).expect("set ibl");
+
+        // 4. KSL custom material + post shader.
+        let lava = preset_graph("lava")
+            .expect("lava")
+            .compile_material()
+            .expect("compile lava");
+        r.set_custom_shader(0, lava).expect("set ksl mat");
+        let crt = preset_graph("retro_crt")
+            .expect("crt")
+            .compile_post()
+            .expect("compile crt");
+        r.set_post_shader(Some(crt)).expect("set ksl post");
+
+        // 5. Native 3D Gaussian splats.
+        if r.device().limits().max_storage_buffers_per_shader_stage > 0 {
+            let cloud = SplatCloud::generate_procedural(128, 7);
+            r.set_splats(cloud).expect("set splats");
+            assert_eq!(r.splat_info().map(|i| i.count), Some(128));
+        }
+
+        // 6. GPU morph targets.
+        let vcount = r.scene().geometries[16].vertices.len();
+        r.set_morph_targets(
+            16,
+            MorphTargetData {
+                target_count: 1,
+                position_deltas: vec![[0.0, 0.3, 0.0]; vcount],
+                normal_deltas: Vec::new(),
+                weights: vec![0.5],
+            },
+        )
+        .expect("set morph targets");
+        r.set_morph_weights(16, &[0.8]).expect("set morph weights");
+
+        // 7. Off-screen RTT + GPU reflection probe.
+        let tex_id = r
+            .add_texture(
+                Texture {
+                    width: 4,
+                    height: 4,
+                    rgba: vec![255; 64],
+                },
+                TextureSampler::default(),
+            )
+            .expect("add tex");
+        let rtt_view = View::new(
+            Mat4::perspective_rh(0.8, 1.0, 0.1, 50.0)
+                * Mat4::look_at_rh(Vec3::new(0.0, 2.0, 5.0), Vec3::ZERO, Vec3::Y),
+            Vec3::new(0.0, 2.0, 5.0),
+        )
+        .expect("view");
+        r.render_to_texture(tex_id, &rtt_view, 32, 32)
+            .expect("render_to_texture");
+        let probe_id = r
+            .capture_reflection_probe(Vec3::new(0.0, 1.0, 0.0), 32)
+            .expect("capture_reflection_probe");
+        assert!(probe_id > tex_id);
+
+        // 8. GPU compute particles (when compute is available).
+        r.set_particle_batch(
+            0,
+            &[ParticleInstance {
+                pos_size: [0.0, 1.0, 0.0, 0.2],
+                color: [1.0, 0.6, 0.2, 1.0],
+            }],
+            true,
+        )
+        .expect("set particles");
+        if r.device().limits().max_compute_workgroups_per_dimension > 0
+            && r.device().limits().max_storage_buffers_per_shader_stage >= 2
+        {
+            r.set_particle_velocities(0, &[[0.0, -2.0, 0.0, 0.1]])
+                .expect("set vel");
+            r.step_gpu_particles(0, 0.016, Vec3::new(0.0, -9.8, 0.0), 0.0, 0.5)
+                .expect("step particles");
+        }
+
+        // 9. Render full Apex frame & clean up.
+        r.render(&view, Camera::default(), 0.25);
+        r.clear_splats();
+        r.clear_custom_shader(0);
+        r.clear_particle_batches();
+        r.set_post_shader(None).expect("clear post");
+        r.render(&view, Camera::default(), 0.5);
+    }
 }

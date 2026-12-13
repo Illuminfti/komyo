@@ -65,6 +65,15 @@ strip = "symbols"
 inherits = "release"
 opt-level = 3
 
+[profile.web.package."*"]
+opt-level = "s"
+
+[profile.web.package.glam]
+opt-level = 3
+
+[profile.web.package.bytemuck]
+opt-level = 3
+
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 perf = { level = "deny", priority = -1 }

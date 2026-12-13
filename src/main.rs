@@ -31,6 +31,7 @@ fn main() -> anyhow::Result<()> {
         "inspect" => return run_inspect(&args),
         "pathtrace" => return run_pathtrace(&args),
         "hdr-info" => return run_hdr_info(&args),
+        "splat-info" => return run_splat_info(&args),
         "simplify" => return run_simplify(&args),
         "render" | "pack" => {}
         _ => {
@@ -95,11 +96,12 @@ fn print_help() {
     println!(
         "Kōmyō · 光明\n  \
          komyo render <demo|input.glb> <output.png> [width height seconds light]\n  \
-         komyo pathtrace <input.pipe|input.glb|spec.json|demo> <output.png> [width height spp] [--hdr <file.hdr>]\n  \
-         komyo hdr-info <file.hdr> [--json]\n  \
+         komyo pathtrace <input.pipe|input.glb|input.obj|input.stl|input.ply|spec.json|demo> <output.png> [width height spp] [--hdr <file.hdr|file.exr>]\n  \
+         komyo hdr-info <file.hdr|file.exr> [--json]\n  \
+         komyo splat-info <file.splat|file.ply> [--json]\n  \
          komyo simplify <input.glb> <output.glb> [ratio]\n  \
-         komyo inspect <input.glb|spec.json|script.pipe> [--json] [--strict] [--topology] [--width W] [--height H]\n  \
-         komyo eval <script.pipe|-> [--script <src>] [--strict] [--out <file.glb|file.json|file.png>] [--width W] [--height H]\n  \
+         komyo inspect <input.glb|input.obj|input.stl|input.ply|spec.json|script.pipe> [--json] [--strict] [--topology] [--width W] [--height H]\n  \
+         komyo eval <script.pipe|input.obj|input.stl|input.ply|-> [--script <src>] [--strict] [--out <file.glb|file.json|file.png>] [--width W] [--height H]\n  \
          komyo mcp\n  \
          komyo schema [pipe|mcp|json|gbnf]\n  \
          komyo stage <spec.json> [width height]\n  \
@@ -166,6 +168,145 @@ fn write_file_with_dirs(path: &str, bytes: &[u8]) -> anyhow::Result<()> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn is_exr_input(path: Option<&str>, bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01])
+        || path
+            .and_then(lower_extension)
+            .is_some_and(|ext| ext == "exr")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_hdr_auto(path: Option<&str>, bytes: &[u8]) -> anyhow::Result<komyo::hdr::HdrImage> {
+    if is_exr_input(path, bytes) {
+        komyo::hdr::decode_exr_hdr(bytes)
+    } else {
+        komyo::hdr::decode_rgbe_hdr(bytes)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_sibling_mtl_bytes(obj_path: &str, obj_bytes: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(obj_bytes).ok()?;
+    let parent = std::path::Path::new(obj_path).parent()?;
+    for line in text.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = trimmed.strip_prefix("mtllib") {
+            let name = rest.trim();
+            if !name.is_empty()
+                && let Ok(bytes) = std::fs::read(parent.join(name))
+            {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_scene_from_path(input: &str) -> anyhow::Result<komyo::Scene> {
+    use anyhow::Context;
+    if input == "demo" {
+        return Ok(komyo::showcase());
+    }
+    let bytes = std::fs::read(input).with_context(|| format!("reading 3D asset '{input}'"))?;
+    match lower_extension(input).as_deref() {
+        Some("obj") => {
+            let mtl = read_sibling_mtl_bytes(input, &bytes);
+            komyo::assets::load_obj(&bytes, mtl.as_deref())
+        }
+        Some("stl") => komyo::assets::load_asset_by_format(&bytes, "stl"),
+        Some("ply") => komyo::assets::load_asset_by_format(&bytes, "ply"),
+        _ => komyo::from_glb(&bytes),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_asset_into_stage(stage: &mut komyo::stage::Stage, input: &str) -> anyhow::Result<String> {
+    use anyhow::Context;
+    let entity_id = std::path::Path::new(input)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("asset")
+        .to_owned();
+    let bytes = std::fs::read(input).with_context(|| format!("reading 3D asset '{input}'"))?;
+    let ext = lower_extension(input);
+    let fmt = match ext.as_deref() {
+        Some(f @ ("obj" | "stl" | "ply" | "glb")) => f,
+        _ if bytes.starts_with(b"glTF") => "glb",
+        other => anyhow::bail!(
+            "unsupported asset format '{}' for '{input}' (expected .glb, .obj, .stl, or .ply)",
+            other.unwrap_or("none")
+        ),
+    };
+    if fmt == "obj"
+        && let Some(mtl) = read_sibling_mtl_bytes(input, &bytes)
+    {
+        let scene = komyo::assets::load_obj(&bytes, Some(&mtl))?;
+        let glb = komyo::export_glb::export_scene_glb(&scene).map_err(|e| anyhow::anyhow!(e))?;
+        stage.load_asset_bytes(&entity_id, &glb, "glb")?;
+    } else {
+        stage.load_asset_bytes(&entity_id, &bytes, fmt)?;
+    }
+    Ok(entity_id)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_splat_info(args: &[String]) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let mut input: Option<String> = None;
+    let mut json_out = false;
+    for arg in args.iter().skip(1) {
+        match arg.as_str() {
+            "--json" => json_out = true,
+            flag if flag.starts_with("--") => anyhow::bail!("unknown splat-info flag '{flag}'"),
+            pos if input.is_none() => input = Some(pos.to_owned()),
+            extra => anyhow::bail!("unexpected splat-info argument '{extra}'"),
+        }
+    }
+    let path = input.context("missing input .splat or .ply file path")?;
+    let bytes = std::fs::read(&path).with_context(|| format!("reading splat file '{path}'"))?;
+    let is_ply = match lower_extension(&path).as_deref() {
+        Some("ply") => true,
+        Some("splat") => false,
+        _ => bytes.starts_with(b"ply\n") || bytes.starts_with(b"ply\r\n"),
+    };
+    let (cloud, fmt_label) = if is_ply {
+        (komyo::SplatCloud::from_ply_bytes(&bytes)?, "ply")
+    } else {
+        (komyo::SplatCloud::from_splat_bytes(&bytes)?, "splat")
+    };
+    let info = cloud.info();
+
+    if json_out {
+        let payload = serde_json::json!({
+            "path": path,
+            "format": fmt_label,
+            "count": info.count,
+            "bounds_min": info.bounds_min,
+            "bounds_max": info.bounds_max,
+            "has_sh1": info.has_sh1,
+            "memory_bytes": info.memory_bytes,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!(
+            "splat-info {path} ({fmt_label}): {} splats, bounds=[{:.3},{:.3},{:.3}]..[{:.3},{:.3},{:.3}], sh1={}, memory={} bytes",
+            info.count,
+            info.bounds_min[0],
+            info.bounds_min[1],
+            info.bounds_min[2],
+            info.bounds_max[0],
+            info.bounds_max[1],
+            info.bounds_max[2],
+            info.has_sh1,
+            info.memory_bytes,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::cast_precision_loss)]
 fn run_hdr_info(args: &[String]) -> anyhow::Result<()> {
     use anyhow::Context;
@@ -179,9 +320,9 @@ fn run_hdr_info(args: &[String]) -> anyhow::Result<()> {
             extra => anyhow::bail!("unexpected hdr-info argument '{extra}'"),
         }
     }
-    let path = input.context("missing input .hdr file path")?;
+    let path = input.context("missing input .hdr or .exr file path")?;
     let bytes = std::fs::read(&path).with_context(|| format!("reading HDR '{path}'"))?;
-    let img = komyo::hdr::decode_rgbe_hdr(&bytes)?;
+    let img = decode_hdr_auto(Some(&path), &bytes)?;
 
     let mut min_lum = f32::INFINITY;
     let mut min_pos_lum = f32::INFINITY;
@@ -238,12 +379,30 @@ fn run_hdr_info(args: &[String]) -> anyhow::Result<()> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn attach_hdr_to_scene(scene: &mut komyo::Scene, hdr_bytes: &[u8]) -> anyhow::Result<()> {
-    let img = komyo::hdr::decode_rgbe_hdr(hdr_bytes)?;
+fn attach_hdr_to_scene(
+    scene: &mut komyo::Scene,
+    hdr_path: Option<&str>,
+    hdr_bytes: &[u8],
+) -> anyhow::Result<()> {
+    let img = decode_hdr_auto(hdr_path, hdr_bytes)?;
     let (tex, sampler) = img.to_rgbm_texture_with_sampler();
     let idx = scene.push_texture_with_sampler(tex, sampler);
     scene.environment.hdr_env_texture = Some(idx);
     scene.environment.hdr_env_intensity = 1.0;
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn attach_hdr_to_stage(
+    stage: &mut komyo::stage::Stage,
+    hdr_path: Option<&str>,
+    hdr_bytes: &[u8],
+) -> anyhow::Result<()> {
+    if is_exr_input(hdr_path, hdr_bytes) {
+        stage.load_exr_bytes(hdr_bytes, 1.0, 0.0)?;
+    } else {
+        stage.load_hdr_bytes(hdr_bytes, 1.0, 0.0)?;
+    }
     Ok(())
 }
 
@@ -268,7 +427,7 @@ fn run_pathtrace(args: &[String]) -> anyhow::Result<()> {
 
     let input = *positional
         .first()
-        .context("missing input (input.pipe, input.glb, spec.json, or demo)")?;
+        .context("missing input (input.pipe, input.glb, input.obj, input.stl, input.ply, spec.json, or demo)")?;
     let output = *positional.get(1).context("missing output PNG path")?;
     let width = positional.get(2).copied().unwrap_or("512").parse::<u32>()?;
     let height = positional.get(3).copied().unwrap_or("384").parse::<u32>()?;
@@ -284,7 +443,7 @@ fn run_pathtrace(args: &[String]) -> anyhow::Result<()> {
     let result = if input == "demo" {
         let mut scene = komyo::showcase();
         if let Some(bytes) = hdr_bytes.as_deref() {
-            attach_hdr_to_scene(&mut scene, bytes)?;
+            attach_hdr_to_scene(&mut scene, hdr_path, bytes)?;
         }
         scene.validate()?;
         let cfg = komyo::PathTraceConfig::framed_for_scene(&scene, width, height, spp);
@@ -295,7 +454,7 @@ fn run_pathtrace(args: &[String]) -> anyhow::Result<()> {
         let mut stage = komyo::stage::Stage::new();
         komyo::pipe::eval_pipe(&mut stage, &raw)?;
         if let Some(bytes) = hdr_bytes.as_deref() {
-            stage.load_hdr_bytes(bytes, 1.0, 0.0)?;
+            attach_hdr_to_stage(&mut stage, hdr_path, bytes)?;
         }
         stage.render_pathtraced(width, height, spp)?
     } else if ext.as_deref() == Some("json") {
@@ -303,14 +462,13 @@ fn run_pathtrace(args: &[String]) -> anyhow::Result<()> {
             std::fs::read_to_string(input).with_context(|| format!("reading stage '{input}'"))?;
         let mut stage = komyo::stage::Stage::from_json(&raw)?;
         if let Some(bytes) = hdr_bytes.as_deref() {
-            stage.load_hdr_bytes(bytes, 1.0, 0.0)?;
+            attach_hdr_to_stage(&mut stage, hdr_path, bytes)?;
         }
         stage.render_pathtraced(width, height, spp)?
     } else {
-        let bytes = std::fs::read(input).with_context(|| format!("reading GLB '{input}'"))?;
-        let mut scene = komyo::from_glb(&bytes)?;
+        let mut scene = load_scene_from_path(input)?;
         if let Some(hdr) = hdr_bytes.as_deref() {
-            attach_hdr_to_scene(&mut scene, hdr)?;
+            attach_hdr_to_scene(&mut scene, hdr_path, hdr)?;
         }
         scene.validate()?;
         let cfg = komyo::PathTraceConfig::framed_for_scene(&scene, width, height, spp);
@@ -381,9 +539,9 @@ fn run_simplify(args: &[String]) -> anyhow::Result<()> {
 #[cfg(not(target_arch = "wasm32"))]
 fn run_inspect(args: &[String]) -> anyhow::Result<()> {
     use anyhow::Context;
-    let input = args
-        .get(1)
-        .context("missing path (input.glb, spec.json, or script.pipe)")?;
+    let input = args.get(1).context(
+        "missing path (input.glb, input.obj, input.stl, input.ply, spec.json, or script.pipe)",
+    )?;
     let mut json_out = false;
     let mut strict = false;
     let mut topology = false;
@@ -419,34 +577,30 @@ fn run_inspect(args: &[String]) -> anyhow::Result<()> {
             topology,
         );
     }
-    inspect_glb_input(input, json_out, topology)
+    if strict && input != "demo" {
+        let mut stage = komyo::stage::Stage::new();
+        load_asset_into_stage(&mut stage, input)?;
+        return inspect_loaded_stage(&stage, [width, height], true, topology);
+    }
+    inspect_asset_input(input, json_out, topology)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn inspect_stage_input(
-    input: &str,
-    is_json: bool,
+fn inspect_loaded_stage(
+    stage: &komyo::stage::Stage,
     viewport: [u32; 2],
     strict: bool,
     topology: bool,
 ) -> anyhow::Result<()> {
-    use anyhow::{Context, ensure};
-    let raw = std::fs::read_to_string(input).context("reading stage input")?;
-    let stage = if is_json {
-        komyo::stage::Stage::from_json(&raw)?
-    } else {
-        let mut s = komyo::stage::Stage::new();
-        komyo::pipe::eval_pipe(&mut s, &raw)?;
-        s
-    };
+    use anyhow::ensure;
     let report = stage.inspect(viewport)?;
     let topo = if topology || strict {
-        Some(collect_stage_topology(&stage)?)
+        Some(collect_stage_topology(stage)?)
     } else {
         None
     };
     let oracle = strict.then(|| {
-        komyo::oracle::evaluate_oracle(&stage, None, &komyo::oracle::OracleConfig::default())
+        komyo::oracle::evaluate_oracle(stage, None, &komyo::oracle::OracleConfig::default())
     });
     let payload = serde_json::json!({
         "report": report,
@@ -462,14 +616,28 @@ fn inspect_stage_input(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn inspect_glb_input(input: &str, json_out: bool, topology: bool) -> anyhow::Result<()> {
+fn inspect_stage_input(
+    input: &str,
+    is_json: bool,
+    viewport: [u32; 2],
+    strict: bool,
+    topology: bool,
+) -> anyhow::Result<()> {
     use anyhow::Context;
-    let scene = if input == "demo" {
-        komyo::showcase()
+    let raw = std::fs::read_to_string(input).context("reading stage input")?;
+    let stage = if is_json {
+        komyo::stage::Stage::from_json(&raw)?
     } else {
-        let bytes = std::fs::read(input).context("reading GLB")?;
-        komyo::from_glb(&bytes)?
+        let mut s = komyo::stage::Stage::new();
+        komyo::pipe::eval_pipe(&mut s, &raw)?;
+        s
     };
+    inspect_loaded_stage(&stage, viewport, strict, topology)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn inspect_asset_input(input: &str, json_out: bool, topology: bool) -> anyhow::Result<()> {
+    let scene = load_scene_from_path(input)?;
     scene.validate()?;
     if !json_out && !topology {
         print_scene_summary(&scene);
@@ -551,21 +719,32 @@ fn run_eval(args: &[String]) -> anyhow::Result<()> {
         idx += 1;
     }
 
-    let script = if let Some(src) = inline_script {
-        src
+    let mut stage = komyo::stage::Stage::new();
+    let pipe_report = if let Some(src) = inline_script {
+        Some(komyo::pipe::eval_pipe(&mut stage, &src)?)
     } else {
-        let path = source_arg.context("missing Komyo-Pipe script path, '-', or --script <src>")?;
-        if path == "-" {
-            let mut buf = String::new();
-            std::io::stdin().read_to_string(&mut buf)?;
-            buf
+        let path = source_arg.context(
+            "missing Komyo-Pipe script, 3D asset (.obj/.stl/.ply/.glb), '-', or --script <src>",
+        )?;
+        if path != "-"
+            && matches!(
+                lower_extension(&path).as_deref(),
+                Some("obj" | "stl" | "ply" | "glb")
+            )
+        {
+            load_asset_into_stage(&mut stage, &path)?;
+            None
         } else {
-            std::fs::read_to_string(&path).with_context(|| format!("reading '{path}'"))?
+            let script = if path == "-" {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                buf
+            } else {
+                std::fs::read_to_string(&path).with_context(|| format!("reading '{path}'"))?
+            };
+            Some(komyo::pipe::eval_pipe(&mut stage, &script)?)
         }
     };
-
-    let mut stage = komyo::stage::Stage::new();
-    let pipe_report = komyo::pipe::eval_pipe(&mut stage, &script)?;
     let stage_report = stage.inspect([width, height])?;
     let oracle = strict.then(|| {
         komyo::oracle::evaluate_oracle(&stage, None, &komyo::oracle::OracleConfig::default())
