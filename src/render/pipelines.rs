@@ -18,6 +18,8 @@ pub(super) enum Kind {
     ProjectBoth,
     ProjectMask,
     ProjectBlend,
+    ParticleAlpha,
+    ParticleAdditive,
     Post,
     Ldr,
     BloomExtract,
@@ -25,9 +27,9 @@ pub(super) enum Kind {
     BloomUp,
 }
 use Kind::{
-    Blend, BloomDown, BloomExtract, BloomUp, Color, Ldr, OpaqueBoth, OpaqueFront, Post,
-    ProjectBlend, ProjectBoth, ProjectFront, ProjectMask, Shadow, ShadowOpaque, Solid, Translucent,
-    Wire,
+    Blend, BloomDown, BloomExtract, BloomUp, Color, Ldr, OpaqueBoth, OpaqueFront, ParticleAdditive,
+    ParticleAlpha, Post, ProjectBlend, ProjectBoth, ProjectFront, ProjectMask, Shadow,
+    ShadowOpaque, Solid, Translucent, Wire,
 };
 
 impl Kind {
@@ -100,6 +102,7 @@ impl Kind {
     fn vertex(self, skinned: bool) -> &'static str {
         match (self, skinned) {
             (Post | Ldr | BloomExtract | BloomDown | BloomUp, _) => "vs_post",
+            (ParticleAlpha | ParticleAdditive, _) => "vs_particle",
             (ShadowOpaque, true) => "vs_skin_shadow_opaque",
             (ShadowOpaque, false) => "vs_shadow_opaque",
             (Shadow, true) => "vs_skin_shadow",
@@ -116,6 +119,7 @@ impl Kind {
     fn fragment(self) -> Option<&'static str> {
         match self {
             ShadowOpaque => None,
+            ParticleAlpha | ParticleAdditive => Some("fs_particle"),
             Post => Some("fs_post"),
             Ldr => Some("fs_ldr"),
             BloomExtract => Some("fs_bloom_extract"),
@@ -139,22 +143,53 @@ fn layout(d: &gpu::Device, groups: &[Option<&gpu::BindGroupLayout>]) -> gpu::Pip
     })
 }
 
+const PARTICLE_ADDITIVE_BLEND: gpu::BlendState = gpu::BlendState {
+    color: gpu::BlendComponent {
+        src_factor: gpu::BlendFactor::SrcAlpha,
+        dst_factor: gpu::BlendFactor::One,
+        operation: gpu::BlendOperation::Add,
+    },
+    alpha: gpu::BlendComponent::OVER,
+};
+
+const DEPTH_RESOLVE_WGSL: &str = r"
+@group(0) @binding(0) var depth_msaa: texture_depth_multisampled_2d;
+
+@vertex fn vs_depth_resolve(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment fn fs_depth_resolve(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let dims = vec2i(textureDimensions(depth_msaa));
+    let coord = clamp(vec2i(pos.xy), vec2i(0), dims - vec2i(1));
+    let d0 = textureLoad(depth_msaa, coord, 0);
+    let d1 = textureLoad(depth_msaa, coord, 1);
+    let d2 = textureLoad(depth_msaa, coord, 2);
+    let d3 = textureLoad(depth_msaa, coord, 3);
+    return vec4f(min(min(d0, d1), min(d2, d3)), 0.0, 0.0, 1.0);
+}
+";
+
 pub(super) struct Pipelines {
     main: gpu::PipelineLayout,
     shadow: gpu::PipelineLayout,
     shadow_opaque: gpu::PipelineLayout,
     projected: gpu::PipelineLayout,
+    particle: gpu::PipelineLayout,
     shader: gpu::ShaderModule,
     color: Format,
     skinned: bool,
     cache: [OnceLock<gpu::RenderPipeline>; Kind::Post as usize],
 }
 impl Pipelines {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         d: &gpu::Device,
         globals: &gpu::BindGroupLayout,
         mat: &resources::MaterialLayout,
         shadow: &gpu::BindGroupLayout,
+        empty: &gpu::BindGroupLayout,
         shader: &gpu::ShaderModule,
         color: Format,
         skinned: bool,
@@ -164,6 +199,7 @@ impl Pipelines {
             shadow: layout(d, &[Some(globals), Some(&mat.full)]),
             shadow_opaque: layout(d, &[Some(globals)]),
             projected: layout(d, &[Some(globals), Some(&mat.base), Some(shadow)]),
+            particle: layout(d, &[Some(globals), Some(empty), Some(shadow)]),
             shader: shader.clone(),
             color,
             skinned,
@@ -172,6 +208,15 @@ impl Pipelines {
     }
     pub fn get(&self, d: &gpu::Device, kind: Kind) -> &gpu::RenderPipeline {
         self.cache[kind as usize].get_or_init(|| {
+            if matches!(kind, ParticleAlpha | ParticleAdditive) {
+                return particle_pipeline(
+                    d,
+                    &self.particle,
+                    &self.shader,
+                    self.color,
+                    kind == ParticleAdditive,
+                );
+            }
             let group = if kind == ShadowOpaque {
                 &self.shadow_opaque
             } else if kind == Shadow {
@@ -188,11 +233,13 @@ impl Pipelines {
 pub(super) struct PostPipelines {
     shader: gpu::ShaderModule,
     layout: gpu::PipelineLayout,
+    depth_resolve_layout: gpu::PipelineLayout,
     finish: gpu::RenderPipeline,
     color: Format,
     bloom_extract: OnceLock<gpu::RenderPipeline>,
     bloom_down: OnceLock<gpu::RenderPipeline>,
     bloom_up: OnceLock<gpu::RenderPipeline>,
+    depth_resolve: OnceLock<gpu::RenderPipeline>,
 }
 
 impl PostPipelines {
@@ -201,11 +248,13 @@ impl PostPipelines {
         globals: &gpu::BindGroupLayout,
         image: &gpu::BindGroupLayout,
         env: &gpu::BindGroupLayout,
+        depth_resolve_group: &gpu::BindGroupLayout,
         format: Format,
         color: Format,
     ) -> Self {
         let shader = d.create_shader_module(gpu::include_wgsl!("post.wgsl"));
         let post_layout = layout(d, &[Some(globals), Some(image), Some(env)]);
+        let depth_resolve_layout = layout(d, &[Some(depth_resolve_group)]);
         let kind = if color == Format::Rgba8Unorm {
             Ldr
         } else {
@@ -215,11 +264,13 @@ impl PostPipelines {
         Self {
             shader,
             layout: post_layout,
+            depth_resolve_layout,
             finish,
             color,
             bloom_extract: OnceLock::new(),
             bloom_down: OnceLock::new(),
             bloom_up: OnceLock::new(),
+            depth_resolve: OnceLock::new(),
         }
     }
 
@@ -249,6 +300,41 @@ impl PostPipelines {
         self.bloom_up
             .get_or_init(|| pipeline(d, &self.layout, &self.shader, BloomUp, self.color, false))
     }
+
+    pub fn depth_resolve(&self, d: &gpu::Device) -> &gpu::RenderPipeline {
+        self.depth_resolve.get_or_init(|| {
+            let module = d.create_shader_module(gpu::ShaderModuleDescriptor {
+                label: Some("depth_resolve"),
+                source: gpu::ShaderSource::Wgsl(DEPTH_RESOLVE_WGSL.into()),
+            });
+            let targets = [Some(gpu::ColorTargetState {
+                format: Format::R32Float,
+                blend: None,
+                write_mask: gpu::ColorWrites::ALL,
+            })];
+            d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                label: Some("vs_depth_resolve"),
+                layout: Some(&self.depth_resolve_layout),
+                vertex: gpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_depth_resolve"),
+                    buffers: &[],
+                    compilation_options: gpu::PipelineCompilationOptions::default(),
+                },
+                primitive: gpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: gpu::MultisampleState::default(),
+                fragment: Some(gpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_depth_resolve"),
+                    targets: &targets,
+                    compilation_options: gpu::PipelineCompilationOptions::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
 }
 
 fn depth_state(shadow: bool, blend: bool) -> gpu::DepthStencilState {
@@ -267,6 +353,63 @@ fn depth_state(shadow: bool, blend: bool) -> gpu::DepthStencilState {
             gpu::DepthBiasState::default()
         },
     }
+}
+
+fn particle_pipeline(
+    d: &gpu::Device,
+    layout: &gpu::PipelineLayout,
+    shader: &gpu::ShaderModule,
+    color: Format,
+    additive: bool,
+) -> gpu::RenderPipeline {
+    let attrs = gpu::vertex_attr_array![0=>Float32x4,1=>Float32x4];
+    let buffers = [Some(gpu::VertexBufferLayout {
+        array_stride: size_of::<crate::particles::ParticleInstance>() as u64,
+        step_mode: gpu::VertexStepMode::Instance,
+        attributes: &attrs,
+    })];
+    let blend = if additive {
+        PARTICLE_ADDITIVE_BLEND
+    } else {
+        gpu::BlendState::ALPHA_BLENDING
+    };
+    let targets = [Some(gpu::ColorTargetState {
+        format: color,
+        blend: Some(blend),
+        write_mask: gpu::ColorWrites::ALL,
+    })];
+    d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+        label: Some(if additive {
+            "vs_particle_additive"
+        } else {
+            "vs_particle_alpha"
+        }),
+        layout: Some(layout),
+        vertex: gpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_particle"),
+            buffers: &buffers,
+            compilation_options: gpu::PipelineCompilationOptions::default(),
+        },
+        primitive: gpu::PrimitiveState {
+            cull_mode: None,
+            topology: gpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: Some(depth_state(false, true)),
+        multisample: gpu::MultisampleState {
+            count: 4,
+            ..Default::default()
+        },
+        fragment: Some(gpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_particle"),
+            targets: &targets,
+            compilation_options: gpu::PipelineCompilationOptions::default(),
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 fn pipeline(

@@ -22,6 +22,7 @@ use super::meshopt::{
 use super::plan::{Plan, Pose, fast_affine_raw};
 use super::webgl_shaders::ProgramKind;
 use super::{Camera, Frame, View, check_size};
+use crate::particles::ParticleInstance;
 use crate::world::Actor;
 use crate::{
     Armillary, Bounds, EnvironmentConfig, FogMode, Geometry, LightKind, MAX_SCENE_LIGHTS, Material,
@@ -35,7 +36,7 @@ const UBO_MATERIAL: u32 = 1;
 const UBO_JOINTS: u32 = 2;
 const UBO_LIGHTS: u32 = 3;
 
-const TEX_UNITS: usize = 9;
+const TEX_UNITS: usize = 10;
 const UNIT_BASE: u32 = 0;
 const UNIT_NORMAL: u32 = 1;
 const UNIT_MR: u32 = 2;
@@ -45,6 +46,10 @@ const UNIT_BONES: u32 = 5;
 const UNIT_OCCLUSION: u32 = 6;
 const UNIT_SCENE: u32 = 7;
 const UNIT_BLOOM: u32 = 8;
+const UNIT_DEPTH: u32 = 9;
+
+const MAX_PARTICLE_SLOTS: usize = 256;
+const MAX_PARTICLE_INSTANCES: usize = 1_000_000;
 
 const FLAG_CULL: u8 = 1 << 0;
 const FLAG_DEPTH_TEST: u8 = 1 << 1;
@@ -224,6 +229,8 @@ struct LightsUniform {
     sun_dir: [f32; 4],
     post_params: [f32; 4],
     post_extra: [f32; 4],
+    ssao_dof: [f32; 4],
+    grade_dof: [f32; 4],
 }
 
 impl LightsUniform {
@@ -288,7 +295,24 @@ impl LightsUniform {
                 env.bloom_radius,
                 env.vignette,
             ],
-            post_extra: [env.chromatic_aberration, f32::from(hdr_rt), 0.0, 0.0],
+            post_extra: [
+                env.chromatic_aberration,
+                f32::from(hdr_rt),
+                env.shadow_softness,
+                f32::from(env.fxaa),
+            ],
+            ssao_dof: [
+                env.ssao_intensity,
+                env.ssao_radius,
+                env.dof_focus,
+                env.dof_aperture,
+            ],
+            grade_dof: [
+                env.dof_max_blur,
+                env.saturation,
+                env.contrast,
+                env.temperature,
+            ],
         }
     }
 }
@@ -297,6 +321,8 @@ struct GlProgram {
     handle: WebGlProgram,
     inv_vp: Option<WebGlUniformLocation>,
     texel: Option<WebGlUniformLocation>,
+    cam_right: Option<WebGlUniformLocation>,
+    cam_up: Option<WebGlUniformLocation>,
 }
 
 struct GlState {
@@ -521,6 +547,7 @@ fn link_program(gl: &GL, kind: ProgramKind, state: &mut GlState) -> Result<GlPro
         ("u_occlusion_map", gl_i32(UNIT_OCCLUSION)),
         ("u_scene", gl_i32(UNIT_SCENE)),
         ("u_bloom", gl_i32(UNIT_BLOOM)),
+        ("u_depth", gl_i32(UNIT_DEPTH)),
     ] {
         if let Some(loc) = gl.get_uniform_location(&program, name) {
             gl.uniform1i(Some(&loc), unit);
@@ -529,10 +556,14 @@ fn link_program(gl: &GL, kind: ProgramKind, state: &mut GlState) -> Result<GlPro
 
     let inv_vp = gl.get_uniform_location(&program, "u_inv_vp");
     let texel = gl.get_uniform_location(&program, "u_texel");
+    let cam_right = gl.get_uniform_location(&program, "u_cam_right");
+    let cam_up = gl.get_uniform_location(&program, "u_cam_up");
     Ok(GlProgram {
         handle: program,
         inv_vp,
         texel,
+        cam_right,
+        cam_up,
     })
 }
 
@@ -1356,12 +1387,84 @@ impl GlSkins {
     }
 }
 
+struct GlDepthResolve {
+    fbo: WebGlFramebuffer,
+    tex: (WebGlTexture, u64),
+}
+
+impl GlDepthResolve {
+    fn new(gl: &GL, size: [u32; 2], state: &mut GlState) -> Result<Self> {
+        let width = gl_i32(size[0]);
+        let height = gl_i32(size[1]);
+        let tex = gl
+            .create_texture()
+            .context("failed to allocate resolve depth texture")?;
+        let unit = state.active_unit as usize;
+        state.tex_tags[unit] = u64::MAX;
+        gl.bind_texture(GL::TEXTURE_2D, Some(&tex));
+        gl.tex_storage_2d(GL::TEXTURE_2D, 1, GL::DEPTH_COMPONENT24, width, height);
+        gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MIN_FILTER, gl_i32(GL::NEAREST));
+        gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MAG_FILTER, gl_i32(GL::NEAREST));
+        gl.tex_parameteri(
+            GL::TEXTURE_2D,
+            GL::TEXTURE_WRAP_S,
+            gl_i32(GL::CLAMP_TO_EDGE),
+        );
+        gl.tex_parameteri(
+            GL::TEXTURE_2D,
+            GL::TEXTURE_WRAP_T,
+            gl_i32(GL::CLAMP_TO_EDGE),
+        );
+        gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_COMPARE_MODE, gl_i32(GL::NONE));
+        gl.bind_texture(GL::TEXTURE_2D, None);
+        state.tex_tags[unit] = 0;
+
+        let fbo = match gl
+            .create_framebuffer()
+            .context("failed to allocate resolve depth framebuffer")
+        {
+            Ok(fbo) => fbo,
+            Err(err) => {
+                gl.delete_texture(Some(&tex));
+                return Err(err);
+            }
+        };
+        gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&fbo));
+        gl.framebuffer_texture_2d(
+            GL::FRAMEBUFFER,
+            GL::DEPTH_ATTACHMENT,
+            GL::TEXTURE_2D,
+            Some(&tex),
+            0,
+        );
+        gl.draw_buffers(&Array::of1(&JsValue::from(GL::NONE)));
+        gl.read_buffer(GL::NONE);
+        let status = gl.check_framebuffer_status(GL::FRAMEBUFFER);
+        gl.bind_framebuffer(GL::FRAMEBUFFER, None);
+        if status != GL::FRAMEBUFFER_COMPLETE {
+            gl.delete_framebuffer(Some(&fbo));
+            gl.delete_texture(Some(&tex));
+            return Err(anyhow!("resolve depth framebuffer incomplete: {status:#x}"));
+        }
+        Ok(Self {
+            fbo,
+            tex: (tex, state.alloc_tag()),
+        })
+    }
+
+    fn destroy(&self, gl: &GL) {
+        gl.delete_framebuffer(Some(&self.fbo));
+        gl.delete_texture(Some(&self.tex.0));
+    }
+}
+
 struct GlTargets {
     msaa_fbo: WebGlFramebuffer,
     msaa_color: WebGlRenderbuffer,
     msaa_depth: WebGlRenderbuffer,
     resolve_fbo: WebGlFramebuffer,
     resolve_tex: (WebGlTexture, u64),
+    resolve_depth: Option<GlDepthResolve>,
     hdr: bool,
     linear_resolve: bool,
 }
@@ -1521,9 +1624,17 @@ impl GlTargets {
             msaa_depth,
             resolve_fbo,
             resolve_tex: (resolve_tex, state.alloc_tag()),
+            resolve_depth: None,
             hdr,
             linear_resolve,
         })
+    }
+
+    fn ensure_depth(&mut self, gl: &GL, size: [u32; 2], state: &mut GlState) -> Result<()> {
+        if self.resolve_depth.is_none() {
+            self.resolve_depth = Some(GlDepthResolve::new(gl, size, state)?);
+        }
+        Ok(())
     }
 
     fn destroy(&self, gl: &GL) {
@@ -1532,7 +1643,123 @@ impl GlTargets {
         gl.delete_renderbuffer(Some(&self.msaa_depth));
         gl.delete_framebuffer(Some(&self.resolve_fbo));
         gl.delete_texture(Some(&self.resolve_tex.0));
+        if let Some(depth) = &self.resolve_depth {
+            depth.destroy(gl);
+        }
     }
+}
+
+struct GlParticleQuad {
+    vbo: WebGlBuffer,
+    ibo: WebGlBuffer,
+}
+
+impl GlParticleQuad {
+    fn new(gl: &GL, state: &mut GlState) -> Result<Self> {
+        const QUAD_VERTS: [f32; 8] = [-0.5, -0.5, 0.5, -0.5, 0.5, 0.5, -0.5, 0.5];
+        const QUAD_INDICES: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        state.unbind_vao(gl);
+        let vbo = create_buffer_data(
+            gl,
+            GL::ARRAY_BUFFER,
+            bytemuck::cast_slice(&QUAD_VERTS),
+            GL::STATIC_DRAW,
+        )?;
+        let ibo = match create_buffer_data(
+            gl,
+            GL::ELEMENT_ARRAY_BUFFER,
+            bytemuck::cast_slice(&QUAD_INDICES),
+            GL::STATIC_DRAW,
+        ) {
+            Ok(buf) => buf,
+            Err(err) => {
+                gl.delete_buffer(Some(&vbo));
+                return Err(err);
+            }
+        };
+        Ok(Self { vbo, ibo })
+    }
+
+    fn destroy(&self, gl: &GL) {
+        gl.delete_buffer(Some(&self.vbo));
+        gl.delete_buffer(Some(&self.ibo));
+    }
+}
+
+struct GlParticleBatch {
+    vbo: WebGlBuffer,
+    vao: WebGlVertexArrayObject,
+    vao_tag: u64,
+    capacity: usize,
+    count: i32,
+    additive: bool,
+}
+
+impl GlParticleBatch {
+    fn new(gl: &GL, quad: &GlParticleQuad, capacity: usize, state: &mut GlState) -> Result<Self> {
+        state.unbind_vao(gl);
+        let cap = capacity.max(1);
+        let byte_len = cap * size_of::<ParticleInstance>();
+        let vbo = create_buffer_sized(gl, GL::ARRAY_BUFFER, byte_len, GL::STREAM_DRAW)?;
+        let vao = match gl
+            .create_vertex_array()
+            .context("failed to allocate particle VAO")
+        {
+            Ok(vao) => vao,
+            Err(err) => {
+                gl.delete_buffer(Some(&vbo));
+                return Err(err);
+            }
+        };
+        let stride = usize_i32(size_of::<ParticleInstance>());
+        gl.bind_vertex_array(Some(&vao));
+        gl.bind_buffer(GL::ELEMENT_ARRAY_BUFFER, Some(&quad.ibo));
+        gl.bind_buffer(GL::ARRAY_BUFFER, Some(&quad.vbo));
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_with_i32(0, 2, GL::FLOAT, false, 8, 0);
+        gl.vertex_attrib_divisor(0, 0);
+        gl.bind_buffer(GL::ARRAY_BUFFER, Some(&vbo));
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_with_i32(1, 4, GL::FLOAT, false, stride, 0);
+        gl.vertex_attrib_divisor(1, 1);
+        gl.enable_vertex_attrib_array(2);
+        gl.vertex_attrib_pointer_with_i32(2, 4, GL::FLOAT, false, stride, 16);
+        gl.vertex_attrib_divisor(2, 1);
+        gl.bind_vertex_array(None);
+        Ok(Self {
+            vbo,
+            vao,
+            vao_tag: state.alloc_tag(),
+            capacity: cap,
+            count: 0,
+            additive: false,
+        })
+    }
+
+    fn destroy(&self, gl: &GL) {
+        gl.delete_vertex_array(Some(&self.vao));
+        gl.delete_buffer(Some(&self.vbo));
+    }
+}
+
+fn camera_basis_from_vp(wgpu_vp: Mat4) -> (Vec3, Vec3) {
+    let inv = wgpu_vp.inverse();
+    let unproject = |ndc: Vec3| -> Vec3 {
+        let p = inv * ndc.extend(1.0);
+        if p.w.abs() > 1e-6 {
+            p.truncate() / p.w
+        } else {
+            p.truncate()
+        }
+    };
+    let center = unproject(Vec3::new(0.0, 0.0, 0.5));
+    let right = (unproject(Vec3::new(1.0, 0.0, 0.5)) - center)
+        .try_normalize()
+        .unwrap_or(Vec3::X);
+    let up = (unproject(Vec3::new(0.0, 1.0, 0.5)) - center)
+        .try_normalize()
+        .unwrap_or(Vec3::Y);
+    (right, up)
 }
 
 struct BloomLevel {
@@ -2277,6 +2504,8 @@ pub(crate) struct WebGl2Renderer {
     shadow_tex: (WebGlTexture, u64),
     targets: GlTargets,
     bloom: Option<GlBloomTargets>,
+    particle_quad: Option<GlParticleQuad>,
+    particle_batches: Vec<Option<GlParticleBatch>>,
     invalidate_attachments: Array,
     proj_staging: Vec<Mat4>,
     content: Resident,
@@ -2358,7 +2587,10 @@ impl WebGl2Renderer {
 
         let (shadow_fbo, shadow_tex_handle, shadow_tex_tag) =
             create_shadow_targets(&gl, &mut state)?;
-        let targets = GlTargets::new(&gl, size, samples, want_hdr, need_pro, &mut state)?;
+        let mut targets = GlTargets::new(&gl, size, samples, want_hdr, need_pro, &mut state)?;
+        if scene.environment.needs_depth_resolve() {
+            targets.ensure_depth(&gl, size, &mut state)?;
+        }
         let effective_float_rt = has_float_rt && (!want_hdr || targets.hdr);
 
         let initial_lights = LightsUniform::from_env(&scene.environment, targets.hdr);
@@ -2399,6 +2631,8 @@ impl WebGl2Renderer {
             shadow_tex: (shadow_tex_handle, shadow_tex_tag),
             targets,
             bloom: None,
+            particle_quad: None,
+            particle_batches: Vec::new(),
             invalidate_attachments,
             proj_staging: vec![Mat4::IDENTITY; Rig::GPU_MAX_JOINTS],
             content,
@@ -2442,6 +2676,7 @@ impl WebGl2Renderer {
         let want_hdr = self.has_float_rt && need_pro;
         if self.targets.hdr != want_hdr || self.targets.linear_resolve != need_pro {
             self.state.bind_texture(&self.gl, UNIT_SCENE, 0, None);
+            self.state.bind_texture(&self.gl, UNIT_DEPTH, 0, None);
             let replacement = GlTargets::new(
                 &self.gl,
                 self.size,
@@ -2456,6 +2691,10 @@ impl WebGl2Renderer {
             let old = std::mem::replace(&mut self.targets, replacement);
             old.destroy(&self.gl);
         }
+        if self.content.scene.environment.needs_depth_resolve() {
+            self.targets
+                .ensure_depth(&self.gl, self.size, &mut self.state)?;
+        }
         let uniform = LightsUniform::from_env(&self.content.scene.environment, self.targets.hdr);
         if self.last_lights != Some(uniform) {
             self.gl
@@ -2468,6 +2707,71 @@ impl WebGl2Renderer {
             self.last_lights = Some(uniform);
         }
         Ok(())
+    }
+
+    /// Upload a GPU-instanced 32-byte billboard particle batch for `slot` with zero CPU quad expansion.
+    pub fn set_particle_batch(
+        &mut self,
+        slot: usize,
+        instances: &[ParticleInstance],
+        additive: bool,
+    ) -> Result<()> {
+        ensure!(slot < MAX_PARTICLE_SLOTS, "particle slot out of range");
+        ensure!(
+            instances.len() <= MAX_PARTICLE_INSTANCES,
+            "too many particle instances"
+        );
+        if instances.is_empty() {
+            if let Some(Some(batch)) = self.particle_batches.get_mut(slot) {
+                batch.count = 0;
+                batch.additive = additive;
+            }
+            return Ok(());
+        }
+        if self.particle_quad.is_none() {
+            self.particle_quad = Some(GlParticleQuad::new(&self.gl, &mut self.state)?);
+        }
+        if self.particle_batches.len() <= slot {
+            self.particle_batches.resize_with(slot + 1, || None);
+        }
+        if self.particle_batches[slot].is_none() {
+            let quad = self
+                .particle_quad
+                .as_ref()
+                .expect("particle quad initialized");
+            let cap = instances.len().next_power_of_two().max(256);
+            self.particle_batches[slot] =
+                Some(GlParticleBatch::new(&self.gl, quad, cap, &mut self.state)?);
+        }
+        let batch = self.particle_batches[slot]
+            .as_mut()
+            .expect("particle batch initialized");
+        self.gl.bind_buffer(GL::ARRAY_BUFFER, Some(&batch.vbo));
+        if instances.len() > batch.capacity {
+            let new_cap = instances.len().next_power_of_two().max(256);
+            self.gl.buffer_data_with_i32(
+                GL::ARRAY_BUFFER,
+                usize_i32(new_cap * size_of::<ParticleInstance>()),
+                GL::STREAM_DRAW,
+            );
+            batch.capacity = new_cap;
+        }
+        self.gl.buffer_sub_data_with_i32_and_u8_array(
+            GL::ARRAY_BUFFER,
+            0,
+            bytemuck::cast_slice(instances),
+        );
+        batch.count = usize_i32(instances.len());
+        batch.additive = additive;
+        Ok(())
+    }
+
+    /// Destroy all GPU particle instance batches and release their buffers.
+    pub fn clear_particle_batches(&mut self) {
+        self.state.unbind_vao(&self.gl);
+        for batch in self.particle_batches.drain(..).flatten() {
+            batch.destroy(&self.gl);
+        }
     }
 
     /// Update scene lighting, analytic IBL, fog, sky, bloom, and tonemapping with zero
@@ -2612,12 +2916,13 @@ impl WebGl2Renderer {
         if size != self.size {
             self.state.bind_texture(&self.gl, UNIT_SCENE, 0, None);
             self.state.bind_texture(&self.gl, UNIT_BLOOM, 0, None);
+            self.state.bind_texture(&self.gl, UNIT_DEPTH, 0, None);
             if let Some(old_bloom) = self.bloom.take() {
                 old_bloom.destroy(&self.gl);
             }
             let need_pro = self.content.scene.environment.needs_finish_pro();
             let want_hdr = self.has_float_rt && need_pro;
-            let replacement = GlTargets::new(
+            let mut replacement = GlTargets::new(
                 &self.gl,
                 size,
                 self.samples,
@@ -2625,6 +2930,9 @@ impl WebGl2Renderer {
                 need_pro,
                 &mut self.state,
             )?;
+            if self.content.scene.environment.needs_depth_resolve() {
+                replacement.ensure_depth(&self.gl, size, &mut self.state)?;
+            }
             let old = std::mem::replace(&mut self.targets, replacement);
             old.destroy(&self.gl);
             self.size = size;
@@ -2798,24 +3106,6 @@ impl WebGl2Renderer {
         Ok(())
     }
 
-    pub fn update_geometry_vertices(&mut self, geom: usize, vertices: &[Vertex]) -> Result<()> {
-        let existing = self
-            .content
-            .scene
-            .geometries
-            .get_mut(geom)
-            .context("geometry out of range")?;
-        ensure!(
-            vertices.len() == existing.vertices.len()
-                && bytemuck::cast_slice::<Vertex, f32>(vertices)
-                    .iter()
-                    .all(|v| v.is_finite()),
-            "invalid geometry vertex update"
-        );
-        existing.vertices.copy_from_slice(vertices);
-        self.upload_geometry_after_cpu_edit(geom)
-    }
-
     pub fn set_morph_weights(&mut self, id: usize, weights: &[f32]) -> Result<()> {
         let c = &mut self.content;
         let actor = c.actors.get_mut(id).context("unknown actor")?;
@@ -2955,7 +3245,7 @@ impl WebGl2Renderer {
             self.render_shadow_pass()?;
         }
 
-        self.render_main_pass(camera, gl_vp)?;
+        self.render_main_pass(camera, wgpu_vp, gl_vp)?;
         self.resolve_and_finish(wgpu_vp)?;
         Ok(())
     }
@@ -3107,7 +3397,7 @@ impl WebGl2Renderer {
         Ok(())
     }
 
-    fn render_main_pass(&mut self, camera: Camera, gl_vp: Mat4) -> Result<()> {
+    fn render_main_pass(&mut self, camera: Camera, wgpu_vp: Mat4, gl_vp: Mat4) -> Result<()> {
         self.gl
             .bind_framebuffer(GL::FRAMEBUFFER, Some(&self.targets.msaa_fbo));
         self.state.set_depth_test(&self.gl, true);
@@ -3127,6 +3417,80 @@ impl WebGl2Renderer {
                 blended_active = true;
             }
             self.draw_main_batch(batch_idx, camera, gl_vp)?;
+        }
+        self.render_particle_batches(wgpu_vp)?;
+        Ok(())
+    }
+
+    fn render_particle_batches(&mut self, wgpu_vp: Mat4) -> Result<()> {
+        if !self
+            .particle_batches
+            .iter()
+            .flatten()
+            .any(|batch| batch.count > 0)
+        {
+            return Ok(());
+        }
+        let (cam_right, cam_up) = camera_basis_from_vp(wgpu_vp);
+        use_program(
+            &self.gl,
+            &mut self.programs,
+            &mut self.state,
+            ProgramKind::ParticleBillboard,
+        )?;
+        if let Some(prog) = self.programs[ProgramKind::ParticleBillboard as usize].as_ref() {
+            if let Some(loc) = prog.cam_right.as_ref() {
+                self.gl
+                    .uniform3f(Some(loc), cam_right.x, cam_right.y, cam_right.z);
+            }
+            if let Some(loc) = prog.cam_up.as_ref() {
+                self.gl.uniform3f(Some(loc), cam_up.x, cam_up.y, cam_up.z);
+            }
+        }
+        self.state.set_cull(&self.gl, false);
+        self.state.set_depth_test(&self.gl, true);
+        self.state.set_depth_write(&self.gl, false);
+        self.state.set_blend(&self.gl, true);
+
+        let mut current_additive = false;
+        for batch in self.particle_batches.iter().flatten() {
+            if batch.count <= 0 {
+                continue;
+            }
+            if batch.additive != current_additive {
+                if batch.additive {
+                    self.gl.blend_func_separate(
+                        GL::SRC_ALPHA,
+                        GL::ONE,
+                        GL::ONE,
+                        GL::ONE_MINUS_SRC_ALPHA,
+                    );
+                } else {
+                    self.gl.blend_func_separate(
+                        GL::SRC_ALPHA,
+                        GL::ONE_MINUS_SRC_ALPHA,
+                        GL::ONE,
+                        GL::ONE_MINUS_SRC_ALPHA,
+                    );
+                }
+                current_additive = batch.additive;
+            }
+            self.state.bind_vao(&self.gl, batch.vao_tag, &batch.vao);
+            self.gl.draw_elements_instanced_with_i32(
+                GL::TRIANGLES,
+                6,
+                GL::UNSIGNED_SHORT,
+                0,
+                batch.count,
+            );
+        }
+        if current_additive {
+            self.gl.blend_func_separate(
+                GL::SRC_ALPHA,
+                GL::ONE_MINUS_SRC_ALPHA,
+                GL::ONE,
+                GL::ONE_MINUS_SRC_ALPHA,
+            );
         }
         Ok(())
     }
@@ -3200,6 +3564,19 @@ impl WebGl2Renderer {
                 Some(&self.white_tex.0),
             );
         }
+        if self.content.scene.environment.needs_depth_resolve()
+            && let Some(depth) = &self.targets.resolve_depth
+        {
+            self.state
+                .bind_texture(&self.gl, UNIT_DEPTH, depth.tex.1, Some(&depth.tex.0));
+        } else {
+            self.state.bind_texture(
+                &self.gl,
+                UNIT_DEPTH,
+                self.white_tex.1,
+                Some(&self.white_tex.0),
+            );
+        }
         self.state
             .bind_vao(&self.gl, self.empty_vao_tag, &self.empty_vao);
         self.gl.draw_arrays(GL::TRIANGLES, 0, 3);
@@ -3209,6 +3586,12 @@ impl WebGl2Renderer {
     fn resolve_and_finish(&mut self, wgpu_vp: Mat4) -> Result<()> {
         let width = gl_i32(self.size[0]);
         let height = gl_i32(self.size[1]);
+        let need_depth = self.content.scene.environment.needs_depth_resolve();
+        if need_depth {
+            self.targets
+                .ensure_depth(&self.gl, self.size, &mut self.state)?;
+            self.state.bind_texture(&self.gl, UNIT_DEPTH, 0, None);
+        }
         self.state.bind_texture(&self.gl, UNIT_SCENE, 0, None);
         self.gl
             .bind_framebuffer(GL::READ_FRAMEBUFFER, Some(&self.targets.msaa_fbo));
@@ -3226,6 +3609,22 @@ impl WebGl2Renderer {
             GL::COLOR_BUFFER_BIT,
             GL::NEAREST,
         );
+        if need_depth && let Some(depth) = &self.targets.resolve_depth {
+            self.gl
+                .bind_framebuffer(GL::DRAW_FRAMEBUFFER, Some(&depth.fbo));
+            self.gl.blit_framebuffer(
+                0,
+                0,
+                width,
+                height,
+                0,
+                0,
+                width,
+                height,
+                GL::DEPTH_BUFFER_BIT,
+                GL::NEAREST,
+            );
+        }
         let _ = self
             .gl
             .invalidate_framebuffer(GL::READ_FRAMEBUFFER, &self.invalidate_attachments);
@@ -3318,7 +3717,8 @@ impl WebGl2Renderer {
         let env_lit_legacy = env.lights.is_empty()
             && env.ambient_intensity <= 0.0
             && env.ibl_intensity <= 0.0
-            && !fog_active;
+            && !fog_active
+            && env.shadow_softness <= 0.001;
         let use_compact_vbo =
             !camera.wireframe && self.content.instance_stream != InstanceStream::Poses;
         let use_mvp =
@@ -3663,6 +4063,12 @@ impl Drop for WebGl2Renderer {
         self.targets.destroy(&self.gl);
         if let Some(bloom) = &self.bloom {
             bloom.destroy(&self.gl);
+        }
+        for batch in self.particle_batches.iter().flatten() {
+            batch.destroy(&self.gl);
+        }
+        if let Some(quad) = &self.particle_quad {
+            quad.destroy(&self.gl);
         }
         for program in self.programs.iter().flatten() {
             self.gl.delete_program(Some(&program.handle));

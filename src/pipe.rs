@@ -12,12 +12,13 @@ use std::f32::consts::TAU;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
-use crate::mesh_ops::{self, TopologyReport};
+use crate::mesh_ops::{self, CsgOp, TopologyReport};
 use crate::primitives::MaterialPreset;
 use crate::stage::{
     CameraSpec, ColorSpec, CustomMaterialSpec, EntitySpec, MaterialSpec, ScaleSpec, ShapeSpec,
     SheenSpec, Stage, StageError, StageOp,
 };
+use crate::textures::ProceduralTexture;
 use crate::{
     FogMode, IBL_NIGHT, IBL_SKY, IBL_STUDIO, IBL_SUNSET, SceneLight, SkyMode, TonemapMode,
 };
@@ -30,31 +31,33 @@ const DEFAULT_FRAME_EL: f32 = 20.0;
 const MAX_INSTANCING_COUNT: usize = 10_000;
 
 const COMPACT_SPEC: &str = r#"# Komyo-Pipe DSL (Declarative 3D Staging)
-Coords: right-handed, +Y up, +Z toward viewer, CCW front, YXZ Euler deg (unit="rad" for rad).
-Syntax: newline/`;` separates stmts; `#`/`//` comments; pipes wrap across newlines.
-Forms: `id = head | verb | ...` or standalone `light/dir_light/point_light/spot_light/sky/fog/bloom/tonemap/ibl/viewport/camera|frame/assert`.
+Coords: RH, +Y up, +Z toward viewer, CCW front, YXZ Euler deg (unit="rad" for rad).
+Syntax: newline/`;` separates stmts; `#`/`//` comments; pipes wrap across newlines; `id = head | verb | ...` or standalone stmts.
 
-Heads (positional or named):
-- box(w=1,h=1,d=1) | rounded_box(w,h,d,r=0.1) | sphere(r=0.5,segments=32,rings=16) | capsule(r=0.35,h=1.6)
-- cylinder(r=0.5,h=1) | cylinder(r_top,r_bottom,h) | cone(r=0.5,h=1) | octahedron(r=0.5) | icosahedron(r=0.5)
+Heads:
+- box(w=1,h=1,d=1) | rounded_box(w,h,d,r=0.1) | sphere(r=0.5,segs=32,rings=16) | capsule(r=0.35,h=1.6)
+- cylinder(r=0.5,h=1|r_top,r_bottom,h) | cone(r=0.5,h=1) | octahedron(r=0.5) | icosahedron(r=0.5)
 - torus(major=0.6,minor=0.2) | torus_knot(p=2,q=3,r=0.8,tube=0.2) | plane(w=10,d=10) | grid(size=10,divs=10) | ring(inner=0.3,outer=0.6)
 - tube(pts,r=0.1,closed=false) | lathe(pts,segs=32) | extrude(pts,depth=0.4,bevel=0.05) | terrain(size=20,divs=64,height=3,seed=1)
 - load("path.glb") | clone(id) | id
 
 Placement & Instancing:
 - place(x,y,z) | rot(rx,ry,rz,unit="deg") | scale(s|sx,sy,sz) | look_at(x,y,z|target)
-- align_y0() | snap_to(target,side="top"|"bottom"|"left"|"right"|"front"|"back",gap=0)
+- align_y0() | place_on(target) | snap_to(target,side="top"|"bottom"|"left"|"right"|"front"|"back",gap=0)
 - array(nx,ny,nz,step=(dx,dy,dz)) | scatter(count=8,radius=3,seed=1)
 
-Materials & Mesh Ops:
+Materials, Textures & Mesh Ops:
 - mat("preset"): brushed_titanium, matte_clay, anodized_dark, gold, chrome, glass, obsidian, ceramic, neon_cyan, neon_amber, car_paint, velvet, crystal, holographic
-- mat(color,metal,rough,emissive,alpha,clearcoat,clearcoat_roughness,sheen,sheen_roughness,transmission,ior,iridescence,double_sided,unlit)
+- mat(color,metal,rough,emissive,alpha,clearcoat,clearcoat_roughness,sheen,sheen_roughness,transmission,ior,iridescence,double_sided,unlit,tex,tex_scale=1)
+- tex: carbon_fiber, wood, brick, marble, brushed_metal, hex_grid, concrete, checker
+- subdivide(levels=1) | simplify(ratio=0.5) | smooth(iters=3,lambda=0.4) | csg_union(other,res=36) | csg_subtract(other,res=36) | csg_intersect(other,res=36)
 - weld(eps=1e-5) | recompute_normals() | center() | normalize_scale(size=1) | check_manifold() | play(clip,speed=1)
 
-Lights, Env, Camera & Assertions:
+Lights, Env, Post-FX, Physics & Asserts:
 - light("studio"|"sunset"|"moon"|"ink") | dir_light(dir,color,intensity) | point_light(x,y,z,color,intensity,range) | spot_light(pos,dir,color,intensity,range,inner,outer)
 - sky("atmospheric"|"sunset"|"night"|"solid"|"studio",color) | fog("linear"|"exp2"|"none",color,near,far,density,height_falloff)
 - bloom(intensity=0.6,threshold=1,radius=1) | tonemap("agx"|"aces"|"neutral"|"reinhard",exposure=1,vignette=0,chromatic=0) | ibl("studio"|"sky"|"sunset"|"night",intensity=1)
+- ssao(intensity=0.7,radius=0.5) | dof(focus=5,aperture=0.25,max_blur=4) | grade(saturation=1.1,contrast=1.05,temperature=0.05) | fxaa(true) | shadow_softness(1.5) | settle_physics(steps=60)
 - viewport(w,h) | camera(fov=38,eye,target) | frame(target,fill=0.62,az=32,el=20)
 - assert(...): in_view, clipped, grounded, watertight, manifold, healthy(), coverage, triangles, min_y, max_y, height, raycast_hits(origin,dir,entity). Ops: == != >= <= > < !
 "#;
@@ -1722,13 +1725,22 @@ impl EvalContext {
                 Ok(PipeValue::Unit)
             }
             "dir_light" | "point_light" | "spot_light" | "sky" | "fog" | "bloom" | "tonemap"
-            | "ibl" => {
+            | "ibl" | "ssao" | "dof" | "grade" | "fxaa" | "shadow_softness" => {
                 require_unbound(
                     binding,
                     call,
-                    "call lighting and environment verbs as standalone statements",
+                    "call lighting, environment, and post-FX verbs as standalone statements",
                 )?;
                 eval_environment_call(stage, call)?;
+                Ok(PipeValue::Unit)
+            }
+            "settle_physics" => {
+                require_unbound(
+                    binding,
+                    call,
+                    "call settle_physics(steps=60) as a standalone statement",
+                )?;
+                eval_settle_physics(stage, call)?;
                 Ok(PipeValue::Unit)
             }
             "camera" => {
@@ -1756,7 +1768,7 @@ impl EvalContext {
                 "UNKNOWN_VERB",
                 call.span,
                 format!("unknown head verb '{other}()'"),
-                "use a primitive (box, rounded_box, sphere, cylinder, capsule, cone, torus, torus_knot, tube, lathe, extrude, terrain, plane, grid, ring, octahedron, icosahedron), load, clone, light, dir_light, point_light, spot_light, sky, fog, bloom, tonemap, ibl, camera, frame, or assert",
+                "use a primitive (box, rounded_box, sphere, cylinder, capsule, cone, torus, torus_knot, tube, lathe, extrude, terrain, plane, grid, ring, octahedron, icosahedron), load, clone, light, dir_light, point_light, spot_light, sky, fog, bloom, tonemap, ibl, ssao, dof, grade, fxaa, shadow_softness, settle_physics, camera, frame, or assert",
             )),
         }
     }
@@ -1933,6 +1945,7 @@ impl EvalContext {
                     align_entity_y0(stage, id, call.span)?;
                 }
             }
+            "place_on" => eval_place_on(stage, &ids, call)?,
             "snap_to" => eval_snap_to(stage, &ids, call)?,
             "look_at" => {
                 let target = self.parse_look_at_target(stage, call)?;
@@ -1952,13 +1965,17 @@ impl EvalContext {
             "weld" | "recompute_normals" | "center" | "normalize_scale" | "check_manifold" => {
                 self.eval_mesh_op(stage, &ids, call)?;
             }
+            "subdivide" | "simplify" | "smooth" | "csg_union" | "csg_subtract"
+            | "csg_intersect" => {
+                eval_mesh_modifier_verb(stage, &ids, call)?;
+            }
             "play" => self.eval_play(&anchor, call)?,
             other => {
                 return Err(pipe_err(
                     "UNKNOWN_VERB",
                     call.span,
                     format!("unknown entity verb '{other}()'"),
-                    "valid entity verbs: mat, place, rot, scale, align_y0, snap_to, look_at, array, scatter, weld, recompute_normals, center, normalize_scale, check_manifold, play",
+                    "valid entity verbs: mat, place, rot, scale, align_y0, place_on, snap_to, look_at, array, scatter, subdivide, simplify, smooth, csg_union, csg_subtract, csg_intersect, weld, recompute_normals, center, normalize_scale, check_manifold, play",
                 ));
             }
         }
@@ -3389,6 +3406,108 @@ fn eval_rot(stage: &mut Stage, ids: &[String], call: &Call) -> Result<(), StageE
     stage.apply_ops(&ops).map_err(|e| attach_span(e, call.span))
 }
 
+fn eval_place_on(stage: &mut Stage, ids: &[String], call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let target = av
+        .str_or_ident_opt(Some(0), &["target", "on", "to"])?
+        .ok_or_else(|| {
+            pipe_err(
+                "INVALID_ARGUMENT",
+                call.span,
+                "place_on() requires a target entity id",
+                "call place_on(\"target\")",
+            )
+        })?;
+    av.finish(&["target", "on", "to"])?;
+    for id in ids {
+        stage
+            .place_on(id, &target)
+            .map_err(|e| attach_span(e, call.span))?;
+    }
+    Ok(())
+}
+
+fn eval_mesh_modifier_verb(
+    stage: &mut Stage,
+    ids: &[String],
+    call: &Call,
+) -> Result<(), StageError> {
+    match call.name.as_str() {
+        "subdivide" => {
+            let mut av = ArgView::new(call)?;
+            let levels = av.u32_opt(Some(0), &["levels", "level", "n"])?.unwrap_or(1);
+            av.finish(&["levels", "level", "n"])?;
+            for id in ids {
+                stage
+                    .subdivide(id, levels)
+                    .map_err(|e| attach_span(e, call.span))?;
+            }
+        }
+        "simplify" => {
+            let mut av = ArgView::new(call)?;
+            let ratio = av
+                .f32_opt(Some(0), &["ratio", "target", "factor"])?
+                .unwrap_or(0.5);
+            av.finish(&["ratio", "target", "factor"])?;
+            for id in ids {
+                stage
+                    .simplify(id, ratio)
+                    .map_err(|e| attach_span(e, call.span))?;
+            }
+        }
+        "smooth" => {
+            let mut av = ArgView::new(call)?;
+            let iters = av
+                .u32_opt(Some(0), &["iters", "iterations", "steps"])?
+                .unwrap_or(3);
+            let lambda = av
+                .f32_opt(Some(1), &["lambda", "factor", "strength"])?
+                .unwrap_or(0.4);
+            av.finish(&[
+                "iters",
+                "iterations",
+                "steps",
+                "lambda",
+                "factor",
+                "strength",
+            ])?;
+            for id in ids {
+                stage
+                    .smooth(id, iters, lambda)
+                    .map_err(|e| attach_span(e, call.span))?;
+            }
+        }
+        "csg_union" | "csg_subtract" | "csg_intersect" => {
+            let op = match call.name.as_str() {
+                "csg_union" => CsgOp::Union,
+                "csg_subtract" => CsgOp::Subtract,
+                "csg_intersect" => CsgOp::Intersect,
+                _ => unreachable!(),
+            };
+            let mut av = ArgView::new(call)?;
+            let other = av
+                .str_or_ident_opt(Some(0), &["other", "target", "b", "with"])?
+                .ok_or_else(|| {
+                    pipe_err(
+                        "INVALID_ARGUMENT",
+                        call.span,
+                        format!("{}() requires a second entity id", call.name),
+                        format!("call {}(\"other\", res=36)", call.name),
+                    )
+                })?;
+            let res = av.u32_opt(Some(1), &["res", "resolution"])?.unwrap_or(36);
+            av.finish(&["other", "target", "b", "with", "res", "resolution"])?;
+            for id in ids {
+                stage
+                    .csg(id, op, id, &other, res)
+                    .map_err(|e| attach_span(e, call.span))?;
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
 fn eval_snap_to(stage: &mut Stage, ids: &[String], call: &Call) -> Result<(), StageError> {
     let mut av = ArgView::new(call)?;
     let target = av
@@ -3519,6 +3638,8 @@ struct MatOverrides<'a> {
     transmission: Option<f32>,
     ior: Option<f32>,
     iridescence: Option<f32>,
+    tex: Option<String>,
+    tex_scale: Option<f32>,
 }
 
 impl MatOverrides<'_> {
@@ -3539,6 +3660,8 @@ impl MatOverrides<'_> {
             && self.transmission.is_none()
             && self.ior.is_none()
             && self.iridescence.is_none()
+            && self.tex.is_none()
+            && self.tex_scale.is_none()
     }
 }
 
@@ -3592,6 +3715,30 @@ fn apply_physical_overrides(
     if let Some(irid) = ov.iridescence {
         require_unit_f32(irid, span, "iridescence", "0.0 and 1.0")?;
         mat.iridescence = irid;
+    }
+    Ok(())
+}
+
+fn validate_procedural_tex_override(ov: &MatOverrides<'_>, span: Span) -> Result<(), StageError> {
+    if let Some(tex_name) = &ov.tex
+        && ProceduralTexture::from_name(tex_name).is_none()
+    {
+        return Err(pipe_err(
+            "INVALID_MATERIAL",
+            span,
+            format!("unknown procedural texture '{tex_name}'"),
+            "use one of: carbon_fiber, wood, brick, marble, brushed_metal, hex_grid, concrete, checker",
+        ));
+    }
+    if let Some(scale) = ov.tex_scale
+        && !(scale.is_finite() && scale > 0.0)
+    {
+        return Err(pipe_err(
+            "INVALID_MATERIAL",
+            span,
+            format!("mat tex_scale must be finite and positive, got {scale}"),
+            "set tex_scale > 0.0, e.g. tex_scale=2.0",
+        ));
     }
     Ok(())
 }
@@ -3655,6 +3802,7 @@ fn apply_material_overrides(
         mat.blend = b;
     }
     apply_physical_overrides(&mut mat, ov, span)?;
+    validate_procedural_tex_override(ov, span)?;
     Ok(MaterialSpec::Custom(CustomMaterialSpec {
         preset: None,
         name: (!mat.name.is_empty()).then_some(mat.name),
@@ -3672,6 +3820,8 @@ fn apply_material_overrides(
         transmission: Some(mat.transmission),
         ior: Some(mat.ior),
         iridescence: Some(mat.iridescence),
+        texture: ov.tex.clone(),
+        texture_scale: ov.tex_scale,
     }))
 }
 
@@ -3698,6 +3848,8 @@ fn parse_material_call(call: &Call) -> Result<MaterialSpec, StageError> {
         transmission: av.f32_opt(None, &["transmission"])?,
         ior: av.f32_opt(None, &["ior"])?,
         iridescence: av.f32_opt(None, &["iridescence"])?,
+        tex: av.str_or_ident_opt(None, &["tex", "texture"])?,
+        tex_scale: av.f32_opt(None, &["tex_scale", "texture_scale", "uv_scale"])?,
     };
     av.finish(&[
         "preset",
@@ -3727,6 +3879,11 @@ fn parse_material_call(call: &Call) -> Result<MaterialSpec, StageError> {
         "transmission",
         "ior",
         "iridescence",
+        "tex",
+        "texture",
+        "tex_scale",
+        "texture_scale",
+        "uv_scale",
     ])?;
 
     let base_mat = if let Some(ref p_name) = preset_name {
@@ -3742,6 +3899,12 @@ fn parse_material_call(call: &Call) -> Result<MaterialSpec, StageError> {
             return Ok(MaterialSpec::named(p_name.trim().to_ascii_lowercase()));
         }
         resolved
+    } else if ov.tex.is_some() {
+        crate::Material {
+            metallic: 1.0,
+            roughness: 1.0,
+            ..crate::Material::default()
+        }
     } else {
         crate::Material::default()
     };
@@ -3772,8 +3935,108 @@ fn eval_environment_call(stage: &mut Stage, call: &Call) -> Result<(), StageErro
         "bloom" => eval_bloom(stage, call),
         "tonemap" => eval_tonemap(stage, call),
         "ibl" => eval_ibl(stage, call),
+        "ssao" => eval_ssao(stage, call),
+        "dof" => eval_dof(stage, call),
+        "grade" => eval_grade(stage, call),
+        "fxaa" => eval_fxaa(stage, call),
+        "shadow_softness" => eval_shadow_softness(stage, call),
         _ => unreachable!(),
     }
+}
+
+fn eval_ssao(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let intensity = av
+        .f32_opt(Some(0), &["intensity", "strength"])?
+        .unwrap_or(0.7);
+    let radius = av.f32_opt(Some(1), &["radius", "r"])?.unwrap_or(0.5);
+    av.finish(&["intensity", "strength", "radius", "r"])?;
+    stage
+        .set_ssao(intensity, radius)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_dof(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let focus = av
+        .f32_opt(Some(0), &["focus", "focus_dist", "distance"])?
+        .unwrap_or(5.0);
+    let aperture = av.f32_opt(Some(1), &["aperture"])?.unwrap_or(0.25);
+    let max_blur = av.f32_opt(Some(2), &["max_blur", "blur"])?.unwrap_or(4.0);
+    av.finish(&[
+        "focus",
+        "focus_dist",
+        "distance",
+        "aperture",
+        "max_blur",
+        "blur",
+    ])?;
+    stage
+        .set_dof(focus, aperture, max_blur)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_grade(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let (cur_sat, cur_con, cur_temp) = {
+        let env = stage.environment();
+        (env.saturation, env.contrast, env.temperature)
+    };
+    let saturation = av
+        .f32_opt(Some(0), &["saturation", "sat"])?
+        .unwrap_or(cur_sat);
+    let contrast = av.f32_opt(Some(1), &["contrast"])?.unwrap_or(cur_con);
+    let temperature = av
+        .f32_opt(Some(2), &["temperature", "temp"])?
+        .unwrap_or(cur_temp);
+    av.finish(&["saturation", "sat", "contrast", "temperature", "temp"])?;
+    stage
+        .set_color_grade(saturation, contrast, temperature)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_fxaa(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let enabled = av.bool_opt(Some(0), &["enabled", "on"])?.unwrap_or(true);
+    av.finish(&["enabled", "on"])?;
+    stage.set_fxaa(enabled);
+    Ok(())
+}
+
+fn eval_shadow_softness(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let softness = av
+        .f32_opt(Some(0), &["softness", "radius", "blur"])?
+        .unwrap_or(1.5);
+    av.finish(&["softness", "radius", "blur"])?;
+    stage
+        .set_shadow_softness(softness)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_settle_physics(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let steps_u32 = av
+        .u32_opt(Some(0), &["steps", "iters", "iterations"])?
+        .unwrap_or(60);
+    let dt = av.f32_opt(Some(1), &["dt", "step"])?.unwrap_or(1.0 / 60.0);
+    av.finish(&["steps", "iters", "iterations", "dt", "step"])?;
+    let steps = usize::try_from(steps_u32).map_err(|_| {
+        pipe_err(
+            "INVALID_ARGUMENT",
+            call.span,
+            format!("settle_physics steps out of range: {steps_u32}"),
+            "pass a reasonable step count such as steps=60",
+        )
+    })?;
+    stage
+        .settle_physics(steps, dt)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
 }
 
 fn eval_dir_light(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
@@ -4420,6 +4683,8 @@ fn merge_scene_to_geometry(
                 transmission: Some(m.transmission),
                 ior: Some(m.ior),
                 iridescence: Some(m.iridescence),
+                texture: None,
+                texture_scale: None,
             }));
         }
 
@@ -4495,8 +4760,8 @@ mod tests {
             "spec must contain zero em-dashes"
         );
         assert!(
-            (1400..=2400).contains(&spec.len()),
-            "expected ~450-550 tokens (~1400-2400 chars), got {}",
+            (1400..=2800).contains(&spec.len()),
+            "expected ~550-700 tokens (~1400-2800 chars), got {}",
             spec.len()
         );
         for keyword in [
@@ -4508,6 +4773,7 @@ mod tests {
             "neon_cyan",
             "neon_amber",
             "align_y0",
+            "place_on",
             "snap_to",
             "check_manifold",
             "rounded_box",
@@ -4520,6 +4786,20 @@ mod tests {
             "spot_light",
             "tonemap",
             "raycast_hits",
+            "subdivide",
+            "simplify",
+            "smooth",
+            "csg_union",
+            "csg_subtract",
+            "csg_intersect",
+            "carbon_fiber",
+            "tex_scale",
+            "ssao",
+            "dof",
+            "grade",
+            "fxaa",
+            "shadow_softness",
+            "settle_physics",
             "assert(",
         ] {
             assert!(
@@ -4947,5 +5227,82 @@ mod tests {
         .expect_err("wrong raycast entity must fail");
         assert_eq!(err.code, "PIPE_ASSERT_FAILED");
         assert_eq!(stage, snapshot);
+    }
+
+    #[test]
+    fn wave8_csg_modifiers_textures_postfx_place_on_and_settle_physics_work() {
+        let mut stage = Stage::new();
+        let script = r#"
+            ssao(intensity=0.7, radius=0.5)
+            dof(focus=5.0, aperture=0.25, max_blur=4.0)
+            grade(saturation=1.1, contrast=1.05, temperature=0.05)
+            fxaa(true)
+            shadow_softness(1.5)
+
+            cutter = sphere(0.65) | place(0.25, 0.25, 0.25)
+            carved = box(1.2, 1.2, 1.2)
+                | csg_subtract("cutter", res=24)
+                | mat(tex="carbon_fiber", tex_scale=2.0)
+                | place(-3.0, 0.0, 0.0)
+                | align_y0()
+            sub = box(1.0, 1.0, 1.0)
+                | subdivide(levels=1)
+                | smooth(iters=2, lambda=0.4)
+                | mat(tex="wood", tex_scale=1.5)
+                | place_on("carved")
+            lod = sphere(0.5, segments=24, rings=12)
+                | simplify(ratio=0.4)
+                | mat(tex="brick")
+                | place(3.0, 1.6, 0.0)
+
+            settle_physics(steps=90)
+
+            assert(
+                watertight(carved),
+                watertight(sub),
+                triangles(sub) == 48,
+                triangles(lod) < 400,
+                grounded(carved, tol=0.05),
+                grounded(lod, tol=0.05)
+            )
+        "#;
+        let rep = eval_pipe(&mut stage, script).expect("wave8 pipe script should succeed");
+        assert_eq!(rep.entities_created.len(), 4);
+        assert_eq!(rep.assertions_passed, 6);
+        assert!((stage.environment().ssao_intensity - 0.7).abs() < 1e-6);
+        assert!((stage.environment().dof_focus - 5.0).abs() < 1e-6);
+        assert!((stage.environment().dof_aperture - 0.25).abs() < 1e-6);
+        assert!((stage.environment().dof_max_blur - 4.0).abs() < 1e-6);
+        assert!((stage.environment().saturation - 1.1).abs() < 1e-6);
+        assert!((stage.environment().contrast - 1.05).abs() < 1e-6);
+        assert!((stage.environment().temperature - 0.05).abs() < 1e-6);
+        assert!(stage.environment().fxaa);
+        assert!((stage.environment().shadow_softness - 1.5).abs() < 1e-6);
+
+        let scene = stage.to_scene().expect("scene compiles");
+        scene.validate().expect("scene validates");
+        assert_eq!(
+            scene.textures.len(),
+            9,
+            "3 procedural textures x 3 PBR maps"
+        );
+
+        // Test csg_union, csg_intersect, and invalid procedural texture error path.
+        let mut csg_stage = Stage::new();
+        eval_pipe(
+            &mut csg_stage,
+            r#"
+                a = box(1.2, 1.2, 1.2)
+                b = sphere(0.75) | place(0.3, 0.0, 0.0)
+                u = clone(a) | csg_union("b", res=24) | mat(tex="hex_grid")
+                i = clone(a) | csg_intersect("b", res=24)
+                assert(watertight(u), watertight(i))
+            "#,
+        )
+        .expect("csg_union and csg_intersect should be watertight");
+
+        let bad_tex = eval_pipe(&mut csg_stage, "x = box(1) | mat(tex=\"unknown_tex\")")
+            .expect_err("unknown procedural texture must fail");
+        assert_eq!(bad_tex.code, "INVALID_MATERIAL");
     }
 }

@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::Path;
 
+use image::ImageEncoder;
 use serde_json::{Value, json};
 
 use crate::cas::{CasStore, Revision};
@@ -163,15 +164,16 @@ pub fn tools_list_value() -> Value {
             },
             {
                 "name": "export",
-                "description": "Export stage as JSON, binary GLB, or headless PNG / 4-view contact sheet.",
+                "description": "Export stage as JSON, binary GLB, headless PNG / 4-view contact sheet, or zero-GPU path-traced PNG.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "format": { "type": "string", "enum": ["json", "glb", "png", "4view"] },
+                        "format": { "type": "string", "enum": ["json", "glb", "png", "4view", "contact_sheet", "pathtrace_png"] },
                         "path": { "type": "string", "description": "Destination output file path." },
                         "width": { "type": "integer", "description": "Image or tile width in pixels." },
                         "height": { "type": "integer", "description": "Image or tile height in pixels." },
-                        "strict": { "type": "boolean", "description": "Run 9-invariant oracle (pixel-backed for png/4view)." }
+                        "spp": { "type": "integer", "description": "Samples per pixel for pathtrace_png (1..=512, default 16)." },
+                        "strict": { "type": "boolean", "description": "Run 9-invariant oracle (pixel-backed for png/4view/pathtrace_png)." }
                     },
                     "required": ["format", "path"]
                 }
@@ -813,7 +815,7 @@ fn call_export(session: &McpSession, args: &Value) -> Value {
     let Some(format) = args.get("format").and_then(Value::as_str) else {
         return tool_error(
             "export requires string 'format'",
-            "use one of: json, glb, png, 4view",
+            "use one of: json, glb, png, 4view, contact_sheet, pathtrace_png",
         );
     };
     let Some(path) = args
@@ -832,10 +834,11 @@ fn call_export(session: &McpSession, args: &Value) -> Value {
         "json" => export_json(session, path, strict),
         "glb" => export_glb(session, path, strict),
         "png" => export_png(session, args, path, strict),
-        "4view" => export_4view(session, args, path, strict),
+        "4view" | "contact_sheet" => export_4view(session, args, path, strict),
+        "pathtrace_png" => export_pathtrace_png(session, args, path, strict),
         other => tool_error(
             format!("unsupported export format '{other}'"),
-            "use one of: json, glb, png, 4view",
+            "use one of: json, glb, png, 4view, contact_sheet, pathtrace_png",
         ),
     }
 }
@@ -888,7 +891,13 @@ fn export_glb(session: &McpSession, path: &str, strict: bool) -> Value {
     tool_result(&out, is_error)
 }
 
-fn parse_dim(args: &Value, key: &str, default_val: u32) -> Result<u32, String> {
+fn parse_u32_range(
+    args: &Value,
+    key: &str,
+    default_val: u32,
+    min: u32,
+    max: u32,
+) -> Result<u32, String> {
     let Some(raw) = args.get(key) else {
         return Ok(default_val);
     };
@@ -896,10 +905,89 @@ fn parse_dim(args: &Value, key: &str, default_val: u32) -> Result<u32, String> {
         return Err(format!("'{key}' must be a positive integer"));
     };
     let dim = u32::try_from(v).map_err(|_| format!("'{key}' out of u32 range"))?;
-    if !(1..=4096).contains(&dim) {
-        return Err(format!("'{key}' must be in 1..=4096, got {dim}"));
+    if !(min..=max).contains(&dim) {
+        return Err(format!("'{key}' must be in {min}..={max}, got {dim}"));
     }
     Ok(dim)
+}
+
+fn parse_dim(args: &Value, key: &str, default_val: u32) -> Result<u32, String> {
+    parse_u32_range(args, key, default_val, 1, 4096)
+}
+
+fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|e| format!("PNG encode failed: {e}"))?;
+    Ok(out)
+}
+
+fn export_pathtrace_png(session: &McpSession, args: &Value, path: &str, strict: bool) -> Value {
+    let width = match parse_u32_range(
+        args,
+        "width",
+        256,
+        crate::pathtrace::MIN_DIM,
+        crate::pathtrace::MAX_DIM,
+    ) {
+        Ok(w) => w,
+        Err(err) => return tool_error(err, "pass width in 16..=2048"),
+    };
+    let height = match parse_u32_range(
+        args,
+        "height",
+        192,
+        crate::pathtrace::MIN_DIM,
+        crate::pathtrace::MAX_DIM,
+    ) {
+        Ok(h) => h,
+        Err(err) => return tool_error(err, "pass height in 16..=2048"),
+    };
+    let spp = match parse_u32_range(
+        args,
+        "spp",
+        16,
+        crate::pathtrace::MIN_SPP,
+        crate::pathtrace::MAX_SPP,
+    ) {
+        Ok(s) => s,
+        Err(err) => return tool_error(err, "pass spp in 1..=512"),
+    };
+
+    let pt = match session.stage.render_pathtraced(width, height, spp) {
+        Ok(res) => res,
+        Err(err) => return tool_error(err.message, err.hint),
+    };
+    let png = match encode_png_rgba(&pt.rgba, pt.width, pt.height) {
+        Ok(bytes) => bytes,
+        Err(err) => return tool_error(err, "failed to encode pathtrace PNG buffer"),
+    };
+    if let Err(err) = write_output_file(path, &png) {
+        return tool_error(err, "verify the output path is writable");
+    }
+
+    let oracle = strict.then(|| {
+        evaluate_oracle(
+            &session.stage,
+            Some((&pt.rgba, pt.width, pt.height)),
+            &OracleConfig::default(),
+        )
+    });
+    let is_error = oracle.as_ref().is_some_and(|o| !o.pass);
+    let mut out = json!({
+        "format": "pathtrace_png",
+        "path": path,
+        "width": pt.width,
+        "height": pt.height,
+        "spp": pt.samples,
+        "rays_traced": pt.rays_traced,
+        "bytes": png.len(),
+    });
+    if let (Some(rep), Some(map)) = (oracle, out.as_object_mut()) {
+        map.insert("oracle".to_owned(), json!(rep));
+    }
+    tool_result(&out, is_error)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -922,7 +1010,7 @@ fn export_png(session: &McpSession, args: &Value, path: &str, strict: bool) -> V
             );
         }
     };
-    let png = match native_render::encode_png(&rgba, width, height) {
+    let png = match encode_png_rgba(&rgba, width, height) {
         Ok(bytes) => bytes,
         Err(err) => return tool_error(err, "failed to encode PNG buffer"),
     };
@@ -972,7 +1060,7 @@ fn export_4view(session: &McpSession, args: &Value, path: &str, strict: bool) ->
                 );
             }
         };
-    let png = match native_render::encode_png(&sheet_rgba, sheet_w, sheet_h) {
+    let png = match encode_png_rgba(&sheet_rgba, sheet_w, sheet_h) {
         Ok(bytes) => bytes,
         Err(err) => return tool_error(err, "failed to encode 4-view PNG buffer"),
     };
@@ -1024,8 +1112,6 @@ fn export_4view(_session: &McpSession, args: &Value, path: &str, _strict: bool) 
 #[cfg(not(target_arch = "wasm32"))]
 mod native_render {
     use std::f32::consts::FRAC_PI_2;
-
-    use image::ImageEncoder;
 
     use crate::oracle::compose_4view_contact_sheet;
     use crate::render::{Camera, Renderer, View, request_device};
@@ -1198,14 +1284,6 @@ mod native_render {
         );
         let hero = frames.pop().unwrap_or_default();
         Ok((hero, sheet, sheet_w, sheet_h))
-    }
-
-    pub(super) fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut out)
-            .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
-            .map_err(|e| format!("PNG encode failed: {e}"))?;
-        Ok(out)
     }
 }
 
@@ -1468,6 +1546,62 @@ mod tests {
             4,
             "inspect",
             &json!({ "raycast": { "origin": [0.0, 0.0, 0.0], "dir": [0.0, 0.0, 0.0] } }),
+        );
+        assert_eq!(r_bad["result"]["isError"], json!(true));
+    }
+
+    #[test]
+    fn mcp_export_pathtrace_png_renders_without_gpu() {
+        let mut session = McpSession::new();
+        let (re, _) = call_tool(
+            &mut session,
+            1,
+            "eval",
+            &json!({
+                "script": "hero = box(1, 1, 1) | mat(tex=\"checker\") | align_y0()\nsky(\"atmospheric\")"
+            }),
+        );
+        assert_eq!(re["result"]["isError"], json!(false));
+
+        let tmp_png =
+            std::env::temp_dir().join(format!("komyo_mcp_pathtrace_{}.png", std::process::id()));
+        let (rp, payload) = call_tool(
+            &mut session,
+            2,
+            "export",
+            &json!({
+                "format": "pathtrace_png",
+                "path": tmp_png.to_string_lossy(),
+                "width": 32,
+                "height": 24,
+                "spp": 2
+            }),
+        );
+        assert_eq!(rp["result"]["isError"], json!(false));
+        assert_eq!(payload["format"], json!("pathtrace_png"));
+        assert_eq!(payload["width"], json!(32));
+        assert_eq!(payload["height"], json!(24));
+        assert_eq!(payload["spp"], json!(2));
+        assert!(payload["rays_traced"].as_u64().unwrap_or(0) > 0);
+
+        let png_bytes = fs::read(&tmp_png).expect("read pathtrace png");
+        let _ = fs::remove_file(&tmp_png);
+        assert!(
+            png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "output must be a valid PNG file"
+        );
+
+        let (r_bad, _) = call_tool(
+            &mut session,
+            3,
+            "export",
+            &json!({
+                "format": "pathtrace_png",
+                "path": tmp_png.to_string_lossy(),
+                "width": 32,
+                "height": 24,
+                "spp": 0
+            }),
         );
         assert_eq!(r_bad["result"]["isError"], json!(true));
     }

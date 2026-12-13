@@ -51,10 +51,11 @@ pub(super) enum ProgramKind {
     BloomExtract = 40,
     BloomDown = 41,
     BloomUp = 42,
+    ParticleBillboard = 43,
 }
 
 impl ProgramKind {
-    pub const COUNT: usize = 43;
+    pub const COUNT: usize = 44;
 
     pub fn sources(self) -> (&'static str, &'static str) {
         match self {
@@ -101,6 +102,7 @@ impl ProgramKind {
             Self::BloomExtract => (VS_FULLSCREEN, FS_BLOOM_EXTRACT),
             Self::BloomDown => (VS_FULLSCREEN, FS_BLOOM_DOWN),
             Self::BloomUp => (VS_FULLSCREEN, FS_BLOOM_UP),
+            Self::ParticleBillboard => (VS_PARTICLE_BILLBOARD, FS_PARTICLE_BILLBOARD),
         }
     }
 }
@@ -793,6 +795,8 @@ layout(std140) uniform LightsBlock {
     vec4 u_sun_dir;
     vec4 u_post_params;
     vec4 u_post_extra;
+    vec4 u_ssao_dof;
+    vec4 u_grade_dof;
 };
 uniform sampler2D u_base_map;
 uniform sampler2D u_emissive_map;
@@ -981,6 +985,8 @@ layout(std140) uniform LightsBlock {
     vec4 u_sun_dir;
     vec4 u_post_params;
     vec4 u_post_extra;
+    vec4 u_ssao_dof;
+    vec4 u_grade_dof;
 };
 uniform sampler2D u_base_map;
 uniform sampler2D u_normal_map;
@@ -1006,13 +1012,26 @@ float visibility(vec3 p) {
         return 1.0;
     }
     vec2 coord = q.xy * 0.5 + 0.5;
-    float ref_z = q.z - 0.00055;
+    float softness = u_post_extra.z;
+    if (softness <= 0.001) {
+        float ref_z = q.z - 0.00055;
+        float s = 0.0;
+        s += texture(u_shadow_map, vec3(coord + vec2(-0.5, -0.5) / 1024.0, ref_z));
+        s += texture(u_shadow_map, vec3(coord + vec2( 0.5, -0.5) / 1024.0, ref_z));
+        s += texture(u_shadow_map, vec3(coord + vec2(-0.5,  0.5) / 1024.0, ref_z));
+        s += texture(u_shadow_map, vec3(coord + vec2( 0.5,  0.5) / 1024.0, ref_z));
+        return s * 0.25;
+    }
+    float ref_z = q.z - (0.00055 + 0.00025 * softness);
+    float phi = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float spread = (softness * 2.0) / 1024.0;
     float s = 0.0;
-    s += texture(u_shadow_map, vec3(coord + vec2(-0.5, -0.5) / 1024.0, ref_z));
-    s += texture(u_shadow_map, vec3(coord + vec2( 0.5, -0.5) / 1024.0, ref_z));
-    s += texture(u_shadow_map, vec3(coord + vec2(-0.5,  0.5) / 1024.0, ref_z));
-    s += texture(u_shadow_map, vec3(coord + vec2( 0.5,  0.5) / 1024.0, ref_z));
-    return s * 0.25;
+    for (int i = 0; i < 12; i++) {
+        float r = sqrt((float(i) + 0.5) / 12.0) * spread;
+        float theta = float(i) * 2.39996323 + phi;
+        s += texture(u_shadow_map, vec3(coord + vec2(cos(theta), sin(theta)) * r, ref_z));
+    }
+    return s * (1.0 / 12.0);
 }
 vec3 studio(vec3 r, float blur) {
     float top = smoothstep(0.68 - blur, 0.78 + blur, r.y);
@@ -2113,6 +2132,8 @@ layout(std140) uniform LightsBlock {
     vec4 u_sun_dir;
     vec4 u_post_params;
     vec4 u_post_extra;
+    vec4 u_ssao_dof;
+    vec4 u_grade_dof;
 };
 uniform sampler2D u_scene;
 uniform vec2 u_texel;
@@ -2160,6 +2181,8 @@ layout(std140) uniform LightsBlock {
     vec4 u_sun_dir;
     vec4 u_post_params;
     vec4 u_post_extra;
+    vec4 u_ssao_dof;
+    vec4 u_grade_dof;
 };
 uniform sampler2D u_bloom;
 uniform vec2 u_texel;
@@ -2195,6 +2218,8 @@ layout(std140) uniform LightsBlock {
     vec4 u_sun_dir;
     vec4 u_post_params;
     vec4 u_post_extra;
+    vec4 u_ssao_dof;
+    vec4 u_grade_dof;
 };
 uniform sampler2D u_bloom;
 uniform vec2 u_texel;
@@ -2276,9 +2301,13 @@ layout(std140) uniform LightsBlock {
     vec4 u_sun_dir;
     vec4 u_post_params;
     vec4 u_post_extra;
+    vec4 u_ssao_dof;
+    vec4 u_grade_dof;
 };
+uniform mat4 u_inv_vp;
 uniform sampler2D u_scene;
 uniform sampler2D u_bloom;
+uniform highp sampler2D u_depth;
 in vec2 v_uv;
 in vec2 v_scene_uv;
 in vec2 v_p;
@@ -2446,30 +2475,157 @@ vec3 tonemap_reinhard(vec3 x) {
     return c / (1.0 + c);
 }
 
-void main() {
-    vec3 ray_dir = safe_unit(v_far.xyz / v_far.w - v_near.xyz / v_near.w);
-    vec3 sky_lin = eval_sky(ray_dir);
-    vec3 lin;
-    if (u_post_extra.x > 0.0) {
-        vec2 ca_off = (v_scene_uv - 0.5) * (u_post_extra.x * 0.02);
-        vec4 dr = texture(u_scene, clamp(v_scene_uv + ca_off, vec2(0.0), vec2(1.0)));
-        vec4 dg = texture(u_scene, v_scene_uv);
-        vec4 db = texture(u_scene, clamp(v_scene_uv - ca_off, vec2(0.0), vec2(1.0)));
-        lin = vec3(
-            sky_lin.r * (1.0 - dr.a) + dr.r,
-            sky_lin.g * (1.0 - dg.a) + dg.g,
-            sky_lin.b * (1.0 - db.a) + db.b
+float ign_noise(vec2 px) {
+    return fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 reconstruct_world(vec2 suv, float d) {
+    vec4 clip = vec4(suv.x * 2.0 - 1.0, 1.0 - suv.y * 2.0, d, 1.0);
+    vec4 w = u_inv_vp * clip;
+    float inv_w = abs(w.w) > 1e-6 ? (1.0 / w.w) : 1.0;
+    return w.xyz * inv_w;
+}
+
+float linearize_depth(vec2 suv, float d) {
+    if (d >= 0.9999) {
+        return 1e5;
+    }
+    if (abs(u_inv_vp[2].w) > 1e-7) {
+        vec4 clip = vec4(suv.x * 2.0 - 1.0, 1.0 - suv.y * 2.0, d, 1.0);
+        float w = u_inv_vp[0].w * clip.x + u_inv_vp[1].w * clip.y
+                + u_inv_vp[2].w * clip.z + u_inv_vp[3].w;
+        return 1.0 / max(abs(w), 1e-6);
+    }
+    return length(reconstruct_world(suv, d) - u_eye.xyz);
+}
+
+float compute_ssao(ivec2 src_xy, ivec2 max_xy, vec2 suv, float center_d) {
+    if (center_d >= 0.9999) {
+        return 1.0;
+    }
+    vec2 texel = u_options.xy;
+    vec3 p = reconstruct_world(suv, center_d);
+    vec3 view_dir = safe_unit(u_eye.xyz - p);
+
+    ivec2 xy_l = clamp(src_xy + ivec2(-1, 0), ivec2(0), max_xy);
+    ivec2 xy_r = clamp(src_xy + ivec2( 1, 0), ivec2(0), max_xy);
+    ivec2 xy_u = clamp(src_xy + ivec2( 0,-1), ivec2(0), max_xy);
+    ivec2 xy_d = clamp(src_xy + ivec2( 0, 1), ivec2(0), max_xy);
+    float dl = texelFetch(u_depth, xy_l, 0).r;
+    float dr = texelFetch(u_depth, xy_r, 0).r;
+    float du = texelFetch(u_depth, xy_u, 0).r;
+    float dd = texelFetch(u_depth, xy_d, 0).r;
+
+    bool use_r = src_xy.x == 0
+        ? true
+        : (src_xy.x == max_xy.x ? false : (abs(dr - center_d) < abs(dl - center_d)));
+    bool use_d = src_xy.y == 0
+        ? true
+        : (src_xy.y == max_xy.y ? false : (abs(dd - center_d) < abs(du - center_d)));
+    float dx_d = use_r ? dr : dl;
+    float dy_d = use_d ? dd : du;
+    vec3 n = view_dir;
+    if (dx_d < 0.9999 && dy_d < 0.9999) {
+        vec2 uv_x = suv + vec2(use_r ? texel.x : -texel.x, 0.0);
+        vec2 uv_y = suv + vec2(0.0, use_d ? texel.y : -texel.y);
+        vec3 px = reconstruct_world(uv_x, dx_d);
+        vec3 py = reconstruct_world(uv_y, dy_d);
+        vec3 dpdx = use_r ? (px - p) : (p - px);
+        vec3 dpdy = use_d ? (py - p) : (p - py);
+        vec3 cand = cross(dpdx, dpdy);
+        if (dot(cand, cand) > 1e-18) {
+            n = safe_unit(cand);
+            if (dot(n, view_dir) < 0.0) {
+                n = -n;
+            }
+        }
+    }
+
+    float radius = u_ssao_dof.y;
+    vec3 p_step_y = reconstruct_world(suv + vec2(0.0, texel.y), center_d);
+    float px_world = max(length(p_step_y - p), 1e-4);
+    float px_radius = clamp(radius / px_world, 5.0, 48.0);
+    vec2 uv_radius = px_radius * texel;
+
+    float base_ang = ign_noise(gl_FragCoord.xy) * 6.2831853;
+    float occ = 0.0;
+    float max_dist = max(radius * 2.0, 0.08);
+    for (int i = 0; i < 12; i++) {
+        float rad = sqrt((float(i) + 0.5) / 12.0);
+        float ang = float(i) * 2.39996323 + base_ang;
+        vec2 tap_uv = clamp(
+            suv + vec2(cos(ang), sin(ang)) * (rad * uv_radius),
+            texel * 0.5,
+            vec2(1.0) - texel * 0.5
         );
-    } else {
-        ivec2 src_xy = ivec2(int(gl_FragCoord.x), int(v_height) - 1 - int(gl_FragCoord.y));
-        vec4 data = texelFetch(u_scene, src_xy, 0);
-        lin = sky_lin * (1.0 - data.a) + data.rgb;
+        float tap_d = texture(u_depth, tap_uv).r;
+        if (tap_d >= 0.9999) {
+            continue;
+        }
+        vec3 diff = reconstruct_world(tap_uv, tap_d) - p;
+        float dist2 = dot(diff, diff);
+        if (dist2 < 1e-8) {
+            continue;
+        }
+        float dist = sqrt(dist2);
+        float nd = dot(n, diff / dist) - 0.04;
+        float range_att = clamp(1.0 - dist / max_dist, 0.0, 1.0);
+        occ += max(nd, 0.0) * range_att * range_att;
     }
-    if (u_post_params.x > 0.0) {
-        vec3 bloom = texture(u_bloom, v_scene_uv).rgb;
-        lin += bloom * (u_post_params.x * 0.45);
+    float raw_ao = clamp(1.0 - occ * (3.4 / 12.0), 0.1, 1.0);
+    return clamp(1.0 - (1.0 - raw_ao) * u_ssao_dof.x, 0.05, 1.0);
+}
+
+float compute_coc(float linear_z) {
+    float dof_focus = u_ssao_dof.z;
+    float dof_aperture = u_ssao_dof.w;
+    float dof_max_blur = u_grade_dof.x;
+    return clamp(
+        abs(linear_z - dof_focus) / max(linear_z, 0.05) * dof_aperture * dof_max_blur * 4.0,
+        0.0,
+        dof_max_blur * 3.0
+    );
+}
+
+vec3 apply_dof(vec2 suv, vec3 center_lin, vec3 sky_lin, float center_z, float center_coc) {
+    if (center_coc <= 0.12) {
+        return center_lin;
     }
+    vec2 texel = u_options.xy;
+    float base_ang = ign_noise(gl_FragCoord.xy + vec2(13.7, 29.3)) * 6.2831853;
+    vec3 acc = center_lin;
+    float w_sum = 1.0;
+    for (int i = 0; i < 12; i++) {
+        float rad = sqrt((float(i) + 0.5) / 12.0);
+        float ang = float(i) * 2.39996323 + base_ang;
+        vec2 tap_uv = clamp(
+            suv + vec2(cos(ang), sin(ang)) * (rad * center_coc) * texel,
+            texel * 0.5,
+            vec2(1.0) - texel * 0.5
+        );
+        float tap_d = texture(u_depth, tap_uv).r;
+        float tap_z = linearize_depth(tap_uv, tap_d);
+        float tap_coc = compute_coc(tap_z);
+        float w = (tap_z < center_z - 0.15) ? smoothstep(0.1, 1.5, tap_coc) : 1.0;
+        vec4 tap = texture(u_scene, tap_uv);
+        vec3 tap_lin = sky_lin * (1.0 - tap.a) + tap.rgb;
+        acc += tap_lin * w;
+        w_sum += w;
+    }
+    return acc / w_sum;
+}
+
+vec3 grade_and_tonemap(vec3 lin, float v_att) {
     lin *= u_sky_color.w;
+    float temperature = u_grade_dof.w;
+    if (abs(temperature) > 1e-4) {
+        vec3 wb = vec3(
+            1.0 + temperature * 0.25,
+            1.0 + temperature * 0.04,
+            1.0 - temperature * 0.25
+        );
+        lin = max(lin * wb, vec3(0.0));
+    }
     int tm = int(u_sun_dir.w + 0.5);
     vec3 mapped;
     if (tm == 1) {
@@ -2481,11 +2637,157 @@ void main() {
     } else {
         mapped = tonemap_aces(lin);
     }
+    float contrast = u_grade_dof.z;
+    if (abs(contrast - 1.0) > 1e-4) {
+        mapped = clamp((mapped - vec3(0.18)) * contrast + vec3(0.18), vec3(0.0), vec3(1.0));
+    }
+    float saturation = u_grade_dof.y;
+    if (abs(saturation - 1.0) > 1e-4) {
+        float luma = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
+        mapped = clamp(mix(vec3(luma), mapped, saturation), vec3(0.0), vec3(1.0));
+    }
+    mapped *= v_att;
+    return fast_iec_srgb(mapped);
+}
+
+vec3 sample_fxaa_srgb(vec2 uv, vec3 sky_lin, float v_att, float ao_factor) {
+    vec2 c_uv = clamp(uv, u_options.xy * 0.5, vec2(1.0) - u_options.xy * 0.5);
+    vec4 data = texture(u_scene, c_uv);
+    vec3 lin = sky_lin * (1.0 - data.a) + data.rgb * ao_factor;
+    if (u_post_params.x > 0.0) {
+        lin += texture(u_bloom, c_uv).rgb * (u_post_params.x * 0.45);
+    }
+    return grade_and_tonemap(lin, v_att);
+}
+
+vec3 apply_fxaa(vec3 rgb_m, vec2 suv, vec3 sky_lin, float v_att, float ao_factor) {
+    vec2 texel = u_options.xy;
+    vec3 luma_w = vec3(0.299, 0.587, 0.114);
+    float luma_m = dot(rgb_m, luma_w);
+    float luma_nw = dot(sample_fxaa_srgb(suv + vec2(-texel.x, -texel.y), sky_lin, v_att, ao_factor), luma_w);
+    float luma_ne = dot(sample_fxaa_srgb(suv + vec2( texel.x, -texel.y), sky_lin, v_att, ao_factor), luma_w);
+    float luma_sw = dot(sample_fxaa_srgb(suv + vec2(-texel.x,  texel.y), sky_lin, v_att, ao_factor), luma_w);
+    float luma_se = dot(sample_fxaa_srgb(suv + vec2( texel.x,  texel.y), sky_lin, v_att, ao_factor), luma_w);
+
+    float luma_min = min(luma_m, min(min(luma_nw, luma_ne), min(luma_sw, luma_se)));
+    float luma_max = max(luma_m, max(max(luma_nw, luma_ne), max(luma_sw, luma_se)));
+    float luma_range = luma_max - luma_min;
+    if (luma_range < max(0.0312, luma_max * 0.125)) {
+        return rgb_m;
+    }
+
+    vec2 dir;
+    dir.x = -((luma_nw + luma_ne) - (luma_sw + luma_se));
+    dir.y =  ((luma_nw + luma_sw) - (luma_ne + luma_se));
+    float dir_reduce = max((luma_nw + luma_ne + luma_sw + luma_se) * 0.03125, 0.0078125);
+    float rcp_dir_min = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
+    dir = clamp(dir * rcp_dir_min, vec2(-8.0), vec2(8.0)) * texel;
+
+    vec3 rgb_a = 0.5 * (
+        sample_fxaa_srgb(suv + dir * (1.0 / 3.0 - 0.5), sky_lin, v_att, ao_factor) +
+        sample_fxaa_srgb(suv + dir * (2.0 / 3.0 - 0.5), sky_lin, v_att, ao_factor)
+    );
+    vec3 rgb_b = rgb_a * 0.5 + 0.25 * (
+        sample_fxaa_srgb(suv + dir * -0.5, sky_lin, v_att, ao_factor) +
+        sample_fxaa_srgb(suv + dir *  0.5, sky_lin, v_att, ao_factor)
+    );
+    float luma_b = dot(rgb_b, luma_w);
+    return (luma_b < luma_min || luma_b > luma_max) ? rgb_a : rgb_b;
+}
+
+void main() {
+    vec3 ray_dir = safe_unit(v_far.xyz / v_far.w - v_near.xyz / v_near.w);
+    vec3 sky_lin = eval_sky(ray_dir);
+    ivec2 max_xy = textureSize(u_scene, 0) - ivec2(1);
+    ivec2 src_xy = clamp(
+        ivec2(int(gl_FragCoord.x), int(v_height) - 1 - int(gl_FragCoord.y)),
+        ivec2(0),
+        max_xy
+    );
+    bool need_depth = u_ssao_dof.x > 0.0 || u_ssao_dof.w > 0.0;
+    float center_d = need_depth ? texelFetch(u_depth, src_xy, 0).r : 1.0;
+    float ao_factor = u_ssao_dof.x > 0.0
+        ? compute_ssao(src_xy, max_xy, v_scene_uv, center_d)
+        : 1.0;
+
+    vec3 lin;
+    if (u_post_extra.x > 0.0) {
+        vec2 ca_off = (v_scene_uv - 0.5) * (u_post_extra.x * 0.02);
+        vec4 dr = texture(u_scene, clamp(v_scene_uv + ca_off, vec2(0.0), vec2(1.0)));
+        vec4 dg = texture(u_scene, v_scene_uv);
+        vec4 db = texture(u_scene, clamp(v_scene_uv - ca_off, vec2(0.0), vec2(1.0)));
+        lin = vec3(
+            sky_lin.r * (1.0 - dr.a) + dr.r * ao_factor,
+            sky_lin.g * (1.0 - dg.a) + dg.g * ao_factor,
+            sky_lin.b * (1.0 - db.a) + db.b * ao_factor
+        );
+    } else {
+        vec4 data = texelFetch(u_scene, src_xy, 0);
+        lin = sky_lin * (1.0 - data.a) + data.rgb * ao_factor;
+    }
+
+    float center_coc = 0.0;
+    if (u_ssao_dof.w > 0.0) {
+        float center_z = linearize_depth(v_scene_uv, center_d);
+        center_coc = compute_coc(center_z);
+        lin = apply_dof(v_scene_uv, lin, sky_lin, center_z, center_coc);
+    }
+    if (u_post_params.x > 0.0) {
+        vec3 bloom = texture(u_bloom, v_scene_uv).rgb;
+        lin += bloom * (u_post_params.x * 0.45);
+    }
+
+    float v_att = 1.0;
     if (u_post_params.w > 0.0) {
         vec2 vq = v_uv * 2.0 - 1.0;
-        float v_att = clamp(1.0 - dot(vq, vq) * (0.45 * u_post_params.w), 0.0, 1.0);
-        mapped *= v_att;
+        v_att = clamp(1.0 - dot(vq, vq) * (0.45 * u_post_params.w), 0.0, 1.0);
     }
-    o_color = vec4(fast_iec_srgb(mapped), 1.0);
+
+    vec3 srgb = grade_and_tonemap(lin, v_att);
+    if (u_post_extra.w > 0.5 && center_coc <= 0.5) {
+        srgb = apply_fxaa(srgb, v_scene_uv, sky_lin, v_att, ao_factor);
+    }
+    o_color = vec4(srgb, 1.0);
+}
+";
+
+// GPU instanced 32-byte camera-facing soft-disc billboard particle shaders.
+const VS_PARTICLE_BILLBOARD: &str = r"#version 300 es
+precision highp float;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+uniform vec3 u_cam_right;
+uniform vec3 u_cam_up;
+layout(location = 0) in vec2 a_corner;
+layout(location = 1) in vec4 a_pos_size;
+layout(location = 2) in vec4 a_color;
+out vec2 v_quad_uv;
+out vec4 v_color;
+void main() {
+    float size = max(a_pos_size.w, 0.0);
+    vec3 world = a_pos_size.xyz
+        + u_cam_right * (a_corner.x * size)
+        + u_cam_up * (a_corner.y * size);
+    gl_Position = u_vp * vec4(world, 1.0);
+    v_quad_uv = a_corner;
+    v_color = a_color;
+}
+";
+
+const FS_PARTICLE_BILLBOARD: &str = r"#version 300 es
+precision highp float;
+in vec2 v_quad_uv;
+in vec4 v_color;
+out vec4 o_color;
+void main() {
+    float mask = 1.0 - smoothstep(0.08, 0.5, length(v_quad_uv));
+    float alpha = v_color.a * mask;
+    if (alpha < 0.01) { discard; }
+    o_color = vec4(v_color.rgb, alpha);
 }
 ";

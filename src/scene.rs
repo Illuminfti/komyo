@@ -409,9 +409,9 @@ pub enum TonemapMode {
     Reinhard = 3,
 }
 
-/// Scene lighting, analytic IBL, fog, sky, bloom, and post-processing settings.
+/// Scene lighting, analytic IBL, fog, sky, bloom, shadow, and post-processing settings.
 ///
-/// The default value leaves all Wave 6 extensions disabled so legacy scenes render
+/// The default value leaves all Wave 6 and Wave 8 extensions disabled so legacy scenes render
 /// bit-identically with zero extra shader work.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -438,6 +438,16 @@ pub struct EnvironmentConfig {
     pub exposure: f32,
     pub vignette: f32,
     pub chromatic_aberration: f32,
+    pub ssao_intensity: f32,
+    pub ssao_radius: f32,
+    pub dof_focus: f32,
+    pub dof_aperture: f32,
+    pub dof_max_blur: f32,
+    pub shadow_softness: f32,
+    pub saturation: f32,
+    pub contrast: f32,
+    pub temperature: f32,
+    pub fxaa: bool,
 }
 
 impl Default for EnvironmentConfig {
@@ -465,12 +475,22 @@ impl Default for EnvironmentConfig {
             exposure: 1.0,
             vignette: 0.0,
             chromatic_aberration: 0.0,
+            ssao_intensity: 0.0,
+            ssao_radius: 0.5,
+            dof_focus: 8.0,
+            dof_aperture: 0.0,
+            dof_max_blur: 4.0,
+            shadow_softness: 0.0,
+            saturation: 1.0,
+            contrast: 1.0,
+            temperature: 0.0,
+            fxaa: false,
         }
     }
 }
 
 impl EnvironmentConfig {
-    /// Returns `true` when all Wave 6 lighting, IBL, fog, sky, bloom, and post-FX
+    /// Returns `true` when all lighting, IBL, fog, sky, bloom, shadow, and post-FX
     /// extensions are off and the legacy renderer path should be used untouched.
     #[must_use]
     pub fn is_legacy_default(&self) -> bool {
@@ -478,11 +498,13 @@ impl EnvironmentConfig {
             && self.ambient_intensity <= 0.0
             && self.ibl_intensity <= 0.0
             && self.fog_mode == FogMode::None
+            && self.shadow_softness <= 0.0
             && !self.needs_finish_pro()
     }
 
     /// Returns `true` when the extended finish pass (procedural sky, bloom, alternate
-    /// tonemapper, custom exposure, vignette, or chromatic aberration) is required.
+    /// tonemapper, custom exposure, vignette, chromatic aberration, `SSAO`, depth of field,
+    /// color grading, or `FXAA`) is required.
     #[must_use]
     pub fn needs_finish_pro(&self) -> bool {
         self.sky_mode != SkyMode::Backdrop
@@ -491,6 +513,19 @@ impl EnvironmentConfig {
             || (self.exposure - 1.0).abs() > f32::EPSILON
             || self.vignette > 0.0
             || self.chromatic_aberration > 0.0
+            || self.ssao_intensity > 0.0
+            || self.dof_aperture > 0.0
+            || self.fxaa
+            || (self.saturation - 1.0).abs() > 1e-4
+            || (self.contrast - 1.0).abs() > 1e-4
+            || self.temperature.abs() > 1e-4
+    }
+
+    /// Returns `true` when the finish pass requires a resolved depth buffer
+    /// (screen-space ambient occlusion or depth of field).
+    #[must_use]
+    pub fn needs_depth_resolve(&self) -> bool {
+        self.ssao_intensity > 0.0 || self.dof_aperture > 0.0
     }
 
     /// Return a unit sun direction vector for procedural sky rendering.
@@ -556,6 +591,22 @@ impl EnvironmentConfig {
             ensure!(
                 self.fog_far > self.fog_near,
                 "linear fog requires fog_far > fog_near"
+            );
+        }
+        for (name, val, min, max) in [
+            ("ssao_intensity", self.ssao_intensity, 0.0, 2.0),
+            ("ssao_radius", self.ssao_radius, 0.05, 5.0),
+            ("dof_focus", self.dof_focus, 0.1, 500.0),
+            ("dof_aperture", self.dof_aperture, 0.0, 1.0),
+            ("dof_max_blur", self.dof_max_blur, 0.0, 12.0),
+            ("shadow_softness", self.shadow_softness, 0.0, 4.0),
+            ("saturation", self.saturation, 0.0, 2.5),
+            ("contrast", self.contrast, 0.5, 2.0),
+            ("temperature", self.temperature, -1.0, 1.0),
+        ] {
+            ensure!(
+                val.is_finite() && (min..=max).contains(&val),
+                "{name} must be in {min}..={max}"
             );
         }
         Ok(())
@@ -1091,6 +1142,169 @@ mod tests {
             0.4,
         );
         assert!(bad_spot.validate().is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn environment_post_fx_shadow_controls_invariants_and_validation() {
+        let def = EnvironmentConfig::default();
+        assert!(def.is_legacy_default());
+        assert!(!def.needs_finish_pro());
+        assert!(!def.needs_depth_resolve());
+        def.validate().unwrap();
+
+        // Legacy JSON without Wave 8 fields deserializes with exact backward-compatible defaults.
+        let legacy: EnvironmentConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy, def);
+        assert!(legacy.is_legacy_default());
+        assert!(!legacy.needs_finish_pro());
+        assert!(!legacy.needs_depth_resolve());
+
+        // Shadow softness alone disables legacy default without forcing FinishPro or depth resolve.
+        let soft = EnvironmentConfig {
+            shadow_softness: 1.5,
+            ..EnvironmentConfig::default()
+        };
+        assert!(!soft.is_legacy_default());
+        assert!(!soft.needs_finish_pro());
+        assert!(!soft.needs_depth_resolve());
+        soft.validate().unwrap();
+
+        // Each FinishPro trigger activates FinishPro; only SSAO and DoF require depth resolve.
+        for (cfg, expects_depth) in [
+            (
+                EnvironmentConfig {
+                    ssao_intensity: 0.75,
+                    ..EnvironmentConfig::default()
+                },
+                true,
+            ),
+            (
+                EnvironmentConfig {
+                    dof_aperture: 0.25,
+                    ..EnvironmentConfig::default()
+                },
+                true,
+            ),
+            (
+                EnvironmentConfig {
+                    fxaa: true,
+                    ..EnvironmentConfig::default()
+                },
+                false,
+            ),
+            (
+                EnvironmentConfig {
+                    saturation: 1.25,
+                    ..EnvironmentConfig::default()
+                },
+                false,
+            ),
+            (
+                EnvironmentConfig {
+                    contrast: 1.15,
+                    ..EnvironmentConfig::default()
+                },
+                false,
+            ),
+            (
+                EnvironmentConfig {
+                    temperature: -0.2,
+                    ..EnvironmentConfig::default()
+                },
+                false,
+            ),
+        ] {
+            cfg.validate().unwrap();
+            assert!(!cfg.is_legacy_default());
+            assert!(cfg.needs_finish_pro());
+            assert_eq!(cfg.needs_depth_resolve(), expects_depth);
+        }
+
+        // Full Wave 8 JSON roundtrip.
+        let full = EnvironmentConfig {
+            ssao_intensity: 0.8,
+            ssao_radius: 1.2,
+            dof_focus: 12.0,
+            dof_aperture: 0.35,
+            dof_max_blur: 6.0,
+            shadow_softness: 2.0,
+            saturation: 1.15,
+            contrast: 1.1,
+            temperature: 0.15,
+            fxaa: true,
+            ..EnvironmentConfig::default()
+        };
+        full.validate().unwrap();
+        let json = serde_json::to_string(&full).unwrap();
+        let roundtrip: EnvironmentConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, full);
+
+        // Reject out-of-range and non-finite values for all new scalar fields.
+        for bad in [
+            EnvironmentConfig {
+                ssao_intensity: -0.1,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                ssao_intensity: 2.5,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                ssao_radius: 0.01,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                ssao_radius: 5.5,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                dof_focus: 0.05,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                dof_focus: 501.0,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                dof_aperture: 1.2,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                dof_max_blur: -1.0,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                dof_max_blur: 13.0,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                shadow_softness: 4.5,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                saturation: 3.0,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                contrast: 0.4,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                contrast: 2.1,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                temperature: -1.1,
+                ..EnvironmentConfig::default()
+            },
+            EnvironmentConfig {
+                temperature: f32::NAN,
+                ..EnvironmentConfig::default()
+            },
+        ] {
+            assert!(bad.validate().is_err());
+        }
     }
 
     #[test]

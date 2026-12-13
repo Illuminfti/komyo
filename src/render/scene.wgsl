@@ -28,6 +28,11 @@ struct EnvBlock {
     sun_tonemap: vec4f,
     post_fx: vec4f,
     post_extra: vec4f,
+    cam_right_shadow: vec4f,
+    cam_up_fxaa: vec4f,
+    ssao_dof: vec4f,
+    grade_dof: vec4f,
+    depth_flags: vec4f,
     lights: array<GpuLight, 16>,
 }
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -89,15 +94,35 @@ fn uv(p:vec2f, i:u32) -> vec2f {
 @fragment fn fs_shadow(v: ShadowOut) {
     if textureSample(base_map,linear_sampler,v.uv).a * v.alpha < mat.options.z { discard; }
 }
-fn visibility(p:vec3f) -> f32 {
-    let q = (frame.light_vp*vec4f(p,1.)).xyz;
-    let coord = q.xy*vec2f(0.5,-0.5)+0.5;
-    var value = 0.;
-    for(var i=0;i<4;i++){
-        let delta = (vec2f(f32(i%2),f32(i/2))-0.5)/1024.;
-        value += textureSampleCompareLevel(shadow_map,comparison,coord+delta,q.z-0.00055);
+fn ign(pos: vec2f) -> f32 {
+    return fract(52.9829189 * fract(dot(pos, vec2f(0.06711056, 0.00583715))));
+}
+
+fn visibility(p: vec3f, frag_xy: vec2f) -> f32 {
+    let q = (frame.light_vp * vec4f(p, 1.)).xyz;
+    let coord = q.xy * vec2f(0.5, -0.5) + 0.5;
+    let in_bounds = all(abs(q.xy) < vec2f(0.998)) && q.z < 1. && q.z > 0.;
+    let softness = env.cam_right_shadow.w;
+    if softness <= 0.001 {
+        var value = 0.;
+        for (var i = 0; i < 4; i++) {
+            let delta = (vec2f(f32(i % 2), f32(i / 2)) - 0.5) / 1024.;
+            value += textureSampleCompareLevel(shadow_map, comparison, coord + delta, q.z - 0.00055);
+        }
+        return select(1., value * 0.25, in_bounds);
     }
-    return select(1.,value*0.25,all(abs(q.xy)<vec2f(0.998)) && q.z<1. && q.z>0.);
+    let rot = ign(frag_xy) * 6.2831853;
+    let radius_uv = (softness * 2.5) / 1024.0;
+    let bias = 0.00055 + softness * 0.00035;
+    var sum = 0.0;
+    for (var i = 0; i < 12; i++) {
+        let r = sqrt((f32(i) + 0.5) / 12.0);
+        let theta = f32(i) * 2.39996323 + rot;
+        let offset = vec2f(cos(theta), sin(theta)) * (r * radius_uv);
+        let sample_uv = clamp(coord + offset, vec2f(0.0), vec2f(1.0));
+        sum += textureSampleCompareLevel(shadow_map, comparison, sample_uv, q.z - bias);
+    }
+    return select(1.0, sum / 12.0, in_bounds);
 }
 fn studio(r:vec3f, blur:f32) -> vec3f {
     // Smooth-edged softboxes give curved metal a readable profile in motion.
@@ -282,7 +307,7 @@ fn apply_fog(rgb: vec3f, world_pos: vec3f) -> vec3f {
     let rough = clamp(mr.g*mat.options.y,0.065,1.);
     let metal = clamp(mr.b*mat.options.x,0.,1.);
     let nv = max(0.001,saturate(dot(n,view)));
-    let shadow = visibility(v.world);
+    let shadow = visibility(v.world, v.clip.xy);
     let mode = frame.eye.w;
 
     // Fast bit-identical Wave 5 legacy path when Wave 6 lights/IBL/physical extensions are off.
@@ -592,4 +617,39 @@ fn textured(v: TexturedIn, p: vec3f) -> TexturedOut {
     let alpha = mat.base.a*c.a;
     if alpha<mat.options.z { discard; }
     return vec4f(c.rgb*mat.base.rgb,select(1.,alpha,mat.flags.y>0.5));
+}
+
+struct ParticleOut {
+    @builtin(position) clip: vec4f,
+    @location(0) quad_uv: vec2f,
+    @location(1) color: vec4f,
+}
+
+@vertex fn vs_particle(
+    @builtin(vertex_index) vid: u32,
+    @location(0) pos_size: vec4f,
+    @location(1) color: vec4f,
+) -> ParticleOut {
+    var corners = array<vec2f, 6>(
+        vec2f(-0.5, -0.5),
+        vec2f( 0.5, -0.5),
+        vec2f( 0.5,  0.5),
+        vec2f(-0.5, -0.5),
+        vec2f( 0.5,  0.5),
+        vec2f(-0.5,  0.5),
+    );
+    let corner = corners[vid % 6u];
+    let cam_right = env.cam_right_shadow.xyz;
+    let cam_up = env.cam_up_fxaa.xyz;
+    let world = pos_size.xyz + (cam_right * corner.x + cam_up * corner.y) * pos_size.w;
+    return ParticleOut(frame.vp * vec4f(world, 1.0), corner, color);
+}
+
+@fragment fn fs_particle(v: ParticleOut) -> @location(0) vec4f {
+    let soft = smoothstep(0.5, 0.08, length(v.quad_uv));
+    let alpha = saturate(v.color.a) * soft;
+    if alpha < 0.01 {
+        discard;
+    }
+    return vec4f(max(v.color.rgb, vec3f(0.0)), alpha);
 }

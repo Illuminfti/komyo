@@ -3,8 +3,10 @@
 //! Operates directly on [`crate::Geometry`] with zero external dependencies and
 //! zero GPU/browser coupling.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
+use anyhow::{Result, bail, ensure};
 use glam::{DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +21,28 @@ const DEGEN_DOUBLE_AREA_SQ: f64 = 1e-24;
 const CELL_WIDTH_FACTOR: f64 = 2.5;
 /// Maximum safe coordinate magnitude in cell units before clamping to `i64`.
 const MAX_CELL_COORD: f64 = 9.0e15;
+/// Maximum triangle count permitted by [`subdivide_mesh`].
+const MAX_SUBDIV_TRIANGLES: usize = 500_000;
+/// Minimum simplification ratio accepted by [`simplify_mesh`].
+const MIN_SIMPLIFY_RATIO: f32 = 0.05;
+/// Minimum dot product between old and new face normals allowed during QEM edge collapse.
+const QEM_MIN_NORMAL_DOT: f64 = 0.1;
+/// Weight multiplier applied to boundary constraint planes during QEM simplification.
+const QEM_BOUNDARY_WEIGHT: f64 = 100.0;
+/// Maximum number of triangles stored in a single SDF BVH leaf node.
+const SDF_BVH_LEAF_SIZE: usize = 4;
+/// Fixed traversal stack capacity for iterative SDF BVH distance queries.
+const SDF_BVH_STACK_CAP: usize = 64;
+/// Six right-handed Kuhn / Freudenthal tetrahedra decomposing a unit cube along the
+/// `(0,0,0) -> (1,1,1)` main diagonal so all opposing cube faces share identical diagonals.
+const MARCH_TETS: [[usize; 4]; 6] = [
+    [0, 1, 3, 7],
+    [0, 5, 1, 7],
+    [0, 3, 2, 7],
+    [0, 2, 6, 7],
+    [0, 4, 5, 7],
+    [0, 6, 4, 7],
+];
 
 /// Manifold topology and geometric summary for a [`Geometry`] mesh.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -619,6 +643,1814 @@ pub fn normalize_scale_mesh(mesh: &Geometry, target_extent: f32) -> Geometry {
     out
 }
 
+#[inline]
+#[allow(clippy::cast_precision_loss)]
+fn usize_to_f64(value: usize) -> f64 {
+    value as f64
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn f64_to_isize(value: f64) -> isize {
+    value as isize
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn f64_to_usize_nonneg(value: f64) -> usize {
+    value.max(0.0) as usize
+}
+
+#[inline]
+fn usize_to_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+fn adaptive_weld_eps(geom: &Geometry) -> f64 {
+    if let Some((min_d, max_d)) = finite_aabb_f64(&geom.vertices) {
+        let ext = max_d - min_d;
+        let max_ext = ext.x.max(ext.y).max(ext.z);
+        DEFAULT_MANIFOLD_EPS.max(max_ext * 1e-6)
+    } else {
+        DEFAULT_MANIFOLD_EPS
+    }
+}
+
+fn validate_mesh_input(geom: &Geometry, op_name: &str) -> Result<()> {
+    ensure!(
+        !geom.vertices.is_empty() && geom.indices.len() >= 3,
+        "{op_name} requires at least one triangle"
+    );
+    ensure!(
+        geom.indices.len().is_multiple_of(3),
+        "{op_name} index buffer length must be a multiple of 3"
+    );
+    let vcount = geom.vertices.len();
+    ensure!(
+        geom.vertices.iter().all(|v| position_is_finite(v.position)),
+        "{op_name} received non-finite vertex positions"
+    );
+    ensure!(
+        geom.indices.iter().all(|&idx| (idx as usize) < vcount),
+        "{op_name} received out-of-bounds triangle index"
+    );
+    Ok(())
+}
+
+/// Symmetric 4x4 error quadric stored in upper-triangular form:
+/// `[a00, a01, a02, a03, a11, a12, a13, a22, a23, a33]`.
+#[derive(Clone, Copy, Debug, Default)]
+struct SymQuadric([f64; 10]);
+
+impl SymQuadric {
+    fn from_plane(normal: DVec3, point: DVec3, weight: f64) -> Self {
+        let offset = -normal.dot(point);
+        let (nx, ny, nz) = (normal.x, normal.y, normal.z);
+        Self([
+            weight * nx * nx,
+            weight * nx * ny,
+            weight * nx * nz,
+            weight * nx * offset,
+            weight * ny * ny,
+            weight * ny * nz,
+            weight * ny * offset,
+            weight * nz * nz,
+            weight * nz * offset,
+            weight * offset * offset,
+        ])
+    }
+
+    fn add(&self, other: &Self) -> Self {
+        let mut out = [0.0; 10];
+        for ((dst, &lhs), &rhs) in out.iter_mut().zip(&self.0).zip(&other.0) {
+            *dst = lhs + rhs;
+        }
+        Self(out)
+    }
+
+    fn evaluate(&self, pos: DVec3) -> f64 {
+        let q = &self.0;
+        let (px, py, pz) = (pos.x, pos.y, pos.z);
+        q[0] * px * px
+            + 2.0 * q[1] * px * py
+            + 2.0 * q[2] * px * pz
+            + 2.0 * q[3] * px
+            + q[4] * py * py
+            + 2.0 * q[5] * py * pz
+            + 2.0 * q[6] * py
+            + q[7] * pz * pz
+            + 2.0 * q[8] * pz
+            + q[9]
+    }
+
+    fn solve_optimal(&self) -> Option<DVec3> {
+        let q = &self.0;
+        let c00 = q[4] * q[7] - q[5] * q[5];
+        let c01 = q[2] * q[5] - q[1] * q[7];
+        let c02 = q[1] * q[5] - q[2] * q[4];
+        let c11 = q[0] * q[7] - q[2] * q[2];
+        let c12 = q[1] * q[2] - q[0] * q[5];
+        let c22 = q[0] * q[4] - q[1] * q[1];
+        let det = q[0] * c00 + q[1] * c01 + q[2] * c02;
+        let scale = q[0].abs().max(q[4].abs()).max(q[7].abs());
+        if scale <= 1e-18 || det.abs() <= 1e-12 * scale * scale * scale {
+            return None;
+        }
+        let inv_det = -1.0 / det;
+        let sol = DVec3::new(
+            (c00 * q[3] + c01 * q[6] + c02 * q[8]) * inv_det,
+            (c01 * q[3] + c11 * q[6] + c12 * q[8]) * inv_det,
+            (c02 * q[3] + c12 * q[6] + c22 * q[8]) * inv_det,
+        );
+        sol.is_finite().then_some(sol)
+    }
+
+    fn best_on_segment(&self, p0: DVec3, p1: DVec3) -> (DVec3, f64, f64) {
+        let mid = (p0 + p1) * 0.5;
+        let mut best_pos = p0;
+        let mut best_t = 0.0;
+        let mut best_err = self.evaluate(p0).max(0.0);
+
+        for (cand_pos, cand_t) in [(p1, 1.0), (mid, 0.5)] {
+            let err = self.evaluate(cand_pos).max(0.0);
+            if err < best_err {
+                best_pos = cand_pos;
+                best_t = cand_t;
+                best_err = err;
+            }
+        }
+
+        let dir = p1 - p0;
+        let q = &self.0;
+        let ad_x = q[0] * dir.x + q[1] * dir.y + q[2] * dir.z;
+        let ad_y = q[1] * dir.x + q[4] * dir.y + q[5] * dir.z;
+        let ad_z = q[2] * dir.x + q[5] * dir.y + q[7] * dir.z;
+        let quad_c2 = dir.x * ad_x + dir.y * ad_y + dir.z * ad_z;
+        if quad_c2 > 1e-18 {
+            let g0_x = q[0] * p0.x + q[1] * p0.y + q[2] * p0.z + q[3];
+            let g0_y = q[1] * p0.x + q[4] * p0.y + q[5] * p0.z + q[6];
+            let g0_z = q[2] * p0.x + q[5] * p0.y + q[7] * p0.z + q[8];
+            let quad_c1 = dir.x * g0_x + dir.y * g0_y + dir.z * g0_z;
+            let t_opt = (-quad_c1 / quad_c2).clamp(0.0, 1.0);
+            let p_opt = p0 + dir * t_opt;
+            let err = self.evaluate(p_opt).max(0.0);
+            if err < best_err {
+                best_pos = p_opt;
+                best_t = t_opt;
+                best_err = err;
+            }
+        }
+
+        (best_pos, best_t, best_err)
+    }
+}
+
+fn optimal_collapse_point(
+    quadric: &SymQuadric,
+    p0: DVec3,
+    p1: DVec3,
+    b0: bool,
+    b1: bool,
+) -> (DVec3, f64, f64) {
+    if b0 && !b1 {
+        return (p0, 0.0, quadric.evaluate(p0).max(0.0));
+    }
+    if !b0 && b1 {
+        return (p1, 1.0, quadric.evaluate(p1).max(0.0));
+    }
+    let (mut best_pos, mut best_t, mut best_err) = quadric.best_on_segment(p0, p1);
+    if !b0
+        && !b1
+        && let Some(opt) = quadric.solve_optimal()
+    {
+        let mid = (p0 + p1) * 0.5;
+        let dir = p1 - p0;
+        let len_sq = dir.length_squared();
+        if opt.distance_squared(mid) <= 4.0 * len_sq.max(1e-12) {
+            let opt_err = quadric.evaluate(opt).max(0.0);
+            if opt_err < best_err {
+                best_pos = opt;
+                best_t = if len_sq > 1e-24 {
+                    ((opt - p0).dot(dir) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                best_err = opt_err;
+            }
+        }
+    }
+    (best_pos, best_t, best_err)
+}
+
+struct QemVertex {
+    pos: DVec3,
+    uv: [f64; 2],
+    color: [f64; 4],
+    quadric: SymQuadric,
+    version: u32,
+    alive: bool,
+    boundary: bool,
+    faces: Vec<usize>,
+}
+
+struct QemFace {
+    verts: [u32; 3],
+    alive: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CollapseCandidate {
+    cost: f64,
+    u: u32,
+    v: u32,
+    ver_u: u32,
+    ver_v: u32,
+    pos: DVec3,
+    t: f64,
+}
+
+impl PartialEq for CollapseCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cost.total_cmp(&other.cost) == Ordering::Equal
+            && self.u == other.u
+            && self.v == other.v
+    }
+}
+
+impl Eq for CollapseCandidate {}
+
+impl PartialOrd for CollapseCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CollapseCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse ordering so BinaryHeap pops the smallest cost first.
+        other
+            .cost
+            .total_cmp(&self.cost)
+            .then_with(|| other.u.cmp(&self.u))
+            .then_with(|| other.v.cmp(&self.v))
+    }
+}
+
+struct QemMesh {
+    verts: Vec<QemVertex>,
+    faces: Vec<QemFace>,
+    active_tris: usize,
+    is_closed: bool,
+}
+
+impl QemMesh {
+    fn from_welded(mesh: &Geometry) -> Self {
+        let mut verts: Vec<QemVertex> = mesh
+            .vertices
+            .iter()
+            .map(|v| QemVertex {
+                pos: vertex_dvec3(v),
+                uv: [f64::from(v.uv[0]), f64::from(v.uv[1])],
+                color: [
+                    f64::from(v.color[0]),
+                    f64::from(v.color[1]),
+                    f64::from(v.color[2]),
+                    f64::from(v.color[3]),
+                ],
+                quadric: SymQuadric::default(),
+                version: 0,
+                alive: true,
+                boundary: false,
+                faces: Vec::new(),
+            })
+            .collect();
+
+        let tri_count = mesh.indices.len() / 3;
+        let mut faces = Vec::with_capacity(tri_count);
+        let mut edge_faces: HashMap<(u32, u32), (u32, usize)> =
+            HashMap::with_capacity(tri_count.saturating_mul(3) / 2);
+
+        for tri in mesh.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
+            let p0 = verts[i0 as usize].pos;
+            let p1 = verts[i1 as usize].pos;
+            let p2 = verts[i2 as usize].pos;
+            let cross = (p1 - p0).cross(p2 - p0);
+            let area2 = cross.length();
+            if !area2.is_finite() || area2 <= 1e-12 {
+                continue;
+            }
+            let face_idx = faces.len();
+            faces.push(QemFace {
+                verts: [i0, i1, i2],
+                alive: true,
+            });
+            let normal = cross / area2;
+            let face_q = SymQuadric::from_plane(normal, p0, (0.5 * area2).max(1e-12));
+            for vid in [i0, i1, i2] {
+                let vert = &mut verts[vid as usize];
+                vert.quadric = vert.quadric.add(&face_q);
+                vert.faces.push(face_idx);
+            }
+            for (ea, eb) in [(i0, i1), (i1, i2), (i2, i0)] {
+                let entry = edge_faces
+                    .entry(undirected_edge(ea, eb))
+                    .or_insert((0, face_idx));
+                entry.0 = entry.0.saturating_add(1);
+            }
+        }
+
+        let active_tris = faces.len();
+        let mut qem = Self {
+            verts,
+            faces,
+            active_tris,
+            is_closed: active_tris > 0,
+        };
+        qem.apply_boundary_quadrics(&edge_faces);
+        qem
+    }
+
+    fn apply_boundary_quadrics(&mut self, edge_faces: &HashMap<(u32, u32), (u32, usize)>) {
+        for (&(ea, eb), &(count, face_idx)) in edge_faces {
+            if count == 1 {
+                self.is_closed = false;
+                self.verts[ea as usize].boundary = true;
+                self.verts[eb as usize].boundary = true;
+                let fv = self.faces[face_idx].verts;
+                let p0 = self.verts[fv[0] as usize].pos;
+                let p1 = self.verts[fv[1] as usize].pos;
+                let p2 = self.verts[fv[2] as usize].pos;
+                let cross = (p1 - p0).cross(p2 - p0);
+                let area2 = cross.length();
+                if area2 > 1e-12 {
+                    let face_n = cross / area2;
+                    let pa = self.verts[ea as usize].pos;
+                    let pb = self.verts[eb as usize].pos;
+                    let edge_dir = (pb - pa).normalize_or_zero();
+                    let perp = edge_dir.cross(face_n);
+                    if perp.length_squared() > 1e-18 {
+                        let bq = SymQuadric::from_plane(
+                            perp.normalize(),
+                            pa,
+                            QEM_BOUNDARY_WEIGHT * (0.5 * area2).max(1e-6),
+                        );
+                        self.verts[ea as usize].quadric = self.verts[ea as usize].quadric.add(&bq);
+                        self.verts[eb as usize].quadric = self.verts[eb as usize].quadric.add(&bq);
+                    }
+                }
+            } else if count != 2 {
+                self.is_closed = false;
+            }
+        }
+    }
+
+    fn make_candidate(&self, vert_a: u32, vert_b: u32) -> CollapseCandidate {
+        let (u, v) = undirected_edge(vert_a, vert_b);
+        let vu = &self.verts[u as usize];
+        let vv = &self.verts[v as usize];
+        let q_sum = vu.quadric.add(&vv.quadric);
+        let (pos, interp, cost) =
+            optimal_collapse_point(&q_sum, vu.pos, vv.pos, vu.boundary, vv.boundary);
+        CollapseCandidate {
+            cost,
+            u,
+            v,
+            ver_u: vu.version,
+            ver_v: vv.version,
+            pos,
+            t: interp,
+        }
+    }
+
+    fn collect_neighbors(&self, vid: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        for &fidx in &self.verts[vid as usize].faces {
+            if !self.faces[fidx].alive {
+                continue;
+            }
+            for other in self.faces[fidx].verts {
+                if other != vid && !out.contains(&other) {
+                    out.push(other);
+                }
+            }
+        }
+        out
+    }
+
+    fn check_link_condition(&self, u: u32, v: u32, shared: &[usize]) -> Option<Vec<u32>> {
+        let mut opps = Vec::with_capacity(shared.len());
+        for &sf in shared {
+            let opp = self.faces[sf]
+                .verts
+                .into_iter()
+                .find(|&w| w != u && w != v)?;
+            if opps.contains(&opp) {
+                return None;
+            }
+            opps.push(opp);
+        }
+        let u_nbs = self.collect_neighbors(u);
+        let v_nbs = self.collect_neighbors(v);
+        let mut common_count = 0_usize;
+        for &nb in &u_nbs {
+            if v_nbs.contains(&nb) {
+                if !opps.contains(&nb) {
+                    return None;
+                }
+                common_count += 1;
+            }
+        }
+        (common_count == opps.len()).then_some(opps)
+    }
+
+    fn try_collapse(&mut self, cand: CollapseCandidate) -> Option<Vec<u32>> {
+        let (u, v) = (cand.u, cand.v);
+        if u == v {
+            return None;
+        }
+        let vu = &self.verts[u as usize];
+        let vv = &self.verts[v as usize];
+        if !vu.alive || !vv.alive || vu.version != cand.ver_u || vv.version != cand.ver_v {
+            return None;
+        }
+        let both_boundary = vu.boundary && vv.boundary;
+
+        let mut shared = Vec::new();
+        let mut u_only = Vec::new();
+        for &fidx in &self.verts[u as usize].faces {
+            if !self.faces[fidx].alive {
+                continue;
+            }
+            if self.faces[fidx].verts.contains(&v) {
+                shared.push(fidx);
+            } else {
+                u_only.push(fidx);
+            }
+        }
+        if shared.is_empty() || shared.len() > 2 || (both_boundary && shared.len() != 1) {
+            return None;
+        }
+
+        let mut v_only = Vec::new();
+        for &fidx in &self.verts[v as usize].faces {
+            if self.faces[fidx].alive && !self.faces[fidx].verts.contains(&u) {
+                v_only.push(fidx);
+            }
+        }
+
+        let opps = self.check_link_condition(u, v, &shared)?;
+        if !self.check_no_duplicate_or_flip(u, v, &u_only, &v_only, cand.pos) {
+            return None;
+        }
+
+        self.commit_collapse(cand, &shared, &v_only, &opps);
+        Some(self.collect_neighbors(u))
+    }
+
+    fn check_no_duplicate_or_flip(
+        &self,
+        u: u32,
+        v: u32,
+        u_only: &[usize],
+        v_only: &[usize],
+        new_pos: DVec3,
+    ) -> bool {
+        for &uf in u_only {
+            let (ua, ub) = opposite_pair(self.faces[uf].verts, u);
+            let u_edge = undirected_edge(ua, ub);
+            for &vf in v_only {
+                let (va, vb) = opposite_pair(self.faces[vf].verts, v);
+                if u_edge == undirected_edge(va, vb) {
+                    return false;
+                }
+            }
+        }
+        for &fidx in u_only.iter().chain(v_only) {
+            let fv = self.faces[fidx].verts;
+            let p0 = self.verts[fv[0] as usize].pos;
+            let p1 = self.verts[fv[1] as usize].pos;
+            let p2 = self.verts[fv[2] as usize].pos;
+            let old_n = (p1 - p0).cross(p2 - p0);
+            let q0 = if fv[0] == u || fv[0] == v {
+                new_pos
+            } else {
+                p0
+            };
+            let q1 = if fv[1] == u || fv[1] == v {
+                new_pos
+            } else {
+                p1
+            };
+            let q2 = if fv[2] == u || fv[2] == v {
+                new_pos
+            } else {
+                p2
+            };
+            let new_n = (q1 - q0).cross(q2 - q0);
+            if !new_n.is_finite() || new_n.length_squared() <= 1e-14 {
+                return false;
+            }
+            if old_n.length_squared() > DEGEN_DOUBLE_AREA_SQ
+                && old_n.normalize().dot(new_n.normalize()) <= QEM_MIN_NORMAL_DOT
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn commit_collapse(
+        &mut self,
+        cand: CollapseCandidate,
+        shared: &[usize],
+        v_only: &[usize],
+        opps: &[u32],
+    ) {
+        let (u, v, t) = (cand.u, cand.v, cand.t);
+        let one_minus_t = 1.0 - t;
+        let vv_uv = self.verts[v as usize].uv;
+        let vv_color = self.verts[v as usize].color;
+        let vv_quadric = self.verts[v as usize].quadric;
+        let vv_bound = self.verts[v as usize].boundary;
+
+        let vu = &mut self.verts[u as usize];
+        vu.pos = cand.pos;
+        vu.uv = [
+            vu.uv[0] * one_minus_t + vv_uv[0] * t,
+            vu.uv[1] * one_minus_t + vv_uv[1] * t,
+        ];
+        for (dst, src) in vu.color.iter_mut().zip(vv_color) {
+            *dst = *dst * one_minus_t + src * t;
+        }
+        vu.quadric = vu.quadric.add(&vv_quadric);
+        vu.boundary |= vv_bound;
+        vu.version = vu.version.wrapping_add(1);
+
+        self.verts[v as usize].alive = false;
+        self.verts[v as usize].faces.clear();
+
+        for (&sf, &opp) in shared.iter().zip(opps) {
+            self.faces[sf].alive = false;
+            self.active_tris = self.active_tris.saturating_sub(1);
+            self.verts[opp as usize].faces.retain(|&idx| idx != sf);
+        }
+        self.verts[u as usize]
+            .faces
+            .retain(|&idx| self.faces[idx].alive);
+
+        for &vf in v_only {
+            for slot in &mut self.faces[vf].verts {
+                if *slot == v {
+                    *slot = u;
+                }
+            }
+            self.verts[u as usize].faces.push(vf);
+        }
+    }
+
+    fn into_geometry(self) -> Geometry {
+        let mut remap = vec![u32::MAX; self.verts.len()];
+        let mut vertices = Vec::with_capacity(self.verts.len());
+        let mut indices = Vec::with_capacity(self.active_tris.saturating_mul(3));
+
+        for face in &self.faces {
+            if !face.alive {
+                continue;
+            }
+            for vid in face.verts {
+                let slot = &mut remap[vid as usize];
+                let out_idx = if *slot == u32::MAX {
+                    let assigned = usize_to_u32(vertices.len());
+                    *slot = assigned;
+                    let vert = &self.verts[vid as usize];
+                    vertices.push(Vertex {
+                        position: [
+                            f64_to_f32(vert.pos.x),
+                            f64_to_f32(vert.pos.y),
+                            f64_to_f32(vert.pos.z),
+                        ],
+                        normal: [0.0, 1.0, 0.0],
+                        uv: [f64_to_f32(vert.uv[0]), f64_to_f32(vert.uv[1])],
+                        color: [
+                            f64_to_f32(vert.color[0]),
+                            f64_to_f32(vert.color[1]),
+                            f64_to_f32(vert.color[2]),
+                            f64_to_f32(vert.color[3]),
+                        ],
+                    });
+                    assigned
+                } else {
+                    *slot
+                };
+                indices.push(out_idx);
+            }
+        }
+
+        recompute_normals(&Geometry { vertices, indices })
+    }
+}
+
+#[inline]
+fn opposite_pair(tri: [u32; 3], excluded: u32) -> (u32, u32) {
+    if tri[0] == excluded {
+        (tri[1], tri[2])
+    } else if tri[1] == excluded {
+        (tri[2], tri[0])
+    } else {
+        (tri[0], tri[1])
+    }
+}
+
+/// Simplify `geom` via Garland-Heckbert Quadric Error Metric (QEM) edge-collapse decimation.
+///
+/// `target_ratio` is clamped to `0.05..=1.0`. Boundary edges are constrained, normal flips
+/// and non-manifold collapses are rejected via the link condition, UVs and vertex colors are
+/// interpolated, and smooth area-weighted normals are recomputed.
+///
+/// # Errors
+/// Returns an error if `geom` has no triangles, contains non-finite positions or invalid
+/// indices, or if `target_ratio` is non-finite.
+pub fn simplify_mesh(geom: &Geometry, target_ratio: f32) -> Result<Geometry> {
+    validate_mesh_input(geom, "simplify_mesh")?;
+    ensure!(
+        target_ratio.is_finite(),
+        "simplify_mesh target_ratio must be finite"
+    );
+    let ratio = target_ratio.clamp(MIN_SIMPLIFY_RATIO, 1.0);
+    if ratio >= 1.0 - f32::EPSILON {
+        return Ok(geom.clone());
+    }
+
+    let eps = adaptive_weld_eps(geom);
+    let welded = weld(geom, f64_to_f32(eps));
+    ensure!(
+        welded.indices.len() >= 3,
+        "simplify_mesh input contains only degenerate triangles"
+    );
+
+    let mut qem = QemMesh::from_welded(&welded);
+    let start_tris = qem.active_tris;
+    let min_tris = if qem.is_closed { 4 } else { 1 };
+    let target_tris = f64_to_usize_nonneg((usize_to_f64(start_tris) * f64::from(ratio)).round())
+        .clamp(min_tris.min(start_tris), start_tris);
+
+    if qem.active_tris <= target_tris {
+        return Ok(qem.into_geometry());
+    }
+
+    let mut heap = BinaryHeap::with_capacity(start_tris.saturating_mul(3) / 2);
+    let mut seen_edges = HashSet::with_capacity(start_tris.saturating_mul(3) / 2);
+    for face in &qem.faces {
+        let [a, b, c] = face.verts;
+        for (ea, eb) in [(a, b), (b, c), (c, a)] {
+            let key = undirected_edge(ea, eb);
+            if seen_edges.insert(key) {
+                heap.push(qem.make_candidate(key.0, key.1));
+            }
+        }
+    }
+
+    while qem.active_tris > target_tris {
+        let Some(cand) = heap.pop() else {
+            break;
+        };
+        if let Some(neighbors) = qem.try_collapse(cand) {
+            for nb in neighbors {
+                heap.push(qem.make_candidate(cand.u, nb));
+            }
+        }
+    }
+
+    Ok(qem.into_geometry())
+}
+
+#[derive(Clone, Copy)]
+struct SubdivEdge {
+    count: u32,
+    opp0: u32,
+    opp1: u32,
+    mid_idx: u32,
+}
+
+fn loop_subdivide_once(mesh: &Geometry) -> Geometry {
+    let n_verts = mesh.vertices.len();
+    let n_tris = mesh.indices.len() / 3;
+    let mut edges: HashMap<(u32, u32), SubdivEdge> =
+        HashMap::with_capacity(n_tris.saturating_mul(3) / 2);
+
+    for tri in mesh.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
+        for (ea, eb, opp) in [(i0, i1, i2), (i1, i2, i0), (i2, i0, i1)] {
+            let key = undirected_edge(ea, eb);
+            let entry = edges.entry(key).or_insert(SubdivEdge {
+                count: 0,
+                opp0: opp,
+                opp1: opp,
+                mid_idx: u32::MAX,
+            });
+            if entry.count == 0 {
+                entry.opp0 = opp;
+            } else if entry.count == 1 {
+                entry.opp1 = opp;
+            }
+            entry.count = entry.count.saturating_add(1);
+        }
+    }
+
+    let mut neighbors: Vec<Vec<u32>> = vec![Vec::new(); n_verts];
+    let mut boundary_nbs: Vec<Vec<u32>> = vec![Vec::new(); n_verts];
+    for (&(u, v), edge) in &edges {
+        neighbors[u as usize].push(v);
+        neighbors[v as usize].push(u);
+        if edge.count == 1 {
+            boundary_nbs[u as usize].push(v);
+            boundary_nbs[v as usize].push(u);
+        }
+    }
+    for list in &mut neighbors {
+        list.sort_unstable();
+    }
+    for list in &mut boundary_nbs {
+        list.sort_unstable();
+    }
+
+    let mut vertices = Vec::with_capacity(n_verts + edges.len());
+    for (idx, vert) in mesh.vertices.iter().enumerate() {
+        vertices.push(loop_even_vertex(
+            vert,
+            &mesh.vertices,
+            &neighbors[idx],
+            &boundary_nbs[idx],
+        ));
+    }
+
+    let mut indices = Vec::with_capacity(n_tris.saturating_mul(12));
+    for tri in mesh.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
+        let m01 = loop_odd_vertex(i0, i1, &mesh.vertices, &mut edges, &mut vertices);
+        let m12 = loop_odd_vertex(i1, i2, &mesh.vertices, &mut edges, &mut vertices);
+        let m20 = loop_odd_vertex(i2, i0, &mesh.vertices, &mut edges, &mut vertices);
+        indices.extend([i0, m01, m20, m01, i1, m12, m20, m12, i2, m01, m12, m20]);
+    }
+
+    Geometry { vertices, indices }
+}
+
+fn loop_even_vertex(
+    vert: &Vertex,
+    all_verts: &[Vertex],
+    neighbors: &[u32],
+    boundary_nbs: &[u32],
+) -> Vertex {
+    if !boundary_nbs.is_empty() {
+        if boundary_nbs.len() == 2 {
+            return blend_vertices(&[
+                (vert, 0.75),
+                (&all_verts[boundary_nbs[0] as usize], 0.125),
+                (&all_verts[boundary_nbs[1] as usize], 0.125),
+            ]);
+        }
+        return *vert;
+    }
+
+    let k = neighbors.len();
+    if k == 0 {
+        return *vert;
+    }
+    let beta = if k == 3 {
+        3.0 / 16.0
+    } else {
+        3.0 / (8.0 * usize_to_f64(k))
+    };
+    let center_w = 1.0 - usize_to_f64(k) * beta;
+
+    let mut pos = vertex_dvec3(vert) * center_w;
+    let mut uv = [
+        f64::from(vert.uv[0]) * center_w,
+        f64::from(vert.uv[1]) * center_w,
+    ];
+    let mut color = [
+        f64::from(vert.color[0]) * center_w,
+        f64::from(vert.color[1]) * center_w,
+        f64::from(vert.color[2]) * center_w,
+        f64::from(vert.color[3]) * center_w,
+    ];
+    for &nb_idx in neighbors {
+        let nb = &all_verts[nb_idx as usize];
+        pos += vertex_dvec3(nb) * beta;
+        uv[0] += f64::from(nb.uv[0]) * beta;
+        uv[1] += f64::from(nb.uv[1]) * beta;
+        for (dst, &src) in color.iter_mut().zip(&nb.color) {
+            *dst += f64::from(src) * beta;
+        }
+    }
+
+    Vertex {
+        position: [f64_to_f32(pos.x), f64_to_f32(pos.y), f64_to_f32(pos.z)],
+        normal: vert.normal,
+        uv: [f64_to_f32(uv[0]), f64_to_f32(uv[1])],
+        color: [
+            f64_to_f32(color[0]),
+            f64_to_f32(color[1]),
+            f64_to_f32(color[2]),
+            f64_to_f32(color[3]),
+        ],
+    }
+}
+
+fn loop_odd_vertex(
+    a: u32,
+    b: u32,
+    orig_verts: &[Vertex],
+    edges: &mut HashMap<(u32, u32), SubdivEdge>,
+    out_verts: &mut Vec<Vertex>,
+) -> u32 {
+    let key = undirected_edge(a, b);
+    let Some(edge) = edges.get_mut(&key) else {
+        return a;
+    };
+    if edge.mid_idx != u32::MAX {
+        return edge.mid_idx;
+    }
+
+    let va = &orig_verts[key.0 as usize];
+    let vb = &orig_verts[key.1 as usize];
+    let created = if edge.count == 2 {
+        let vo0 = &orig_verts[edge.opp0 as usize];
+        let vo1 = &orig_verts[edge.opp1 as usize];
+        blend_vertices(&[(va, 0.375), (vb, 0.375), (vo0, 0.125), (vo1, 0.125)])
+    } else {
+        blend_vertices(&[(va, 0.5), (vb, 0.5)])
+    };
+
+    let assigned = usize_to_u32(out_verts.len());
+    out_verts.push(created);
+    edge.mid_idx = assigned;
+    assigned
+}
+
+fn blend_vertices(weighted: &[(&Vertex, f64)]) -> Vertex {
+    let mut pos = DVec3::ZERO;
+    let mut uv = [0.0; 2];
+    let mut color = [0.0; 4];
+    for &(vert, w) in weighted {
+        pos += vertex_dvec3(vert) * w;
+        uv[0] += f64::from(vert.uv[0]) * w;
+        uv[1] += f64::from(vert.uv[1]) * w;
+        for (dst, &src) in color.iter_mut().zip(&vert.color) {
+            *dst += f64::from(src) * w;
+        }
+    }
+    Vertex {
+        position: [f64_to_f32(pos.x), f64_to_f32(pos.y), f64_to_f32(pos.z)],
+        normal: [0.0, 1.0, 0.0],
+        uv: [f64_to_f32(uv[0]), f64_to_f32(uv[1])],
+        color: [
+            f64_to_f32(color[0]),
+            f64_to_f32(color[1]),
+            f64_to_f32(color[2]),
+            f64_to_f32(color[3]),
+        ],
+    }
+}
+
+/// Apply Loop triangle subdivision to `geom` for `levels` iterations (clamped to `1..=3`).
+///
+/// Welds coincident seam positions first so closed primitives with hard-edge or UV seams
+/// remain strictly watertight (`boundary_edges == 0`, `non_manifold_edges == 0`), applies
+/// Warren interior vertex weights and Loop edge-midpoint weights, interpolates UVs and
+/// vertex colors, and recomputes outward unit normals.
+///
+/// # Errors
+/// Returns an error if `geom` has no valid triangles, contains non-finite positions or
+/// out-of-bounds indices, or if the subdivided mesh would exceed `500_000` triangles.
+pub fn subdivide_mesh(geom: &Geometry, levels: u32) -> Result<Geometry> {
+    validate_mesh_input(geom, "subdivide_mesh")?;
+    let clamped_levels = levels.clamp(1, 3);
+    let eps = adaptive_weld_eps(geom);
+    let mut current = weld(geom, f64_to_f32(eps));
+    ensure!(
+        current.indices.len() >= 3,
+        "subdivide_mesh input contains only degenerate triangles"
+    );
+
+    let start_tris = current.indices.len() / 3;
+    let factor = 1_usize << (2 * clamped_levels);
+    let projected = start_tris.saturating_mul(factor);
+    ensure!(
+        projected <= MAX_SUBDIV_TRIANGLES,
+        "subdivide_mesh would produce {projected} triangles (max {MAX_SUBDIV_TRIANGLES})"
+    );
+
+    for _ in 0..clamped_levels {
+        current = loop_subdivide_once(&current);
+    }
+
+    Ok(recompute_normals(&current))
+}
+
+fn taubin_step(
+    src: &[DVec3],
+    dst: &mut [DVec3],
+    neighbors: &[Vec<u32>],
+    boundary_nbs: &[Vec<u32>],
+    factor: f64,
+) {
+    for (idx, (&pos, out)) in src.iter().zip(dst.iter_mut()).enumerate() {
+        let b_nbs = &boundary_nbs[idx];
+        if !b_nbs.is_empty() {
+            if b_nbs.len() == 2 {
+                let avg = (src[b_nbs[0] as usize] + src[b_nbs[1] as usize]) * 0.5;
+                *out = pos + (avg - pos) * factor;
+            } else {
+                *out = pos;
+            }
+            continue;
+        }
+        let nbs = &neighbors[idx];
+        if nbs.is_empty() {
+            *out = pos;
+            continue;
+        }
+        let mut sum = DVec3::ZERO;
+        for &nb in nbs {
+            sum += src[nb as usize];
+        }
+        let avg = sum / usize_to_f64(nbs.len());
+        *out = pos + (avg - pos) * factor;
+    }
+}
+
+/// Apply volume-preserving Taubin smoothing (`lambda` / `mu` passes) to `geom`.
+///
+/// `iterations` is clamped to `1..=20`, `lambda` is clamped to `0.05..=0.7`, and
+/// `mu = -lambda - 0.03`. Smoothing runs on welded position clusters and scatters positions
+/// back to original vertices so UV seams, vertex colors, and closed watertight seams are
+/// preserved before recomputing normals.
+///
+/// # Errors
+/// Returns an error if `geom` has no triangles, contains non-finite positions or invalid
+/// indices, or if `lambda` is non-finite.
+pub fn smooth_mesh(geom: &Geometry, iterations: u32, lambda: f32) -> Result<Geometry> {
+    validate_mesh_input(geom, "smooth_mesh")?;
+    ensure!(lambda.is_finite(), "smooth_mesh lambda must be finite");
+    let lam = f64::from(lambda.clamp(0.05, 0.7));
+    let mu = -lam - 0.03;
+    let iters = iterations.clamp(1, 20);
+
+    let eps = adaptive_weld_eps(geom);
+    let (remap, cluster_count) = build_position_remap(&geom.vertices, eps);
+    let mut pos = vec![DVec3::ZERO; cluster_count];
+    let mut counts = vec![0_u32; cluster_count];
+    for (vert, &cid) in geom.vertices.iter().zip(&remap) {
+        let cluster = cid as usize;
+        pos[cluster] += vertex_dvec3(vert);
+        counts[cluster] = counts[cluster].saturating_add(1);
+    }
+    for (cluster_pos, count) in pos.iter_mut().zip(counts) {
+        if count > 0 {
+            *cluster_pos /= f64::from(count);
+        }
+    }
+
+    let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::with_capacity(geom.indices.len() / 2);
+    for tri in geom.indices.chunks_exact(3) {
+        let w0 = remap[tri[0] as usize];
+        let w1 = remap[tri[1] as usize];
+        let w2 = remap[tri[2] as usize];
+        if w0 == w1 || w1 == w2 || w2 == w0 {
+            continue;
+        }
+        for (ea, eb) in [(w0, w1), (w1, w2), (w2, w0)] {
+            *edge_counts.entry(undirected_edge(ea, eb)).or_insert(0) += 1;
+        }
+    }
+
+    let mut neighbors = vec![Vec::new(); cluster_count];
+    let mut boundary_nbs = vec![Vec::new(); cluster_count];
+    for (&(va, vb), &count) in &edge_counts {
+        neighbors[va as usize].push(vb);
+        neighbors[vb as usize].push(va);
+        if count == 1 {
+            boundary_nbs[va as usize].push(vb);
+            boundary_nbs[vb as usize].push(va);
+        }
+    }
+    for list in &mut neighbors {
+        list.sort_unstable();
+    }
+    for list in &mut boundary_nbs {
+        list.sort_unstable();
+    }
+
+    let mut scratch = vec![DVec3::ZERO; cluster_count];
+    for _ in 0..iters {
+        taubin_step(&pos, &mut scratch, &neighbors, &boundary_nbs, lam);
+        taubin_step(&scratch, &mut pos, &neighbors, &boundary_nbs, mu);
+    }
+
+    let mut out = geom.clone();
+    for (vert, &cid) in out.vertices.iter_mut().zip(&remap) {
+        let cluster_pos = pos[cid as usize];
+        vert.position = [
+            f64_to_f32(cluster_pos.x),
+            f64_to_f32(cluster_pos.y),
+            f64_to_f32(cluster_pos.z),
+        ];
+    }
+
+    Ok(recompute_normals(&out))
+}
+
+/// Set-theoretic boolean operation for [`csg_boolean`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CsgOp {
+    #[serde(alias = "Union")]
+    Union,
+    #[serde(alias = "Subtract", alias = "diff", alias = "difference")]
+    Subtract,
+    #[serde(alias = "Intersect", alias = "intersection")]
+    Intersect,
+}
+
+impl CsgOp {
+    /// Parse a CSG operation name case-insensitively.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "union" | "add" | "or" => Some(Self::Union),
+            "subtract" | "sub" | "diff" | "difference" => Some(Self::Subtract),
+            "intersect" | "intersection" | "and" => Some(Self::Intersect),
+            _ => None,
+        }
+    }
+
+    /// Return the canonical `snake_case` name of this CSG operation.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Union => "union",
+            Self::Subtract => "subtract",
+            Self::Intersect => "intersect",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SdfTri {
+    a: DVec3,
+    b: DVec3,
+    c: DVec3,
+    min: DVec3,
+    max: DVec3,
+    centroid: DVec3,
+}
+
+#[derive(Clone, Copy)]
+struct SdfBvhNode {
+    min: DVec3,
+    max: DVec3,
+    left_or_first: u32,
+    right: u32,
+    count: u32,
+}
+
+struct MeshSdf {
+    tris: Vec<SdfTri>,
+    tri_order: Vec<u32>,
+    nodes: Vec<SdfBvhNode>,
+    min: DVec3,
+    max: DVec3,
+}
+
+fn point_triangle_dist_sq(pos: DVec3, ta: DVec3, tb: DVec3, tc: DVec3) -> f64 {
+    let ab = tb - ta;
+    let ac = tc - ta;
+    let ap = pos - ta;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return ap.length_squared();
+    }
+
+    let bp = pos - tb;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return bp.length_squared();
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let denom = d1 - d3;
+        let param = if denom > 0.0 { d1 / denom } else { 0.0 };
+        return pos.distance_squared(ta + ab * param);
+    }
+
+    let cp = pos - tc;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return cp.length_squared();
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let denom = d2 - d6;
+        let param = if denom > 0.0 { d2 / denom } else { 0.0 };
+        return pos.distance_squared(ta + ac * param);
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    let d4_minus_d3 = d4 - d3;
+    let d5_minus_d6 = d5 - d6;
+    if va <= 0.0 && d4_minus_d3 >= 0.0 && d5_minus_d6 >= 0.0 {
+        let denom = d4_minus_d3 + d5_minus_d6;
+        let param = if denom > 0.0 {
+            d4_minus_d3 / denom
+        } else {
+            0.0
+        };
+        return pos.distance_squared(tb + (tc - tb) * param);
+    }
+
+    let sum = va + vb + vc;
+    if sum <= 1e-30 {
+        return ap
+            .length_squared()
+            .min(bp.length_squared())
+            .min(cp.length_squared());
+    }
+    let inv_sum = 1.0 / sum;
+    let closest = ta + ab * (vb * inv_sum) + ac * (vc * inv_sum);
+    pos.distance_squared(closest)
+}
+
+#[inline]
+fn aabb_dist_sq(pos: DVec3, bmin: DVec3, bmax: DVec3) -> f64 {
+    pos.distance_squared(pos.clamp(bmin, bmax))
+}
+
+/// Exact watertight 2D point-in-triangle test using symbolic perturbation `(px + eps2, py + eps1)`
+/// so rays passing through shared vertices or edges never double-count or miss.
+fn point_in_tri_2d_exact(px: f64, py: f64, pa: (f64, f64), pb: (f64, f64), pc: (f64, f64)) -> bool {
+    let mut odd = false;
+    for (u, v) in [(pa, pb), (pb, pc), (pc, pa)] {
+        let u_above = u.1 > py;
+        let v_above = v.1 > py;
+        if u_above == v_above {
+            continue;
+        }
+        let (lo, hi) = if v_above { (u, v) } else { (v, u) };
+        let dx = hi.0 - lo.0;
+        let dy = hi.1 - lo.1;
+        let lhs = dx * (py - lo.1);
+        let rhs = (px - lo.0) * dy;
+        let crosses = match lhs.total_cmp(&rhs) {
+            Ordering::Greater => true,
+            Ordering::Equal => dx > 0.0,
+            Ordering::Less => false,
+        };
+        if crosses {
+            odd = !odd;
+        }
+    }
+    odd
+}
+
+impl MeshSdf {
+    fn build(geom: &Geometry) -> Result<Self> {
+        let eps = adaptive_weld_eps(geom);
+        let welded = weld(geom, f64_to_f32(eps));
+        let mut tris = Vec::with_capacity(welded.indices.len() / 3);
+        let mut min = DVec3::splat(f64::INFINITY);
+        let mut max = DVec3::splat(f64::NEG_INFINITY);
+
+        for tri in welded.indices.chunks_exact(3) {
+            let ta = vertex_dvec3(&welded.vertices[tri[0] as usize]);
+            let tb = vertex_dvec3(&welded.vertices[tri[1] as usize]);
+            let tc = vertex_dvec3(&welded.vertices[tri[2] as usize]);
+            let area2_sq = (tb - ta).cross(tc - ta).length_squared();
+            if !area2_sq.is_finite() || area2_sq <= DEGEN_DOUBLE_AREA_SQ {
+                continue;
+            }
+            let tmin = ta.min(tb).min(tc);
+            let tmax = ta.max(tb).max(tc);
+            min = min.min(tmin);
+            max = max.max(tmax);
+            tris.push(SdfTri {
+                a: ta,
+                b: tb,
+                c: tc,
+                min: tmin,
+                max: tmax,
+                centroid: (ta + tb + tc) * (1.0 / 3.0),
+            });
+        }
+
+        ensure!(
+            !tris.is_empty(),
+            "csg_boolean input contains no non-degenerate triangles"
+        );
+        let mut tri_order: Vec<u32> = (0..tris.len()).map(usize_to_u32).collect();
+        let mut nodes = Vec::with_capacity(tris.len().saturating_mul(2));
+        build_sdf_bvh(&tris, &mut tri_order, 0, tris.len(), &mut nodes);
+
+        Ok(Self {
+            tris,
+            tri_order,
+            nodes,
+            min,
+            max,
+        })
+    }
+
+    fn unsigned_dist(&self, pos: DVec3) -> f64 {
+        let mut best_sq = f64::INFINITY;
+        let mut stack = [(0_usize, 0.0_f64); SDF_BVH_STACK_CAP];
+        let root = &self.nodes[0];
+        let root_d = aabb_dist_sq(pos, root.min, root.max);
+        stack[0] = (0, root_d);
+        let mut sp = 1_usize;
+
+        while sp > 0 {
+            sp -= 1;
+            let (node_idx, bound_sq) = stack[sp];
+            if bound_sq >= best_sq {
+                continue;
+            }
+            let node = self.nodes[node_idx];
+            if node.count > 0 {
+                let start = node.left_or_first as usize;
+                let end = start + node.count as usize;
+                for &ti in &self.tri_order[start..end] {
+                    let tri = &self.tris[ti as usize];
+                    let dsq = point_triangle_dist_sq(pos, tri.a, tri.b, tri.c);
+                    if dsq < best_sq {
+                        best_sq = dsq;
+                    }
+                }
+            } else {
+                let left_idx = node.left_or_first as usize;
+                let right_idx = node.right as usize;
+                let dl = aabb_dist_sq(pos, self.nodes[left_idx].min, self.nodes[left_idx].max);
+                let dr = aabb_dist_sq(pos, self.nodes[right_idx].min, self.nodes[right_idx].max);
+                // Push farther child first so the closer child pops next for tight pruning.
+                let (first, d_first, second, d_second) = if dl <= dr {
+                    (right_idx, dr, left_idx, dl)
+                } else {
+                    (left_idx, dl, right_idx, dr)
+                };
+                if d_first < best_sq && sp < SDF_BVH_STACK_CAP {
+                    stack[sp] = (first, d_first);
+                    sp += 1;
+                }
+                if d_second < best_sq && sp < SDF_BVH_STACK_CAP {
+                    stack[sp] = (second, d_second);
+                    sp += 1;
+                }
+            }
+        }
+
+        best_sq.sqrt()
+    }
+
+    fn rasterize_inside_grid(&self, grid: &CsgGrid) -> Vec<bool> {
+        let total = grid.total_nodes();
+        let mut parity_diff = vec![0_u8; total];
+        let inv_h = 1.0 / grid.h;
+        let limit_x = f64_to_isize(usize_to_f64(grid.nx.saturating_sub(1)));
+        let limit_y = f64_to_isize(usize_to_f64(grid.ny.saturating_sub(1)));
+        let nz_isize = f64_to_isize(usize_to_f64(grid.nz));
+
+        for tri in &self.tris {
+            let v0x = tri.b.x - tri.a.x;
+            let v0y = tri.b.y - tri.a.y;
+            let v1x = tri.c.x - tri.a.x;
+            let v1y = tri.c.y - tri.a.y;
+            let det2d = v0x * v1y - v0y * v1x;
+            if det2d.abs() <= 1e-20 {
+                continue;
+            }
+            let inv_det = 1.0 / det2d;
+            let ix0 = f64_to_isize(((tri.min.x - grid.min.x) * inv_h).floor()).clamp(0, limit_x);
+            let ix1 = f64_to_isize(((tri.max.x - grid.min.x) * inv_h).ceil()).clamp(0, limit_x);
+            let iy0 = f64_to_isize(((tri.min.y - grid.min.y) * inv_h).floor()).clamp(0, limit_y);
+            let iy1 = f64_to_isize(((tri.max.y - grid.min.y) * inv_h).ceil()).clamp(0, limit_y);
+            let pa = (tri.a.x, tri.a.y);
+            let pb = (tri.b.x, tri.b.y);
+            let pc = (tri.c.x, tri.c.y);
+
+            for ix_i in ix0..=ix1 {
+                let ix = usize::try_from(ix_i).unwrap_or(0);
+                let px = grid.min.x + usize_to_f64(ix) * grid.h;
+                for iy_i in iy0..=iy1 {
+                    let iy = usize::try_from(iy_i).unwrap_or(0);
+                    let py = grid.min.y + usize_to_f64(iy) * grid.h;
+                    if !point_in_tri_2d_exact(px, py, pa, pb, pc) {
+                        continue;
+                    }
+                    let bu = ((px - tri.a.x) * v1y - (py - tri.a.y) * v1x) * inv_det;
+                    let bv = (v0x * (py - tri.a.y) - v0y * (px - tri.a.x)) * inv_det;
+                    let z_hit = tri.a.z + bu * (tri.b.z - tri.a.z) + bv * (tri.c.z - tri.a.z);
+                    let iz_first = f64_to_isize(((z_hit - grid.min.z) * inv_h).floor()) + 1;
+                    if iz_first < nz_isize {
+                        let iz = usize::try_from(iz_first.max(0)).unwrap_or(0);
+                        let node_idx = grid.idx(ix, iy, iz);
+                        parity_diff[node_idx] ^= 1;
+                    }
+                }
+            }
+        }
+
+        let mut inside = vec![false; total];
+        for ix in 0..grid.nx {
+            for iy in 0..grid.ny {
+                let base = (ix * grid.ny + iy) * grid.nz;
+                let mut acc = 0_u8;
+                for (dst, &diff) in inside[base..base + grid.nz]
+                    .iter_mut()
+                    .zip(&parity_diff[base..base + grid.nz])
+                {
+                    acc ^= diff;
+                    *dst = acc != 0;
+                }
+            }
+        }
+        inside
+    }
+}
+
+fn build_sdf_bvh(
+    tris: &[SdfTri],
+    order: &mut [u32],
+    start: usize,
+    end: usize,
+    nodes: &mut Vec<SdfBvhNode>,
+) -> u32 {
+    let mut bmin = DVec3::splat(f64::INFINITY);
+    let mut bmax = DVec3::splat(f64::NEG_INFINITY);
+    let mut cmin = DVec3::splat(f64::INFINITY);
+    let mut cmax = DVec3::splat(f64::NEG_INFINITY);
+    for &ti in &order[start..end] {
+        let tri = &tris[ti as usize];
+        bmin = bmin.min(tri.min);
+        bmax = bmax.max(tri.max);
+        cmin = cmin.min(tri.centroid);
+        cmax = cmax.max(tri.centroid);
+    }
+
+    let node_idx = usize_to_u32(nodes.len());
+    let count = end - start;
+    if count <= SDF_BVH_LEAF_SIZE {
+        nodes.push(SdfBvhNode {
+            min: bmin,
+            max: bmax,
+            left_or_first: usize_to_u32(start),
+            right: 0,
+            count: usize_to_u32(count),
+        });
+        return node_idx;
+    }
+
+    let cext = cmax - cmin;
+    let axis = if cext.x >= cext.y && cext.x >= cext.z {
+        0
+    } else if cext.y >= cext.z {
+        1
+    } else {
+        2
+    };
+    let mid = start + count / 2;
+    order[start..end].select_nth_unstable_by(mid - start, |&ia, &ib| {
+        let ca = tris[ia as usize].centroid[axis];
+        let cb = tris[ib as usize].centroid[axis];
+        ca.total_cmp(&cb)
+    });
+
+    nodes.push(SdfBvhNode {
+        min: bmin,
+        max: bmax,
+        left_or_first: 0,
+        right: 0,
+        count: 0,
+    });
+    let left = build_sdf_bvh(tris, order, start, mid, nodes);
+    let right = build_sdf_bvh(tris, order, mid, end, nodes);
+    nodes[node_idx as usize].left_or_first = left;
+    nodes[node_idx as usize].right = right;
+    node_idx
+}
+
+struct CsgGrid {
+    min: DVec3,
+    h: f64,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+}
+
+impl CsgGrid {
+    fn for_domain(dom_min: DVec3, dom_max: DVec3, resolution: u32) -> Result<Self> {
+        let extent = dom_max - dom_min;
+        let max_ext = extent.x.max(extent.y).max(extent.z);
+        ensure!(
+            max_ext.is_finite() && max_ext > 1e-6,
+            "csg_boolean domain has degenerate extent"
+        );
+        let res = resolution.clamp(16, 96);
+        let inner_res = res - 2;
+        // Slight non-integer denominator keeps axis-aligned box faces away from exact grid planes.
+        let h = max_ext / (f64::from(inner_res) - 0.37);
+        let max_inner = inner_res as usize;
+
+        let cells_x = f64_to_usize_nonneg((extent.x / h).ceil()).clamp(2, max_inner) + 2;
+        let cells_y = f64_to_usize_nonneg((extent.y / h).ceil()).clamp(2, max_inner) + 2;
+        let cells_z = f64_to_usize_nonneg((extent.z / h).ceil()).clamp(2, max_inner) + 2;
+
+        let center = (dom_min + dom_max) * 0.5;
+        let half_span = DVec3::new(
+            usize_to_f64(cells_x) * h * 0.5,
+            usize_to_f64(cells_y) * h * 0.5,
+            usize_to_f64(cells_z) * h * 0.5,
+        );
+        Ok(Self {
+            min: center - half_span,
+            h,
+            nx: cells_x + 1,
+            ny: cells_y + 1,
+            nz: cells_z + 1,
+        })
+    }
+
+    #[inline]
+    fn total_nodes(&self) -> usize {
+        self.nx * self.ny * self.nz
+    }
+
+    #[inline]
+    fn idx(&self, ix: usize, iy: usize, iz: usize) -> usize {
+        (ix * self.ny + iy) * self.nz + iz
+    }
+
+    #[inline]
+    fn coords(&self, node: usize) -> (usize, usize, usize) {
+        let iz = node % self.nz;
+        let rem = node / self.nz;
+        let iy = rem % self.ny;
+        let ix = rem / self.ny;
+        (ix, iy, iz)
+    }
+
+    #[inline]
+    fn node_pos(&self, node: usize) -> DVec3 {
+        let (ix, iy, iz) = self.coords(node);
+        DVec3::new(
+            self.min.x + usize_to_f64(ix) * self.h,
+            self.min.y + usize_to_f64(iy) * self.h,
+            self.min.z + usize_to_f64(iz) * self.h,
+        )
+    }
+
+    #[inline]
+    fn is_outer_face(&self, ix: usize, iy: usize, iz: usize) -> bool {
+        ix == 0 || ix + 1 == self.nx || iy == 0 || iy + 1 == self.ny || iz == 0 || iz + 1 == self.nz
+    }
+}
+
+fn evaluate_csg_narrow_band(
+    grid: &CsgGrid,
+    sdf_a: &MeshSdf,
+    sdf_b: &MeshSdf,
+    op: CsgOp,
+) -> (Vec<f64>, Vec<(usize, usize, usize)>) {
+    let inside_a = sdf_a.rasterize_inside_grid(grid);
+    let inside_b = sdf_b.rasterize_inside_grid(grid);
+    let total = grid.total_nodes();
+
+    let mut inside_op = vec![false; total];
+    for ix in 0..grid.nx {
+        for iy in 0..grid.ny {
+            for iz in 0..grid.nz {
+                let idx = grid.idx(ix, iy, iz);
+                if !grid.is_outer_face(ix, iy, iz) {
+                    inside_op[idx] = match op {
+                        CsgOp::Union => inside_a[idx] || inside_b[idx],
+                        CsgOp::Subtract => inside_a[idx] && !inside_b[idx],
+                        CsgOp::Intersect => inside_a[idx] && inside_b[idx],
+                    };
+                }
+            }
+        }
+    }
+
+    let mut active_cubes = Vec::new();
+    let mut need_exact = vec![false; total];
+    for cx in 0..grid.nx.saturating_sub(1) {
+        for cy in 0..grid.ny.saturating_sub(1) {
+            for cz in 0..grid.nz.saturating_sub(1) {
+                let corners = cube_corners(grid, cx, cy, cz);
+                let first = inside_op[corners[0]];
+                if corners.iter().all(|&c| inside_op[c] == first) {
+                    continue;
+                }
+                active_cubes.push((cx, cy, cz));
+                for corner in corners {
+                    mark_node_and_6_neighbors(grid, corner, &mut need_exact);
+                }
+            }
+        }
+    }
+
+    let eps_val = 1e-9 * grid.h;
+    let far_val = 2.0 * grid.h;
+    let mut sdf = vec![far_val; total];
+    for node in 0..total {
+        if !need_exact[node] {
+            sdf[node] = if inside_op[node] { -far_val } else { far_val };
+            continue;
+        }
+        let pos = grid.node_pos(node);
+        let dist_a = sdf_a.unsigned_dist(pos);
+        let dist_b = sdf_b.unsigned_dist(pos);
+        let da = if inside_a[node] { -dist_a } else { dist_a };
+        let db = if inside_b[node] { -dist_b } else { dist_b };
+        let raw = match op {
+            CsgOp::Union => da.min(db),
+            CsgOp::Subtract => da.max(-db),
+            CsgOp::Intersect => da.max(db),
+        };
+        let (ix, iy, iz) = grid.coords(node);
+        sdf[node] = if grid.is_outer_face(ix, iy, iz) {
+            raw.max(0.5 * grid.h)
+        } else if inside_op[node] {
+            raw.min(-eps_val)
+        } else {
+            raw.max(eps_val)
+        };
+    }
+
+    (sdf, active_cubes)
+}
+
+#[inline]
+fn cube_corners(grid: &CsgGrid, cx: usize, cy: usize, cz: usize) -> [usize; 8] {
+    [
+        grid.idx(cx, cy, cz),
+        grid.idx(cx + 1, cy, cz),
+        grid.idx(cx, cy + 1, cz),
+        grid.idx(cx + 1, cy + 1, cz),
+        grid.idx(cx, cy, cz + 1),
+        grid.idx(cx + 1, cy, cz + 1),
+        grid.idx(cx, cy + 1, cz + 1),
+        grid.idx(cx + 1, cy + 1, cz + 1),
+    ]
+}
+
+fn mark_node_and_6_neighbors(grid: &CsgGrid, node: usize, mask: &mut [bool]) {
+    mask[node] = true;
+    let (ix, iy, iz) = grid.coords(node);
+    if ix > 0 {
+        mask[grid.idx(ix - 1, iy, iz)] = true;
+    }
+    if ix + 1 < grid.nx {
+        mask[grid.idx(ix + 1, iy, iz)] = true;
+    }
+    if iy > 0 {
+        mask[grid.idx(ix, iy - 1, iz)] = true;
+    }
+    if iy + 1 < grid.ny {
+        mask[grid.idx(ix, iy + 1, iz)] = true;
+    }
+    if iz > 0 {
+        mask[grid.idx(ix, iy, iz - 1)] = true;
+    }
+    if iz + 1 < grid.nz {
+        mask[grid.idx(ix, iy, iz + 1)] = true;
+    }
+}
+
+fn sdf_gradient_at_node(grid: &CsgGrid, sdf: &[f64], node: usize) -> DVec3 {
+    let (ix, iy, iz) = grid.coords(node);
+    let xm = ix.saturating_sub(1);
+    let xp = (ix + 1).min(grid.nx - 1);
+    let ym = iy.saturating_sub(1);
+    let yp = (iy + 1).min(grid.ny - 1);
+    let zm = iz.saturating_sub(1);
+    let zp = (iz + 1).min(grid.nz - 1);
+
+    let dx = sdf[grid.idx(xp, iy, iz)] - sdf[grid.idx(xm, iy, iz)];
+    let dy = sdf[grid.idx(ix, yp, iz)] - sdf[grid.idx(ix, ym, iz)];
+    let dz = sdf[grid.idx(ix, iy, zp)] - sdf[grid.idx(ix, iy, zm)];
+    DVec3::new(dx, dy, dz)
+}
+
+struct MarchState<'a> {
+    grid: &'a CsgGrid,
+    sdf: &'a [f64],
+    t_min: f64,
+    uv_scale: f64,
+    uv_origin: DVec3,
+    edge_verts: HashMap<(u32, u32), u32>,
+    vertices: Vec<Vertex>,
+    grad_normals: Vec<DVec3>,
+    indices: Vec<u32>,
+}
+
+impl MarchState<'_> {
+    fn edge_vertex(&mut self, ga: usize, gb: usize) -> u32 {
+        let (lo, hi) = if ga < gb { (ga, gb) } else { (gb, ga) };
+        let key = (usize_to_u32(lo), usize_to_u32(hi));
+        if let Some(&existing) = self.edge_verts.get(&key) {
+            return existing;
+        }
+
+        let va = self.sdf[lo];
+        let vb = self.sdf[hi];
+        let denom = vb - va;
+        let t = if denom.abs() > 1e-30 {
+            (-va / denom).clamp(self.t_min, 1.0 - self.t_min)
+        } else {
+            0.5
+        };
+        let pos = self.grid.node_pos(lo).lerp(self.grid.node_pos(hi), t);
+        let grad = sdf_gradient_at_node(self.grid, self.sdf, lo)
+            .lerp(sdf_gradient_at_node(self.grid, self.sdf, hi), t);
+        let norm = if grad.length_squared() > 1e-24 {
+            grad.normalize()
+        } else {
+            DVec3::Y
+        };
+        let uv = triplanar_uv(pos - self.uv_origin, norm, self.uv_scale);
+
+        let assigned = usize_to_u32(self.vertices.len());
+        self.vertices.push(Vertex {
+            position: [f64_to_f32(pos.x), f64_to_f32(pos.y), f64_to_f32(pos.z)],
+            normal: norm.as_vec3().to_array(),
+            uv,
+            color: [1.0, 1.0, 1.0, 1.0],
+        });
+        self.grad_normals.push(grad);
+        self.edge_verts.insert(key, assigned);
+        assigned
+    }
+
+    fn emit_tet(&mut self, tet: [usize; 4]) {
+        let mask = usize::from(self.sdf[tet[0]] < 0.0)
+            | (usize::from(self.sdf[tet[1]] < 0.0) << 1)
+            | (usize::from(self.sdf[tet[2]] < 0.0) << 2)
+            | (usize::from(self.sdf[tet[3]] < 0.0) << 3);
+
+        match mask {
+            0b0001 => self.emit_tri_1(tet[0], tet[1], tet[2], tet[3], false),
+            0b0010 => self.emit_tri_1(tet[1], tet[0], tet[3], tet[2], false),
+            0b0100 => self.emit_tri_1(tet[2], tet[0], tet[1], tet[3], false),
+            0b1000 => self.emit_tri_1(tet[3], tet[0], tet[2], tet[1], false),
+            0b1110 => self.emit_tri_1(tet[0], tet[1], tet[2], tet[3], true),
+            0b1101 => self.emit_tri_1(tet[1], tet[0], tet[3], tet[2], true),
+            0b1011 => self.emit_tri_1(tet[2], tet[0], tet[1], tet[3], true),
+            0b0111 => self.emit_tri_1(tet[3], tet[0], tet[2], tet[1], true),
+            0b0011 => self.emit_quad_2(tet[0], tet[1], tet[2], tet[3]),
+            0b0101 => self.emit_quad_2(tet[0], tet[2], tet[3], tet[1]),
+            0b1001 => self.emit_quad_2(tet[0], tet[3], tet[1], tet[2]),
+            0b0110 => self.emit_quad_2(tet[1], tet[2], tet[0], tet[3]),
+            0b1010 => self.emit_quad_2(tet[1], tet[3], tet[2], tet[0]),
+            0b1100 => self.emit_quad_2(tet[2], tet[3], tet[0], tet[1]),
+            _ => {}
+        }
+    }
+
+    fn emit_tri_1(&mut self, pivot: usize, o0: usize, o1: usize, o2: usize, flip: bool) {
+        let e0 = self.edge_vertex(pivot, o0);
+        let e1 = self.edge_vertex(pivot, o1);
+        let e2 = self.edge_vertex(pivot, o2);
+        if flip {
+            self.indices.extend([e0, e2, e1]);
+        } else {
+            self.indices.extend([e0, e1, e2]);
+        }
+    }
+
+    fn emit_quad_2(&mut self, i0: usize, i1: usize, o0: usize, o1: usize) {
+        let e00 = self.edge_vertex(i0, o0);
+        let e01 = self.edge_vertex(i0, o1);
+        let e10 = self.edge_vertex(i1, o0);
+        let e11 = self.edge_vertex(i1, o1);
+        self.indices.extend([e00, e01, e11, e00, e11, e10]);
+    }
+}
+
+fn triplanar_uv(rel_pos: DVec3, normal: DVec3, uv_scale: f64) -> [f32; 2] {
+    let ax = normal.x.abs();
+    let ay = normal.y.abs();
+    let az = normal.z.abs();
+    let (u, v) = if ax >= ay && ax >= az {
+        (rel_pos.z * uv_scale + 0.5, rel_pos.y * uv_scale + 0.5)
+    } else if ay >= ax && ay >= az {
+        (rel_pos.x * uv_scale + 0.5, rel_pos.z * uv_scale + 0.5)
+    } else {
+        (rel_pos.x * uv_scale + 0.5, rel_pos.y * uv_scale + 0.5)
+    };
+    [f64_to_f32(u), f64_to_f32(v)]
+}
+
+/// Compute a watertight CSG boolean (`Union`, `Subtract`, or `Intersect`) between two
+/// closed meshes using an exact BVH-accelerated Signed Distance Field and Marching Tetrahedra.
+///
+/// `resolution` is clamped to `16..=96` (36 is a fast, clean default). A padded exterior
+/// margin and consistent Freudenthal 6-tetrahedra cube decomposition guarantee a strictly
+/// closed, outward-oriented 2-manifold (`watertight == true`, `boundary_edges == 0`,
+/// `non_manifold_edges == 0`) with smooth finite-difference SDF normals and triplanar UVs.
+///
+/// # Errors
+/// Returns an error if either input mesh is invalid/degenerate or if the resulting boolean
+/// volume is empty (for example, intersecting two disjoint meshes).
+pub fn csg_boolean(a: &Geometry, b: &Geometry, op: CsgOp, resolution: u32) -> Result<Geometry> {
+    validate_mesh_input(a, "csg_boolean(a)")?;
+    validate_mesh_input(b, "csg_boolean(b)")?;
+
+    let sdf_a = MeshSdf::build(a)?;
+    let sdf_b = MeshSdf::build(b)?;
+
+    let (dom_min, dom_max) = match op {
+        CsgOp::Union => (sdf_a.min.min(sdf_b.min), sdf_a.max.max(sdf_b.max)),
+        CsgOp::Subtract => (sdf_a.min, sdf_a.max),
+        CsgOp::Intersect => {
+            let imin = sdf_a.min.max(sdf_b.min);
+            let imax = sdf_a.max.min(sdf_b.max);
+            if imin.x >= imax.x || imin.y >= imax.y || imin.z >= imax.z {
+                bail!("csg_boolean intersect produced an empty volume");
+            }
+            (imin, imax)
+        }
+    };
+
+    let grid = CsgGrid::for_domain(dom_min, dom_max, resolution)?;
+    let (sdf, active_cubes) = evaluate_csg_narrow_band(&grid, &sdf_a, &sdf_b, op);
+    ensure!(
+        !active_cubes.is_empty(),
+        "csg_boolean produced an empty surface"
+    );
+
+    let dom_ext = dom_max - dom_min;
+    let max_ext = dom_ext.x.max(dom_ext.y).max(dom_ext.z).max(1e-4);
+    let manifold_eps = DEFAULT_MANIFOLD_EPS.max(max_ext * 1e-6);
+    // Keep edge zero-crossings strictly separated from grid corners so check_manifold's
+    // spatial weld never collapses distinct tetrahedron edge intersections together.
+    let t_min = (5.0 * manifold_eps / grid.h).clamp(1e-4, 0.02);
+
+    let est_verts = active_cubes.len().saturating_mul(3);
+    let mut state = MarchState {
+        grid: &grid,
+        sdf: &sdf,
+        t_min,
+        uv_scale: 1.0 / max_ext,
+        uv_origin: (dom_min + dom_max) * 0.5,
+        edge_verts: HashMap::with_capacity(est_verts),
+        vertices: Vec::with_capacity(est_verts),
+        grad_normals: Vec::with_capacity(est_verts),
+        indices: Vec::with_capacity(active_cubes.len().saturating_mul(12)),
+    };
+
+    for (cx, cy, cz) in active_cubes {
+        let corners = cube_corners(&grid, cx, cy, cz);
+        for tet_local in MARCH_TETS {
+            state.emit_tet([
+                corners[tet_local[0]],
+                corners[tet_local[1]],
+                corners[tet_local[2]],
+                corners[tet_local[3]],
+            ]);
+        }
+    }
+
+    ensure!(
+        !state.indices.is_empty(),
+        "csg_boolean extracted zero triangles"
+    );
+
+    // Blend smooth SDF-gradient normals with area-weighted fallback when a medial axis
+    // flattens or flips the finite-difference gradient.
+    let raw_geom = Geometry {
+        vertices: state.vertices,
+        indices: state.indices,
+    };
+    let mut out = recompute_normals(&raw_geom);
+    for (vert, grad) in out.vertices.iter_mut().zip(state.grad_normals) {
+        if grad.is_finite() && grad.length_squared() > 1e-16 * grid.h * grid.h {
+            let gn = grad.normalize().as_vec3();
+            let geo_n = Vec3::from_array(vert.normal);
+            if gn.dot(geo_n) > 0.2 {
+                vert.normal = gn.to_array();
+            }
+        }
+    }
+
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,5 +2635,122 @@ mod tests {
         assert_eq!(report.triangles, 0);
         assert_eq!(report.edges, 0);
         assert_eq!(report.signed_volume.to_bits(), 0.0_f32.to_bits());
+    }
+
+    #[test]
+    fn simplify_mesh_reduces_triangles_within_budget_and_stays_valid() {
+        let sphere = sphere_mesh(1.0, 28, 16);
+        let orig_tris = sphere.indices.len() / 3;
+        let simplified = simplify_mesh(&sphere, 0.4).expect("simplify sphere");
+        let new_tris = simplified.indices.len() / 3;
+        let target = f64_to_usize_nonneg((usize_to_f64(orig_tris) * 0.4).round());
+        let diff = new_tris.abs_diff(target);
+        assert!(
+            diff <= target / 10 + 4,
+            "expected ~{target} tris, got {new_tris} (orig {orig_tris})"
+        );
+
+        let report = check_manifold(&simplified);
+        assert!(report.watertight, "simplified sphere must stay watertight");
+        assert_eq!(report.boundary_edges, 0);
+        assert_eq!(report.non_manifold_edges, 0);
+        assert_eq!(report.degenerate_triangles, 0);
+        for v in &simplified.vertices {
+            assert!(position_is_finite(v.position));
+            let n = Vec3::from_array(v.normal);
+            assert!(n.is_finite() && (n.length() - 1.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn subdivide_mesh_preserves_watertightness_and_quadruples_faces() {
+        let rounded = crate::curves::rounded_box_mesh([2.0, 2.0, 2.0], 0.25, 3);
+        for (label, mesh) in [
+            ("box", box_mesh([2.0, 2.0, 2.0])),
+            ("octahedron", octahedron_mesh(1.0)),
+            ("rounded_box", rounded),
+        ] {
+            let base_tris = weld(&mesh, 1e-5).indices.len() / 3;
+            let sub1 = subdivide_mesh(&mesh, 1).expect("subdivide level 1");
+            assert_eq!(sub1.indices.len() / 3, base_tris * 4, "{label} l1 tris");
+            let r1 = check_manifold(&sub1);
+            assert!(r1.watertight, "{label} l1 must be watertight");
+            assert_eq!(r1.boundary_edges, 0, "{label} l1 boundary");
+            assert_eq!(r1.non_manifold_edges, 0, "{label} l1 non-manifold");
+            assert_eq!(r1.degenerate_triangles, 0, "{label} l1 degenerate");
+            assert!(r1.signed_volume > 0.0, "{label} l1 positive volume");
+
+            let sub2 = subdivide_mesh(&mesh, 2).expect("subdivide level 2");
+            assert_eq!(sub2.indices.len() / 3, base_tris * 16, "{label} l2 tris");
+            let r2 = check_manifold(&sub2);
+            assert!(r2.watertight, "{label} l2 must be watertight");
+            assert_eq!(r2.boundary_edges, 0);
+            assert_eq!(r2.non_manifold_edges, 0);
+        }
+    }
+
+    #[test]
+    fn smooth_mesh_preserves_volume_uvs_and_watertightness() {
+        let mut noisy = subdivide_mesh(&icosahedron_mesh(1.0), 2).expect("subdivide ico");
+        let base_vol = check_manifold(&noisy).signed_volume;
+        for (i, v) in noisy.vertices.iter_mut().enumerate() {
+            let jitter = if i.is_multiple_of(2) { 1.08 } else { 0.92 };
+            v.position[0] *= jitter;
+            v.position[1] *= jitter;
+            v.position[2] *= jitter;
+        }
+        let noisy_uvs: Vec<[f32; 2]> = noisy.vertices.iter().map(|v| v.uv).collect();
+
+        let smoothed = smooth_mesh(&noisy, 8, 0.4).expect("taubin smooth");
+        let rep = check_manifold(&smoothed);
+        let smooth_vol = rep.signed_volume;
+        assert!(rep.watertight);
+        assert_eq!(rep.boundary_edges, 0);
+        assert_eq!(rep.non_manifold_edges, 0);
+        assert!(
+            (smooth_vol - base_vol).abs() / base_vol < 0.12,
+            "taubin should preserve volume: smoothed={smooth_vol} vs base={base_vol}"
+        );
+        for (v, orig_uv) in smoothed.vertices.iter().zip(noisy_uvs) {
+            assert_eq!(v.uv[0].to_bits(), orig_uv[0].to_bits());
+            assert_eq!(v.uv[1].to_bits(), orig_uv[1].to_bits());
+        }
+    }
+
+    #[test]
+    fn csg_boolean_union_subtract_intersect_are_strictly_watertight() {
+        let cube = box_mesh([2.0, 2.0, 2.0]);
+        let sphere = sphere_mesh(1.15, 24, 14);
+
+        let sub = csg_boolean(&cube, &sphere, CsgOp::Subtract, 32).expect("box - sphere");
+        let r_sub = check_manifold(&sub);
+        assert!(r_sub.watertight, "subtract must be watertight");
+        assert_eq!(r_sub.boundary_edges, 0);
+        assert_eq!(r_sub.non_manifold_edges, 0);
+        assert_eq!(r_sub.degenerate_triangles, 0);
+        assert!(r_sub.signed_volume > 1.0 && r_sub.signed_volume < 7.0);
+
+        let uni = csg_boolean(&sphere, &cube, CsgOp::Union, 32).expect("sphere U box");
+        let r_uni = check_manifold(&uni);
+        assert!(r_uni.watertight, "union must be watertight");
+        assert_eq!(r_uni.boundary_edges, 0);
+        assert_eq!(r_uni.non_manifold_edges, 0);
+        assert_eq!(r_uni.degenerate_triangles, 0);
+        assert!(r_uni.signed_volume > 8.0);
+
+        let inter = csg_boolean(&cube, &sphere, CsgOp::Intersect, 32).expect("box & sphere");
+        let r_int = check_manifold(&inter);
+        assert!(r_int.watertight, "intersect must be watertight");
+        assert_eq!(r_int.boundary_edges, 0);
+        assert_eq!(r_int.non_manifold_edges, 0);
+        assert_eq!(r_int.degenerate_triangles, 0);
+        assert!(r_int.signed_volume > 3.5 && r_int.signed_volume < 6.8);
+
+        for v in &sub.vertices {
+            let n = Vec3::from_array(v.normal);
+            assert!(n.is_finite() && (n.length() - 1.0).abs() < 1e-4);
+        }
+        assert_eq!(CsgOp::from_name("subtract"), Some(CsgOp::Subtract));
+        assert_eq!(CsgOp::Union.name(), "union");
     }
 }

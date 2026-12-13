@@ -2,9 +2,13 @@ use crate::{
     EnvironmentConfig, Geometry, Instance, Material, Scene, Texture, Vertex, World,
     bvh::SceneBvh,
     from_glb, from_streams,
-    particles::{ParticleEmitterConfig, ParticleSystem},
+    mesh_ops::CsgOp,
+    particles::{ParticleEmitterConfig, ParticleInstance, ParticleSystem},
+    pathtrace::PathTraceConfig,
+    physics::{PhysicsConfig, PhysicsWorld, RigidBodyDesc, StaticPlane},
     render::{Camera, Renderer, View, request_device},
     showcase_with_motion,
+    textures::ProceduralTexture,
 };
 use serde::Deserialize;
 use wasm_bindgen::{JsCast, prelude::*};
@@ -270,9 +274,48 @@ struct PhysicalPatch {
 
 struct ParticleSlot {
     system: ParticleSystem,
-    geometry: usize,
-    vertices: Vec<Vertex>,
-    indices_scratch: Vec<u32>,
+    instances: Vec<ParticleInstance>,
+    additive: bool,
+}
+
+struct PhysicsState {
+    world: PhysicsWorld,
+    scale_by_shape: bool,
+    instance_offset: usize,
+    body_instances: Vec<usize>,
+}
+
+struct PhysicsExtras {
+    scale_by_shape: bool,
+    instance_offset: usize,
+    body_instances: Vec<usize>,
+    bodies: Vec<RigidBodyDesc>,
+    planes: Vec<StaticPlane>,
+}
+
+#[derive(Deserialize)]
+struct PathTracePatch {
+    eye: Option<[f32; 3]>,
+    target: Option<[f32; 3]>,
+    #[serde(alias = "fovDeg")]
+    fov_deg: Option<f32>,
+    #[serde(alias = "maxBounces")]
+    max_bounces: Option<u32>,
+    denoise: Option<bool>,
+    seed: Option<u64>,
+    aperture: Option<f32>,
+    #[serde(alias = "focusDist")]
+    focus_dist: Option<f32>,
+}
+
+#[derive(Deserialize)]
+struct MeshOpRequest {
+    op: String,
+    ratio: Option<f32>,
+    levels: Option<u32>,
+    iterations: Option<u32>,
+    lambda: Option<f32>,
+    resolution: Option<u32>,
 }
 
 fn error(e: impl std::fmt::Display) -> JsValue {
@@ -384,12 +427,16 @@ async fn create_webgpu(
         label: "WebGPU",
         showcase_pending: true,
         scratch_f32: Vec::new(),
+        ray_in_scratch: Vec::new(),
+        ray_out_scratch: Vec::new(),
+        physics_scratch: Vec::new(),
         prev_transforms: Vec::new(),
         transforms_cached: false,
         last_view: None,
         bvh: None,
         bvh_tlas_dirty: false,
         particles: Vec::new(),
+        physics: None,
     })
 }
 
@@ -399,12 +446,16 @@ pub struct Viewer {
     label: &'static str,
     showcase_pending: bool,
     scratch_f32: Vec<f32>,
+    ray_in_scratch: Vec<f32>,
+    ray_out_scratch: Vec<f32>,
+    physics_scratch: Vec<f32>,
     prev_transforms: Vec<f32>,
     transforms_cached: bool,
     last_view: Option<([u32; 19], View)>,
     bvh: Option<SceneBvh>,
     bvh_tlas_dirty: bool,
     particles: Vec<ParticleSlot>,
+    physics: Option<PhysicsState>,
 }
 #[wasm_bindgen]
 impl Viewer {
@@ -431,12 +482,16 @@ impl Viewer {
                 label: "WebGL 2",
                 showcase_pending: true,
                 scratch_f32: Vec::new(),
+                ray_in_scratch: Vec::new(),
+                ray_out_scratch: Vec::new(),
+                physics_scratch: Vec::new(),
                 prev_transforms: Vec::new(),
                 transforms_cached: false,
                 last_view: None,
                 bvh: None,
                 bvh_tlas_dirty: false,
                 particles: Vec::new(),
+                physics: None,
             })
         }
         #[cfg(not(feature = "webgl"))]
@@ -478,7 +533,8 @@ impl Viewer {
         self.transforms_cached = false;
         self.bvh = None;
         self.bvh_tlas_dirty = false;
-        self.particles.clear();
+        self.clear_particles();
+        self.physics = None;
         Ok(())
     }
     #[wasm_bindgen(js_name=poseActor)]
@@ -504,9 +560,6 @@ impl Viewer {
     /// Returns `undefined` when the mounted scene is not a single-batch instanced scene.
     #[wasm_bindgen(js_name=transformsBuffer)]
     pub fn transforms_buffer(&mut self) -> Option<js_sys::Float32Array> {
-        if !self.particles.is_empty() {
-            return None;
-        }
         let count = self.backend_scene().instances.len();
         if count == 0 {
             return None;
@@ -555,9 +608,6 @@ impl Viewer {
     /// and world bounds in Rust WASM SIMD128 with zero buffer copy.
     #[wasm_bindgen(js_name=trsBuffer)]
     pub fn trs_buffer(&mut self) -> Option<js_sys::Float32Array> {
-        if !self.particles.is_empty() {
-            return None;
-        }
         let count = self.backend_scene().instances.len();
         if count == 0 {
             return None;
@@ -650,7 +700,8 @@ impl Viewer {
         self.transforms_cached = false;
         self.bvh = None;
         self.bvh_tlas_dirty = false;
-        self.particles.clear();
+        self.clear_particles();
+        self.physics = None;
         Ok(())
     }
     pub fn upload(
@@ -673,7 +724,7 @@ impl Viewer {
     #[wasm_bindgen(js_name=setTransforms)]
     pub fn set_transforms(&mut self, matrices: &js_sys::Float32Array) -> Result<(), JsValue> {
         let len = matrices.length() as usize;
-        if self.particles.is_empty() && len > TRANSFORM_CACHE_MAX_FLOATS && len.is_multiple_of(16) {
+        if len > TRANSFORM_CACHE_MAX_FLOATS && len.is_multiple_of(16) {
             let count = len / 16;
             if try_set_transforms_in_place(&mut self.backend, matrices, count)? {
                 self.transforms_cached = false;
@@ -683,27 +734,7 @@ impl Viewer {
                 return Ok(());
             }
         }
-        let particle_count = self.particles.len();
-        let data = if particle_count > 0 {
-            let total_instances = self.backend_scene().instances.len();
-            let base_floats = total_instances.saturating_sub(particle_count) * 16;
-            if len == base_floats {
-                self.scratch_f32.resize(total_instances * 16, 0.0);
-                if len > 0 {
-                    matrices.copy_to(&mut self.scratch_f32[..len]);
-                }
-                let ident = glam::Mat4::IDENTITY.to_cols_array();
-                for slot in 0..particle_count {
-                    let off = len + slot * 16;
-                    self.scratch_f32[off..off + 16].copy_from_slice(&ident);
-                }
-                self.scratch_f32.as_slice()
-            } else {
-                copy_f32(&mut self.scratch_f32, matrices)
-            }
-        } else {
-            copy_f32(&mut self.scratch_f32, matrices)
-        };
+        let data = copy_f32(&mut self.scratch_f32, matrices);
         if self.transforms_cached
             && bytemuck::cast_slice::<f32, u8>(data)
                 == bytemuck::cast_slice::<f32, u8>(&self.prev_transforms)
@@ -880,8 +911,58 @@ impl Viewer {
             None => Ok(String::from("null")),
         }
     }
-    /// Create a pure-Rust `SoA` billboard particle emitter from `ParticleEmitterConfig` JSON
-    /// (plus optional `"burst": count`) and attach its dynamic geometry to the viewer.
+    /// Batched SAH-BVH raycast over `count * 6` floats (`[ox, oy, oz, dx, dy, dz]` per ray).
+    /// Returns a `Float32Array` of `count * 8` floats (`[hit, dist, px, py, pz, nx, ny, nz]`).
+    ///
+    /// # Errors
+    /// Rejects non-positive `max_t` or input lengths that are not multiples of 6.
+    #[wasm_bindgen(js_name=raycastBatch)]
+    pub fn raycast_batch(
+        &mut self,
+        rays: &js_sys::Float32Array,
+        max_t: Option<f32>,
+    ) -> Result<js_sys::Float32Array, JsValue> {
+        let max_dist = max_t.unwrap_or(f32::INFINITY);
+        if max_dist.is_nan() || max_dist <= 0.0 {
+            return Err(error("ray max_t must be positive"));
+        }
+        let len = rays.length() as usize;
+        if !len.is_multiple_of(6) {
+            return Err(error("expected 6 floats per ray [ox, oy, oz, dx, dy, dz]"));
+        }
+        let count = len / 6;
+        if count == 0 {
+            return Ok(js_sys::Float32Array::new_with_length(0));
+        }
+        let out_len = count
+            .checked_mul(8)
+            .ok_or_else(|| error("ray batch too large"))?;
+        let out_u32 = u32::try_from(out_len).map_err(error)?;
+        self.ensure_showcase()?;
+        if self.ray_in_scratch.len() != len {
+            self.ray_in_scratch.resize(len, 0.0);
+        }
+        rays.copy_to(&mut self.ray_in_scratch);
+        if self.ray_out_scratch.len() != out_len {
+            self.ray_out_scratch.resize(out_len, 0.0);
+        }
+        let (scene, bvh) =
+            sync_scene_and_bvh(&mut self.backend, &mut self.bvh, &mut self.bvh_tlas_dirty);
+        let _hits = bvh.raycast_batch(
+            scene,
+            &self.ray_in_scratch,
+            max_dist,
+            &mut self.ray_out_scratch,
+        );
+        let out = js_sys::Float32Array::new_with_length(out_u32);
+        out.copy_from(&self.ray_out_scratch);
+        Ok(out)
+    }
+    /// Create a pure-Rust `SoA` GPU-instanced billboard particle emitter from
+    /// `ParticleEmitterConfig` JSON (plus optional `"burst": count`) and return its slot ID.
+    ///
+    /// # Errors
+    /// Rejects invalid JSON, out-of-range particle counts, or exceeding 256 emitter slots.
     #[wasm_bindgen(js_name=createParticles)]
     pub fn create_particles(&mut self, json: &str) -> Result<u32, JsValue> {
         let mut val: serde_json::Value = serde_json::from_str(json).map_err(error)?;
@@ -893,60 +974,37 @@ impl Viewer {
         if config.max_particles == 0 || config.max_particles > MAX_WASM_PARTICLES {
             return Err(error("particle max_particles must be in 1..=100000"));
         }
+        if self.particles.len() >= 256 {
+            return Err(error("too many particle emitters (max 256)"));
+        }
+        let additive = config.additive;
+        let origin = config.origin;
         let mut system = ParticleSystem::new(config).map_err(error)?;
         if burst > 0 {
             system.burst(burst);
         }
-        let max_particles = system.max_particles();
-        let mut indices = Vec::with_capacity(max_particles * 6);
-        for i in 0..max_particles {
-            let base = u32::try_from(i * 4).map_err(error)?;
-            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-        }
-        let eye = self.particle_eye();
-        let mut vertices = Vec::with_capacity(max_particles * 4);
-        let mut indices_scratch = Vec::with_capacity(max_particles * 6);
-        system.write_billboard_geometry(eye, glam::Vec3::Y, &mut vertices, &mut indices_scratch);
-        pad_particle_vertices(&mut vertices, max_particles * 4, system.config().origin);
+        let mut instances = Vec::with_capacity(system.max_particles());
+        system.write_instances(&mut instances);
 
-        let mut scene = if self.showcase_pending {
-            Scene {
-                environment: self.backend_scene().environment.clone(),
-                ..Scene::default()
-            }
-        } else {
-            self.backend_synced_scene().clone()
-        };
-        let geom_idx = scene.geometries.len();
-        let mat_idx = scene.materials.len();
-        scene.geometries.push(Geometry {
-            vertices: vertices.clone(),
-            indices,
-        });
-        scene.materials.push(Material {
-            base_color: [1.0; 4],
-            unlit: true,
-            blend: true,
-            double_sided: true,
-            ..Material::default()
-        });
-        scene.instances.push(Instance {
-            geometry: geom_idx,
-            material: mat_idx,
-            transform: glam::Mat4::IDENTITY,
-        });
-        self.load_scene_keep_particles(scene).map_err(error)?;
+        if self.showcase_pending {
+            let env = self.backend_scene().environment.clone();
+            self.load_scene_keep_particles(invisible_particle_holder_scene(origin, env))
+                .map_err(error)?;
+        }
         let id = self.particles.len();
+        set_backend_particle_batch(&mut self.backend, id, &instances, additive)?;
         self.particles.push(ParticleSlot {
             system,
-            geometry: geom_idx,
-            vertices,
-            indices_scratch,
+            instances,
+            additive,
         });
         u32::try_from(id).map_err(error)
     }
-    /// Advance all attached particle emitters by `dt` seconds and upload updated billboards.
-    /// Returns total active particle count across all emitters.
+    /// Advance all attached particle emitters by `dt` seconds and upload compact 32-byte
+    /// GPU instances. Returns total active particle count across all emitters.
+    ///
+    /// # Errors
+    /// Rejects non-finite or negative `dt`, or GPU buffer upload failures.
     #[wasm_bindgen(js_name=stepParticles)]
     pub fn step_particles(&mut self, dt: f32) -> Result<u32, JsValue> {
         if !dt.is_finite() || dt < 0.0 {
@@ -955,34 +1013,156 @@ impl Viewer {
         if self.particles.is_empty() {
             return Ok(0);
         }
-        let eye = self.particle_eye();
         let mut total_active = 0usize;
-        for slot in &mut self.particles {
-            slot.system.step(dt);
-            total_active += slot.system.active_count();
-            let cap = slot.system.max_particles() * 4;
-            slot.system.write_billboard_geometry(
-                eye,
-                glam::Vec3::Y,
-                &mut slot.vertices,
-                &mut slot.indices_scratch,
-            );
-            pad_particle_vertices(&mut slot.vertices, cap, slot.system.config().origin);
-            match &mut self.backend {
-                Backend::WebGpu { gpu, .. } => gpu
-                    .update_geometry_vertices(slot.geometry, &slot.vertices)
-                    .map_err(error)?,
-                #[cfg(feature = "webgl")]
-                Backend::WebGl2(gpu) => gpu
-                    .update_geometry_vertices(slot.geometry, &slot.vertices)
-                    .map_err(error)?,
-            }
-        }
-        if self.bvh.is_some() {
-            self.bvh = None;
-            self.bvh_tlas_dirty = false;
+        for (slot_idx, slot) in self.particles.iter_mut().enumerate() {
+            total_active += slot.system.step(dt);
+            slot.system.write_instances(&mut slot.instances);
+            set_backend_particle_batch(
+                &mut self.backend,
+                slot_idx,
+                &slot.instances,
+                slot.additive,
+            )?;
         }
         u32::try_from(total_active).map_err(error)
+    }
+    /// Initialize the built-in deterministic Rust rigid-body `PhysicsWorld` from JSON
+    /// (`PhysicsConfig` fields plus optional `"bodies"`, `"planes"`, `"scale_by_shape"`,
+    /// `"instance_offset"`, `"instance_indices"`). Returns initial body count.
+    ///
+    /// # Errors
+    /// Rejects invalid JSON, invalid physics parameters, or invalid collider descriptors.
+    #[wasm_bindgen(js_name=createPhysics)]
+    pub fn create_physics(&mut self, json: &str) -> Result<u32, JsValue> {
+        let mut val: serde_json::Value = serde_json::from_str(json).map_err(error)?;
+        let extras = extract_physics_extras(&mut val)?;
+        let config: PhysicsConfig = serde_json::from_value(val).map_err(error)?;
+        let mut world =
+            PhysicsWorld::with_capacity(config, extras.bodies.len().max(16)).map_err(error)?;
+        for plane in extras.planes {
+            world.add_plane(plane).map_err(error)?;
+        }
+        for desc in extras.bodies {
+            world.add_body(desc).map_err(error)?;
+        }
+        let count = world.len();
+        self.physics = Some(PhysicsState {
+            world,
+            scale_by_shape: extras.scale_by_shape,
+            instance_offset: extras.instance_offset,
+            body_instances: extras.body_instances,
+        });
+        self.sync_physics_transforms()?;
+        u32::try_from(count).map_err(error)
+    }
+    /// Append one or an array of `RigidBodyDesc` JSON entries to the active physics world.
+    /// Returns the new total body count.
+    ///
+    /// # Errors
+    /// Rejects missing physics worlds, malformed JSON, or invalid rigid-body descriptors.
+    #[wasm_bindgen(js_name=addPhysicsBodies)]
+    pub fn add_physics_bodies(&mut self, json: &str) -> Result<u32, JsValue> {
+        let val: serde_json::Value = serde_json::from_str(json).map_err(error)?;
+        let bodies: Vec<RigidBodyDesc> = if val.is_array() {
+            serde_json::from_value(val).map_err(error)?
+        } else {
+            vec![serde_json::from_value(val).map_err(error)?]
+        };
+        let count = {
+            let state = self
+                .physics
+                .as_mut()
+                .ok_or_else(|| error("physics world not created; call createPhysics first"))?;
+            for desc in bodies {
+                state.world.add_body(desc).map_err(error)?;
+            }
+            state.world.len()
+        };
+        self.sync_physics_transforms()?;
+        u32::try_from(count).map_err(error)
+    }
+    /// Advance the built-in rigid-body physics world by `dt` seconds and write updated
+    /// 4x4 matrices directly into GPU staging inside WASM linear memory (zero JS copy).
+    /// Returns JSON `PhysicsStats`.
+    ///
+    /// # Errors
+    /// Rejects non-finite or negative `dt`, missing physics worlds, or transform commit errors.
+    #[wasm_bindgen(js_name=stepPhysics)]
+    pub fn step_physics(&mut self, dt: f32) -> Result<String, JsValue> {
+        if !dt.is_finite() || dt < 0.0 {
+            return Err(error("invalid physics dt"));
+        }
+        let stats = {
+            let state = self
+                .physics
+                .as_mut()
+                .ok_or_else(|| error("physics world not created; call createPhysics first"))?;
+            state.world.step(dt)
+        };
+        self.sync_physics_transforms()?;
+        serde_json::to_string(&stats).map_err(error)
+    }
+    /// Return packed `[px, py, pz, qx, qy, qz, qw]` (`7 * N` floats) for every physics body.
+    ///
+    /// # Errors
+    /// Rejects missing physics worlds or overflowing buffer lengths.
+    #[wasm_bindgen(js_name=physicsPoses)]
+    pub fn physics_poses(&self) -> Result<js_sys::Float32Array, JsValue> {
+        let state = self
+            .physics
+            .as_ref()
+            .ok_or_else(|| error("physics world not created; call createPhysics first"))?;
+        let count = state.world.len();
+        let len = count
+            .checked_mul(7)
+            .ok_or_else(|| error("physics pose buffer too large"))?;
+        let mut buf = vec![0.0_f32; len];
+        for i in 0..count {
+            if let Some((pos, rot)) = state.world.body_pose(i) {
+                let off = i * 7;
+                buf[off..off + 3].copy_from_slice(&pos);
+                buf[off + 3..off + 7].copy_from_slice(&rot);
+            }
+        }
+        let out = js_sys::Float32Array::new_with_length(u32::try_from(len).map_err(error)?);
+        out.copy_from(&buf);
+        Ok(out)
+    }
+    /// Render the currently mounted scene with Komyo's pure-Rust hardware-independent
+    /// Monte Carlo global-illumination path tracer + 3-pass A-Trous denoiser (zero GPU calls).
+    /// Returns RGBA8 `Uint8Array` of length `width * height * 4`.
+    ///
+    /// # Errors
+    /// Rejects invalid `config_json`, invalid dimensions/samples, or path-tracer failures.
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name=renderPathTraced)]
+    pub fn render_path_traced(
+        &mut self,
+        width: u32,
+        height: u32,
+        spp: u32,
+        config_json: Option<String>,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        if width == 0 || height == 0 || spp == 0 {
+            return Err(error("width, height, and spp must be positive"));
+        }
+        let patch: Option<PathTracePatch> = match config_json.as_deref() {
+            Some(s) if !s.trim().is_empty() => Some(serde_json::from_str(s).map_err(error)?),
+            _ => None,
+        };
+        self.ensure_showcase()?;
+        let last_view = self.last_view.map(|(_, v)| v);
+        let (scene, bvh) =
+            sync_scene_and_bvh(&mut self.backend, &mut self.bvh, &mut self.bvh_tlas_dirty);
+        let mut cfg = PathTraceConfig::framed_for_scene(scene, width, height, spp);
+        if let Some(view) = last_view {
+            apply_view_to_pathtrace(view, &mut cfg);
+        }
+        if let Some(ref p) = patch {
+            apply_pathtrace_patch(&mut cfg, p);
+        }
+        let result = crate::pathtrace::render_pathtraced(scene, bvh, &cfg).map_err(error)?;
+        bytes_to_u8_array(&result.rgba)
     }
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), JsValue> {
         match &mut self.backend {
@@ -1101,39 +1281,97 @@ impl Viewer {
 
 impl Viewer {
     fn backend_scene(&self) -> &Scene {
-        match &self.backend {
-            Backend::WebGpu { gpu, .. } => gpu.scene(),
-            #[cfg(feature = "webgl")]
-            Backend::WebGl2(gpu) => gpu.scene(),
-        }
-    }
-    fn backend_synced_scene(&mut self) -> &Scene {
-        match &mut self.backend {
-            Backend::WebGpu { gpu, .. } => gpu.synced_scene(),
-            #[cfg(feature = "webgl")]
-            Backend::WebGl2(gpu) => gpu.synced_scene(),
-        }
+        backend_scene_ref(&self.backend)
     }
     fn synced_scene_and_bvh(&mut self) -> (&Scene, &SceneBvh) {
-        let scene = match &mut self.backend {
-            Backend::WebGpu { gpu, .. } => gpu.synced_scene(),
+        sync_scene_and_bvh(&mut self.backend, &mut self.bvh, &mut self.bvh_tlas_dirty)
+    }
+    fn clear_particles(&mut self) {
+        self.particles.clear();
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.clear_particle_batches(),
             #[cfg(feature = "webgl")]
-            Backend::WebGl2(gpu) => gpu.synced_scene(),
+            Backend::WebGl2(gpu) => gpu.clear_particle_batches(),
+        }
+    }
+    fn sync_physics_transforms(&mut self) -> Result<(), JsValue> {
+        if self.showcase_pending {
+            return Ok(());
+        }
+        let Some(state) = self.physics.as_ref() else {
+            return Ok(());
         };
-        if let Some(bvh) = &mut self.bvh {
-            if self.bvh_tlas_dirty {
-                bvh.rebuild_tlas(scene);
-                self.bvh_tlas_dirty = false;
+        let body_count = state.world.len();
+        let total_instances = backend_scene_ref(&self.backend).instances.len();
+        if body_count == 0 || total_instances == 0 {
+            return Ok(());
+        }
+        if state.body_instances.is_empty()
+            && state.instance_offset == 0
+            && body_count == total_instances
+            && try_write_physics_in_place(&mut self.backend, &state.world, state.scale_by_shape)?
+        {
+            self.transforms_cached = false;
+            if self.bvh.is_some() {
+                self.bvh_tlas_dirty = true;
+            }
+            return Ok(());
+        }
+        let needed = total_instances
+            .checked_mul(16)
+            .ok_or_else(|| error("too many instances"))?;
+        if self.scratch_f32.len() != needed {
+            self.scratch_f32.resize(needed, 0.0);
+        }
+        for (idx, inst) in backend_scene_ref(&self.backend)
+            .instances
+            .iter()
+            .enumerate()
+        {
+            let off = idx * 16;
+            self.scratch_f32[off..off + 16].copy_from_slice(&inst.transform.to_cols_array());
+        }
+        let mut updated = false;
+        if state.body_instances.is_empty() {
+            if state.instance_offset.saturating_add(body_count) <= total_instances {
+                let start = state.instance_offset * 16;
+                let end = start + body_count * 16;
+                state
+                    .world
+                    .write_models_f32(&mut self.scratch_f32[start..end], state.scale_by_shape);
+                updated = true;
             }
         } else {
-            self.bvh = Some(SceneBvh::build(scene));
-            self.bvh_tlas_dirty = false;
+            let body_floats = body_count * 16;
+            if self.physics_scratch.len() != body_floats {
+                self.physics_scratch.resize(body_floats, 0.0);
+            }
+            state
+                .world
+                .write_models_f32(&mut self.physics_scratch, state.scale_by_shape);
+            for (body_idx, &inst_idx) in state.body_instances.iter().take(body_count).enumerate() {
+                if inst_idx < total_instances {
+                    let src = body_idx * 16;
+                    let dst = inst_idx * 16;
+                    self.scratch_f32[dst..dst + 16]
+                        .copy_from_slice(&self.physics_scratch[src..src + 16]);
+                    updated = true;
+                }
+            }
         }
-        (scene, self.bvh.as_ref().expect("bvh initialized"))
-    }
-    fn particle_eye(&self) -> glam::Vec3 {
-        self.last_view
-            .map_or(glam::Vec3::new(0.0, 1.5, 5.0), |(_, view)| view.eye())
+        if !updated {
+            return Ok(());
+        }
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.set_transforms(&self.scratch_f32).map_err(error)?,
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.set_transforms(&self.scratch_f32).map_err(error)?,
+        }
+        self.transforms_cached = false;
+        if self.bvh.is_some() {
+            self.bvh_tlas_dirty = true;
+        }
+        Ok(())
     }
     fn ensure_showcase(&mut self) -> Result<(), JsValue> {
         if self.showcase_pending {
@@ -1155,7 +1393,8 @@ impl Viewer {
     }
     pub(crate) fn load_scene(&mut self, scene: Scene) -> anyhow::Result<()> {
         self.load_scene_keep_particles(scene)?;
-        self.particles.clear();
+        self.clear_particles();
+        self.physics = None;
         Ok(())
     }
     pub(crate) fn apply_transforms(&mut self, matrices: &[f32]) -> anyhow::Result<()> {
@@ -1206,6 +1445,316 @@ impl Viewer {
     }
 }
 
+fn backend_scene_ref(backend: &Backend) -> &Scene {
+    match backend {
+        Backend::WebGpu { gpu, .. } => gpu.scene(),
+        #[cfg(feature = "webgl")]
+        Backend::WebGl2(gpu) => gpu.scene(),
+    }
+}
+
+fn sync_scene_and_bvh<'a>(
+    backend: &'a mut Backend,
+    bvh_slot: &'a mut Option<SceneBvh>,
+    tlas_dirty: &mut bool,
+) -> (&'a Scene, &'a SceneBvh) {
+    let scene = match backend {
+        Backend::WebGpu { gpu, .. } => gpu.synced_scene(),
+        #[cfg(feature = "webgl")]
+        Backend::WebGl2(gpu) => gpu.synced_scene(),
+    };
+    if let Some(bvh) = bvh_slot {
+        if *tlas_dirty {
+            bvh.rebuild_tlas(scene);
+            *tlas_dirty = false;
+        }
+    } else {
+        *bvh_slot = Some(SceneBvh::build(scene));
+        *tlas_dirty = false;
+    }
+    (scene, bvh_slot.as_ref().expect("bvh initialized"))
+}
+
+fn set_backend_particle_batch(
+    backend: &mut Backend,
+    slot: usize,
+    instances: &[ParticleInstance],
+    additive: bool,
+) -> Result<(), JsValue> {
+    match backend {
+        Backend::WebGpu { gpu, .. } => gpu
+            .set_particle_batch(slot, instances, additive)
+            .map_err(error),
+        #[cfg(feature = "webgl")]
+        Backend::WebGl2(gpu) => gpu
+            .set_particle_batch(slot, instances, additive)
+            .map_err(error),
+    }
+}
+
+fn invisible_particle_holder_scene(origin: [f32; 3], environment: EnvironmentConfig) -> Scene {
+    let [ox, oy, oz] = origin;
+    let make = |position| Vertex {
+        position,
+        normal: [0.0, 1.0, 0.0],
+        uv: [0.0, 0.0],
+        color: [0.0; 4],
+    };
+    Scene {
+        geometries: vec![Geometry {
+            vertices: vec![
+                make([ox - 1.0, oy - 1.0, oz - 1.0]),
+                make([ox + 1.0, oy - 1.0, oz + 1.0]),
+                make([ox, oy + 1.0, oz]),
+            ],
+            indices: vec![0, 1, 2],
+        }],
+        materials: vec![Material {
+            base_color: [0.0; 4],
+            alpha_cutoff: 0.5,
+            unlit: true,
+            ..Material::default()
+        }],
+        instances: vec![Instance::default()],
+        environment,
+        ..Scene::default()
+    }
+}
+
+fn try_write_physics_in_place(
+    backend: &mut Backend,
+    world: &PhysicsWorld,
+    scale_by_shape: bool,
+) -> Result<bool, JsValue> {
+    let count = world.len();
+    match backend {
+        Backend::WebGpu { gpu, .. } => {
+            let Some(dst) = gpu.single_models_staging_mut(count) else {
+                return Ok(false);
+            };
+            world.write_models_f32(dst, scale_by_shape);
+            gpu.commit_single_models_in_place(count).map_err(error)?;
+            Ok(true)
+        }
+        #[cfg(feature = "webgl")]
+        Backend::WebGl2(gpu) => {
+            let Some(dst) = gpu.single_models_staging_mut(count) else {
+                return Ok(false);
+            };
+            world.write_models_f32(dst, scale_by_shape);
+            gpu.commit_single_models_in_place(count).map_err(error)?;
+            Ok(true)
+        }
+    }
+}
+
+fn extract_physics_extras(val: &mut serde_json::Value) -> Result<PhysicsExtras, JsValue> {
+    let Some(obj) = val.as_object_mut() else {
+        return Err(error("createPhysics expects a JSON object"));
+    };
+    let scale_by_shape = obj
+        .remove("scale_by_shape")
+        .or_else(|| obj.remove("scaleByShape"))
+        .map_or(Ok(true), |v| {
+            v.as_bool()
+                .ok_or_else(|| error("scale_by_shape must be boolean"))
+        })?;
+    let instance_offset = obj
+        .remove("instance_offset")
+        .or_else(|| obj.remove("instanceOffset"))
+        .map_or(Ok(0usize), |v| parse_burst(&v))?;
+    let body_instances: Vec<usize> = obj
+        .remove("instance_indices")
+        .or_else(|| obj.remove("instanceIndices"))
+        .map_or_else(|| Ok(Vec::new()), serde_json::from_value)
+        .map_err(error)?;
+    let bodies: Vec<RigidBodyDesc> = obj
+        .remove("bodies")
+        .map_or_else(|| Ok(Vec::new()), serde_json::from_value)
+        .map_err(error)?;
+    let planes: Vec<StaticPlane> = obj
+        .remove("planes")
+        .map_or_else(|| Ok(Vec::new()), serde_json::from_value)
+        .map_err(error)?;
+    Ok(PhysicsExtras {
+        scale_by_shape,
+        instance_offset,
+        body_instances,
+        bodies,
+        planes,
+    })
+}
+
+fn apply_view_to_pathtrace(view: View, cfg: &mut PathTraceConfig) {
+    let eye = view.eye();
+    let inv_vp = view.view_projection().inverse();
+    let unproject = |x: f32, y: f32| -> Option<glam::Vec3> {
+        let p = inv_vp * glam::Vec4::new(x, y, 0.5, 1.0);
+        if p.w.abs() <= 1e-6 || !p.is_finite() {
+            return None;
+        }
+        Some(p.truncate() / p.w)
+    };
+    let Some(center_pt) = unproject(0.0, 0.0) else {
+        return;
+    };
+    let fwd = (center_pt - eye).normalize_or_zero();
+    if fwd.length_squared() <= 1e-6 {
+        return;
+    }
+    let scene_center = glam::Vec3::from_array(cfg.target);
+    let dist = (scene_center - eye).dot(fwd).max(1.0);
+    cfg.eye = eye.to_array();
+    cfg.target = (eye + fwd * dist).to_array();
+    cfg.focus_dist = dist;
+    if let Some(top_pt) = unproject(0.0, 1.0) {
+        let dir_top = (top_pt - eye).normalize_or_zero();
+        if dir_top.length_squared() > 1e-6 {
+            let half_fov = fwd.dot(dir_top).clamp(-1.0, 1.0).acos();
+            let deg = (2.0 * half_fov).to_degrees();
+            if deg.is_finite() && (5.0..=150.0).contains(&deg) {
+                cfg.fov_deg = deg;
+            }
+        }
+    }
+}
+
+fn apply_pathtrace_patch(cfg: &mut PathTraceConfig, p: &PathTracePatch) {
+    if let Some(eye) = p.eye {
+        cfg.eye = eye;
+    }
+    if let Some(target) = p.target {
+        cfg.target = target;
+    }
+    if let Some(fov) = p.fov_deg {
+        cfg.fov_deg = fov;
+    }
+    if let Some(bounces) = p.max_bounces {
+        cfg.max_bounces = bounces;
+    }
+    if let Some(denoise) = p.denoise {
+        cfg.denoise = denoise;
+    }
+    if let Some(seed) = p.seed {
+        cfg.seed = seed;
+    }
+    if let Some(aperture) = p.aperture {
+        cfg.aperture = aperture;
+    }
+    if let Some(focus_dist) = p.focus_dist {
+        cfg.focus_dist = focus_dist;
+    }
+}
+
+fn bytes_to_u8_array(data: &[u8]) -> Result<js_sys::Uint8Array, JsValue> {
+    let len = u32::try_from(data.len()).map_err(error)?;
+    let arr = js_sys::Uint8Array::new_with_length(len);
+    arr.copy_from(data);
+    Ok(arr)
+}
+
+fn geometry_from_slices(vertices: &[f32], indices: &[u32]) -> Result<Geometry, JsValue> {
+    let verts: &[Vertex] =
+        bytemuck::try_cast_slice(vertices).map_err(|_| error("expected 12 floats per vertex"))?;
+    if verts.is_empty() || indices.is_empty() || !indices.len().is_multiple_of(3) {
+        return Err(error("expected non-empty triangle mesh"));
+    }
+    if indices.iter().any(|&i| (i as usize) >= verts.len()) {
+        return Err(error("mesh index out of range"));
+    }
+    Ok(Geometry {
+        vertices: verts.to_vec(),
+        indices: indices.to_vec(),
+    })
+}
+
+/// Run pure-Rust mesh processing (`simplify`, `subdivide`, `smooth`, `csg_union`,
+/// `csg_subtract`, `csg_intersect`) on packed 12-float vertex streams.
+/// Returns `[Float32Array(vertices), Uint32Array(indices)]`.
+///
+/// # Errors
+/// Rejects malformed `op_json`, unknown ops, invalid vertex/index slices, or mesh-op failures.
+#[wasm_bindgen(js_name = meshOp)]
+pub fn mesh_op(
+    op_json: &str,
+    vertices_a: &[f32],
+    indices_a: &[u32],
+    vertices_b: &[f32],
+    indices_b: &[u32],
+) -> Result<JsValue, JsValue> {
+    let req: MeshOpRequest = serde_json::from_str(op_json).map_err(error)?;
+    let geom_a = geometry_from_slices(vertices_a, indices_a)?;
+    let out_geom = match req.op.trim().to_ascii_lowercase().as_str() {
+        "simplify" => {
+            crate::mesh_ops::simplify_mesh(&geom_a, req.ratio.unwrap_or(0.5)).map_err(error)?
+        }
+        "subdivide" => {
+            crate::mesh_ops::subdivide_mesh(&geom_a, req.levels.unwrap_or(1)).map_err(error)?
+        }
+        "smooth" => crate::mesh_ops::smooth_mesh(
+            &geom_a,
+            req.iterations.unwrap_or(3),
+            req.lambda.unwrap_or(0.4),
+        )
+        .map_err(error)?,
+        "csg_union" | "union" => {
+            let geom_b = geometry_from_slices(vertices_b, indices_b)?;
+            crate::mesh_ops::csg_boolean(
+                &geom_a,
+                &geom_b,
+                CsgOp::Union,
+                req.resolution.unwrap_or(36),
+            )
+            .map_err(error)?
+        }
+        "csg_subtract" | "subtract" | "diff" | "difference" => {
+            let geom_b = geometry_from_slices(vertices_b, indices_b)?;
+            crate::mesh_ops::csg_boolean(
+                &geom_a,
+                &geom_b,
+                CsgOp::Subtract,
+                req.resolution.unwrap_or(36),
+            )
+            .map_err(error)?
+        }
+        "csg_intersect" | "intersect" | "intersection" => {
+            let geom_b = geometry_from_slices(vertices_b, indices_b)?;
+            crate::mesh_ops::csg_boolean(
+                &geom_a,
+                &geom_b,
+                CsgOp::Intersect,
+                req.resolution.unwrap_or(36),
+            )
+            .map_err(error)?
+        }
+        other => return Err(error(format!("unknown meshOp '{other}'"))),
+    };
+    let v_f32: &[f32] = bytemuck::cast_slice(&out_geom.vertices);
+    let v_arr = js_sys::Float32Array::new_with_length(u32::try_from(v_f32.len()).map_err(error)?);
+    v_arr.copy_from(v_f32);
+    let i_arr =
+        js_sys::Uint32Array::new_with_length(u32::try_from(out_geom.indices.len()).map_err(error)?);
+    i_arr.copy_from(&out_geom.indices);
+    Ok(js_sys::Array::of2(&v_arr, &i_arr).into())
+}
+
+/// Synthesize seamless procedural PBR RGBA8 textures (`[albedo, normal, mr]`) for one of the
+/// 8 built-in presets (`checker`, `brick`, `wood`, `marble`, `brushed_metal`, `carbon_fiber`,
+/// `hex_grid`, `concrete`).
+///
+/// # Errors
+/// Rejects unknown texture preset names.
+#[wasm_bindgen(js_name = proceduralTexture)]
+pub fn procedural_texture(kind: &str, size: u32, seed: u32) -> Result<JsValue, JsValue> {
+    let preset = ProceduralTexture::from_name(kind)
+        .ok_or_else(|| error(format!("unknown procedural texture '{kind}'")))?;
+    let set = crate::textures::generate_pbr_textures(preset, size, seed);
+    let albedo = bytes_to_u8_array(&set.albedo.rgba)?;
+    let normal = bytes_to_u8_array(&set.normal.rgba)?;
+    let mr = bytes_to_u8_array(&set.mr.rgba)?;
+    Ok(js_sys::Array::of3(&albedo, &normal, &mr).into())
+}
+
 fn try_set_transforms_in_place(
     backend: &mut Backend,
     matrices: &js_sys::Float32Array,
@@ -1229,22 +1778,6 @@ fn try_set_transforms_in_place(
             gpu.commit_single_models_in_place(count).map_err(error)?;
             Ok(true)
         }
-    }
-}
-
-fn pad_particle_vertices(vertices: &mut Vec<Vertex>, target_len: usize, origin: [f32; 3]) {
-    if vertices.len() > target_len {
-        vertices.truncate(target_len);
-    } else if vertices.len() < target_len {
-        vertices.resize(
-            target_len,
-            Vertex {
-                position: origin,
-                normal: [0.0, 0.0, 1.0],
-                uv: [0.0, 0.0],
-                color: [0.0; 4],
-            },
-        );
     }
 }
 

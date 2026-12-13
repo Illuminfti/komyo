@@ -25,6 +25,12 @@ stmt ::=
   | bloom-call
   | tonemap-call
   | ibl-call
+  | ssao-call
+  | dof-call
+  | grade-call
+  | fxaa-call
+  | shadow-softness-call
+  | settle-physics-call
   | assert-call
   | viewport-call
   | entity-pipe
@@ -56,10 +62,15 @@ entity-verb ::=
   | rot-call
   | scale-call
   | align-y0-call
+  | place-on-call
   | snap-to-call
   | look-at-call
   | array-call
   | scatter-call
+  | subdivide-call
+  | simplify-call
+  | smooth-call
+  | csg-call
   | weld-call
   | recompute-normals-call
   | center-call
@@ -103,14 +114,26 @@ mat-preset-name ::=
 mat-kwarg ::=
     ("color" | "emissive") hws "=" hws (hex-color | string | tuple | array-lit)
   | ("sheen" | "sheen_color") hws "=" hws (number | hex-color | string | tuple | array-lit)
-  | ("metal" | "metallic" | "rough" | "roughness" | "alpha" | "opacity" | "strength" | "emissive_strength" | "clearcoat" | "clearcoat_roughness" | "clearcoat_rough" | "sheen_roughness" | "sheen_rough" | "transmission" | "ior" | "iridescence") hws "=" hws number
+  | ("metal" | "metallic" | "rough" | "roughness" | "alpha" | "opacity" | "strength" | "emissive_strength" | "clearcoat" | "clearcoat_roughness" | "clearcoat_rough" | "sheen_roughness" | "sheen_rough" | "transmission" | "ior" | "iridescence" | "tex_scale" | "texture_scale" | "uv_scale") hws "=" hws number
   | ("double_sided" | "unlit" | "blend") hws "=" hws bool
+  | ("tex" | "texture") hws "=" hws (("\"" proc-tex-name "\"") | proc-tex-name)
   | ("preset" | "name") hws "=" hws (string | ident)
+
+proc-tex-name ::=
+    "carbon_fiber"
+  | "wood"
+  | "brick"
+  | "marble"
+  | "brushed_metal"
+  | "hex_grid"
+  | "concrete"
+  | "checker"
 
 place-call ::= ("place" | "at" | "move") hws "(" arg-list ")"
 rot-call ::= "rot" hws "(" arg-list ")"
 scale-call ::= "scale" hws "(" arg-list ")"
 align-y0-call ::= "align_y0" hws "(" ws ")"
+place-on-call ::= "place_on" hws "(" arg-list ")"
 snap-to-call ::= "snap_to" hws "(" snap-arg-list ")"
 snap-arg-list ::= snap-arg (ws "," ws snap-arg)* (ws ",")?
 snap-arg ::=
@@ -121,6 +144,10 @@ side-name ::= "top" | "bottom" | "left" | "right" | "front" | "back"
 look-at-call ::= "look_at" hws "(" arg-list ")"
 array-call ::= "array" hws "(" arg-list ")"
 scatter-call ::= "scatter" hws "(" arg-list ")"
+subdivide-call ::= "subdivide" hws "(" arg-list? ")"
+simplify-call ::= "simplify" hws "(" arg-list? ")"
+smooth-call ::= "smooth" hws "(" arg-list? ")"
+csg-call ::= ("csg_union" | "csg_subtract" | "csg_intersect") hws "(" arg-list ")"
 weld-call ::= "weld" hws "(" arg-list? ")"
 recompute-normals-call ::= "recompute_normals" hws "(" ws ")"
 center-call ::= "center" hws "(" ws ")"
@@ -177,6 +204,13 @@ ibl-arg ::=
   | "preset" hws "=" hws (("\"" ibl-preset "\"") | ibl-preset)
   | arg
 ibl-preset ::= "studio" | "sky" | "sunset" | "night"
+
+ssao-call ::= "ssao" hws "(" arg-list? ")"
+dof-call ::= "dof" hws "(" arg-list? ")"
+grade-call ::= "grade" hws "(" arg-list? ")"
+fxaa-call ::= "fxaa" hws "(" arg-list? ")"
+shadow-softness-call ::= "shadow_softness" hws "(" arg-list? ")"
+settle-physics-call ::= "settle_physics" hws "(" arg-list? ")"
 
 assert-call ::= "assert" hws "(" ws assert-expr (ws ("," | "&&") ws assert-expr)* (ws ",")? ws ")"
 

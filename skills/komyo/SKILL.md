@@ -1,6 +1,6 @@
 ---
 name: komyo
-description: Build Rust and WebAssembly 3D scenes, playable games, agent-driven Pipe DSL stages, MCP verification loops, physical PBR/multi-light/bloom environments, SAH-BVH picking, Rust particle systems, and interactive GLB/VRM models with Komyo. Use when authoring 3D scenes, porting Three.js projects, preparing rigged/morphed characters, or gating renders with the 9-check strict oracle.
+description: Build Rust and WebAssembly 3D scenes, playable games, agent-driven Pipe DSL stages, MCP verification loops, physical PBR/multi-light/SSAO/DoF/bloom environments, batched SAH-BVH picking, zero-copy Rust rigid-body physics, 100k GPU-instanced particles, procedural PBR textures, watertight CSG/LOD mesh ops, pure-Rust Monte Carlo GI path tracing, and interactive GLB/VRM models with Komyo. Use when authoring 3D scenes, porting Three.js projects, preparing rigged/morphed characters, or gating renders with the 9-check strict oracle.
 ---
 
 # Komyo Agent-First 3D Production Workflow
@@ -12,23 +12,26 @@ Find the Komyo checkout by its `Cargo.toml` and `scripts/build-web.sh`. Check `l
 Prefer the compact **Komyo-Pipe DSL** (`stage.eval(script)` in browser or `komyo eval` / MCP `eval` in Rust) over verbose imperative boilerplate:
 
 ```text
-ped  = rounded_box(2.0, 0.25, 2.0, r=0.05) | mat("anodized_dark") | align_y0()
-hero = torus_knot(2, 3, r=0.65, tube=0.16) | mat("holographic") | snap_to(ped, side="top")
-halo = torus(1.0, 0.07) | mat("neon_cyan") | place(0, 1.15, 0) | rot(25, 0, -12)
+ped    = rounded_box(2.0, 0.25, 2.0, r=0.05) | mat(tex="carbon_fiber", tex_scale=2) | align_y0()
+cutter = sphere(0.55) | place(0, 0.85, 0)
+hero   = box(1.0, 1.0, 1.0) | place(0, 0.85, 0) | csg_subtract(cutter, res=36) | mat("holographic") | place_on(ped)
 dir_light(dir=(0.4, -1, 0.3), color=#fff4e0, intensity=1.8)
 point_light(2, 2.5, 2, color=#44ccff, intensity=5, range=12)
 sky("atmospheric"); fog("exp2", color=#0d1628, density=0.02); ibl("studio", intensity=1.0)
 bloom(intensity=0.6, threshold=1.0, radius=1.0); tonemap("agx", exposure=1.05)
+ssao(intensity=0.7, radius=0.5); dof(focus=4.5, aperture=0.2, max_blur=4); grade(saturation=1.1, contrast=1.05, temperature=0.05); fxaa(true); shadow_softness(1.5)
 camera(fov=38) | frame(hero, fill=0.62, az=32, el=20)
 assert(in_view(hero), clipped(hero) == false, coverage(hero) >= 0.15, grounded(ped), watertight(hero), raycast_hits((0, 0.8, 5), (0, 0, -1), hero))
 ```
 
-1. **Author watertight geometry**: use `box`, `rounded_box`, `sphere`, `cylinder`, `capsule`, `cone`, `torus`, `torus_knot`, `tube`, `lathe`, `extrude` (concave-safe with bevels), `terrain` (seeded fBM with biome vertex colors), `plane`, `grid`, `ring`, `octahedron`, `icosahedron`, plus `align_y0()` and `snap_to(target, side=...)` so contacts are exact (`worldMin.y == 0`).
-2. **Physical PBR & Zero-Recompile Environment**: use `car_paint`, `velvet`, `crystal`, `holographic` presets or explicit `clearcoat`, `clearcoatRoughness`, `sheen`, `sheenRoughness`, `transmission`, `ior`, `iridescence`. Configure up to 16 dynamic lights (`addLight`), procedural `sky`, Linear/Exp2 `fog`, analytic `ibl`, Dual-Kawase HDR `bloom`, and `agx`/`aces`/`neutral`/`reinhard` `tonemap` with `< 10 us` UBO updates and zero shader recompilation.
+1. **Author watertight geometry, CSG & LOD**: use `box`, `rounded_box`, `sphere`, `cylinder`, `capsule`, `cone`, `torus`, `torus_knot`, `tube`, `lathe`, `extrude` (concave-safe with bevels), `terrain` (seeded fBM with biome vertex colors), `plane`, `grid`, `ring`, `octahedron`, `icosahedron`. Process meshes via pure-Rust `subdivide(levels)`, `simplify(ratio)` (QEM auto-LOD), `smooth(iters, lambda)` (Taubin), and guaranteed-watertight SDF Marching-Tetrahedra `csg_union` / `csg_subtract` / `csg_intersect`, plus `align_y0()`, `place_on(target)`, and `snap_to(target, side=...)`.
+2. **Physical PBR, Procedural Textures & AAA Post-FX**: use `car_paint`, `velvet`, `crystal`, `holographic` presets, explicit physical PBR fields (`clearcoat`, `sheen`, `transmission`, `ior`, `iridescence`), or seamless Rust-synthesized procedural PBR maps (`tex="checker"|"brick"|"wood"|"marble"|"brushed_metal"|"carbon_fiber"|"hex_grid"|"concrete"`, `tex_scale`). Configure up to 16 dynamic lights (`addLight`), procedural `sky`, Linear/Exp2 `fog`, analytic `ibl`, Dual-Kawase HDR `bloom`, depth-resolved `ssao`, Golden-Angle bokeh `dof`, color `grade` (`saturation`/`contrast`/`temperature`), `fxaa`, 12-tap Vogel Disk `shadow_softness`, and `agx`/`aces`/`neutral`/`reinhard` `tonemap` with zero shader recompilation.
 3. **Checkpoint with CAS**: call `stage.commit(label)` (or MCP `tx { action: "commit" }`) before risky edits. Every revision is keyed by a 16-hex SHA-256 digest and reverts in `< 1 ms` via `stage.revert(rev)` with semantic `stage.diff(revA, revB)`.
-4. **Spatial Queries, Particles & Camera Controls**:
-   - Sub-10-us Rust SAH-BVH picking: `stage.raycast(origin, dir)` and `stage.pick(px, py)`.
-   - 10k-100k Rust SoA particles: `stage.addParticles(cfg)` + `stage.step(dt)`.
+4. **Batched BVH, GPU Particles, Built-In Physics, Path Tracer & Controls**:
+   - Sub-10-us Rust SAH-BVH picking and zero-alloc batched raycasts: `stage.raycast(origin, dir)`, `stage.raycastBatch(rays6N, maxT?)`, and `stage.pick(px, py)`.
+   - 10k-100k GPU-instanced 32-byte billboard particles with SIMD128 floor bounce & radial attractors: `stage.addParticles(cfg)` + `stage.step(dt)`.
+   - Built-in zero-copy Rust SoA spatial-hash rigid-body physics: `stage.createPhysics(cfg)`, `stage.stepPhysics(dt)`, and 1-line `stage.settlePhysics(steps, dt)`.
+   - Zero-GPU hardware-independent Monte Carlo GI path tracer + A-Trous denoiser: `stage.renderPathTraced(w, h, spp)` / `komyo pathtrace` / MCP `export { format: "pathtrace_png" }`.
    - 1-line damped interactive camera + Catmull-Rom flythrough rail: `const ctrl = stage.attachControls({ damping: 10, fly: true }); ctrl.playPath(waypoints, { duration: 6, loop: true });` (or standalone `web/controls.js`).
    - Parallel multi-threaded cold GLB loading: `await stage.addGlbAsync(urlOrBytes, opts)` (or `addGlbAsync(world, bytes, root, rigged)`).
 5. **Gate with the 9-check `--strict` oracle**: run `stage.oracle({ focusEntity, groundedEntities })` (or `komyo eval --strict`). It verifies `non_empty`, `finite_geometry`, `framing_in_view`, `framing_unclipped`, `coverage_band`, `exposure_ok`, `contrast_ok`, `ground_contact`, and `manifold_clean`, returning a concrete `hint` for any failed invariant.
@@ -45,7 +48,7 @@ Wire Komyo into any MCP-compatible agent with ~500 tokens of total schema:
 - `eval`: execute Komyo-Pipe script or transactional `StageOp[]`, auto-commit CAS rev, optional `strict: true` oracle gate.
 - `inspect`: query entity AABBs, screen projections, SAH-BVH `raycast: { origin, dir }`, `WT`/`B`/`NM` manifold counts, CAS history, environment summary, and oracle diagnostics.
 - `tx`: `begin`, `commit`, `revert`, `rollback`, `log`, `diff` over content-addressed revisions.
-- `export`: write `json`, `glb`, `png`, or `4view` contact sheets (strict-gated when requested).
+- `export`: write `json`, `glb`, `png`, `4view` / `contact_sheet`, or zero-GPU `pathtrace_png` (strict-gated when requested).
 
 ## 3. Ecosystem Interop (`wrong.systems/stack/` Pipeline)
 
@@ -65,6 +68,6 @@ Wire Komyo into any MCP-compatible agent with ~500 tokens of total schema:
 
 Run checks against the real consumer before shipping:
 - Source hygiene: `bash scripts/check-source.sh` (zero em-dashes, zero Three.js imports in `web/*.js`, clean GPU/browser boundaries).
-- Browser SDK & E2E: `node --check web/controls.js web/stage.js`, `node tests/stage.mjs webgl2`, `node tests/stage.mjs webgpu`, `node tests/features.mjs webgl2`, `node tests/features.mjs webgpu`, `node tests/bridge.mjs webgl2`, `node tests/skin.mjs webgl2`, `npm test`.
+- Browser SDK & E2E: `node --check web/controls.js web/stage.js`, `node tests/stage.mjs webgl2`, `node tests/stage.mjs webgpu`, `node tests/features.mjs webgl2`, `node tests/features.mjs webgpu`, `node tests/godmode.mjs webgl2`, `node tests/godmode.mjs webgpu`, `node tests/bridge.mjs webgl2`, `node tests/skin.mjs webgl2`, `npm test`.
 - Rust core: `cargo test --locked`, `cargo test --locked --example agent_stage`, `cargo clippy --locked --all-targets -- -D warnings` (run heavy builds on the designated build farm when instructed).
 - Inspect saved PNGs / 4-view contact sheets at full size and thumbnail size; confirm state changes move pixels, atomic rollback leaves pixels unchanged, and `dispose()` leaves zero console errors.

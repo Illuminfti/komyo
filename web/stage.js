@@ -51,6 +51,46 @@ const TONEMAP_MODE_ALIASES = Object.freeze({
   reinhard: 'reinhard',
 });
 
+export const PROCEDURAL_TEXTURES = Object.freeze([
+  'checker',
+  'brick',
+  'wood',
+  'marble',
+  'brushed_metal',
+  'carbon_fiber',
+  'hex_grid',
+  'concrete',
+]);
+
+const PROCEDURAL_TEXTURE_ALIASES = Object.freeze({
+  checker: 'checker',
+  brick: 'brick',
+  wood: 'wood',
+  marble: 'marble',
+  brushed_metal: 'brushed_metal',
+  brushedmetal: 'brushed_metal',
+  carbon_fiber: 'carbon_fiber',
+  carbonfiber: 'carbon_fiber',
+  hex_grid: 'hex_grid',
+  hexgrid: 'hex_grid',
+  concrete: 'concrete',
+});
+
+const CSG_OP_ALIASES = Object.freeze({
+  union: 'csg_union',
+  csg_union: 'csg_union',
+  subtract: 'csg_subtract',
+  csg_subtract: 'csg_subtract',
+  diff: 'csg_subtract',
+  difference: 'csg_subtract',
+  intersect: 'csg_intersect',
+  csg_intersect: 'csg_intersect',
+  intersection: 'csg_intersect',
+});
+
+const EMPTY_F32 = new Float32Array(0);
+const EMPTY_U32 = new Uint32Array(0);
+
 const PHYSICAL_MAT_DEFAULTS = Object.freeze({
   clearcoat: 0,
   clearcoat_roughness: 0.1,
@@ -436,7 +476,26 @@ function cloneMaterial(m) {
     ior: m.ior ?? PHYSICAL_MAT_DEFAULTS.ior,
     iridescence: m.iridescence ?? PHYSICAL_MAT_DEFAULTS.iridescence,
     occlusion_strength: m.occlusion_strength ?? PHYSICAL_MAT_DEFAULTS.occlusion_strength,
+    texture: m.texture || null,
+    texture_scale: m.texture_scale ?? 1,
+    texture_size: m.texture_size ?? 256,
+    texture_seed: m.texture_seed ?? 1,
   };
+}
+
+function resolveProceduralTextureName(raw, path = 'material.texture') {
+  if (raw === null) return null;
+  const norm = String(raw).trim().toLowerCase().replace(/[\s-]+/g, '_');
+  const mapped = PROCEDURAL_TEXTURE_ALIASES[norm] ?? PROCEDURAL_TEXTURE_ALIASES[norm.replace(/_/g, '')];
+  if (!mapped) {
+    fail(
+      'INVALID_MATERIAL',
+      `Unknown procedural texture "${raw}".`,
+      path,
+      `Use one of: ${PROCEDURAL_TEXTURES.join(', ')}.`,
+    );
+  }
+  return mapped;
 }
 
 function hasPhysicalMaterial(m) {
@@ -449,7 +508,7 @@ function hasPhysicalMaterial(m) {
     Math.abs((m.occlusion_strength ?? 1) - 1) > 1e-5;
 }
 
-function serializeMaterialForWasm(m, supportsPhysical = true) {
+function serializeMaterialForWasm(m, supportsPhysical = true, procTexRefs = null) {
   const base = {
     name: m.name || '',
     base_color: [...m.base_color],
@@ -471,6 +530,13 @@ function serializeMaterialForWasm(m, supportsPhysical = true) {
     base.ior = Math.max(1, Math.min(2.5, m.ior ?? 1.5));
     base.iridescence = m.iridescence ?? 0;
     base.occlusion_strength = Math.max(0, Math.min(1, m.occlusion_strength ?? 1));
+  }
+  if (procTexRefs) {
+    const s = procTexRefs.scale ?? 1;
+    const makeRef = texture => ({ texture, offset: [0, 0], scale: [s, s], rotation: 0 });
+    base.base_map = makeRef(procTexRefs.albedoIdx);
+    base.normal_map = makeRef(procTexRefs.normalIdx);
+    base.mr_map = makeRef(procTexRefs.mrIdx);
   }
   return base;
 }
@@ -681,6 +747,36 @@ function normalizeMaterial(spec, base = null, path = 'material') {
     }
     out.occlusion_strength = occStr;
   }
+  const rawTex = spec.texture !== undefined ? spec.texture : spec.tex;
+  if (rawTex !== undefined) {
+    out.texture = resolveProceduralTextureName(rawTex, `${path}.texture`);
+    if (out.texture && !base && spec.preset === undefined) {
+      if (spec.color === undefined && spec.base_color === undefined) out.base_color = [1, 1, 1, 1];
+      if (spec.metallic === undefined) out.metallic = 1;
+      if (spec.roughness === undefined) out.roughness = 1;
+    }
+  }
+  const texScale = spec.textureScale ?? spec.texture_scale ?? spec.texScale ?? spec.tex_scale ?? spec.uvScale ?? spec.uv_scale;
+  if (texScale !== undefined) {
+    if (typeof texScale !== 'number' || !Number.isFinite(texScale) || texScale <= 0) {
+      fail('INVALID_MATERIAL', 'textureScale must be finite and > 0.', `${path}.textureScale`, 'Use e.g. 1.0 or 2.0.');
+    }
+    out.texture_scale = texScale;
+  }
+  const texSize = spec.textureSize ?? spec.texture_size ?? spec.texSize ?? spec.tex_size;
+  if (texSize !== undefined) {
+    if (!Number.isInteger(texSize) || texSize < 32 || texSize > 512) {
+      fail('INVALID_MATERIAL', 'textureSize must be an integer in [32, 512].', `${path}.textureSize`, 'Use e.g. 128 or 256.');
+    }
+    out.texture_size = texSize;
+  }
+  const texSeed = spec.textureSeed ?? spec.texture_seed ?? spec.texSeed ?? spec.tex_seed;
+  if (texSeed !== undefined) {
+    if (!Number.isInteger(texSeed) || texSeed < 0) {
+      fail('INVALID_MATERIAL', 'textureSeed must be a non-negative integer.', `${path}.textureSeed`, 'Use e.g. 1.');
+    }
+    out.texture_seed = texSeed;
+  }
   return out;
 }
 
@@ -712,6 +808,16 @@ function defaultEnvironment() {
     exposure: 1,
     vignette: 0,
     chromatic_aberration: 0,
+    ssao_intensity: 0,
+    ssao_radius: 0.5,
+    dof_focus: 8,
+    dof_aperture: 0,
+    dof_max_blur: 4,
+    shadow_softness: 0,
+    saturation: 1,
+    contrast: 1,
+    temperature: 0,
+    fxaa: false,
   };
 }
 
@@ -742,7 +848,14 @@ function isLegacyDefaultEnvironment(env) {
     env.tonemap === 'aces' &&
     Math.abs(env.exposure - 1) <= 1e-6 &&
     env.vignette <= 0 &&
-    env.chromatic_aberration <= 0;
+    env.chromatic_aberration <= 0 &&
+    (env.ssao_intensity ?? 0) <= 0 &&
+    (env.dof_aperture ?? 0) <= 0 &&
+    (env.shadow_softness ?? 0) <= 0 &&
+    Math.abs((env.saturation ?? 1) - 1) <= 1e-4 &&
+    Math.abs((env.contrast ?? 1) - 1) <= 1e-4 &&
+    Math.abs(env.temperature ?? 0) <= 1e-4 &&
+    !env.fxaa;
 }
 
 function resolveIblPreset(input, path = 'ibl.preset') {
@@ -929,13 +1042,58 @@ function normalizeEnvironment(patch, base = null, path = 'environment') {
     if (!isFiniteNum(chrom) || chrom < 0) fail('INVALID_ENVIRONMENT', 'chromaticAberration must be >= 0.', `${path}.chromaticAberration`);
     out.chromatic_aberration = chrom;
   }
+  const ssaoInt = patch.ssao_intensity ?? patch.ssaoIntensity;
+  if (ssaoInt !== undefined) {
+    if (!isFiniteNum(ssaoInt) || ssaoInt < 0 || ssaoInt > 2) fail('INVALID_ENVIRONMENT', 'ssaoIntensity must be in [0, 2].', `${path}.ssaoIntensity`);
+    out.ssao_intensity = ssaoInt;
+  }
+  const ssaoRad = patch.ssao_radius ?? patch.ssaoRadius;
+  if (ssaoRad !== undefined) {
+    if (!isFiniteNum(ssaoRad) || ssaoRad < 0.05 || ssaoRad > 5) fail('INVALID_ENVIRONMENT', 'ssaoRadius must be in [0.05, 5].', `${path}.ssaoRadius`);
+    out.ssao_radius = ssaoRad;
+  }
+  const dofFocus = patch.dof_focus ?? patch.dofFocus;
+  if (dofFocus !== undefined) {
+    if (!isFiniteNum(dofFocus) || dofFocus < 0.1 || dofFocus > 500) fail('INVALID_ENVIRONMENT', 'dofFocus must be in [0.1, 500].', `${path}.dofFocus`);
+    out.dof_focus = dofFocus;
+  }
+  const dofAp = patch.dof_aperture ?? patch.dofAperture;
+  if (dofAp !== undefined) {
+    if (!isFiniteNum(dofAp) || dofAp < 0 || dofAp > 1) fail('INVALID_ENVIRONMENT', 'dofAperture must be in [0, 1].', `${path}.dofAperture`);
+    out.dof_aperture = dofAp;
+  }
+  const dofBlur = patch.dof_max_blur ?? patch.dofMaxBlur;
+  if (dofBlur !== undefined) {
+    if (!isFiniteNum(dofBlur) || dofBlur < 0 || dofBlur > 12) fail('INVALID_ENVIRONMENT', 'dofMaxBlur must be in [0, 12].', `${path}.dofMaxBlur`);
+    out.dof_max_blur = dofBlur;
+  }
+  const shadowSoft = patch.shadow_softness ?? patch.shadowSoftness;
+  if (shadowSoft !== undefined) {
+    if (!isFiniteNum(shadowSoft) || shadowSoft < 0 || shadowSoft > 4) fail('INVALID_ENVIRONMENT', 'shadowSoftness must be in [0, 4].', `${path}.shadowSoftness`);
+    out.shadow_softness = shadowSoft;
+  }
+  if (patch.saturation !== undefined) {
+    if (!isFiniteNum(patch.saturation) || patch.saturation < 0 || patch.saturation > 2.5) fail('INVALID_ENVIRONMENT', 'saturation must be in [0, 2.5].', `${path}.saturation`);
+    out.saturation = patch.saturation;
+  }
+  if (patch.contrast !== undefined) {
+    if (!isFiniteNum(patch.contrast) || patch.contrast < 0.5 || patch.contrast > 2) fail('INVALID_ENVIRONMENT', 'contrast must be in [0.5, 2.0].', `${path}.contrast`);
+    out.contrast = patch.contrast;
+  }
+  if (patch.temperature !== undefined) {
+    if (!isFiniteNum(patch.temperature) || patch.temperature < -1 || patch.temperature > 1) fail('INVALID_ENVIRONMENT', 'temperature must be in [-1, 1].', `${path}.temperature`);
+    out.temperature = patch.temperature;
+  }
+  if (patch.fxaa !== undefined) {
+    out.fxaa = Boolean(patch.fxaa);
+  }
   return out;
 }
 
 function normalizeParticleConfig(cfg = {}, path = 'particles') {
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
     fail('INVALID_PARTICLES', 'Particle config must be an object.', path,
-      'Pass { origin?, velocity?, gravity?, rate?, maxParticles?, burst?, colorStart?, colorEnd? }.');
+      'Pass { origin?, velocity?, gravity?, rate?, maxParticles?, burst?, colorStart?, colorEnd?, floorY?, restitution?, attractorPos?, attractorStrength? }.');
   }
   const parseRgba = (input, fallback, p) => {
     if (input === undefined || input === null) return [...fallback];
@@ -955,6 +1113,14 @@ function normalizeParticleConfig(cfg = {}, path = 'particles') {
   if (!Number.isInteger(maxParticles) || maxParticles < 1 || maxParticles > 100000) {
     fail('INVALID_PARTICLES', 'maxParticles must be an integer in [1, 100000].', `${path}.maxParticles`);
   }
+  const restitution = cfg.restitution ?? 0.55;
+  if (!isFiniteNum(restitution) || restitution < 0 || restitution > 1) {
+    fail('INVALID_PARTICLES', 'restitution must be in [0, 1].', `${path}.restitution`);
+  }
+  const attractorStrength = cfg.attractor_strength ?? cfg.attractorStrength ?? 0;
+  if (!isFiniteNum(attractorStrength)) {
+    fail('INVALID_PARTICLES', 'attractorStrength must be finite.', `${path}.attractorStrength`);
+  }
   const out = {
     origin: parseVec3(cfg.origin ?? cfg.at, [0, 0, 0], `${path}.origin`),
     spread: parseVec3(cfg.spread, [0.2, 0.2, 0.2], `${path}.spread`),
@@ -971,13 +1137,125 @@ function normalizeParticleConfig(cfg = {}, path = 'particles') {
     max_particles: maxParticles,
     seed: Number.isInteger(cfg.seed) && cfg.seed >= 0 ? cfg.seed : 1,
     additive: cfg.additive !== false,
+    restitution,
+    attractor_pos: parseVec3(cfg.attractor_pos ?? cfg.attractorPos, [0, 0, 0], `${path}.attractorPos`),
+    attractor_strength: attractorStrength,
   };
+  const floorY = cfg.floor_y !== undefined ? cfg.floor_y : cfg.floorY;
+  if (floorY !== undefined && floorY !== null) {
+    if (!isFiniteNum(floorY)) fail('INVALID_PARTICLES', 'floorY must be a finite number.', `${path}.floorY`);
+    out.floor_y = floorY;
+  }
   if (cfg.burst !== undefined) {
     const b = Math.floor(cfg.burst);
     if (!Number.isInteger(b) || b < 0 || b > 1000000) {
       fail('INVALID_PARTICLES', 'burst must be a non-negative integer.', `${path}.burst`);
     }
     out.burst = b;
+  }
+  return out;
+}
+
+function normalizePhysicsBody(desc = {}, path = 'body') {
+  if (!desc || typeof desc !== 'object' || Array.isArray(desc)) {
+    fail('INVALID_PHYSICS', 'Rigid body descriptor must be an object.', path);
+  }
+  let shape;
+  const rawShape = desc.shape;
+  if (!rawShape) {
+    const r = desc.radius ?? 0.5;
+    if (!isFiniteNum(r) || r <= 0) fail('INVALID_PHYSICS', 'Sphere radius must be > 0.', `${path}.radius`);
+    shape = { type: 'sphere', radius: r };
+  } else if (typeof rawShape === 'string') {
+    const k = rawShape.trim().toLowerCase();
+    if (k === 'sphere') shape = { type: 'sphere', radius: posFinite(desc.radius, 0.5, `${path}.radius`) };
+    else if (k === 'box') shape = { type: 'box', half_extents: parseVec3(desc.halfExtents ?? desc.half_extents, [0.5, 0.5, 0.5], `${path}.halfExtents`) };
+    else fail('INVALID_PHYSICS', `Unknown collider shape "${rawShape}".`, `${path}.shape`, 'Use "sphere" or "box".');
+  } else if (typeof rawShape === 'object') {
+    const k = String(rawShape.type ?? rawShape.kind ?? 'sphere').trim().toLowerCase();
+    if (k === 'sphere') {
+      shape = { type: 'sphere', radius: posFinite(rawShape.radius ?? desc.radius, 0.5, `${path}.shape.radius`) };
+    } else if (k === 'box') {
+      const he = parseVec3(rawShape.half_extents ?? rawShape.halfExtents ?? desc.half_extents ?? desc.halfExtents, [0.5, 0.5, 0.5], `${path}.shape.halfExtents`);
+      if (he[0] <= 0 || he[1] <= 0 || he[2] <= 0) fail('INVALID_PHYSICS', 'Box half_extents must be > 0.', `${path}.shape.halfExtents`);
+      shape = { type: 'box', half_extents: he };
+    } else {
+      fail('INVALID_PHYSICS', `Unknown collider shape "${k}".`, `${path}.shape.type`, 'Use "sphere" or "box".');
+    }
+  } else {
+    fail('INVALID_PHYSICS', 'Invalid collider shape.', `${path}.shape`);
+  }
+  const mass = nonNegFinite(desc.mass, 1.0, `${path}.mass`);
+  const restitution = desc.restitution ?? 0.45;
+  if (!isFiniteNum(restitution) || restitution < 0 || restitution > 1) {
+    fail('INVALID_PHYSICS', 'Body restitution must be in [0, 1].', `${path}.restitution`);
+  }
+  const friction = nonNegFinite(desc.friction, 0.5, `${path}.friction`);
+  const linDamp = nonNegFinite(desc.linear_damping ?? desc.linearDamping, 0.02, `${path}.linearDamping`);
+  const angDamp = nonNegFinite(desc.angular_damping ?? desc.angularDamping, 0.02, `${path}.angularDamping`);
+  let rotation = [0, 0, 0, 1];
+  if (desc.rotation !== undefined) {
+    if (!Array.isArray(desc.rotation) || desc.rotation.length !== 4 || !desc.rotation.every(isFiniteNum)) {
+      fail('INVALID_PHYSICS', 'Body rotation must be a [qx, qy, qz, qw] quaternion.', `${path}.rotation`);
+    }
+    rotation = [...desc.rotation];
+  } else if (desc.rotDeg !== undefined || desc.rot_deg !== undefined) {
+    const rd = parseVec3(desc.rotDeg ?? desc.rot_deg, [0, 0, 0], `${path}.rotDeg`);
+    rotation = quatFromEulerYXZ(rd[0], rd[1], rd[2]);
+  }
+  return {
+    position: parseVec3(desc.position ?? desc.pos ?? desc.at, [0, 0, 0], `${path}.position`),
+    velocity: parseVec3(desc.velocity ?? desc.vel, [0, 0, 0], `${path}.velocity`),
+    rotation,
+    angular_velocity: parseVec3(desc.angular_velocity ?? desc.angularVelocity, [0, 0, 0], `${path}.angularVelocity`),
+    shape,
+    mass,
+    restitution,
+    friction,
+    linear_damping: linDamp,
+    angular_damping: angDamp,
+  };
+}
+
+function normalizePhysicsConfig(cfg = {}, path = 'physics') {
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+    fail('INVALID_PHYSICS', 'Physics config must be an object.', path);
+  }
+  const out = {
+    gravity: parseVec3(cfg.gravity, [0, -9.81, 0], `${path}.gravity`),
+    floor_restitution: cfg.floor_restitution ?? cfg.floorRestitution ?? 0.45,
+    floor_friction: nonNegFinite(cfg.floor_friction ?? cfg.floorFriction, 0.5, `${path}.floorFriction`),
+    cell_size: posFinite(cfg.cell_size ?? cfg.cellSize, 1.0, `${path}.cellSize`),
+    substeps: Math.max(1, Math.min(16, Math.floor(cfg.substeps ?? 2))),
+  };
+  if (!isFiniteNum(out.floor_restitution) || out.floor_restitution < 0 || out.floor_restitution > 1) {
+    fail('INVALID_PHYSICS', 'floorRestitution must be in [0, 1].', `${path}.floorRestitution`);
+  }
+  const fy = cfg.floor_y !== undefined ? cfg.floor_y : cfg.floorY;
+  if (fy === null) {
+    out.floor_y = null;
+  } else if (fy !== undefined) {
+    if (!isFiniteNum(fy)) fail('INVALID_PHYSICS', 'floorY must be finite or null.', `${path}.floorY`);
+    out.floor_y = fy;
+  } else {
+    out.floor_y = 0.0;
+  }
+  const bMin = cfg.bounds_min ?? cfg.boundsMin;
+  if (bMin !== undefined && bMin !== null) out.bounds_min = parseVec3(bMin, [0, 0, 0], `${path}.boundsMin`);
+  const bMax = cfg.bounds_max ?? cfg.boundsMax;
+  if (bMax !== undefined && bMax !== null) out.bounds_max = parseVec3(bMax, [0, 0, 0], `${path}.boundsMax`);
+  const scaleByShape = cfg.scale_by_shape !== undefined ? cfg.scale_by_shape : cfg.scaleByShape;
+  if (scaleByShape !== undefined) out.scale_by_shape = Boolean(scaleByShape);
+  const instOff = cfg.instance_offset ?? cfg.instanceOffset;
+  if (instOff !== undefined) {
+    if (!Number.isInteger(instOff) || instOff < 0) fail('INVALID_PHYSICS', 'instanceOffset must be a non-negative integer.', `${path}.instanceOffset`);
+    out.instance_offset = instOff;
+  }
+  const instIdx = cfg.instance_indices ?? cfg.instanceIndices;
+  if (Array.isArray(instIdx)) out.instance_indices = instIdx.map(v => Math.max(0, Math.floor(v)));
+  if (Array.isArray(cfg.planes)) out.planes = cfg.planes;
+  if (Array.isArray(cfg.bodies)) {
+    out.bodies = cfg.bodies.map((b, i) => normalizePhysicsBody(b, `${path}.bodies[${i}]`));
   }
   return out;
 }
@@ -1128,6 +1406,96 @@ function mat4Identity() {
 function mat4RotY(rad) {
   const c = Math.cos(rad), s = Math.sin(rad);
   return new Float32Array([c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1]);
+}
+
+function mat4InvertAffine(m) {
+  const a00 = m[0], a01 = m[4], a02 = m[8];
+  const a10 = m[1], a11 = m[5], a12 = m[9];
+  const a20 = m[2], a21 = m[6], a22 = m[10];
+  const c00 = a11 * a22 - a12 * a21;
+  const c01 = -(a10 * a22 - a12 * a20);
+  const c02 = a10 * a21 - a11 * a20;
+  const det = a00 * c00 + a01 * c01 + a02 * c02;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return mat4Identity();
+  const invDet = 1 / det;
+  const i00 = c00 * invDet, i10 = c01 * invDet, i20 = c02 * invDet;
+  const i01 = -(a01 * a22 - a02 * a21) * invDet;
+  const i11 = (a00 * a22 - a02 * a20) * invDet;
+  const i21 = -(a00 * a21 - a01 * a20) * invDet;
+  const i02 = (a01 * a12 - a02 * a11) * invDet;
+  const i12 = -(a00 * a12 - a02 * a10) * invDet;
+  const i22 = (a00 * a11 - a01 * a10) * invDet;
+  const tx = m[12], ty = m[13], tz = m[14];
+  return new Float32Array([
+    i00, i10, i20, 0,
+    i01, i11, i21, 0,
+    i02, i12, i22, 0,
+    -(i00 * tx + i01 * ty + i02 * tz),
+    -(i10 * tx + i11 * ty + i12 * tz),
+    -(i20 * tx + i21 * ty + i22 * tz),
+    1,
+  ]);
+}
+
+function transformMeshByMatrix(mesh, m, keySuffix = '') {
+  const src = mesh.vertices;
+  const outV = new Float32Array(src.length);
+  const vCount = src.length / STRIDE;
+  const a00 = m[0], a01 = m[4], a02 = m[8];
+  const a10 = m[1], a11 = m[5], a12 = m[9];
+  const a20 = m[2], a21 = m[6], a22 = m[10];
+  const det = a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
+  // Cofactor matrix for transforming normals correctly under non-uniform scale.
+  const n00 = a11 * a22 - a12 * a21, n01 = a12 * a20 - a10 * a22, n02 = a10 * a21 - a11 * a20;
+  const n10 = a02 * a21 - a01 * a22, n11 = a00 * a22 - a02 * a20, n12 = a01 * a20 - a00 * a21;
+  const n20 = a01 * a12 - a02 * a11, n21 = a02 * a10 - a00 * a12, n22 = a00 * a11 - a01 * a10;
+  const sign = det < 0 ? -1 : 1;
+  for (let i = 0; i < vCount; i++) {
+    const o = i * STRIDE;
+    const x = src[o], y = src[o + 1], z = src[o + 2];
+    outV[o]     = a00 * x + a01 * y + a02 * z + m[12];
+    outV[o + 1] = a10 * x + a11 * y + a12 * z + m[13];
+    outV[o + 2] = a20 * x + a21 * y + a22 * z + m[14];
+    const nx = src[o + 3], ny = src[o + 4], nz = src[o + 5];
+    let tnx = (n00 * nx + n01 * ny + n02 * nz) * sign;
+    let tny = (n10 * nx + n11 * ny + n12 * nz) * sign;
+    let tnz = (n20 * nx + n21 * ny + n22 * nz) * sign;
+    const nl = Math.hypot(tnx, tny, tnz);
+    if (nl > 1e-12) { tnx /= nl; tny /= nl; tnz /= nl; }
+    else { tnx = 0; tny = 1; tnz = 0; }
+    outV[o + 3] = tnx; outV[o + 4] = tny; outV[o + 5] = tnz;
+    outV[o + 6] = src[o + 6]; outV[o + 7] = src[o + 7];
+    outV[o + 8] = src[o + 8]; outV[o + 9] = src[o + 9];
+    outV[o + 10] = src[o + 10]; outV[o + 11] = src[o + 11];
+  }
+  const outIdx = new Uint32Array(mesh.indices);
+  if (det < 0) {
+    for (let i = 0; i < outIdx.length; i += 3) {
+      const tmp = outIdx[i + 1]; outIdx[i + 1] = outIdx[i + 2]; outIdx[i + 2] = tmp;
+    }
+  }
+  const { localMin, localMax } = computeVertexBounds(outV);
+  return {
+    key: keySuffix ? `${mesh.key}|${keySuffix}` : `${mesh.key}|xform`,
+    vertices: outV,
+    indices: outIdx,
+    localMin,
+    localMax,
+    triangles: outIdx.length / 3,
+  };
+}
+
+function composePosQuatScale(pos, quat, scale, out = new Float32Array(16)) {
+  const qx = quat[0], qy = quat[1], qz = quat[2], qw = quat[3];
+  const xx = qx * qx, yy = qy * qy, zz = qz * qz;
+  const xy = qx * qy, xz = qx * qz, yz = qy * qz;
+  const wx = qw * qx, wy = qw * qy, wz = qw * qz;
+  const sx = scale[0], sy = scale[1], sz = scale[2];
+  out[0] = (1 - 2 * (yy + zz)) * sx; out[1] = (2 * (xy + wz)) * sx;     out[2] = (2 * (xz - wy)) * sx;     out[3] = 0;
+  out[4] = (2 * (xy - wz)) * sy;     out[5] = (1 - 2 * (xx + zz)) * sy; out[6] = (2 * (yz + wx)) * sy;     out[7] = 0;
+  out[8] = (2 * (xz + wy)) * sz;     out[9] = (2 * (yz - wx)) * sz;     out[10] = (1 - 2 * (xx + yy)) * sz; out[11] = 0;
+  out[12] = pos[0];                  out[13] = pos[1];                  out[14] = pos[2];                  out[15] = 1;
+  return out;
 }
 
 // Right-handed look-at + perspective with WebGPU [0, 1] clip-space depth.
@@ -3361,26 +3729,31 @@ function encodeSceneGlb(entities) {
 
 export function pipeSpecCompact() {
   return [
-    'Komyo-Pipe DSL (newlines or ; separate statements; # or // comments):',
+    'Komyo-Pipe DSL (newlines/; separate statements; # or // comments):',
     '  Binding:   name = prim(...) | verb(...) | ...',
-    '  Primitives: box(w,h,d) rounded_box(w,h,d,r=0.1) sphere(r) cylinder(r,h) capsule(r,h)',
-    '              cone(r,h) torus(major,minor) torus_knot(p=2,q=3,r=0.8,tube=0.2)',
-    '              tube(pts,r=0.1,closed=false) lathe(pts,segs=32) extrude(pts,depth=0.4,bevel=0.05)',
-    '              terrain(size=20,divs=64,height=3,seed=1) plane(w,d) grid(size,divs) ring(in,out)',
-    '              octahedron(r) icosahedron(r) clone(name)',
-    '  Placement: place(x,y,z) rot(rx,ry,rz) scale(s|sx,sy,sz) align_y0() look_at(x,y,z|target)',
-    '             snap_to(target, side="top"|"bottom"|"left"|"right"|"front"|"back")',
-    '  Instancing: array(nx,ny,nz, step=(dx,dy,dz)) scatter(count=N, radius=R, seed=S)',
+    '  Prims:     box(w,h,d) rounded_box(w,h,d,r=0.1) sphere(r) cylinder(r,h) capsule(r,h)',
+    '             cone(r,h) torus(major,minor) torus_knot(p=2,q=3,r=0.8,tube=0.2)',
+    '             tube(pts,r=0.1,closed=false) lathe(pts,segs=32) extrude(pts,depth=0.4,bevel=0.05)',
+    '             terrain(size=20,divs=64,height=3,seed=1) plane(w,d) grid(size,divs) ring(in,out)',
+    '             octahedron(r) icosahedron(r) clone(name)',
+    '  Place:     place(x,y,z) rot(rx,ry,rz) scale(s|sx,sy,sz) align_y0() place_on(target)',
+    '             snap_to(target, side="top"|"bottom"|"left"|"right"|"front"|"back") look_at(x,y,z|id)',
+    '  Instance:  array(nx,ny,nz, step=(dx,dy,dz)) scatter(count=N, radius=R, seed=S)',
     '  Materials: mat("brushed_titanium"|"matte_clay"|"anodized_dark"|"gold"|"chrome"|"glass"|',
     '                 "obsidian"|"ceramic"|"neon_cyan"|"neon_amber"|"car_paint"|"velvet"|"crystal"|"holographic")',
     '             mat(color=#hex, metal=0..1, rough=0..1, emissive=#hex, alpha=0..1, clearcoat=0..1,',
-    '                 clearcoat_roughness=0.1, sheen=#hex, sheen_roughness=0.5, transmission=0..1, ior=1.5, iridescence=0..1)',
-    '  Mesh ops:  weld(eps=1e-5) recompute_normals() center() normalize_scale(size=1) check_manifold()',
-    '  Env/Light: light("studio"|"sunset"|"moon"|"ink") dir_light(dir=(...), color=#hex, intensity=1)',
-    '             point_light(x,y,z, color=#hex, intensity=2, range=10) spot_light(pos=(...), dir=(...), inner=0.3, outer=0.6)',
-    '             sky("atmospheric"|"sunset"|"night"|"solid"|"studio", color=#hex) ibl("studio"|"sky"|"sunset"|"night", intensity=1)',
-    '             fog("linear"|"exp2"|"none", color=#hex, near=10, far=100, density=0.02, height_falloff=0)',
-    '             bloom(intensity=0.6, threshold=1, radius=1) tonemap("agx"|"aces"|"neutral"|"reinhard", exposure=1, vignette=0, chromatic=0)',
+    '                 sheen=#hex, transmission=0..1, ior=1.5, iridescence=0..1,',
+    '                 tex="checker"|"brick"|"wood"|"marble"|"brushed_metal"|"carbon_fiber"|"hex_grid"|"concrete", tex_scale=1)',
+    '  Mesh/CSG:  subdivide(levels=1) simplify(ratio=0.5) smooth(iters=3, lambda=0.4)',
+    '             csg_union(other, res=36) csg_subtract(other, res=36) csg_intersect(other, res=36)',
+    '             weld(eps=1e-5) recompute_normals() center() normalize_scale(size=1) check_manifold()',
+    '  Env/Post:  light("studio"|"sunset"|"moon"|"ink") dir_light(dir=(...), color=#hex, intensity=1)',
+    '             point_light(x,y,z, color=#hex, intensity=2, range=10) spot_light(pos=(...), dir=(...))',
+    '             sky("atmospheric"|"sunset"|"night"|"solid"|"studio") ibl("studio"|"sky"|"sunset"|"night", intensity=1)',
+    '             fog("linear"|"exp2"|"none", color=#hex, near=10, far=100, density=0.02)',
+    '             bloom(intensity=0.6, threshold=1, radius=1) tonemap("agx"|"aces"|"neutral"|"reinhard", exposure=1)',
+    '             ssao(intensity=0.7, radius=0.5) dof(focus=5, aperture=0.25, max_blur=4) fxaa(true)',
+    '             grade(saturation=1.1, contrast=1.05, temperature=0.05) shadow_softness(1.5) settle_physics(steps=60)',
     '  Anim/View: play(clip, speed=1) camera(fov=38) | frame(target, fill=0.62, az=32, el=20)',
     '  Asserts:   assert(in_view(id), clipped(id)==false, coverage(id)>=0.15, grounded(id), watertight(id), raycast_hits(origin,dir,id))',
   ].join('\n');
@@ -4388,6 +4761,9 @@ export class Stage {
     this._environment = defaultEnvironment();
     this._envDirty = false;
     this._particles = [];
+    this._procTexCache = new Map();
+    this._physicsBinding = null;
+    this._meshOpSeq = 1;
     this._worldInstanceOwners = [];
     this._rayBuf6 = new Float32Array(6);
     this._rayBuf7 = new Float32Array(7);
@@ -4562,6 +4938,21 @@ export class Stage {
     if (spec.ibl !== undefined) {
       this.setIbl(spec.ibl);
     }
+    if (spec.ssao !== undefined) {
+      this.setSsao(spec.ssao);
+    }
+    if (spec.dof !== undefined) {
+      this.setDof(spec.dof);
+    }
+    if (spec.colorGrade !== undefined || spec.grade !== undefined) {
+      this.setColorGrade(spec.colorGrade ?? spec.grade);
+    }
+    if (spec.fxaa !== undefined) {
+      this.setFxaa(spec.fxaa);
+    }
+    if (spec.shadowSoftness !== undefined || spec.shadow_softness !== undefined) {
+      this.setShadowSoftness(spec.shadowSoftness ?? spec.shadow_softness);
+    }
 
     const list = Array.isArray(spec.entities) ? spec.entities : [];
     for (let i = 0; i < list.length; i++) {
@@ -4602,6 +4993,29 @@ export class Stage {
   }
 
   _entityWorldBounds(ent) {
+    if (ent.kind === 'primitive' && ent.shape?.type === 'sphere') {
+      const lx = (ent.localMax[0] - ent.localMin[0]) * 0.5;
+      const ly = (ent.localMax[1] - ent.localMin[1]) * 0.5;
+      const lz = (ent.localMax[2] - ent.localMin[2]) * 0.5;
+      if (Math.abs(lx - ly) < 1e-4 && Math.abs(ly - lz) < 1e-4) {
+        const m = ent.matrix;
+        const cx0 = (ent.localMin[0] + ent.localMax[0]) * 0.5;
+        const cy0 = (ent.localMin[1] + ent.localMax[1]) * 0.5;
+        const cz0 = (ent.localMin[2] + ent.localMax[2]) * 0.5;
+        const cx = m[0] * cx0 + m[4] * cy0 + m[8] * cz0 + m[12];
+        const cy = m[1] * cx0 + m[5] * cy0 + m[9] * cz0 + m[13];
+        const cz = m[2] * cx0 + m[6] * cy0 + m[10] * cz0 + m[14];
+        const hx = lx * Math.hypot(m[0], m[4], m[8]);
+        const hy = ly * Math.hypot(m[1], m[5], m[9]);
+        const hz = lz * Math.hypot(m[2], m[6], m[10]);
+        return {
+          min: [cx - hx, cy - hy, cz - hz],
+          max: [cx + hx, cy + hy, cz + hz],
+          center: [cx, cy, cz],
+          half: [hx, hy, hz],
+        };
+      }
+    }
     return transformAABB(ent.localMin, ent.localMax, ent.matrix);
   }
 
@@ -4714,9 +5128,31 @@ export class Stage {
     this._hasContent = true;
   }
 
+  _getProceduralTexture(kind, size = 256, seed = 1) {
+    const edge = Math.max(32, Math.min(512, Math.floor(size || 256)));
+    const s = Math.max(0, Math.floor(seed || 1));
+    const key = `${kind}:${edge}:${s}`;
+    let cached = this._procTexCache.get(key);
+    if (cached) return cached;
+    if (typeof this._pkg?.proceduralTexture !== 'function') {
+      fail('UNSUPPORTED', 'Current WASM build does not expose proceduralTexture.', 'material.texture');
+    }
+    const triple = this._pkg.proceduralTexture(kind, edge, s);
+    const albedo = triple[0];
+    const normal = triple[1];
+    const mr = triple[2];
+    const actualEdge = Math.round(Math.sqrt(albedo.byteLength / 4)) || edge;
+    cached = { width: actualEdge, height: actualEdge, albedo, normal, mr };
+    this._procTexCache.set(key, cached);
+    return cached;
+  }
+
   _uploadStreams() {
     const geomMap = new Map();
     const geomParts = [];
+    const texMap = new Map();
+    const rgbaChunks = [];
+    let totalRgbaBytes = 0;
     const layout = { geometries: [], materials: [], textures: [], instances: [] };
     const supportsPhysical = typeof this.viewer?.setMaterialPhysical === 'function';
     let totalFloats = 0;
@@ -4736,8 +5172,34 @@ export class Stage {
         totalFloats += ent.mesh.vertices.length;
         totalIndices += ent.mesh.indices.length;
       }
+      let procTexRefs = null;
+      if (ent.material?.texture) {
+        const texSize = ent.material.texture_size ?? 256;
+        const texSeed = ent.material.texture_seed ?? 1;
+        const tKey = `${ent.material.texture}:${texSize}:${texSeed}`;
+        let indices3 = texMap.get(tKey);
+        if (!indices3) {
+          const set = this._getProceduralTexture(ent.material.texture, texSize, texSeed);
+          const albedoIdx = layout.textures.length;
+          layout.textures.push({ width: set.width, height: set.height });
+          rgbaChunks.push(set.albedo);
+          totalRgbaBytes += set.albedo.byteLength;
+          const normalIdx = layout.textures.length;
+          layout.textures.push({ width: set.width, height: set.height });
+          rgbaChunks.push(set.normal);
+          totalRgbaBytes += set.normal.byteLength;
+          const mrIdx = layout.textures.length;
+          layout.textures.push({ width: set.width, height: set.height });
+          rgbaChunks.push(set.mr);
+          totalRgbaBytes += set.mr.byteLength;
+          indices3 = { albedoIdx, normalIdx, mrIdx };
+          texMap.set(tKey, indices3);
+        }
+        procTexRefs = { ...indices3, scale: ent.material.texture_scale ?? 1 };
+      }
       const mIdx = layout.materials.length;
-      layout.materials.push(serializeMaterialForWasm(ent.material, supportsPhysical));
+      layout.materials.push(serializeMaterialForWasm(ent.material, supportsPhysical, procTexRefs));
+      ent._procTexRefs = procTexRefs;
       ent.materialIndex = mIdx;
       ent.instanceIndex = i;
       ent.actorId = -1;
@@ -4754,12 +5216,24 @@ export class Stage {
       iOff += part.indices.length;
     }
 
+    let rgba;
+    if (totalRgbaBytes > 0) {
+      rgba = new Uint8Array(totalRgbaBytes);
+      let rOff = 0;
+      for (const chunk of rgbaChunks) {
+        rgba.set(chunk, rOff);
+        rOff += chunk.byteLength;
+      }
+    } else {
+      rgba = new Uint8Array(0);
+    }
+
     const matrices = new Float32Array(this._entities.length * 16);
     for (let i = 0; i < this._entities.length; i++) {
       matrices.set(this._entities[i].matrix, i * 16);
     }
 
-    this.viewer.upload(JSON.stringify(layout), vertices, indices, new Uint8Array(0), matrices);
+    this.viewer.upload(JSON.stringify(layout), vertices, indices, rgba, matrices);
     this._matrices = matrices;
     this._worldInstanceOwners = this._entities.map(e => e.id);
     this._mode = 'streams';
@@ -5029,6 +5503,188 @@ export class Stage {
       } else if (this._mode === 'world') {
         this.viewer.moveActor(ent.actorId, ent.matrix);
       }
+    }
+    return this;
+  }
+
+  placeOn(id, targetId, { syncGpu = true } = {}) {
+    this._assertAlive();
+    if (id === targetId) {
+      fail('INVALID_ARGUMENT', `Cannot place entity "${id}" onto itself.`, 'placeOn.target');
+    }
+    const ent = this._byId.get(id);
+    if (!ent) {
+      fail('UNKNOWN_ENTITY', `Cannot place unknown entity "${id}".`, 'placeOn.id',
+        `Available ids: ${this._entities.map(e => e.id).join(', ') || '(none)'}.`);
+    }
+    const target = this._byId.get(targetId);
+    if (!target) {
+      fail('UNKNOWN_ENTITY', `Cannot place onto unknown target "${targetId}".`, 'placeOn.target',
+        `Available ids: ${this._entities.map(e => e.id).join(', ') || '(none)'}.`);
+    }
+    const eb = this._entityWorldBounds(ent);
+    const tb = this._entityWorldBounds(target);
+    ent.at = [
+      ent.at[0] + (tb.center[0] - eb.center[0]),
+      ent.at[1] + (tb.max[1] - eb.min[1]),
+      ent.at[2] + (tb.center[2] - eb.center[2]),
+    ];
+    ent.matrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
+    if (syncGpu) {
+      if (this._mode === 'streams') {
+        this._matrices.set(ent.matrix, ent.instanceIndex * 16);
+        this.viewer.setTransforms(this._matrices);
+      } else if (this._mode === 'world') {
+        this.viewer.moveActor(ent.actorId, ent.matrix);
+      }
+    }
+    return this;
+  }
+
+  _runMeshOp(opSpec, meshA, meshB = null, keyTag = 'op') {
+    if (typeof this._pkg?.meshOp !== 'function') {
+      fail('UNSUPPORTED', 'Current WASM build does not expose meshOp.', keyTag);
+    }
+    const out = this._pkg.meshOp(
+      JSON.stringify(opSpec),
+      meshA.vertices,
+      meshA.indices,
+      meshB ? meshB.vertices : EMPTY_F32,
+      meshB ? meshB.indices : EMPTY_U32,
+    );
+    const vertices = out[0];
+    const indices = out[1];
+    const { localMin, localMax } = computeVertexBounds(vertices);
+    return {
+      key: `${meshA.key}|${keyTag}:${this._meshOpSeq++}`,
+      vertices,
+      indices,
+      localMin,
+      localMax,
+      triangles: indices.length / 3,
+    };
+  }
+
+  _getEntityEditableMesh(id, path) {
+    const ent = this._byId.get(id);
+    if (!ent) {
+      fail('UNKNOWN_ENTITY', `Entity "${id}" not found.`, `${path}.id`,
+        `Available ids: ${this._entities.map(e => e.id).join(', ') || '(none)'}.`);
+    }
+    const mesh = ent.mesh || (ent.bytes ? extractGlbGeometry(ent.bytes) : null);
+    if (!mesh) {
+      fail('MESH_UNAVAILABLE', `Entity "${id}" has no editable triangle mesh.`, `${path}.id`);
+    }
+    return { ent, mesh };
+  }
+
+  subdivide(id, levels = 1, { syncGpu = true } = {}) {
+    this._assertAlive();
+    const lv = Math.floor(levels);
+    if (!Number.isInteger(lv) || lv < 1 || lv > 3) {
+      fail('INVALID_ARGUMENT', 'subdivide levels must be an integer in [1, 3].', 'subdivide.levels');
+    }
+    const { ent, mesh } = this._getEntityEditableMesh(id, 'subdivide');
+    const next = this._runMeshOp({ op: 'subdivide', levels: lv }, mesh, null, `subdiv:${lv}`);
+    ent.mesh = next;
+    ent.localMin = [...next.localMin];
+    ent.localMax = [...next.localMax];
+    ent.triangles = next.triangles;
+    if (syncGpu) this._rebuildGpu();
+    return this;
+  }
+
+  simplify(id, ratio = 0.5, { syncGpu = true } = {}) {
+    this._assertAlive();
+    if (!isFiniteNum(ratio) || ratio < 0.05 || ratio > 1.0) {
+      fail('INVALID_ARGUMENT', 'simplify ratio must be in [0.05, 1.0].', 'simplify.ratio');
+    }
+    const { ent, mesh } = this._getEntityEditableMesh(id, 'simplify');
+    const next = this._runMeshOp({ op: 'simplify', ratio }, mesh, null, `simp:${ratio}`);
+    ent.mesh = next;
+    ent.localMin = [...next.localMin];
+    ent.localMax = [...next.localMax];
+    ent.triangles = next.triangles;
+    if (syncGpu) this._rebuildGpu();
+    return this;
+  }
+
+  smooth(id, iterations = 3, lambda = 0.4, { syncGpu = true } = {}) {
+    this._assertAlive();
+    const iters = Math.floor(iterations);
+    if (!Number.isInteger(iters) || iters < 1 || iters > 20) {
+      fail('INVALID_ARGUMENT', 'smooth iterations must be an integer in [1, 20].', 'smooth.iterations');
+    }
+    if (!isFiniteNum(lambda) || lambda < 0.05 || lambda > 0.7) {
+      fail('INVALID_ARGUMENT', 'smooth lambda must be in [0.05, 0.7].', 'smooth.lambda');
+    }
+    const { ent, mesh } = this._getEntityEditableMesh(id, 'smooth');
+    const next = this._runMeshOp({ op: 'smooth', iterations: iters, lambda }, mesh, null, `smooth:${iters}`);
+    ent.mesh = next;
+    ent.localMin = [...next.localMin];
+    ent.localMax = [...next.localMax];
+    ent.triangles = next.triangles;
+    if (syncGpu) this._rebuildGpu();
+    return this;
+  }
+
+  csg(id, op, aId, bId, resolution = 36, { syncGpu = true } = {}) {
+    this._assertAlive();
+    const targetId = String(id || '').trim();
+    if (!targetId.length) {
+      fail('INVALID_ID', 'csg target id must be non-empty.', 'csg.id');
+    }
+    const normOp = CSG_OP_ALIASES[String(op || '').trim().toLowerCase()];
+    if (!normOp) {
+      fail('INVALID_ARGUMENT', `Unknown CSG op "${op}".`, 'csg.op', 'Use "union", "subtract", or "intersect".');
+    }
+    const res = Math.floor(resolution);
+    if (!Number.isInteger(res) || res < 16 || res > 96) {
+      fail('INVALID_ARGUMENT', 'csg resolution must be an integer in [16, 96].', 'csg.resolution');
+    }
+    const { ent: entA, mesh: meshA } = this._getEntityEditableMesh(aId, 'csg.a');
+    const { ent: entB, mesh: meshB } = this._getEntityEditableMesh(bId, 'csg.b');
+    const worldA = transformMeshByMatrix(meshA, entA.matrix, 'wA');
+    const worldB = transformMeshByMatrix(meshB, entB.matrix, 'wB');
+    const worldOut = this._runMeshOp({ op: normOp, resolution: res }, worldA, worldB, `${normOp}:${res}`);
+
+    if (targetId === aId) {
+      const localOut = transformMeshByMatrix(worldOut, mat4InvertAffine(entA.matrix), 'loc');
+      entA.mesh = localOut;
+      entA.localMin = [...localOut.localMin];
+      entA.localMax = [...localOut.localMax];
+      entA.triangles = localOut.triangles;
+      if (syncGpu) this._rebuildGpu();
+      return this;
+    }
+
+    if (this._byId.has(targetId)) {
+      fail('DUPLICATE_ID', `Entity "${targetId}" already exists.`, 'csg.id',
+        'Pass a fresh id or id === aId to replace the left operand in place.');
+    }
+    const ent = {
+      id: targetId,
+      kind: 'primitive',
+      shape: { type: 'box', size: [1, 1, 1] },
+      mesh: worldOut,
+      localMin: [...worldOut.localMin],
+      localMax: [...worldOut.localMax],
+      triangles: worldOut.triangles,
+      at: [0, 0, 0],
+      rotDeg: [0, 0, 0],
+      scale: [1, 1, 1],
+      lookAt: null,
+      matrix: mat4Identity(),
+      material: entA.material ? cloneMaterial(entA.material) : cloneMaterial(MATERIAL_PRESETS.matte),
+      materialIndex: -1,
+      instanceIndex: -1,
+      actorId: -1,
+    };
+    this._entities.push(ent);
+    this._byId.set(targetId, ent);
+    if (syncGpu) {
+      this._rebuildGpu();
+      if (this._camera.auto) this._applyCameraPreset(this._camera.preset || 'auto');
     }
     return this;
   }
@@ -5527,11 +6183,20 @@ export class Stage {
       fail('UNKNOWN_ENTITY', `Entity "${id}" not found.`, 'material.id',
         `Available ids: ${this._entities.map(e => e.id).join(', ') || '(none)'}.`);
     }
+    const prevMat = ent.material;
     const nextMat = normalizeMaterial(patch, ent.material, 'material');
     ent.material = nextMat;
-    if (ent.materialIndex >= 0 && this._hasContent) {
+    const texChanged = (prevMat?.texture || null) !== (nextMat.texture || null) ||
+      (nextMat.texture && (
+        prevMat?.texture_scale !== nextMat.texture_scale ||
+        prevMat?.texture_size !== nextMat.texture_size ||
+        prevMat?.texture_seed !== nextMat.texture_seed
+      ));
+    if (texChanged && this._hasContent) {
+      this._rebuildGpu();
+    } else if (ent.materialIndex >= 0 && this._hasContent) {
       const supportsPhysical = typeof this.viewer?.setMaterialPhysical === 'function';
-      this.viewer.setMaterial(ent.materialIndex, JSON.stringify(serializeMaterialForWasm(nextMat, supportsPhysical)));
+      this.viewer.setMaterial(ent.materialIndex, JSON.stringify(serializeMaterialForWasm(nextMat, supportsPhysical, ent._procTexRefs || null)));
     }
     return this;
   }
@@ -5865,6 +6530,93 @@ export class Stage {
     return this;
   }
 
+  setSsao(intensityOrCfg, radius) {
+    this._assertAlive();
+    const patch = {};
+    if (typeof intensityOrCfg === 'boolean') {
+      patch.ssao_intensity = intensityOrCfg ? 0.7 : 0;
+    } else if (typeof intensityOrCfg === 'number') {
+      patch.ssao_intensity = intensityOrCfg;
+      if (radius !== undefined) patch.ssao_radius = radius;
+    } else if (intensityOrCfg && typeof intensityOrCfg === 'object') {
+      const iVal = intensityOrCfg.intensity ?? intensityOrCfg.ssaoIntensity ?? intensityOrCfg.ssao_intensity;
+      if (iVal !== undefined) patch.ssao_intensity = iVal;
+      const rVal = intensityOrCfg.radius ?? intensityOrCfg.ssaoRadius ?? intensityOrCfg.ssao_radius;
+      if (rVal !== undefined) patch.ssao_radius = rVal;
+    } else {
+      fail('INVALID_ENVIRONMENT', 'setSsao expects a number, boolean, or { intensity, radius }.', 'setSsao');
+    }
+    this._environment = normalizeEnvironment(patch, this._environment, 'setSsao');
+    this._envDirty = true;
+    this._syncEnvironment();
+    return this;
+  }
+
+  setDof(focusOrCfg, aperture, maxBlur) {
+    this._assertAlive();
+    const patch = {};
+    if (typeof focusOrCfg === 'boolean') {
+      patch.dof_aperture = focusOrCfg ? 0.25 : 0;
+    } else if (typeof focusOrCfg === 'number') {
+      patch.dof_focus = focusOrCfg;
+      if (aperture !== undefined) patch.dof_aperture = aperture;
+      if (maxBlur !== undefined) patch.dof_max_blur = maxBlur;
+    } else if (focusOrCfg && typeof focusOrCfg === 'object') {
+      const fVal = focusOrCfg.focus ?? focusOrCfg.dofFocus ?? focusOrCfg.dof_focus;
+      if (fVal !== undefined) patch.dof_focus = fVal;
+      const aVal = focusOrCfg.aperture ?? focusOrCfg.dofAperture ?? focusOrCfg.dof_aperture;
+      if (aVal !== undefined) patch.dof_aperture = aVal;
+      const bVal = focusOrCfg.maxBlur ?? focusOrCfg.max_blur ?? focusOrCfg.dofMaxBlur ?? focusOrCfg.dof_max_blur;
+      if (bVal !== undefined) patch.dof_max_blur = bVal;
+    } else {
+      fail('INVALID_ENVIRONMENT', 'setDof expects (focus, aperture?, maxBlur?) or { focus, aperture, maxBlur }.', 'setDof');
+    }
+    this._environment = normalizeEnvironment(patch, this._environment, 'setDof');
+    this._envDirty = true;
+    this._syncEnvironment();
+    return this;
+  }
+
+  setColorGrade(satOrCfg, contrast, temperature) {
+    this._assertAlive();
+    const patch = {};
+    if (typeof satOrCfg === 'number') {
+      patch.saturation = satOrCfg;
+      if (contrast !== undefined) patch.contrast = contrast;
+      if (temperature !== undefined) patch.temperature = temperature;
+    } else if (satOrCfg && typeof satOrCfg === 'object') {
+      if (satOrCfg.saturation !== undefined) patch.saturation = satOrCfg.saturation;
+      if (satOrCfg.contrast !== undefined) patch.contrast = satOrCfg.contrast;
+      if (satOrCfg.temperature !== undefined) patch.temperature = satOrCfg.temperature;
+    } else {
+      fail('INVALID_ENVIRONMENT', 'setColorGrade expects (saturation, contrast?, temperature?) or { saturation, contrast, temperature }.', 'setColorGrade');
+    }
+    this._environment = normalizeEnvironment(patch, this._environment, 'setColorGrade');
+    this._envDirty = true;
+    this._syncEnvironment();
+    return this;
+  }
+
+  setFxaa(enabled) {
+    this._assertAlive();
+    const val = (enabled && typeof enabled === 'object') ? Boolean(enabled.enabled ?? enabled.fxaa) : Boolean(enabled);
+    this._environment = normalizeEnvironment({ fxaa: val }, this._environment, 'setFxaa');
+    this._envDirty = true;
+    this._syncEnvironment();
+    return this;
+  }
+
+  setShadowSoftness(softness) {
+    this._assertAlive();
+    const val = (softness && typeof softness === 'object')
+      ? (softness.softness ?? softness.shadowSoftness ?? softness.shadow_softness)
+      : softness;
+    this._environment = normalizeEnvironment({ shadow_softness: val }, this._environment, 'setShadowSoftness');
+    this._envDirty = true;
+    this._syncEnvironment();
+    return this;
+  }
+
   _enrichRayHit(hit) {
     if (!hit) return null;
     const entity = (hit.instance >= 0 && hit.instance < this._worldInstanceOwners.length)
@@ -5898,6 +6650,41 @@ export class Stage {
     const raw = this.viewer.raycast(buf);
     const parsed = raw ? JSON.parse(raw) : null;
     return this._enrichRayHit(parsed);
+  }
+
+  raycastBatch(rays, maxT = Infinity) {
+    this._assertAlive();
+    if (!this._hasContent || typeof this.viewer?.raycastBatch !== 'function') {
+      return new Float32Array(0);
+    }
+    if (maxT !== Infinity && (!isFiniteNum(maxT) || maxT <= 0)) {
+      fail('INVALID_RAY', 'raycastBatch maxT must be positive.', 'raycastBatch.maxT');
+    }
+    let raysF32;
+    if (rays instanceof Float32Array) {
+      if (rays.length % 6 !== 0) {
+        fail('INVALID_RAY', 'raycastBatch Float32Array length must be a multiple of 6.', 'raycastBatch.rays');
+      }
+      raysF32 = rays;
+    } else if (Array.isArray(rays)) {
+      raysF32 = new Float32Array(rays.length * 6);
+      for (let i = 0; i < rays.length; i++) {
+        const r = rays[i];
+        if (Array.isArray(r) && r.length === 6) {
+          for (let k = 0; k < 6; k++) raysF32[i * 6 + k] = r[k];
+        } else if (r && typeof r === 'object') {
+          const o = parseVec3(r.origin, [0, 0, 0], `raycastBatch.rays[${i}].origin`);
+          const d = parseVec3(r.dir ?? r.direction, [0, 0, -1], `raycastBatch.rays[${i}].dir`);
+          raysF32[i * 6] = o[0]; raysF32[i * 6 + 1] = o[1]; raysF32[i * 6 + 2] = o[2];
+          raysF32[i * 6 + 3] = d[0]; raysF32[i * 6 + 4] = d[1]; raysF32[i * 6 + 5] = d[2];
+        } else {
+          fail('INVALID_RAY', `Invalid ray entry at index ${i}.`, `raycastBatch.rays[${i}]`);
+        }
+      }
+    } else {
+      fail('INVALID_RAY', 'raycastBatch expects a Float32Array(6*N) or array of { origin, dir }.', 'raycastBatch.rays');
+    }
+    return this.viewer.raycastBatch(raysF32, maxT === Infinity ? undefined : maxT);
   }
 
   pick(px, py, { ndc = false, css = false } = {}) {
@@ -5939,6 +6726,223 @@ export class Stage {
     this._particles.push({ emitterId, config: norm });
     this._hasContent = true;
     return emitterId;
+  }
+
+  _buildAutoPhysicsBodies() {
+    const bodies = [];
+    const instanceIndices = [];
+    const boundEntities = [];
+    for (const ent of this._entities) {
+      const wb = this._entityWorldBounds(ent);
+      const isGround = ent.kind === 'primitive' && OPEN_SHAPES.has(ent.shape?.type);
+      if (isGround) {
+        const hx = Math.max(wb.half[0], 0.5);
+        const hz = Math.max(wb.half[2], 0.5);
+        const thickness = 0.05;
+        bodies.push({
+          position: [wb.center[0], wb.max[1] - thickness, wb.center[2]],
+          velocity: [0, 0, 0],
+          rotation: [0, 0, 0, 1],
+          angular_velocity: [0, 0, 0],
+          shape: { type: 'box', half_extents: [hx, thickness, hz] },
+          mass: 0,
+          restitution: 0.45,
+          friction: 0.6,
+          linear_damping: 0.02,
+          angular_damping: 0.02,
+        });
+        instanceIndices.push(0xffffffff);
+        boundEntities.push(null);
+        continue;
+      }
+      let shape;
+      if (ent.kind === 'primitive' && ent.shape?.type === 'sphere' &&
+          Math.abs(ent.scale[0] - ent.scale[1]) < 1e-4 && Math.abs(ent.scale[1] - ent.scale[2]) < 1e-4) {
+        shape = { type: 'sphere', radius: Math.max(wb.half[0], 1e-3) };
+      } else {
+        shape = {
+          type: 'box',
+          half_extents: [Math.max(wb.half[0], 1e-3), Math.max(wb.half[1], 1e-3), Math.max(wb.half[2], 1e-3)],
+        };
+      }
+      bodies.push({
+        position: [...wb.center],
+        velocity: [0, 0, 0],
+        rotation: quatFromEulerYXZ(ent.rotDeg[0], ent.rotDeg[1], ent.rotDeg[2]),
+        angular_velocity: [0, 0, 0],
+        shape,
+        mass: 1.0,
+        restitution: 0.45,
+        friction: 0.5,
+        linear_damping: 0.02,
+        angular_damping: 0.02,
+      });
+      instanceIndices.push(ent.instanceIndex >= 0 ? ent.instanceIndex : 0xffffffff);
+      boundEntities.push({ ent, initCenter: [...wb.center], initAt: [...ent.at] });
+    }
+    return { bodies, instanceIndices, boundEntities };
+  }
+
+  createPhysics(cfg = {}) {
+    this._assertAlive();
+    if (typeof this.viewer?.createPhysics !== 'function') {
+      fail('UNSUPPORTED', 'Current WASM build does not expose viewer.createPhysics.', 'createPhysics');
+    }
+    const norm = normalizePhysicsConfig(cfg, 'createPhysics');
+    let binding = { syncEntities: false, boundEntities: [] };
+    if (norm.bodies === undefined && this._entities.length > 0) {
+      const auto = this._buildAutoPhysicsBodies();
+      norm.bodies = auto.bodies;
+      if (norm.scale_by_shape === undefined) norm.scale_by_shape = false;
+      if (norm.instance_indices === undefined) norm.instance_indices = auto.instanceIndices;
+      binding = { syncEntities: true, boundEntities: auto.boundEntities };
+    }
+    const count = this.viewer.createPhysics(JSON.stringify(norm));
+    this._physicsBinding = binding;
+    return count;
+  }
+
+  addPhysicsBodies(bodies) {
+    this._assertAlive();
+    if (typeof this.viewer?.addPhysicsBodies !== 'function') {
+      fail('UNSUPPORTED', 'Current WASM build does not expose viewer.addPhysicsBodies.', 'addPhysicsBodies');
+    }
+    const payload = Array.isArray(bodies)
+      ? bodies.map((b, i) => normalizePhysicsBody(b, `addPhysicsBodies[${i}]`))
+      : normalizePhysicsBody(bodies, 'addPhysicsBodies');
+    return this.viewer.addPhysicsBodies(JSON.stringify(payload));
+  }
+
+  stepPhysics(dt = 1 / 60) {
+    this._assertAlive();
+    if (!isFiniteNum(dt) || dt < 0) {
+      fail('INVALID_TIME', 'stepPhysics(dt) requires a finite non-negative dt.', 'stepPhysics.dt');
+    }
+    if (typeof this.viewer?.stepPhysics !== 'function') {
+      fail('UNSUPPORTED', 'Current WASM build does not expose viewer.stepPhysics.', 'stepPhysics');
+    }
+    const stats = JSON.parse(this.viewer.stepPhysics(dt));
+    if (this._physicsBinding?.syncEntities && typeof this.viewer.physicsPoses === 'function') {
+      const poses = this.viewer.physicsPoses();
+      const bound = this._physicsBinding.boundEntities;
+      const n = Math.min(bound.length, Math.floor(poses.length / 7));
+      for (let i = 0; i < n; i++) {
+        const rec = bound[i];
+        if (!rec) continue;
+        const off = i * 7;
+        const pos = [poses[off], poses[off + 1], poses[off + 2]];
+        const quat = [poses[off + 3], poses[off + 4], poses[off + 5], poses[off + 6]];
+        rec.ent.at = [
+          rec.initAt[0] + (pos[0] - rec.initCenter[0]),
+          rec.initAt[1] + (pos[1] - rec.initCenter[1]),
+          rec.initAt[2] + (pos[2] - rec.initCenter[2]),
+        ];
+        rec.ent.matrix = composePosQuatScale(pos, quat, rec.ent.scale);
+        if (this._mode === 'streams' && rec.ent.instanceIndex >= 0) {
+          this._matrices.set(rec.ent.matrix, rec.ent.instanceIndex * 16);
+        }
+      }
+    }
+    return stats;
+  }
+
+  settlePhysics(steps = 60, dt = 1 / 60, { syncGpu = true } = {}) {
+    this._assertAlive();
+    const count = Math.floor(steps);
+    if (!Number.isInteger(count) || count < 0 || count > 10000) {
+      fail('INVALID_ARGUMENT', 'settlePhysics steps must be an integer in [0, 10000].', 'settlePhysics.steps');
+    }
+    if (!isFiniteNum(dt) || dt <= 0) {
+      fail('INVALID_TIME', 'settlePhysics dt must be finite and > 0.', 'settlePhysics.dt');
+    }
+    if (!this._entities.length || count === 0) {
+      return { body_count: 0, dynamic_count: 0, contacts_resolved: 0, sleeping_count: 0, total_kinetic_energy: 0 };
+    }
+    if (typeof this.viewer?.createPhysics === 'function' && typeof this.viewer?.stepPhysics === 'function' && typeof this.viewer?.physicsPoses === 'function') {
+      const auto = this._buildAutoPhysicsBodies();
+      this.viewer.createPhysics(JSON.stringify({
+        gravity: [0, -9.81, 0],
+        floor_y: 0.0,
+        floor_restitution: 0.15,
+        floor_friction: 0.65,
+        substeps: 2,
+        scale_by_shape: false,
+        instance_indices: auto.instanceIndices,
+        bodies: auto.bodies,
+      }));
+      let stats = { body_count: auto.bodies.length, dynamic_count: 0, contacts_resolved: 0, sleeping_count: 0, total_kinetic_energy: 0 };
+      for (let s = 0; s < count; s++) {
+        stats = JSON.parse(this.viewer.stepPhysics(dt));
+      }
+      const poses = this.viewer.physicsPoses();
+      const n = Math.min(auto.boundEntities.length, Math.floor(poses.length / 7));
+      for (let i = 0; i < n; i++) {
+        const rec = auto.boundEntities[i];
+        if (!rec) continue;
+        const off = i * 7;
+        rec.ent.at = [
+          rec.initAt[0] + (poses[off] - rec.initCenter[0]),
+          rec.initAt[1] + (poses[off + 1] - rec.initCenter[1]),
+          rec.initAt[2] + (poses[off + 2] - rec.initCenter[2]),
+        ];
+        rec.ent.matrix = composeTRS(rec.ent.at, rec.ent.rotDeg, rec.ent.scale, rec.ent.lookAt);
+      }
+      if (syncGpu) {
+        if (this._mode === 'streams') {
+          for (const ent of this._entities) this._matrices.set(ent.matrix, ent.instanceIndex * 16);
+          this.viewer.setTransforms(this._matrices);
+        } else if (this._mode === 'world') {
+          for (const ent of this._entities) this.viewer.moveActor(ent.actorId, ent.matrix);
+        }
+      }
+      return stats;
+    }
+    // Lightweight grounding fallback when running without WASM physics.
+    let dynamicCount = 0;
+    for (const ent of this._entities) {
+      if (ent.kind === 'primitive' && OPEN_SHAPES.has(ent.shape?.type)) continue;
+      dynamicCount++;
+      this.alignY0(ent.id, { syncGpu: false });
+    }
+    if (syncGpu && this._mode === 'streams' && this._entities.length) {
+      for (const ent of this._entities) this._matrices.set(ent.matrix, ent.instanceIndex * 16);
+      this.viewer.setTransforms(this._matrices);
+    }
+    return { body_count: this._entities.length, dynamic_count: dynamicCount, contacts_resolved: dynamicCount, sleeping_count: dynamicCount, total_kinetic_energy: 0 };
+  }
+
+  renderPathTraced(width = 256, height = 192, spp = 16, opts = {}) {
+    this._assertAlive();
+    if (!this._hasContent) {
+      fail('EMPTY_STAGE', 'Cannot path trace an empty stage.', 'renderPathTraced', 'Add entities first.');
+    }
+    if (typeof this.viewer?.renderPathTraced !== 'function') {
+      fail('UNSUPPORTED', 'Current WASM build does not expose viewer.renderPathTraced.', 'renderPathTraced');
+    }
+    const w = Math.floor(width);
+    const h = Math.floor(height);
+    const samples = Math.floor(spp);
+    if (!Number.isInteger(w) || w <= 0 || !Number.isInteger(h) || h <= 0) {
+      fail('INVALID_ARGUMENT', 'renderPathTraced width and height must be positive integers.', 'renderPathTraced');
+    }
+    if (!Number.isInteger(samples) || samples <= 0) {
+      fail('INVALID_ARGUMENT', 'renderPathTraced spp must be a positive integer.', 'renderPathTraced.spp');
+    }
+    const dist = Math.max(0.1, v3Len(v3Sub(this._camera.eye, this._camera.target)));
+    const defaultAperture = this._environment.dof_aperture > 0 ? this._environment.dof_aperture * 0.25 : 0;
+    const defaultFocus = this._environment.dof_aperture > 0 ? this._environment.dof_focus : dist;
+    const cfg = {
+      eye: opts.eye ? parseVec3(opts.eye, this._camera.eye, 'renderPathTraced.eye') : [...this._camera.eye],
+      target: opts.target ? parseVec3(opts.target, this._camera.target, 'renderPathTraced.target') : [...this._camera.target],
+      fov_deg: opts.fovDeg ?? opts.fov_deg ?? this._camera.fovDeg,
+      aperture: opts.aperture ?? defaultAperture,
+      focus_dist: opts.focusDist ?? opts.focus_dist ?? defaultFocus,
+    };
+    const bounces = opts.maxBounces ?? opts.max_bounces;
+    if (bounces !== undefined) cfg.max_bounces = Math.max(1, Math.min(8, Math.floor(bounces)));
+    if (opts.denoise !== undefined) cfg.denoise = Boolean(opts.denoise);
+    if (opts.seed !== undefined) cfg.seed = Math.max(0, Math.floor(opts.seed));
+    return this.viewer.renderPathTraced(w, h, samples, JSON.stringify(cfg));
   }
 
   step(dt) {
@@ -6201,6 +7205,85 @@ export class Stage {
             validated.push({ op: 'ibl', preset: op.preset ?? op.ibl ?? 'studio', intensity: op.intensity ?? 1.0 });
             break;
           }
+          case 'ssao':
+          case 'set_ssao': {
+            const cfg = op.ssao !== undefined ? op.ssao : (({ op: _o, ...rest }) => rest)(op);
+            validated.push({ op: 'ssao', cfg });
+            break;
+          }
+          case 'dof':
+          case 'set_dof': {
+            const cfg = op.dof !== undefined ? op.dof : (({ op: _o, ...rest }) => rest)(op);
+            validated.push({ op: 'dof', cfg });
+            break;
+          }
+          case 'grade':
+          case 'color_grade':
+          case 'set_color_grade': {
+            const cfg = op.grade !== undefined ? op.grade : (op.colorGrade !== undefined ? op.colorGrade : (({ op: _o, ...rest }) => rest)(op));
+            validated.push({ op: 'grade', cfg });
+            break;
+          }
+          case 'fxaa':
+          case 'set_fxaa': {
+            const val = op.enabled !== undefined ? op.enabled : (op.fxaa !== undefined ? op.fxaa : op.value);
+            validated.push({ op: 'fxaa', enabled: Boolean(val) });
+            break;
+          }
+          case 'shadow_softness':
+          case 'set_shadow_softness': {
+            const val = op.softness ?? op.shadowSoftness ?? op.shadow_softness ?? op.value ?? 0;
+            validated.push({ op: 'shadow_softness', softness: val });
+            break;
+          }
+          case 'place_on':
+          case 'placeOn': {
+            if (!shadowEntities.has(op.id)) {
+              fail('UNKNOWN_ENTITY', `Cannot place unknown entity "${op.id}".`, `${basePath}.id`,
+                `Existing entities: ${[...shadowEntities.keys()].join(', ') || '(none)'}.`, i);
+            }
+            if (!shadowEntities.has(op.target)) {
+              fail('UNKNOWN_ENTITY', `Cannot place onto unknown target "${op.target}".`, `${basePath}.target`,
+                `Existing entities: ${[...shadowEntities.keys()].join(', ') || '(none)'}.`, i);
+            }
+            validated.push({ op: 'place_on', id: op.id, target: op.target });
+            break;
+          }
+          case 'subdivide': {
+            if (!shadowEntities.has(op.id)) fail('UNKNOWN_ENTITY', `Unknown entity "${op.id}".`, `${basePath}.id`, '', i);
+            validated.push({ op: 'subdivide', id: op.id, levels: op.levels ?? 1 });
+            break;
+          }
+          case 'simplify': {
+            if (!shadowEntities.has(op.id)) fail('UNKNOWN_ENTITY', `Unknown entity "${op.id}".`, `${basePath}.id`, '', i);
+            validated.push({ op: 'simplify', id: op.id, ratio: op.ratio ?? 0.5 });
+            break;
+          }
+          case 'smooth': {
+            if (!shadowEntities.has(op.id)) fail('UNKNOWN_ENTITY', `Unknown entity "${op.id}".`, `${basePath}.id`, '', i);
+            validated.push({ op: 'smooth', id: op.id, iterations: op.iterations ?? op.iters ?? 3, lambda: op.lambda ?? 0.4 });
+            break;
+          }
+          case 'csg': {
+            const targetId = String(op.id || '').trim();
+            if (!targetId.length) fail('INVALID_ID', 'csg op requires non-empty id.', `${basePath}.id`, '', i);
+            if (!shadowEntities.has(op.a)) fail('UNKNOWN_ENTITY', `Unknown CSG operand "${op.a}".`, `${basePath}.a`, '', i);
+            if (!shadowEntities.has(op.b)) fail('UNKNOWN_ENTITY', `Unknown CSG operand "${op.b}".`, `${basePath}.b`, '', i);
+            if (targetId !== op.a && shadowEntities.has(targetId)) {
+              fail('DUPLICATE_ID', `Entity "${targetId}" already exists.`, `${basePath}.id`, '', i);
+            }
+            if (!shadowEntities.has(targetId)) {
+              const src = shadowEntities.get(op.a);
+              shadowEntities.set(targetId, { id: targetId, kind: 'primitive', at: [0, 0, 0], rotDeg: [0, 0, 0], scale: [1, 1, 1], lookAt: null, material: src.material ? cloneMaterial(src.material) : null, rig: null, clips: [] });
+            }
+            validated.push({ op: 'csg', id: targetId, mode: op.mode ?? op.csgOp ?? op.csg_op ?? 'subtract', a: op.a, b: op.b, resolution: op.resolution ?? op.res ?? 36 });
+            break;
+          }
+          case 'settle_physics':
+          case 'settlePhysics': {
+            validated.push({ op: 'settle_physics', steps: op.steps ?? 60, dt: op.dt ?? 1 / 60 });
+            break;
+          }
           case 'wireframe': {
             const val = op.enabled !== undefined ? op.enabled : (op.value !== undefined ? op.value : op.wireframe);
             if (typeof val !== 'boolean') {
@@ -6358,6 +7441,15 @@ export class Stage {
           }
           case 'material': {
             const ent = this._byId.get(act.id);
+            const prevTex = ent.material?.texture || null;
+            const nextTex = act.material?.texture || null;
+            if (prevTex !== nextTex || (nextTex && (
+              ent.material?.texture_scale !== act.material.texture_scale ||
+              ent.material?.texture_size !== act.material.texture_size ||
+              ent.material?.texture_seed !== act.material.texture_seed
+            ))) {
+              needsTopologyRebuild = true;
+            }
             ent.material = act.material;
             materialUpdates.add(ent);
             break;
@@ -6394,6 +7486,45 @@ export class Stage {
             break;
           case 'ibl':
             this.setIbl(act.preset, act.intensity);
+            break;
+          case 'ssao':
+            this.setSsao(act.cfg);
+            break;
+          case 'dof':
+            this.setDof(act.cfg);
+            break;
+          case 'grade':
+            this.setColorGrade(act.cfg);
+            break;
+          case 'fxaa':
+            this.setFxaa(act.enabled);
+            break;
+          case 'shadow_softness':
+            this.setShadowSoftness(act.softness);
+            break;
+          case 'place_on':
+            this.placeOn(act.id, act.target, { syncGpu: false });
+            needsTransformSync = true;
+            break;
+          case 'subdivide':
+            this.subdivide(act.id, act.levels, { syncGpu: false });
+            needsTopologyRebuild = true;
+            break;
+          case 'simplify':
+            this.simplify(act.id, act.ratio, { syncGpu: false });
+            needsTopologyRebuild = true;
+            break;
+          case 'smooth':
+            this.smooth(act.id, act.iterations, act.lambda, { syncGpu: false });
+            needsTopologyRebuild = true;
+            break;
+          case 'csg':
+            this.csg(act.id, act.mode, act.a, act.b, act.resolution, { syncGpu: false });
+            needsTopologyRebuild = true;
+            break;
+          case 'settle_physics':
+            this.settlePhysics(act.steps, act.dt, { syncGpu: false });
+            needsTransformSync = true;
             break;
           case 'wireframe':
             this._wireframe = act.enabled;
@@ -6446,7 +7577,7 @@ export class Stage {
         const supportsPhysical = typeof this.viewer?.setMaterialPhysical === 'function';
         for (const ent of materialUpdates) {
           if (ent.materialIndex >= 0 && this._hasContent) {
-            this.viewer.setMaterial(ent.materialIndex, JSON.stringify(serializeMaterialForWasm(ent.material, supportsPhysical)));
+            this.viewer.setMaterial(ent.materialIndex, JSON.stringify(serializeMaterialForWasm(ent.material, supportsPhysical, ent._procTexRefs || null)));
           }
         }
       }
@@ -7060,6 +8191,14 @@ export class Stage {
             if (iridescence !== undefined) patch.iridescence = iridescence;
             const occStr = getKw(call, ['occlusion_strength', 'occlusionStrength'], undefined);
             if (occStr !== undefined) patch.occlusionStrength = occStr;
+            const tex = getKw(call, ['tex', 'texture'], undefined);
+            if (tex !== undefined) patch.texture = tex;
+            const texScale = getKw(call, ['tex_scale', 'texScale', 'texture_scale', 'textureScale', 'uv_scale', 'uvScale'], undefined);
+            if (texScale !== undefined) patch.textureScale = texScale;
+            const texSize = getKw(call, ['tex_size', 'texSize', 'texture_size', 'textureSize'], undefined);
+            if (texSize !== undefined) patch.textureSize = texSize;
+            const texSeed = getKw(call, ['tex_seed', 'texSeed', 'texture_seed', 'textureSeed'], undefined);
+            if (texSeed !== undefined) patch.textureSeed = texSeed;
             for (const id of currentIds) {
               const ent = this._byId.get(id);
               ent.material = normalizeMaterial(patch, ent.material, locPath);
@@ -7127,6 +8266,48 @@ export class Stage {
             const targetId = getPos(call, 0, getKw(call, 'target', null));
             const side = getKw(call, 'side', getPos(call, 1, 'top'));
             for (const id of currentIds) this.snapTo(id, targetId, side, { syncGpu: false });
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'place_on') {
+            if (!currentIds.length) fail('PIPE_CHAIN', 'place_on() must follow an entity.', locPath);
+            const targetId = getPos(call, 0, getKw(call, 'target', null));
+            for (const id of currentIds) this.placeOn(id, targetId, { syncGpu: false });
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'subdivide') {
+            if (!currentIds.length) fail('PIPE_CHAIN', 'subdivide() must follow an entity.', locPath);
+            const levels = getKw(call, 'levels', getPos(call, 0, 1));
+            for (const id of currentIds) this.subdivide(id, levels, { syncGpu: false });
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'simplify') {
+            if (!currentIds.length) fail('PIPE_CHAIN', 'simplify() must follow an entity.', locPath);
+            const ratio = getKw(call, 'ratio', getPos(call, 0, 0.5));
+            for (const id of currentIds) this.simplify(id, ratio, { syncGpu: false });
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'smooth') {
+            if (!currentIds.length) fail('PIPE_CHAIN', 'smooth() must follow an entity.', locPath);
+            const iters = getKw(call, ['iters', 'iterations'], getPos(call, 0, 3));
+            const lambda = getKw(call, 'lambda', getPos(call, 1, 0.4));
+            for (const id of currentIds) this.smooth(id, iters, lambda, { syncGpu: false });
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'csg_union' || v === 'csg_subtract' || v === 'csg_intersect') {
+            if (!currentIds.length) fail('PIPE_CHAIN', `${v}() must follow an entity.`, locPath);
+            const otherId = getPos(call, 0, getKw(call, ['other', 'b', 'target'], null));
+            const res = getKw(call, ['res', 'resolution'], getPos(call, 1, 36));
+            for (const id of currentIds) this.csg(id, v, id, otherId, res, { syncGpu: false });
             gpuSynced = false;
             continue;
           }
@@ -7297,6 +8478,49 @@ export class Stage {
             const preset = getPos(call, 0, getKw(call, ['preset', 'ibl'], 'studio'));
             const intensity = getKw(call, 'intensity', getPos(call, 1, 1.0));
             this.setIbl(preset, intensity);
+            continue;
+          }
+
+          if (v === 'ssao') {
+            const intensity = getKw(call, 'intensity', getPos(call, 0, 0.7));
+            const radius = getKw(call, 'radius', getPos(call, 1, 0.5));
+            this.setSsao(intensity, radius);
+            continue;
+          }
+
+          if (v === 'dof') {
+            const focus = getKw(call, 'focus', getPos(call, 0, 5.0));
+            const aperture = getKw(call, 'aperture', getPos(call, 1, 0.25));
+            const maxBlur = getKw(call, ['max_blur', 'maxBlur'], getPos(call, 2, 4.0));
+            this.setDof(focus, aperture, maxBlur);
+            continue;
+          }
+
+          if (v === 'grade') {
+            const saturation = getKw(call, 'saturation', getPos(call, 0, 1.0));
+            const contrast = getKw(call, 'contrast', getPos(call, 1, 1.0));
+            const temperature = getKw(call, 'temperature', getPos(call, 2, 0.0));
+            this.setColorGrade(saturation, contrast, temperature);
+            continue;
+          }
+
+          if (v === 'fxaa') {
+            const enabled = getKw(call, 'enabled', getPos(call, 0, true));
+            this.setFxaa(enabled);
+            continue;
+          }
+
+          if (v === 'shadow_softness') {
+            const softness = getKw(call, 'softness', getPos(call, 0, 1.5));
+            this.setShadowSoftness(softness);
+            continue;
+          }
+
+          if (v === 'settle_physics') {
+            const steps = getKw(call, 'steps', getPos(call, 0, 60));
+            const dt = getKw(call, 'dt', getPos(call, 1, 1 / 60));
+            this.settlePhysics(steps, dt, { syncGpu: false });
+            gpuSynced = false;
             continue;
           }
 
@@ -8059,6 +9283,9 @@ export class Stage {
       ent.predecodedImages = null;
     }
     this._particles = [];
+    this._procTexCache = new Map();
+    this._physicsBinding = null;
+    this._meshOpSeq = 1;
     this._worldInstanceOwners = [];
     this._cas.clear();
     this._revLog = [];

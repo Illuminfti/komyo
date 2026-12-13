@@ -13,19 +13,23 @@ mod webgl_shaders;
 use pipelines::{Kind, Pipelines, PostPipelines};
 mod resources;
 mod skin;
+use crate::particles::ParticleInstance;
 use crate::{Armillary, Bounds, EnvironmentConfig, FogMode, LightKind, Material, Scene, Vertex};
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use plan::{Plan, Pose};
 use resources::{
-    EnvBlock, Mesh, Surfaces, bind, black_view, image_view, layout, sampler_entry, texture_entry,
-    uniform, uniform_entry, uniform_entry_at,
+    EnvBlock, Mesh, Surfaces, bind, black_view, depth_msaa_entry, image_view, layout,
+    sampler_entry, texture_entry, unfilterable_texture_entry, uniform, uniform_entry,
+    uniform_entry_at,
 };
 use wgpu::{self as gpu, BindingResource as Binding, TextureFormat as Format};
 
 const DEPTH: Format = Format::Depth24Plus;
 const SHADOW: u32 = 1024;
+const MAX_PARTICLE_SLOTS: usize = 256;
+const MAX_PARTICLE_INSTANCES: usize = 1_000_000;
 
 /// Orbit angles in radians. A distance of one fits the loaded scene.
 /// Light presets are studio, sunset, moon and ink, in that order.
@@ -168,6 +172,7 @@ impl BloomTargets {
                 Binding::TextureView(&extract_view),
                 Binding::Sampler(sampler),
                 Binding::TextureView(black),
+                Binding::TextureView(black),
             ],
         );
         let quarter_group = bind(
@@ -176,6 +181,7 @@ impl BloomTargets {
             &[
                 Binding::TextureView(&quarter_view),
                 Binding::Sampler(sampler),
+                Binding::TextureView(black),
                 Binding::TextureView(black),
             ],
         );
@@ -186,6 +192,7 @@ impl BloomTargets {
                 Binding::TextureView(resolved),
                 Binding::Sampler(sampler),
                 Binding::TextureView(&upsample_view),
+                Binding::TextureView(black),
             ],
         );
         Self {
@@ -199,6 +206,12 @@ impl BloomTargets {
     }
 }
 
+struct DepthTargets {
+    resolved_view: gpu::TextureView,
+    resolve_group: gpu::BindGroup,
+    post_with_depth: gpu::BindGroup,
+}
+
 struct Targets {
     size: [u32; 2],
     depth: gpu::TextureView,
@@ -207,6 +220,8 @@ struct Targets {
     sampler: gpu::Sampler,
     post: gpu::BindGroup,
     bloom: Option<BloomTargets>,
+    depth_rt: Option<DepthTargets>,
+    post_bloom_depth: Option<gpu::BindGroup>,
 }
 impl Targets {
     fn new(
@@ -215,6 +230,7 @@ impl Targets {
         color: Format,
         post_layout: &gpu::BindGroupLayout,
         black: &gpu::TextureView,
+        depth_readable: bool,
     ) -> Self {
         let resolved = image_view(d, size, color, 1, true);
         let sampler = d.create_sampler(&gpu::SamplerDescriptor {
@@ -229,16 +245,19 @@ impl Targets {
                 Binding::TextureView(&resolved),
                 Binding::Sampler(&sampler),
                 Binding::TextureView(black),
+                Binding::TextureView(black),
             ],
         );
         Self {
             size,
-            depth: image_view(d, size, DEPTH, 4, false),
+            depth: image_view(d, size, DEPTH, 4, depth_readable),
             msaa: image_view(d, size, color, 4, false),
             resolved,
             sampler,
             post,
             bloom: None,
+            depth_rt: None,
+            post_bloom_depth: None,
         }
     }
 
@@ -261,6 +280,62 @@ impl Targets {
             ));
         }
     }
+
+    fn ensure_depth(
+        &mut self,
+        d: &gpu::Device,
+        post_layout: &gpu::BindGroupLayout,
+        depth_resolve_layout: &gpu::BindGroupLayout,
+        black: &gpu::TextureView,
+    ) {
+        if self.depth_rt.is_none() {
+            let resolved_view = image_view(d, self.size, Format::R32Float, 1, true);
+            let resolve_group = bind(
+                d,
+                depth_resolve_layout,
+                &[Binding::TextureView(&self.depth)],
+            );
+            let post_with_depth = bind(
+                d,
+                post_layout,
+                &[
+                    Binding::TextureView(&self.resolved),
+                    Binding::Sampler(&self.sampler),
+                    Binding::TextureView(black),
+                    Binding::TextureView(&resolved_view),
+                ],
+            );
+            self.depth_rt = Some(DepthTargets {
+                resolved_view,
+                resolve_group,
+                post_with_depth,
+            });
+        }
+    }
+
+    fn ensure_bloom_depth(&mut self, d: &gpu::Device, post_layout: &gpu::BindGroupLayout) {
+        if self.post_bloom_depth.is_none()
+            && let (Some(bloom), Some(depth_rt)) = (&self.bloom, &self.depth_rt)
+        {
+            self.post_bloom_depth = Some(bind(
+                d,
+                post_layout,
+                &[
+                    Binding::TextureView(&self.resolved),
+                    Binding::Sampler(&self.sampler),
+                    Binding::TextureView(&bloom.upsample_view),
+                    Binding::TextureView(&depth_rt.resolved_view),
+                ],
+            ));
+        }
+    }
+}
+
+struct ParticleBatch {
+    buffer: gpu::Buffer,
+    capacity: usize,
+    count: u32,
+    additive: bool,
 }
 struct Resident {
     previous: Option<Frame>,
@@ -337,9 +412,12 @@ pub struct Renderer {
     env_buf: gpu::Buffer,
     camera: gpu::BindGroup,
     env_group: gpu::BindGroup,
+    empty_group: gpu::BindGroup,
     black_tex: gpu::TextureView,
     mat_layout: resources::MaterialLayout,
     post_layout: gpu::BindGroupLayout,
+    depth_resolve_layout: gpu::BindGroupLayout,
+    depth_resolve_supported: bool,
     shadow_map: gpu::TextureView,
     shadow_group: gpu::BindGroup,
     skinned_globals: gpu::BindGroupLayout,
@@ -350,6 +428,7 @@ pub struct Renderer {
     srgb: bool,
     targets: Targets,
     content: Resident,
+    particle_batches: Vec<Option<ParticleBatch>>,
 }
 
 impl Renderer {
@@ -370,54 +449,38 @@ impl Renderer {
         let camera = bind(d, &globals, &[frame.as_entire_binding()]);
         let env_layout = layout(d, &[uniform_entry()]);
         let env_group = bind(d, &env_layout, &[env_buf.as_entire_binding()]);
+        let empty_layout = layout(d, &[]);
+        let empty_group = bind(d, &empty_layout, &[]);
         let black_tex = black_view(d, &queue);
         let mat_layout = resources::material_layout(d);
         let content = Resident::new(d, &queue, &mat_layout, scene)?;
-        let shadow_layout = layout(
-            d,
-            &[
-                texture_entry(0, true),
-                sampler_entry(1, true),
-                uniform_entry_at(2, gpu::ShaderStages::VERTEX_FRAGMENT),
-            ],
-        );
-        let shadow_map = image_view(d, [SHADOW; 2], DEPTH, 1, true);
-        let sampler = d.create_sampler(&gpu::SamplerDescriptor {
-            compare: Some(gpu::CompareFunction::LessEqual),
-            mag_filter: gpu::FilterMode::Linear,
-            min_filter: gpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let shadow_group = bind(
-            d,
-            &shadow_layout,
-            &[
-                Binding::TextureView(&shadow_map),
-                Binding::Sampler(&sampler),
-                env_buf.as_entire_binding(),
-            ],
-        );
+        let (shadow_layout, shadow_map, shadow_group) = create_shadow_resources(d, &env_buf);
         let post_layout = layout(
             d,
             &[
                 texture_entry(0, false),
                 sampler_entry(1, false),
                 texture_entry(2, false),
+                unfilterable_texture_entry(3),
             ],
         );
+        let depth_resolve_layout = layout(d, &[depth_msaa_entry(0)]);
         let skinned_globals = resources::skin_layout(d);
         let shader = d.create_shader_module(gpu::include_wgsl!("scene.wgsl"));
         // Float render targets require an optional extension on WebGL 2.
-        let color = if d.adapter_info().backend == gpu::Backend::Gl {
+        let is_gl = d.adapter_info().backend == gpu::Backend::Gl;
+        let color = if is_gl {
             Format::Rgba8Unorm
         } else {
             Format::Rgba16Float
         };
+        let depth_resolve_supported = !is_gl;
         let regular = Pipelines::new(
             d,
             &globals,
             &mat_layout,
             &shadow_layout,
+            &empty_layout,
             &shader,
             color,
             false,
@@ -427,12 +490,28 @@ impl Renderer {
             &skinned_globals,
             &mat_layout,
             &shadow_layout,
+            &empty_layout,
             &shader,
             color,
             true,
         );
-        let post = PostPipelines::new(d, &globals, &post_layout, &env_layout, format, color);
-        let targets = Targets::new(d, size, color, &post_layout, &black_tex);
+        let post = PostPipelines::new(
+            d,
+            &globals,
+            &post_layout,
+            &env_layout,
+            &depth_resolve_layout,
+            format,
+            color,
+        );
+        let targets = Targets::new(
+            d,
+            size,
+            color,
+            &post_layout,
+            &black_tex,
+            depth_resolve_supported,
+        );
         Ok(Self {
             device,
             queue,
@@ -440,9 +519,12 @@ impl Renderer {
             env_buf,
             camera,
             env_group,
+            empty_group,
             black_tex,
             mat_layout,
             post_layout,
+            depth_resolve_layout,
+            depth_resolve_supported,
             shadow_map,
             shadow_group,
             skinned_globals,
@@ -453,6 +535,7 @@ impl Renderer {
             srgb: format.is_srgb(),
             targets,
             content,
+            particle_batches: Vec::new(),
         })
     }
     #[must_use]
@@ -493,6 +576,66 @@ impl Renderer {
         self.content.scene.environment = env;
         self.content.previous = None;
         Ok(())
+    }
+    /// Upload a contiguous 32-byte instanced billboard particle batch into `slot`.
+    /// Reuses existing GPU vertex buffer capacity when possible for zero per-frame allocations.
+    ///
+    /// # Errors
+    /// Rejects out-of-range particle slots or batches exceeding the instance budget.
+    pub fn set_particle_batch(
+        &mut self,
+        slot: usize,
+        instances: &[ParticleInstance],
+        additive: bool,
+    ) -> Result<()> {
+        ensure!(slot < MAX_PARTICLE_SLOTS, "particle slot out of range");
+        ensure!(
+            instances.len() <= MAX_PARTICLE_INSTANCES,
+            "particle batch exceeds limit"
+        );
+        if self.particle_batches.len() <= slot {
+            self.particle_batches.resize_with(slot + 1, || None);
+        }
+        if instances.is_empty() {
+            if let Some(batch) = &mut self.particle_batches[slot] {
+                batch.count = 0;
+                batch.additive = additive;
+            }
+            return Ok(());
+        }
+        let count = u32::try_from(instances.len()).context("particle count exceeds u32")?;
+        if let Some(batch) = &mut self.particle_batches[slot]
+            && batch.capacity >= instances.len()
+        {
+            self.queue
+                .write_buffer(&batch.buffer, 0, bytemuck::cast_slice(instances));
+            batch.count = count;
+            batch.additive = additive;
+            return Ok(());
+        }
+        let capacity = instances
+            .len()
+            .next_power_of_two()
+            .clamp(64, MAX_PARTICLE_INSTANCES);
+        let buffer = self.device.create_buffer(&gpu::BufferDescriptor {
+            label: Some("particle instances"),
+            size: (capacity * size_of::<ParticleInstance>()) as u64,
+            usage: gpu::BufferUsages::VERTEX | gpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&buffer, 0, bytemuck::cast_slice(instances));
+        self.particle_batches[slot] = Some(ParticleBatch {
+            buffer,
+            capacity,
+            count,
+            additive,
+        });
+        Ok(())
+    }
+    /// Remove all active GPU instanced particle batches.
+    pub fn clear_particle_batches(&mut self) {
+        self.particle_batches.clear();
     }
     /// # Errors
     /// Validation failure leaves the resident scene intact.
@@ -607,6 +750,7 @@ impl Renderer {
                 self.color,
                 &self.post_layout,
                 &self.black_tex,
+                self.depth_resolve_supported,
             );
             self.content.previous = None;
         }
@@ -869,9 +1013,23 @@ impl Renderer {
         view: Option<View>,
     ) {
         let has_bloom = self.content.scene.environment.bloom_intensity > 0.0;
+        let has_depth =
+            self.content.scene.environment.needs_depth_resolve() && self.depth_resolve_supported;
         if has_bloom {
             self.targets
                 .ensure_bloom(&self.device, self.color, &self.post_layout, &self.black_tex);
+        }
+        if has_depth {
+            self.targets.ensure_depth(
+                &self.device,
+                &self.post_layout,
+                &self.depth_resolve_layout,
+                &self.black_tex,
+            );
+        }
+        if has_bloom && has_depth {
+            self.targets
+                .ensure_bloom_depth(&self.device, &self.post_layout);
         }
         let t = &self.targets;
         let c = &mut self.content;
@@ -948,7 +1106,7 @@ impl Renderer {
                     .any(|l| l.kind == LightKind::Directional);
             need_shadow =
                 !camera.wireframe && (camera.light == 3 || (has_dir_shadow && c.plan.has_lit));
-            let env_block = EnvBlock::from_env(&c.scene.environment, vp, has_bloom);
+            let env_block = EnvBlock::from_env(&c.scene.environment, vp, has_bloom, has_depth);
             self.queue
                 .write_buffer(&self.frame, 0, bytemuck::bytes_of(&frame));
             self.queue
@@ -997,7 +1155,7 @@ impl Renderer {
                     view: if shadow { &self.shadow_map } else { &t.depth },
                     depth_ops: Some(gpu::Operations {
                         load: gpu::LoadOp::Clear(1.),
-                        store: if shadow {
+                        store: if shadow || has_depth {
                             gpu::StoreOp::Store
                         } else {
                             gpu::StoreOp::Discard
@@ -1093,8 +1251,22 @@ impl Renderer {
                 pass.set_index_buffer(indices.slice(..), format);
                 pass.draw_indexed(0..count, 0, 0..batch.range.end - batch.range.start);
             }
+            if !shadow {
+                draw_particles(
+                    &self.device,
+                    &mut pass,
+                    &self.regular,
+                    &self.camera,
+                    &self.empty_group,
+                    &self.shadow_group,
+                    &self.particle_batches,
+                );
+            }
         }
-        let finish_group = if has_bloom && let Some(bloom) = &t.bloom {
+        if has_depth && let Some(depth_rt) = &t.depth_rt {
+            encode_depth_resolve(&self.device, &mut encoder, &self.post, depth_rt);
+        }
+        if has_bloom && let Some(bloom) = &t.bloom {
             encode_bloom_passes(
                 &self.device,
                 &mut encoder,
@@ -1104,9 +1276,12 @@ impl Renderer {
                 &t.post,
                 bloom,
             );
-            &bloom.post_with_bloom
-        } else {
-            &t.post
+        }
+        let finish_group = match (has_bloom, has_depth) {
+            (true, true) => t.post_bloom_depth.as_ref().unwrap_or(&t.post),
+            (true, false) => t.bloom.as_ref().map_or(&t.post, |b| &b.post_with_bloom),
+            (false, true) => t.depth_rt.as_ref().map_or(&t.post, |d| &d.post_with_depth),
+            (false, false) => &t.post,
         };
         {
             let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
@@ -1130,6 +1305,96 @@ impl Renderer {
         }
         self.queue.submit([encoder.finish()]);
     }
+}
+
+fn create_shadow_resources(
+    d: &gpu::Device,
+    env_buf: &gpu::Buffer,
+) -> (gpu::BindGroupLayout, gpu::TextureView, gpu::BindGroup) {
+    let shadow_layout = layout(
+        d,
+        &[
+            texture_entry(0, true),
+            sampler_entry(1, true),
+            uniform_entry_at(2, gpu::ShaderStages::VERTEX_FRAGMENT),
+        ],
+    );
+    let shadow_map = image_view(d, [SHADOW; 2], DEPTH, 1, true);
+    let sampler = d.create_sampler(&gpu::SamplerDescriptor {
+        compare: Some(gpu::CompareFunction::LessEqual),
+        mag_filter: gpu::FilterMode::Linear,
+        min_filter: gpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let shadow_group = bind(
+        d,
+        &shadow_layout,
+        &[
+            Binding::TextureView(&shadow_map),
+            Binding::Sampler(&sampler),
+            env_buf.as_entire_binding(),
+        ],
+    );
+    (shadow_layout, shadow_map, shadow_group)
+}
+
+fn draw_particles(
+    d: &gpu::Device,
+    pass: &mut gpu::RenderPass<'_>,
+    pipelines: &Pipelines,
+    camera: &gpu::BindGroup,
+    empty_group: &gpu::BindGroup,
+    shadow_group: &gpu::BindGroup,
+    batches: &[Option<ParticleBatch>],
+) {
+    let mut active_kind = None;
+    let mut bound_groups = false;
+    for batch in batches.iter().flatten() {
+        if batch.count == 0 {
+            continue;
+        }
+        let kind = if batch.additive {
+            Kind::ParticleAdditive
+        } else {
+            Kind::ParticleAlpha
+        };
+        if active_kind != Some(kind) {
+            pass.set_pipeline(pipelines.get(d, kind));
+            active_kind = Some(kind);
+        }
+        if !bound_groups {
+            pass.set_bind_group(0, camera, &[]);
+            pass.set_bind_group(1, empty_group, &[]);
+            pass.set_bind_group(2, shadow_group, &[]);
+            bound_groups = true;
+        }
+        pass.set_vertex_buffer(0, batch.buffer.slice(..));
+        pass.draw(0..6, 0..batch.count);
+    }
+}
+
+fn encode_depth_resolve(
+    d: &gpu::Device,
+    encoder: &mut gpu::CommandEncoder,
+    post: &PostPipelines,
+    depth_rt: &DepthTargets,
+) {
+    let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+        label: Some("depth resolve"),
+        color_attachments: &[Some(gpu::RenderPassColorAttachment {
+            view: &depth_rt.resolved_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: gpu::Operations {
+                load: gpu::LoadOp::Clear(gpu::Color::WHITE),
+                store: gpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+    pass.set_pipeline(post.depth_resolve(d));
+    pass.set_bind_group(0, &depth_rt.resolve_group, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 fn run_fullscreen(

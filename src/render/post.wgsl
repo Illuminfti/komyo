@@ -18,12 +18,18 @@ struct EnvBlock {
     sun_tonemap: vec4f,
     post_fx: vec4f,
     post_extra: vec4f,
+    cam_right_shadow: vec4f,
+    cam_up_fxaa: vec4f,
+    ssao_dof: vec4f,
+    grade_dof: vec4f,
+    depth_flags: vec4f,
     lights: array<GpuLight, 16>,
 }
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(1) @binding(0) var scene: texture_2d<f32>;
 @group(1) @binding(1) var linear_sampler: sampler;
 @group(1) @binding(2) var bloom_tex: texture_2d<f32>;
+@group(1) @binding(3) var depth_tex: texture_2d<f32>;
 @group(2) @binding(0) var<uniform> env: EnvBlock;
 
 struct Full { @builtin(position) clip:vec4f, @location(0) uv:vec2f }
@@ -227,6 +233,215 @@ fn bloom_prefilter(c: vec3f, threshold: f32) -> vec3f {
     return vec4f(sum / 12.0, 1.0);
 }
 
+fn ign_post(pos: vec2f) -> f32 {
+    return fract(52.9829189 * fract(dot(pos, vec2f(0.06711056, 0.00583715))));
+}
+
+fn load_depth_px(px: vec2i, dims: vec2i) -> f32 {
+    let clamped = clamp(px, vec2i(0), dims - vec2i(1));
+    return textureLoad(depth_tex, clamped, 0).r;
+}
+
+fn reconstruct_world(uv_coord: vec2f, depth: f32) -> vec3f {
+    let ndc = vec2f(uv_coord.x * 2.0 - 1.0, 1.0 - uv_coord.y * 2.0);
+    let world = env.inv_vp * vec4f(ndc, depth, 1.0);
+    return world.xyz / select(1.0, world.w, abs(world.w) > 1e-6);
+}
+
+fn linear_depth_at(uv_coord: vec2f, depth: f32) -> f32 {
+    let world = reconstruct_world(uv_coord, depth);
+    return max(dot(world - frame.eye.xyz, env.depth_flags.xyz), 0.001);
+}
+
+fn eval_ssao(frag_xy: vec2f) -> f32 {
+    let dims = vec2i(textureDimensions(depth_tex));
+    if dims.x < 2 || dims.y < 2 {
+        return 1.0;
+    }
+    let px = clamp(vec2i(frag_xy), vec2i(0), dims - vec2i(1));
+    let center_d = load_depth_px(px, dims);
+    if center_d >= 0.99995 {
+        return 1.0;
+    }
+    let inv_dims = vec2f(1.0) / vec2f(dims);
+    let center_uv = (vec2f(px) + 0.5) * inv_dims;
+    let p0 = reconstruct_world(center_uv, center_d);
+
+    let px_r = min(px + vec2i(1, 0), dims - vec2i(1));
+    let px_l = max(px - vec2i(1, 0), vec2i(0));
+    let px_d = min(px + vec2i(0, 1), dims - vec2i(1));
+    let px_u = max(px - vec2i(0, 1), vec2i(0));
+    let dr = load_depth_px(px_r, dims);
+    let dl = load_depth_px(px_l, dims);
+    let dd = load_depth_px(px_d, dims);
+    let du = load_depth_px(px_u, dims);
+    let pr = reconstruct_world((vec2f(px_r) + 0.5) * inv_dims, dr);
+    let pl = reconstruct_world((vec2f(px_l) + 0.5) * inv_dims, dl);
+    let pd = reconstruct_world((vec2f(px_d) + 0.5) * inv_dims, dd);
+    let pu = reconstruct_world((vec2f(px_u) + 0.5) * inv_dims, du);
+    let use_r = (px.x == 0) || ((px.x < dims.x - 1) && abs(dr - center_d) < abs(center_d - dl));
+    let use_d = (px.y == 0) || ((px.y < dims.y - 1) && abs(dd - center_d) < abs(center_d - du));
+    let dpx = select(p0 - pl, pr - p0, use_r);
+    let dpy = select(p0 - pu, pd - p0, use_d);
+    var n0 = safe_unit(cross(dpy, dpx));
+    let to_eye = safe_unit(frame.eye.xyz - p0);
+    if dot(n0, to_eye) < 0.0 {
+        n0 = -n0;
+    }
+
+    let radius = max(env.ssao_dof.y, 0.05);
+    let p_off = p0 + env.cam_right_shadow.xyz * radius;
+    let clip_off = frame.vp * vec4f(p_off, 1.0);
+    let uv_off_x = (clip_off.x / max(abs(clip_off.w), 1e-5)) * 0.5 + 0.5;
+    let screen_r_uv = clamp(abs(uv_off_x - center_uv.x), 0.012, 0.14);
+    let rot = ign_post(frag_xy) * 6.2831853;
+    var occ = 0.0;
+    for (var i = 0; i < 12; i++) {
+        let frac_r = sqrt((f32(i) + 0.5) / 12.0);
+        let angle = f32(i) * 2.39996323 + rot;
+        let off_uv = vec2f(cos(angle), sin(angle) * frame.options.w) * (screen_r_uv * frac_r);
+        let sample_uv = clamp(center_uv + off_uv, vec2f(0.0), vec2f(1.0));
+        let sample_px = clamp(vec2i(sample_uv * vec2f(dims)), vec2i(0), dims - vec2i(1));
+        let sd = load_depth_px(sample_px, dims);
+        if sd < 0.99995 {
+            let sp = reconstruct_world((vec2f(sample_px) + 0.5) * inv_dims, sd);
+            let diff = sp - p0;
+            let dist = sqrt(max(dot(diff, diff), 1e-8));
+            let ndotv = dot(n0, diff / dist);
+            let range_fade = saturate(1.0 - dist / (radius * 2.2));
+            occ += max(0.0, ndotv - 0.08) * range_fade * range_fade;
+        }
+    }
+    return saturate(1.0 - (occ / 12.0) * 2.8);
+}
+
+fn dof_coc(uv_coord: vec2f, d: f32) -> f32 {
+    let focus = env.ssao_dof.z;
+    let aperture = env.ssao_dof.w;
+    let max_blur = env.grade_dof.x;
+    if d >= 0.99995 {
+        return clamp(aperture * max_blur * 2.0, 0.0, max_blur);
+    }
+    let lin_z = linear_depth_at(uv_coord, d);
+    let rel = abs(lin_z - focus) / max(lin_z, 0.05);
+    return clamp(rel * aperture * max_blur * 3.5, 0.0, max_blur);
+}
+
+fn eval_bokeh_dof(
+    uv_coord: vec2f,
+    frag_xy: vec2f,
+    center_lin: vec3f,
+    bg_linear: vec3f,
+    ao_mul: f32,
+) -> vec3f {
+    let dims = vec2i(textureDimensions(depth_tex));
+    if dims.x < 2 || dims.y < 2 {
+        return center_lin;
+    }
+    let px = clamp(vec2i(frag_xy), vec2i(0), dims - vec2i(1));
+    let center_d = load_depth_px(px, dims);
+    let center_coc = dof_coc(uv_coord, center_d);
+    if center_coc < 0.05 {
+        return center_lin;
+    }
+    let inv_dims = vec2f(1.0) / vec2f(dims);
+    let rot = ign_post(frag_xy + vec2f(13.7, 7.3)) * 6.2831853;
+    var acc = center_lin;
+    var w_sum = 1.0;
+    for (var i = 0; i < 12; i++) {
+        let frac_r = sqrt((f32(i) + 0.5) / 12.0);
+        let angle = f32(i) * 2.39996323 + rot;
+        let off_px = vec2f(cos(angle), sin(angle)) * (center_coc * frac_r);
+        let tap_uv = clamp(uv_coord + off_px * inv_dims, vec2f(0.0), vec2f(1.0));
+        let tap_px = clamp(vec2i(tap_uv * vec2f(dims)), vec2i(0), dims - vec2i(1));
+        let tap_d = load_depth_px(tap_px, dims);
+        let tap_coc = dof_coc(tap_uv, tap_d);
+        let w = select(1.0, saturate(tap_coc / max(center_coc, 0.001)), tap_d < center_d);
+        let tap_data = textureSampleLevel(scene, linear_sampler, tap_uv, 0.0);
+        let tap_a = saturate(tap_data.a);
+        let tap_lin = bg_linear * (1.0 - tap_a) + max(tap_data.rgb, vec3f(0.0)) * ao_mul;
+        acc += tap_lin * w;
+        w_sum += w;
+    }
+    return acc / w_sum;
+}
+
+fn tone_and_grade(lin_in: vec3f) -> vec3f {
+    var lin = lin_in * env.sky_color_exp.w;
+    let temp = env.grade_dof.w;
+    if abs(temp) > 1e-4 {
+        let wb = vec3f(1.0 + temp * 0.25, 1.0 + temp * 0.04, 1.0 - temp * 0.25);
+        lin *= max(wb, vec3f(0.1));
+    }
+    var mapped = apply_tonemap(lin, u32(env.sun_tonemap.w + 0.5));
+    let contrast = env.grade_dof.z;
+    if abs(contrast - 1.0) > 1e-4 {
+        mapped = saturate((mapped - vec3f(0.18)) * contrast + vec3f(0.18));
+    }
+    let saturation = env.grade_dof.y;
+    if abs(saturation - 1.0) > 1e-4 {
+        let luma = dot(mapped, vec3f(0.2126, 0.7152, 0.0722));
+        mapped = saturate(mix(vec3f(luma), mapped, saturation));
+    }
+    return mapped;
+}
+
+fn fxaa_tap_mapped(
+    tap_uv: vec2f,
+    bg_linear: vec3f,
+    bloom_strength: f32,
+    has_bloom: bool,
+    ao_mul: f32,
+) -> vec3f {
+    let clamped_uv = clamp(tap_uv, vec2f(0.0), vec2f(1.0));
+    let s = textureSampleLevel(scene, linear_sampler, clamped_uv, 0.0);
+    let sa = saturate(s.a);
+    var lin = bg_linear * (1.0 - sa) + max(s.rgb, vec3f(0.0)) * ao_mul;
+    if has_bloom {
+        lin += max(textureSampleLevel(bloom_tex, linear_sampler, clamped_uv, 0.0).rgb, vec3f(0.0)) * bloom_strength;
+    }
+    return tone_and_grade(lin);
+}
+
+fn apply_fxaa(uv_coord: vec2f, mapped: vec3f, bg_linear: vec3f, ao_mul: f32) -> vec3f {
+    let texel = frame.options.xy;
+    let has_bloom = env.post_extra.w > 0.5;
+    let bloom_s = env.post_fx.x;
+    let nw = fxaa_tap_mapped(uv_coord + vec2f(-texel.x, -texel.y), bg_linear, bloom_s, has_bloom, ao_mul);
+    let ne = fxaa_tap_mapped(uv_coord + vec2f( texel.x, -texel.y), bg_linear, bloom_s, has_bloom, ao_mul);
+    let sw = fxaa_tap_mapped(uv_coord + vec2f(-texel.x,  texel.y), bg_linear, bloom_s, has_bloom, ao_mul);
+    let se = fxaa_tap_mapped(uv_coord + vec2f( texel.x,  texel.y), bg_linear, bloom_s, has_bloom, ao_mul);
+    let luma_w = vec3f(0.299, 0.587, 0.114);
+    let luma_m = dot(sqrt(max(mapped, vec3f(0.0))), luma_w);
+    let luma_nw = dot(sqrt(max(nw, vec3f(0.0))), luma_w);
+    let luma_ne = dot(sqrt(max(ne, vec3f(0.0))), luma_w);
+    let luma_sw = dot(sqrt(max(sw, vec3f(0.0))), luma_w);
+    let luma_se = dot(sqrt(max(se, vec3f(0.0))), luma_w);
+    let luma_min = min(luma_m, min(min(luma_nw, luma_ne), min(luma_sw, luma_se)));
+    let luma_max = max(luma_m, max(max(luma_nw, luma_ne), max(luma_sw, luma_se)));
+    let luma_range = luma_max - luma_min;
+    if luma_range < max(0.0312, luma_max * 0.125) {
+        return mapped;
+    }
+    var dir = vec2f(
+        -((luma_nw + luma_ne) - (luma_sw + luma_se)),
+        ((luma_nw + luma_sw) - (luma_ne + luma_se)),
+    );
+    let dir_reduce = max((luma_nw + luma_ne + luma_sw + luma_se) * 0.03125, 1.0 / 128.0);
+    let rcp_dir_min = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
+    dir = clamp(dir * rcp_dir_min, vec2f(-8.0), vec2f(8.0)) * texel;
+    let rgb_a = 0.5 * (
+        fxaa_tap_mapped(uv_coord + dir * (1.0 / 3.0 - 0.5), bg_linear, bloom_s, has_bloom, ao_mul)
+        + fxaa_tap_mapped(uv_coord + dir * (2.0 / 3.0 - 0.5), bg_linear, bloom_s, has_bloom, ao_mul)
+    );
+    let rgb_b = rgb_a * 0.5 + 0.25 * (
+        fxaa_tap_mapped(uv_coord + dir * -0.5, bg_linear, bloom_s, has_bloom, ao_mul)
+        + fxaa_tap_mapped(uv_coord + dir * 0.5, bg_linear, bloom_s, has_bloom, ao_mul)
+    );
+    let luma_b = dot(sqrt(max(rgb_b, vec3f(0.0))), luma_w);
+    return select(rgb_b, rgb_a, luma_b < luma_min || luma_b > luma_max);
+}
+
 fn finish_pro(v: Full) -> vec4f {
     let ca = env.post_extra.x;
     var data = textureSampleLevel(scene, linear_sampler, v.uv, 0.0);
@@ -238,12 +453,23 @@ fn finish_pro(v: Full) -> vec4f {
     }
     let a = saturate(data.a);
     let bg_linear = eval_sky_linear(v.uv);
-    var linear_rgb = bg_linear * (1.0 - a) + max(data.rgb, vec3f(0.0));
+    let has_depth = env.depth_flags.w > 0.5;
+    var ao_mul = 1.0;
+    if env.ssao_dof.x > 0.0 && has_depth {
+        let ao = eval_ssao(v.clip.xy);
+        ao_mul = saturate(mix(1.0, ao, env.ssao_dof.x));
+    }
+    var linear_rgb = bg_linear * (1.0 - a) + max(data.rgb, vec3f(0.0)) * ao_mul;
+    if env.ssao_dof.w > 0.0 && env.grade_dof.x > 0.0 && has_depth {
+        linear_rgb = eval_bokeh_dof(v.uv, v.clip.xy, linear_rgb, bg_linear, ao_mul);
+    }
     if env.post_extra.w > 0.5 {
         linear_rgb += max(textureSampleLevel(bloom_tex, linear_sampler, v.uv, 0.0).rgb, vec3f(0.0)) * env.post_fx.x;
     }
-    linear_rgb *= env.sky_color_exp.w;
-    var mapped = apply_tonemap(linear_rgb, u32(env.sun_tonemap.w + 0.5));
+    var mapped = tone_and_grade(linear_rgb);
+    if env.cam_up_fxaa.w > 0.5 {
+        mapped = apply_fxaa(v.uv, mapped, bg_linear, ao_mul);
+    }
     let vig_strength = env.post_fx.w;
     if vig_strength > 0.0 {
         let vp = (v.uv - 0.5) * 2.0;

@@ -29,6 +29,8 @@ fn main() -> anyhow::Result<()> {
         "mcp" => return komyo::mcp::run_stdio_mcp(),
         "schema" => return run_schema(&args),
         "inspect" => return run_inspect(&args),
+        "pathtrace" => return run_pathtrace(&args),
+        "simplify" => return run_simplify(&args),
         "render" | "pack" => {}
         _ => {
             print_help();
@@ -92,6 +94,8 @@ fn print_help() {
     println!(
         "Kōmyō · 光明\n  \
          komyo render <demo|input.glb> <output.png> [width height seconds light]\n  \
+         komyo pathtrace <input.pipe|input.glb|spec.json|demo> <output.png> [width height spp]\n  \
+         komyo simplify <input.glb> <output.glb> [ratio]\n  \
          komyo inspect <input.glb|spec.json|script.pipe> [--json] [--strict] [--topology] [--width W] [--height H]\n  \
          komyo eval <script.pipe|-> [--script <src>] [--strict] [--out <file.glb|file.json|file.png>] [--width W] [--height H]\n  \
          komyo mcp\n  \
@@ -144,6 +148,119 @@ fn lower_extension(path: &str) -> Option<String> {
         .extension()
         .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_file_with_dirs(path: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let out_path = std::path::Path::new(path);
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating directory '{}'", parent.display()))?;
+    }
+    std::fs::write(out_path, bytes).with_context(|| format!("writing '{path}'"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_pathtrace(args: &[String]) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use image::ImageEncoder;
+    let input = args
+        .get(1)
+        .context("missing input (input.pipe, input.glb, spec.json, or demo)")?;
+    let output = args.get(2).context("missing output PNG path")?;
+    let width = args.get(3).map_or("512", String::as_str).parse::<u32>()?;
+    let height = args.get(4).map_or("384", String::as_str).parse::<u32>()?;
+    let spp = args.get(5).map_or("16", String::as_str).parse::<u32>()?;
+    ensure!(width > 0 && height > 0, "width and height must be positive");
+    ensure!(spp > 0, "spp must be >= 1");
+
+    let ext = lower_extension(input);
+    let result = if input == "demo" {
+        let scene = komyo::showcase();
+        scene.validate()?;
+        let cfg = komyo::PathTraceConfig::framed_for_scene(&scene, width, height, spp);
+        komyo::pathtrace::render_pathtraced_scene(&scene, &cfg)?
+    } else if matches!(ext.as_deref(), Some("pipe" | "kp")) {
+        let raw =
+            std::fs::read_to_string(input).with_context(|| format!("reading pipe '{input}'"))?;
+        let mut stage = komyo::stage::Stage::new();
+        komyo::pipe::eval_pipe(&mut stage, &raw)?;
+        stage.render_pathtraced(width, height, spp)?
+    } else if ext.as_deref() == Some("json") {
+        let raw =
+            std::fs::read_to_string(input).with_context(|| format!("reading stage '{input}'"))?;
+        let stage = komyo::stage::Stage::from_json(&raw)?;
+        stage.render_pathtraced(width, height, spp)?
+    } else {
+        let bytes = std::fs::read(input).with_context(|| format!("reading GLB '{input}'"))?;
+        let scene = komyo::from_glb(&bytes)?;
+        scene.validate()?;
+        let cfg = komyo::PathTraceConfig::framed_for_scene(&scene, width, height, spp);
+        komyo::pathtrace::render_pathtraced_scene(&scene, &cfg)?
+    };
+
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(
+            &result.rgba,
+            result.width,
+            result.height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .context("encoding pathtrace PNG")?;
+    write_file_with_dirs(output, &png)?;
+    println!(
+        "pathtrace {output}: {}x{}, {} spp, {} rays, {} bytes",
+        result.width,
+        result.height,
+        result.samples,
+        result.rays_traced,
+        png.len()
+    );
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_simplify(args: &[String]) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    let input = args.get(1).context("missing input GLB path")?;
+    let output = args.get(2).context("missing output GLB path")?;
+    let ratio = args.get(3).map_or("0.5", String::as_str).parse::<f32>()?;
+    ensure!(
+        ratio.is_finite() && (0.05..=1.0).contains(&ratio),
+        "simplify ratio must be in [0.05, 1.0], got {ratio}"
+    );
+
+    let bytes = std::fs::read(input).with_context(|| format!("reading GLB '{input}'"))?;
+    let mut scene = komyo::from_glb(&bytes)?;
+    scene.validate()?;
+
+    let count_tris = |s: &komyo::Scene| -> usize {
+        s.instances
+            .iter()
+            .map(|i| s.geometries[i.geometry].indices.len() / 3)
+            .sum()
+    };
+    let before_tris = count_tris(&scene);
+
+    for geom in &mut scene.geometries {
+        *geom = komyo::mesh_ops::simplify_mesh(geom, ratio)?;
+    }
+    scene.morph_targets.clear();
+    scene.validate()?;
+
+    let after_tris = count_tris(&scene);
+    let out_bytes =
+        komyo::export_glb::export_scene_glb(&scene).map_err(|err| anyhow::anyhow!(err))?;
+    write_file_with_dirs(output, &out_bytes)?;
+    println!(
+        "simplify {input} -> {output}: {before_tris} -> {after_tris} triangles (ratio={ratio:.2}), {} bytes",
+        out_bytes.len()
+    );
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

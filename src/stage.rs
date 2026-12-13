@@ -18,13 +18,17 @@ use crate::curves::{
     CatmullRom3, extrude_polygon_mesh, lathe_mesh, rounded_box_mesh, terrain_heightfield_mesh,
     torus_knot_mesh, tube_mesh,
 };
+use crate::mesh_ops::{CsgOp, csg_boolean, simplify_mesh, smooth_mesh, subdivide_mesh};
+use crate::pathtrace::{PathTraceConfig, PathTraceResult, render_pathtraced_scene};
+use crate::physics::{ColliderShape, PhysicsConfig, PhysicsStats, PhysicsWorld, RigidBodyDesc};
 use crate::primitives::{
     MaterialPreset, box_mesh, capsule_mesh, cone_mesh, cylinder_mesh, grid_mesh, icosahedron_mesh,
     octahedron_mesh, plane_mesh, ring_mesh, sphere_mesh, torus_mesh,
 };
+use crate::textures::{ProceduralTexture, generate_pbr_textures};
 use crate::{
     Bounds, EnvironmentConfig, FogMode, Geometry, IBL_NIGHT, Instance, MAX_SCENE_LIGHTS, Material,
-    Scene, SceneLight, SkyMode, TonemapMode, Vertex, World, affine,
+    Scene, SceneLight, SkyMode, TextureRef, TonemapMode, Vertex, World, affine,
 };
 
 const DEFAULT_FOV_DEG: f32 = 38.0;
@@ -33,6 +37,8 @@ const MIN_SCALE_ABS: f32 = 1e-6;
 const MIN_CLIP_W: f32 = 1e-5;
 const TINY_COVERAGE_PCT: f32 = 0.5;
 const OVERSIZED_COVERAGE_PCT: f32 = 92.0;
+const PROCEDURAL_TEX_SIZE: u32 = 256;
+const PROCEDURAL_TEX_SEED: u32 = 1;
 
 const fn default_box_size() -> [f32; 3] {
     [1.0, 1.0, 1.0]
@@ -132,6 +138,21 @@ const fn default_terrain_seed() -> u64 {
 }
 const fn default_terrain_octaves() -> u32 {
     5
+}
+const fn default_csg_resolution() -> u32 {
+    36
+}
+const fn default_subdivide_levels() -> u32 {
+    1
+}
+const fn default_simplify_ratio() -> f32 {
+    0.5
+}
+const fn default_smooth_iterations() -> u32 {
+    3
+}
+const fn default_smooth_lambda() -> f32 {
+    0.4
 }
 const DEFAULT_PICK_ASPECT: f32 = 16.0 / 9.0;
 const fn default_auto_yaw() -> f32 {
@@ -383,6 +404,13 @@ pub enum ShapeSpec {
         #[serde(default = "default_terrain_octaves")]
         octaves: u32,
     },
+    Csg {
+        op: CsgOp,
+        a: Box<Self>,
+        b: Box<Self>,
+        #[serde(default = "default_csg_resolution")]
+        resolution: u32,
+    },
 }
 
 impl Default for ShapeSpec {
@@ -560,6 +588,17 @@ impl ShapeSpec {
         }
     }
 
+    /// Shorthand for a watertight SDF Marching-Tetrahedra CSG boolean shape.
+    #[must_use]
+    pub fn csg(op: CsgOp, a: Self, b: Self, resolution: u32) -> Self {
+        Self::Csg {
+            op,
+            a: Box::new(a),
+            b: Box::new(b),
+            resolution,
+        }
+    }
+
     fn validate(&self, path: &str) -> Result<(), StageError> {
         match self {
             Self::Box { size } => validate_box_size(*size, path),
@@ -656,7 +695,8 @@ impl ShapeSpec {
             | Self::Tube { .. }
             | Self::Lathe { .. }
             | Self::Extrude { .. }
-            | Self::Terrain { .. } => self.validate_procedural(path),
+            | Self::Terrain { .. }
+            | Self::Csg { .. } => self.validate_procedural(path),
         }
     }
 
@@ -725,6 +765,13 @@ impl ShapeSpec {
                 octaves,
                 ..
             } => validate_terrain(*size, *divisions, *height, *octaves, path),
+            Self::Csg {
+                a, b, resolution, ..
+            } => {
+                a.validate(&format!("{path}.a"))?;
+                b.validate(&format!("{path}.b"))?;
+                validate_csg_resolution(*resolution, &format!("{path}.resolution"))
+            }
             _ => unreachable!(),
         }
     }
@@ -814,6 +861,17 @@ impl ShapeSpec {
                 seed,
                 octaves,
             } => terrain_heightfield_mesh(*size, *divisions, *height, *seed, *octaves),
+            Self::Csg {
+                op,
+                a,
+                b,
+                resolution,
+            } => {
+                let ga = a.build_geometry();
+                let gb = b.build_geometry();
+                csg_boolean(&ga, &gb, *op, *resolution)
+                    .unwrap_or_else(|_| box_mesh([1.0, 1.0, 1.0]))
+            }
         }
     }
 
@@ -871,7 +929,8 @@ impl ShapeSpec {
             | Self::Tube { .. }
             | Self::Lathe { .. }
             | Self::Extrude { .. }
-            | Self::Terrain { .. } => self.procedural_key(),
+            | Self::Terrain { .. }
+            | Self::Csg { .. } => self.procedural_key(),
         }
     }
 
@@ -937,6 +996,12 @@ impl ShapeSpec {
                 *seed,
                 *octaves,
             ),
+            Self::Csg {
+                op,
+                a,
+                b,
+                resolution,
+            } => ShapeKey::Csg(*op, Box::new(a.key()), Box::new(b.key()), *resolution),
             _ => unreachable!(),
         }
     }
@@ -961,6 +1026,130 @@ enum ShapeKey {
     Lathe(Vec<[u32; 2]>, u32),
     Extrude(Vec<[u32; 2]>, u32, u32, u32),
     Terrain(u32, u32, u32, u64, u32),
+    Csg(CsgOp, Box<Self>, Box<Self>, u32),
+}
+
+/// Declarative mesh modifier applied sequentially when building an entity mesh.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MeshModifier {
+    Subdivide {
+        #[serde(default = "default_subdivide_levels")]
+        levels: u32,
+    },
+    Simplify {
+        #[serde(default = "default_simplify_ratio")]
+        ratio: f32,
+    },
+    Smooth {
+        #[serde(default = "default_smooth_iterations")]
+        iterations: u32,
+        #[serde(default = "default_smooth_lambda")]
+        lambda: f32,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ModifierKey {
+    Subdivide(u32),
+    Simplify(u32),
+    Smooth(u32, u32),
+}
+
+impl MeshModifier {
+    fn validate(self, path: &str) -> Result<(), StageError> {
+        match self {
+            Self::Subdivide { levels } => validate_subdivide_levels(levels, path),
+            Self::Simplify { ratio } => validate_simplify_ratio(ratio, path),
+            Self::Smooth { iterations, lambda } => validate_smooth_params(iterations, lambda, path),
+        }
+    }
+
+    fn apply(self, geom: &Geometry, path: &str) -> Result<Geometry, StageError> {
+        self.validate(path)?;
+        let res = match self {
+            Self::Subdivide { levels } => subdivide_mesh(geom, levels),
+            Self::Simplify { ratio } => simplify_mesh(geom, ratio),
+            Self::Smooth { iterations, lambda } => smooth_mesh(geom, iterations, lambda),
+        };
+        res.map_err(|err| {
+            StageError::new(
+                "MESH_OP_FAILED",
+                path,
+                err.to_string(),
+                "ensure the entity geometry is valid and modifier parameters are within bounds",
+            )
+        })
+    }
+
+    fn key(self) -> ModifierKey {
+        match self {
+            Self::Subdivide { levels } => ModifierKey::Subdivide(levels),
+            Self::Simplify { ratio } => ModifierKey::Simplify(f32_bits(ratio)),
+            Self::Smooth { iterations, lambda } => {
+                ModifierKey::Smooth(iterations, f32_bits(lambda))
+            }
+        }
+    }
+}
+
+fn validate_csg_resolution(resolution: u32, path: &str) -> Result<(), StageError> {
+    if (16..=96).contains(&resolution) {
+        Ok(())
+    } else {
+        Err(StageError::new(
+            "INVALID_DIMENSION",
+            path,
+            format!("CSG resolution must be in 16..=96, got {resolution}"),
+            "set CSG resolution between 16 and 96 (default 36)",
+        ))
+    }
+}
+
+fn validate_subdivide_levels(levels: u32, path: &str) -> Result<(), StageError> {
+    if (1..=3).contains(&levels) {
+        Ok(())
+    } else {
+        Err(StageError::new(
+            "INVALID_ARGUMENT",
+            path,
+            format!("subdivide levels must be in 1..=3, got {levels}"),
+            "set subdivide levels to 1, 2, or 3",
+        ))
+    }
+}
+
+fn validate_simplify_ratio(ratio: f32, path: &str) -> Result<(), StageError> {
+    if ratio.is_finite() && (0.05..=1.0).contains(&ratio) {
+        Ok(())
+    } else {
+        Err(StageError::new(
+            "INVALID_ARGUMENT",
+            path,
+            format!("simplify ratio must be in [0.05, 1.0], got {ratio}"),
+            "set simplify ratio between 0.05 and 1.0, e.g. 0.5",
+        ))
+    }
+}
+
+fn validate_smooth_params(iterations: u32, lambda: f32, path: &str) -> Result<(), StageError> {
+    if !(1..=20).contains(&iterations) {
+        return Err(StageError::new(
+            "INVALID_ARGUMENT",
+            format!("{path}.iterations"),
+            format!("smooth iterations must be in 1..=20, got {iterations}"),
+            "set smooth iterations between 1 and 20, e.g. 3",
+        ));
+    }
+    if !(lambda.is_finite() && (0.05..=0.7).contains(&lambda)) {
+        return Err(StageError::new(
+            "INVALID_ARGUMENT",
+            format!("{path}.lambda"),
+            format!("smooth lambda must be in [0.05, 0.7], got {lambda}"),
+            "set smooth lambda between 0.05 and 0.7, e.g. 0.4",
+        ));
+    }
+    Ok(())
 }
 
 fn f32_bits(v: f32) -> u32 {
@@ -1453,6 +1642,10 @@ pub struct CustomMaterialSpec {
     pub transmission: Option<f32>,
     pub ior: Option<f32>,
     pub iridescence: Option<f32>,
+    #[serde(alias = "tex")]
+    pub texture: Option<String>,
+    #[serde(alias = "tex_scale")]
+    pub texture_scale: Option<f32>,
 }
 
 /// Either a named preset string or a [`CustomMaterialSpec`] object.
@@ -1526,10 +1719,53 @@ fn require_material_range(
     }
 }
 
+fn resolve_procedural_texture_custom(
+    spec: &CustomMaterialSpec,
+    path: &str,
+) -> Result<Option<(ProceduralTexture, f32)>, StageError> {
+    if let Some(scale) = spec.texture_scale
+        && !(scale.is_finite() && scale > 0.0)
+    {
+        return Err(StageError::new(
+            "INVALID_MATERIAL",
+            format!("{path}.texture_scale"),
+            format!("texture_scale must be finite and positive, got {scale}"),
+            "set texture_scale > 0.0, e.g. 2.0",
+        ));
+    }
+    let Some(raw) = &spec.texture else {
+        return Ok(None);
+    };
+    let kind = ProceduralTexture::from_name(raw).ok_or_else(|| {
+        StageError::new(
+            "INVALID_MATERIAL",
+            format!("{path}.texture"),
+            format!("unknown procedural texture '{raw}'"),
+            "use one of: checker, brick, wood, marble, brushed_metal, carbon_fiber, hex_grid, concrete",
+        )
+    })?;
+    Ok(Some((kind, spec.texture_scale.unwrap_or(1.0))))
+}
+
+fn resolve_procedural_texture(
+    spec: &MaterialSpec,
+    path: &str,
+) -> Result<Option<(ProceduralTexture, f32)>, StageError> {
+    match spec {
+        MaterialSpec::Custom(custom) => resolve_procedural_texture_custom(custom, path),
+        MaterialSpec::Preset(_) | MaterialSpec::Named(_) => Ok(None),
+    }
+}
+
 fn resolve_custom_material(spec: &CustomMaterialSpec, path: &str) -> Result<Material, StageError> {
+    let proc_tex = resolve_procedural_texture_custom(spec, path)?;
     let mut mat = spec
         .preset
         .map_or_else(Material::default, MaterialPreset::to_material);
+    if proc_tex.is_some() && spec.preset.is_none() {
+        mat.metallic = 1.0;
+        mat.roughness = 1.0;
+    }
     if let Some(name) = &spec.name {
         mat.name.clone_from(name);
     }
@@ -1671,6 +1907,8 @@ pub struct EntitySpec {
     pub scale: ScaleSpec,
     pub look_at: Option<[f32; 3]>,
     pub material: MaterialSpec,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<MeshModifier>,
 }
 
 impl EntitySpec {
@@ -1716,6 +1954,13 @@ impl EntitySpec {
     #[must_use]
     pub fn material(mut self, material: impl Into<MaterialSpec>) -> Self {
         self.material = material.into();
+        self
+    }
+
+    /// Append a declarative [`MeshModifier`] (subdivide, simplify, or smooth) to this entity.
+    #[must_use]
+    pub fn with_modifier(mut self, modifier: MeshModifier) -> Self {
+        self.modifiers.push(modifier);
         self
     }
 }
@@ -2326,6 +2571,67 @@ impl Stage {
         self.set_environment(env)
     }
 
+    /// Configure real-time screen-space ambient occlusion intensity (`0.0..=2.0`) and radius (`0.05..=5.0`).
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if `intensity` or `radius` is out of range or non-finite.
+    pub fn set_ssao(&mut self, intensity: f32, radius: f32) -> Result<&mut Self, StageError> {
+        let mut env = self.spec.environment.clone();
+        env.ssao_intensity = intensity;
+        env.ssao_radius = radius;
+        self.set_environment(env)
+    }
+
+    /// Configure bokeh depth-of-field focus distance (`0.1..=500.0`), aperture (`0.0..=1.0`), and max blur (`0.0..=12.0`).
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if any depth-of-field parameter is out of range or non-finite.
+    pub fn set_dof(
+        &mut self,
+        focus: f32,
+        aperture: f32,
+        max_blur: f32,
+    ) -> Result<&mut Self, StageError> {
+        let mut env = self.spec.environment.clone();
+        env.dof_focus = focus;
+        env.dof_aperture = aperture;
+        env.dof_max_blur = max_blur;
+        self.set_environment(env)
+    }
+
+    /// Configure display color grading saturation (`0.0..=2.5`), contrast (`0.5..=2.0`), and temperature (`-1.0..=1.0`).
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if any color-grading parameter is out of range or non-finite.
+    pub fn set_color_grade(
+        &mut self,
+        saturation: f32,
+        contrast: f32,
+        temperature: f32,
+    ) -> Result<&mut Self, StageError> {
+        let mut env = self.spec.environment.clone();
+        env.saturation = saturation;
+        env.contrast = contrast;
+        env.temperature = temperature;
+        self.set_environment(env)
+    }
+
+    /// Enable or disable post-tonemap `FXAA` antialiasing.
+    pub fn set_fxaa(&mut self, enabled: bool) -> &mut Self {
+        self.spec.environment.fxaa = enabled;
+        self
+    }
+
+    /// Configure Vogel-disk soft shadow radius (`0.0..=4.0`; `0.0` keeps legacy 4-tap PCF).
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if `softness` is outside `0.0..=4.0` or non-finite.
+    pub fn set_shadow_softness(&mut self, softness: f32) -> Result<&mut Self, StageError> {
+        let mut env = self.spec.environment.clone();
+        env.shadow_softness = softness;
+        self.set_environment(env)
+    }
+
     /// Cast a world-space ray against the stage using [`SceneBvh`] and return the closest entity hit.
     ///
     /// # Errors
@@ -2472,7 +2778,7 @@ impl Stage {
     /// Retrieve the local-space [`Geometry`] for entity `id` (custom override or procedural shape).
     ///
     /// # Errors
-    /// Returns `UNKNOWN_ENTITY` if `id` is not found.
+    /// Returns `UNKNOWN_ENTITY` if `id` is not found or `MESH_OP_FAILED` if a modifier fails.
     pub fn entity_mesh(&self, id: &str) -> Result<Geometry, StageError> {
         let Some(entity) = self.entity(id) else {
             return Err(StageError::new(
@@ -2482,11 +2788,10 @@ impl Stage {
                 available_ids_hint(&self.spec, id),
             ));
         };
-        Ok(self
-            .mesh_overrides
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| entity.shape.build_geometry()))
+        if let Some(custom) = self.mesh_overrides.get(id) {
+            return Ok(custom.clone());
+        }
+        build_entity_geometry(entity, &format!("entity('{id}')"))
     }
 
     /// Retrieve the world-transformed [`Geometry`] for entity `id`.
@@ -2643,6 +2948,251 @@ impl Stage {
         entity.at = new_at;
         validate_entity(entity, "snap_to")?;
         Ok(new_at)
+    }
+
+    /// Place `entity_id`'s bottom (`min_y`) flush onto `target_id`'s top (`max_y`), centered on `target_id`'s XZ.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY` for missing ids or `INVALID_ARGUMENT` when `entity_id == target_id`.
+    pub fn place_on(&mut self, entity_id: &str, target_id: &str) -> Result<[f32; 3], StageError> {
+        self.snap_to(entity_id, target_id, "top")
+    }
+
+    /// Apply Loop triangle subdivision (`levels` in `1..=3`) in place on entity `id`.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY`, `INVALID_ARGUMENT`, or `MESH_OP_FAILED` on invalid input or triangle budget overflow.
+    pub fn subdivide(&mut self, id: &str, levels: u32) -> Result<&mut Self, StageError> {
+        validate_subdivide_levels(levels, "subdivide.levels")?;
+        let mesh = self.entity_mesh(id)?;
+        let out = subdivide_mesh(&mesh, levels).map_err(|err| {
+            StageError::new(
+                "MESH_OP_FAILED",
+                format!("subdivide('{id}')"),
+                err.to_string(),
+                "ensure the mesh is valid and stays under the 500,000 triangle subdivision cap",
+            )
+        })?;
+        self.replace_entity_mesh(id, out)?;
+        Ok(self)
+    }
+
+    /// Apply Garland-Heckbert QEM auto-LOD decimation (`ratio` in `0.05..=1.0`) in place on entity `id`.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY`, `INVALID_ARGUMENT`, or `MESH_OP_FAILED` on invalid ratio or mesh.
+    pub fn simplify(&mut self, id: &str, ratio: f32) -> Result<&mut Self, StageError> {
+        validate_simplify_ratio(ratio, "simplify.ratio")?;
+        let mesh = self.entity_mesh(id)?;
+        let out = simplify_mesh(&mesh, ratio).map_err(|err| {
+            StageError::new(
+                "MESH_OP_FAILED",
+                format!("simplify('{id}')"),
+                err.to_string(),
+                "ensure the mesh has valid triangles and ratio is in [0.05, 1.0]",
+            )
+        })?;
+        self.replace_entity_mesh(id, out)?;
+        Ok(self)
+    }
+
+    /// Apply volume-preserving Taubin smoothing (`iterations` in `1..=20`, `lambda` in `0.05..=0.7`) in place on entity `id`.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY`, `INVALID_ARGUMENT`, or `MESH_OP_FAILED` on invalid parameters or mesh.
+    pub fn smooth(
+        &mut self,
+        id: &str,
+        iterations: u32,
+        lambda: f32,
+    ) -> Result<&mut Self, StageError> {
+        validate_smooth_params(iterations, lambda, "smooth")?;
+        let mesh = self.entity_mesh(id)?;
+        let out = smooth_mesh(&mesh, iterations, lambda).map_err(|err| {
+            StageError::new(
+                "MESH_OP_FAILED",
+                format!("smooth('{id}')"),
+                err.to_string(),
+                "ensure the mesh is valid and iterations/lambda are in range",
+            )
+        })?;
+        self.replace_entity_mesh(id, out)?;
+        Ok(self)
+    }
+
+    /// Compute a guaranteed-watertight SDF Marching-Tetrahedra CSG boolean (`op`) between `a_id` and `b_id`.
+    ///
+    /// Evaluates both operands in world space. When `id == a_id`, replaces `a_id`'s local mesh in place
+    /// (preserving `a_id`'s authored transform). Otherwise spawns a new entity `id` inheriting `a_id`'s material.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ID`, `INVALID_DIMENSION`, `UNKNOWN_ENTITY`, `DUPLICATE_ID`, or `CSG_FAILED`.
+    pub fn csg(
+        &mut self,
+        id: &str,
+        op: CsgOp,
+        a_id: &str,
+        b_id: &str,
+        resolution: u32,
+    ) -> Result<&mut Self, StageError> {
+        if id.trim().is_empty() {
+            return Err(StageError::new(
+                "INVALID_ID",
+                "csg.id",
+                "CSG target entity id must be non-empty",
+                "provide a non-empty entity id such as \"carved\"",
+            ));
+        }
+        validate_csg_resolution(resolution, "csg.resolution")?;
+        let world_a = self.entity_world_mesh(a_id)?;
+        let world_b = self.entity_world_mesh(b_id)?;
+        let result = csg_boolean(&world_a, &world_b, op, resolution).map_err(|err| {
+            StageError::new(
+                "CSG_FAILED",
+                format!("csg('{id}')"),
+                err.to_string(),
+                "ensure both operands are valid closed meshes with a non-empty boolean result",
+            )
+        })?;
+
+        if id == a_id {
+            let entity_a = self.entity(a_id).cloned().ok_or_else(|| {
+                StageError::new(
+                    "UNKNOWN_ENTITY",
+                    "csg.a_id",
+                    format!("no entity found with id '{a_id}'"),
+                    available_ids_hint(&self.spec, a_id),
+                )
+            })?;
+            let transform_a = build_transform(&entity_a, "csg.a")?;
+            let local = transform_geometry(&result, transform_a.inverse());
+            self.replace_entity_mesh(id, local)?;
+            return Ok(self);
+        }
+
+        if self.has_entity(id) {
+            return Err(StageError::new(
+                "DUPLICATE_ID",
+                "csg.id",
+                format!("entity '{id}' already exists"),
+                "choose a fresh entity id or pass id == a_id to replace the left operand in place",
+            ));
+        }
+        let mat_a = self
+            .entity(a_id)
+            .map_or_else(MaterialSpec::default, |e| e.material.clone());
+        let spawned = EntitySpec::new(id, ShapeSpec::cube(1.0)).material(mat_a);
+        self.spawn_mesh(spawned, result)?;
+        Ok(self)
+    }
+
+    /// Run built-in deterministic rigid-body physics settling on all stage entities with gravity,
+    /// floor (`y = 0`), and entity-entity collision, updating dynamic entity positions in place.
+    ///
+    /// Open ground surfaces (`Plane`, `Grid`, `Terrain`) remain stationary; solid entities settle
+    /// downward without floating or interpenetrating.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ARGUMENT` if `dt` is non-positive/non-finite or `PHYSICS_FAILED` on setup error.
+    pub fn settle_physics(&mut self, steps: usize, dt: f32) -> Result<PhysicsStats, StageError> {
+        if !(dt.is_finite() && dt > 0.0) {
+            return Err(StageError::new(
+                "INVALID_ARGUMENT",
+                "settle_physics.dt",
+                format!("settle_physics dt must be finite and positive, got {dt}"),
+                "pass a positive timestep such as 1.0 / 60.0",
+            ));
+        }
+        if self.spec.entities.is_empty() || steps == 0 {
+            return Ok(PhysicsStats::default());
+        }
+
+        let (mut world, dynamic_bodies) = build_settle_world(self)?;
+        let stats = world.settle(steps, dt);
+
+        for (body_idx, entity_idx, init_center) in dynamic_bodies {
+            if let Some((settled_pos, _)) = world.body_pose(body_idx) {
+                let delta = Vec3::from_array(settled_pos) - init_center;
+                if delta.is_finite() {
+                    let cur = Vec3::from_array(self.spec.entities[entity_idx].at);
+                    self.spec.entities[entity_idx].at = (cur + delta).to_array();
+                }
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Build a [`PathTraceConfig`] matching the stage's active camera and depth-of-field settings.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ARGUMENT` for zero dimensions/samples or `CAMERA_DEGENERATE` on invalid camera.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn pathtrace_config(
+        &self,
+        width: u32,
+        height: u32,
+        spp: u32,
+    ) -> Result<PathTraceConfig, StageError> {
+        if width == 0 || height == 0 {
+            return Err(StageError::new(
+                "INVALID_ARGUMENT",
+                "pathtrace.viewport",
+                format!("pathtrace dimensions must be non-zero, got {width}x{height}"),
+                "pass positive width and height, e.g. 256x192",
+            ));
+        }
+        if spp == 0 {
+            return Err(StageError::new(
+                "INVALID_ARGUMENT",
+                "pathtrace.spp",
+                "pathtrace samples per pixel must be >= 1",
+                "pass spp >= 1, e.g. 16",
+            ));
+        }
+        let aspect = width as f32 / height as f32;
+        let evaluated = evaluate_entities(&self.spec.entities, &self.mesh_overrides)?;
+        let (eye, target, fov_deg) =
+            compute_camera_eye_target_fov(self.spec.camera, &evaluated, aspect)?;
+        let env = &self.spec.environment;
+        let (aperture, focus_dist) = if env.dof_aperture > 0.0 {
+            (env.dof_aperture * 0.25, env.dof_focus)
+        } else {
+            (0.0, eye.distance(target).max(0.1))
+        };
+        Ok(PathTraceConfig {
+            width,
+            height,
+            samples_per_pixel: spp,
+            eye: eye.to_array(),
+            target: target.to_array(),
+            fov_deg,
+            aperture,
+            focus_dist,
+            ..PathTraceConfig::default()
+        })
+    }
+
+    /// Render the stage with Komyo's pure-Rust hardware-independent Monte Carlo global-illumination
+    /// path tracer and 3-pass A-Trous bilateral denoiser (zero GPU required).
+    ///
+    /// # Errors
+    /// Returns `EMPTY_STAGE`, `INVALID_ARGUMENT`, `CAMERA_DEGENERATE`, or `PATHTRACE_FAILED`.
+    pub fn render_pathtraced(
+        &self,
+        width: u32,
+        height: u32,
+        spp: u32,
+    ) -> Result<PathTraceResult, StageError> {
+        let cfg = self.pathtrace_config(width, height, spp)?;
+        let scene = self.to_scene()?;
+        render_pathtraced_scene(&scene, &cfg).map_err(|err| {
+            StageError::new(
+                "PATHTRACE_FAILED",
+                "pathtrace",
+                err.to_string(),
+                "ensure the stage contains valid geometry and finite camera settings",
+            )
+        })
     }
 
     /// Commit an immutable content-addressed snapshot of the current stage state.
@@ -2843,7 +3393,7 @@ impl Stage {
             scene_min = scene_min.min(item.world_min);
             scene_max = scene_max.max(item.world_max);
             total_triangles += item.triangles;
-            unique_materials.insert(material_key(&item.material));
+            unique_materials.insert(material_key(&item.material, item.proc_tex));
 
             let center = (item.world_min + item.world_max) * 0.5;
             let distance = eye.distance(center);
@@ -2906,31 +3456,43 @@ impl Stage {
         validate_spec(&self.spec)?;
 
         let mut scene = Scene::default();
-        let mut geom_map: HashMap<ShapeKey, usize> = HashMap::new();
+        let mut geom_map: HashMap<GeometryKey, usize> = HashMap::new();
         let mut mat_map: HashMap<MaterialKey, usize> = HashMap::new();
+        let mut proc_tex_map: HashMap<ProceduralTexture, (usize, usize, usize)> = HashMap::new();
 
         for (idx, entity) in self.spec.entities.iter().enumerate() {
             let path = format!("entities[{idx}]");
             let transform = build_transform(entity, &path)?;
-            let material = entity.material.resolve(&format!("{path}.material"))?;
+            let mat_path = format!("{path}.material");
+            let mut material = entity.material.resolve(&mat_path)?;
+            let proc_tex = resolve_procedural_texture(&entity.material, &mat_path)?;
+            if let Some((kind, uv_scale)) = proc_tex {
+                attach_procedural_pbr_maps(
+                    &mut scene,
+                    &mut proc_tex_map,
+                    &mut material,
+                    kind,
+                    uv_scale,
+                );
+            }
 
             let geometry_idx = if let Some(override_mesh) = self.mesh_overrides.get(&entity.id) {
                 let next = scene.geometries.len();
                 scene.geometries.push(override_mesh.clone());
                 next
             } else {
-                let shape_key = entity.shape.key();
-                if let Some(&existing) = geom_map.get(&shape_key) {
+                let geom_key = entity_geometry_key(entity);
+                if let Some(&existing) = geom_map.get(&geom_key) {
                     existing
                 } else {
                     let next = scene.geometries.len();
-                    scene.geometries.push(entity.shape.build_geometry());
-                    geom_map.insert(shape_key, next);
+                    scene.geometries.push(build_entity_geometry(entity, &path)?);
+                    geom_map.insert(geom_key, next);
                     next
                 }
             };
 
-            let m_key = material_key(&material);
+            let m_key = material_key(&material, proc_tex);
             let material_idx = if let Some(&existing) = mat_map.get(&m_key) {
                 existing
             } else {
@@ -2993,6 +3555,228 @@ impl Stage {
     pub fn world(&self) -> Result<World, StageError> {
         self.to_world()
     }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct GeometryKey {
+    shape: ShapeKey,
+    modifiers: Vec<ModifierKey>,
+}
+
+fn entity_geometry_key(entity: &EntitySpec) -> GeometryKey {
+    GeometryKey {
+        shape: entity.shape.key(),
+        modifiers: entity
+            .modifiers
+            .iter()
+            .copied()
+            .map(MeshModifier::key)
+            .collect(),
+    }
+}
+
+fn build_entity_geometry(entity: &EntitySpec, path: &str) -> Result<Geometry, StageError> {
+    let mut geom = entity.shape.build_geometry();
+    for (idx, modifier) in entity.modifiers.iter().enumerate() {
+        geom = modifier.apply(&geom, &format!("{path}.modifiers[{idx}]"))?;
+    }
+    Ok(geom)
+}
+
+fn transform_geometry(geom: &Geometry, mat: Mat4) -> Geometry {
+    if mat == Mat4::IDENTITY {
+        return geom.clone();
+    }
+    let linear = Mat3::from_mat4(mat);
+    let det = linear.determinant();
+    let normal_mat = if det.abs() > 1e-12 {
+        linear.inverse().transpose()
+    } else {
+        Mat3::IDENTITY
+    };
+    let flip = det < 0.0;
+    let vertices = geom
+        .vertices
+        .iter()
+        .map(|v| {
+            let p = mat.transform_point3(Vec3::from_array(v.position));
+            let n = normal_mat * Vec3::from_array(v.normal);
+            let normal = if n.length_squared() > 1e-12 {
+                n.normalize().to_array()
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            Vertex {
+                position: p.to_array(),
+                normal,
+                uv: v.uv,
+                color: v.color,
+            }
+        })
+        .collect();
+    let mut indices = geom.indices.clone();
+    if flip {
+        for tri in indices.chunks_exact_mut(3) {
+            tri.swap(1, 2);
+        }
+    }
+    Geometry { vertices, indices }
+}
+
+fn attach_procedural_pbr_maps(
+    scene: &mut Scene,
+    cache: &mut HashMap<ProceduralTexture, (usize, usize, usize)>,
+    material: &mut Material,
+    kind: ProceduralTexture,
+    uv_scale: f32,
+) {
+    let (albedo_idx, normal_idx, mr_idx) = *cache.entry(kind).or_insert_with(|| {
+        let set = generate_pbr_textures(kind, PROCEDURAL_TEX_SIZE, PROCEDURAL_TEX_SEED);
+        let a = scene.textures.len();
+        scene.textures.push(set.albedo);
+        let n = scene.textures.len();
+        scene.textures.push(set.normal);
+        let m = scene.textures.len();
+        scene.textures.push(set.mr);
+        (a, n, m)
+    });
+    let make_ref = |texture: usize| TextureRef {
+        texture,
+        offset: [0.0, 0.0],
+        scale: [uv_scale, uv_scale],
+        rotation: 0.0,
+    };
+    material.base_map = Some(make_ref(albedo_idx));
+    material.normal_map = Some(make_ref(normal_idx));
+    material.mr_map = Some(make_ref(mr_idx));
+}
+
+struct SettleRecord {
+    entity_idx: usize,
+    is_ground: bool,
+    wmin: Vec3,
+    wmax: Vec3,
+    center: Vec3,
+}
+
+fn add_settle_body(
+    stage: &Stage,
+    world: &mut PhysicsWorld,
+    rec: &SettleRecord,
+) -> Result<Option<(usize, usize, Vec3)>, StageError> {
+    let half = (rec.wmax - rec.wmin) * 0.5;
+    if rec.is_ground {
+        if rec.wmax.y > 1e-4 {
+            let slab = RigidBodyDesc {
+                position: [rec.center.x, rec.wmax.y - 0.05, rec.center.z],
+                shape: ColliderShape::Box {
+                    half_extents: [half.x.max(0.05), 0.05, half.z.max(0.05)],
+                },
+                mass: 0.0,
+                restitution: 0.05,
+                friction: 0.7,
+                ..RigidBodyDesc::default()
+            };
+            world.add_body(slab).map_err(|err| {
+                StageError::new(
+                    "PHYSICS_FAILED",
+                    "settle_physics",
+                    err.to_string(),
+                    "ensure ground entity dimensions are finite and positive",
+                )
+            })?;
+        }
+        return Ok(None);
+    }
+    let entity = &stage.spec.entities[rec.entity_idx];
+    let is_sphere = matches!(entity.shape, ShapeSpec::Sphere { .. })
+        && !stage.mesh_overrides.contains_key(&entity.id)
+        && entity.modifiers.is_empty()
+        && (half.x - half.y).abs() < 1e-3
+        && (half.x - half.z).abs() < 1e-3;
+    let shape = if is_sphere {
+        ColliderShape::Sphere {
+            radius: half.x.max(1e-3),
+        }
+    } else {
+        ColliderShape::Box {
+            half_extents: [half.x.max(1e-3), half.y.max(1e-3), half.z.max(1e-3)],
+        }
+    };
+    let mass = (half.x * half.y * half.z * 8.0).clamp(0.1, 1000.0);
+    let body_idx = world
+        .add_body(RigidBodyDesc {
+            position: rec.center.to_array(),
+            shape,
+            mass,
+            restitution: 0.05,
+            friction: 0.7,
+            linear_damping: 0.25,
+            angular_damping: 500.0,
+            ..RigidBodyDesc::default()
+        })
+        .map_err(|err| {
+            StageError::new(
+                "PHYSICS_FAILED",
+                "settle_physics",
+                err.to_string(),
+                "ensure all dynamic entities have finite positive dimensions",
+            )
+        })?;
+    Ok(Some((body_idx, rec.entity_idx, rec.center)))
+}
+
+type SettleWorldBuilt = (PhysicsWorld, Vec<(usize, usize, Vec3)>);
+
+fn build_settle_world(stage: &Stage) -> Result<SettleWorldBuilt, StageError> {
+    let mut records = Vec::with_capacity(stage.spec.entities.len());
+    let mut max_diam = 0.5_f32;
+    for (entity_idx, entity) in stage.spec.entities.iter().enumerate() {
+        let (min_a, max_a) = stage.entity_world_bounds(&entity.id)?;
+        let wmin = Vec3::from_array(min_a);
+        let wmax = Vec3::from_array(max_a);
+        let is_ground = matches!(
+            entity.shape,
+            ShapeSpec::Plane { .. } | ShapeSpec::Grid { .. } | ShapeSpec::Terrain { .. }
+        ) && !stage.mesh_overrides.contains_key(&entity.id);
+        if !is_ground {
+            let ext = wmax - wmin;
+            max_diam = max_diam.max(ext.x.max(ext.y).max(ext.z));
+        }
+        records.push(SettleRecord {
+            entity_idx,
+            is_ground,
+            wmin,
+            wmax,
+            center: (wmin + wmax) * 0.5,
+        });
+    }
+
+    let cfg = PhysicsConfig {
+        gravity: [0.0, -9.81, 0.0],
+        floor_y: Some(0.0),
+        floor_restitution: 0.05,
+        floor_friction: 0.7,
+        cell_size: max_diam.clamp(0.5, 8.0),
+        substeps: 4,
+        ..PhysicsConfig::default()
+    };
+    let mut world = PhysicsWorld::with_capacity(cfg, records.len()).map_err(|err| {
+        StageError::new(
+            "PHYSICS_FAILED",
+            "settle_physics",
+            err.to_string(),
+            "ensure stage entity bounds are finite",
+        )
+    })?;
+
+    let mut dynamic_bodies = Vec::with_capacity(records.len());
+    for rec in &records {
+        if let Some(entry) = add_settle_body(stage, &mut world, rec)? {
+            dynamic_bodies.push(entry);
+        }
+    }
+    Ok((world, dynamic_bodies))
 }
 
 fn validate_geometry(mesh: &Geometry, path: &str) -> Result<(), StageError> {
@@ -3173,9 +3957,11 @@ struct MaterialKey {
     transmission: u32,
     ior: u32,
     iridescence: u32,
+    texture: Option<ProceduralTexture>,
+    texture_scale: Option<u32>,
 }
 
-fn material_key(m: &Material) -> MaterialKey {
+fn material_key(m: &Material, proc_tex: Option<(ProceduralTexture, f32)>) -> MaterialKey {
     MaterialKey {
         name: m.name.clone(),
         base_color: m.base_color.map(f32_bits),
@@ -3192,6 +3978,8 @@ fn material_key(m: &Material) -> MaterialKey {
         transmission: f32_bits(m.transmission),
         ior: f32_bits(m.ior),
         iridescence: f32_bits(m.iridescence),
+        texture: proc_tex.map(|(kind, _)| kind),
+        texture_scale: proc_tex.map(|(_, scale)| f32_bits(scale)),
     }
 }
 
@@ -3203,26 +3991,32 @@ struct EvaluatedEntity {
     transform: Mat4,
     triangles: usize,
     material: Material,
+    proc_tex: Option<(ProceduralTexture, f32)>,
 }
 
 fn evaluate_entities(
     entities: &[EntitySpec],
     mesh_overrides: &HashMap<String, Geometry>,
 ) -> Result<Vec<EvaluatedEntity>, StageError> {
-    let mut cache: HashMap<ShapeKey, Geometry> = HashMap::new();
+    let mut cache: HashMap<GeometryKey, Geometry> = HashMap::new();
     let mut out = Vec::with_capacity(entities.len());
 
     for (idx, entity) in entities.iter().enumerate() {
         let path = format!("entities[{idx}]");
         let transform = build_transform(entity, &path)?;
-        let material = entity.material.resolve(&format!("{path}.material"))?;
+        let mat_path = format!("{path}.material");
+        let material = entity.material.resolve(&mat_path)?;
+        let proc_tex = resolve_procedural_texture(&entity.material, &mat_path)?;
         let geom: &Geometry = if let Some(custom) = mesh_overrides.get(&entity.id) {
             custom
         } else {
-            let key = entity.shape.key();
-            cache
-                .entry(key)
-                .or_insert_with(|| entity.shape.build_geometry())
+            let key = entity_geometry_key(entity);
+            match cache.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(build_entity_geometry(entity, &path)?)
+                }
+            }
         };
 
         let (world_min, world_max) = transformed_vertex_aabb(geom, transform);
@@ -3234,6 +4028,7 @@ fn evaluate_entities(
             transform,
             triangles: geom.indices.len() / 3,
             material,
+            proc_tex,
         });
     }
     Ok(out)
@@ -3353,6 +4148,9 @@ fn validate_entity(entity: &EntitySpec, path: &str) -> Result<(), StageError> {
         ));
     }
     entity.shape.validate(&format!("{path}.shape"))?;
+    for (idx, modifier) in entity.modifiers.iter().enumerate() {
+        modifier.validate(&format!("{path}.modifiers[{idx}]"))?;
+    }
     let _ = build_transform(entity, path)?;
     let _ = entity.material.resolve(&format!("{path}.material"))?;
     Ok(())
@@ -3663,7 +4461,7 @@ fn apply_focus_op(
     let geom = if let Some(custom) = meshes.get(id) {
         custom
     } else {
-        owned_geom = entity.shape.build_geometry();
+        owned_geom = build_entity_geometry(entity, path)?;
         &owned_geom
     };
     let (world_min, world_max) = transformed_vertex_aabb(geom, transform);
@@ -3794,6 +4592,98 @@ fn frame_aabb_eye_target(
 
     let eye = target + direction * distance;
     (eye, target)
+}
+
+fn compute_camera_eye_target_fov(
+    camera: CameraSpec,
+    entities: &[EvaluatedEntity],
+    aspect: f32,
+) -> Result<(Vec3, Vec3, f32), StageError> {
+    validate_camera(camera, "camera")?;
+
+    let (scene_min, scene_max) = if entities.is_empty() {
+        (Vec3::splat(-1.0), Vec3::splat(1.0))
+    } else {
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for item in entities {
+            lo = lo.min(item.world_min);
+            hi = hi.max(item.world_max);
+        }
+        (lo, hi)
+    };
+
+    let (eye, target, fov_deg) = match camera {
+        CameraSpec::AutoFrame {
+            yaw_deg,
+            pitch_deg,
+            fill,
+        } => {
+            let (eye, target) = frame_aabb_eye_target(
+                scene_min,
+                scene_max,
+                yaw_deg,
+                pitch_deg,
+                fill,
+                DEFAULT_FOV_DEG,
+                aspect,
+            );
+            (eye, target, DEFAULT_FOV_DEG)
+        }
+        CameraSpec::Orbit {
+            yaw_deg,
+            pitch_deg,
+            distance,
+        } => {
+            let bounds = if entities.is_empty() {
+                Bounds {
+                    center: Vec3::ZERO,
+                    half: Vec3::ONE,
+                }
+            } else {
+                let mut lo = Vec3::splat(f32::INFINITY);
+                let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                for item in entities {
+                    let c = item.transform.transform_point3(item.local_bounds.center);
+                    let e = Mat3::from_mat4(item.transform).abs() * item.local_bounds.half;
+                    lo = lo.min(c - e);
+                    hi = hi.max(c + e);
+                }
+                Bounds {
+                    center: (hi + lo) * 0.5,
+                    half: (hi - lo) * 0.5,
+                }
+            };
+            let yaw = yaw_deg.to_radians();
+            let pitch = pitch_deg.to_radians().clamp(-1.55, 1.55);
+            let direction = Vec3::new(
+                yaw.sin() * pitch.cos(),
+                pitch.sin(),
+                yaw.cos() * pitch.cos(),
+            );
+            let radius = bounds.half.length().max(0.0001);
+            let fit = bounds.half.max_element().max(radius * 0.68);
+            let dist = fit / (0.79 * (ORBIT_FOV_RAD * 0.5).tan() * aspect.min(1.0))
+                * distance.clamp(0.05, 25.0);
+            let eye = bounds.center + direction * dist;
+            (eye, bounds.center, ORBIT_FOV_RAD.to_degrees())
+        }
+        CameraSpec::LookAt {
+            eye,
+            target,
+            fov_deg,
+        } => (Vec3::from_array(eye), Vec3::from_array(target), fov_deg),
+    };
+
+    if !(eye.is_finite() && target.is_finite() && eye.distance_squared(target) >= 1e-10) {
+        return Err(StageError::new(
+            "CAMERA_DEGENERATE",
+            "camera",
+            "camera produced degenerate eye/target coordinates",
+            "ensure eye and target are finite and distinct",
+        ));
+    }
+    Ok((eye, target, fov_deg))
 }
 
 fn compute_camera_vp(
@@ -4658,5 +5548,236 @@ mod tests {
         let near_ids = stage.sphere_overlap([0.0, 0.5, 0.0], 1.0).expect("overlap");
         assert!(near_ids.contains(&"rbox".to_owned()));
         assert!(!near_ids.contains(&"knot".to_owned()));
+    }
+
+    #[test]
+    fn csg_subdivide_simplify_and_smooth_preserve_watertightness_and_validity() {
+        let mut stage = Stage::new();
+        stage
+            .spawn(EntitySpec::new("cube", ShapeSpec::cube(1.2)).at([0.0, 0.6, 0.0]))
+            .expect("cube")
+            .spawn(EntitySpec::new("cutter", ShapeSpec::sphere(0.65)).at([0.25, 0.85, 0.25]))
+            .expect("cutter")
+            .spawn(
+                EntitySpec::new(
+                    "orb",
+                    ShapeSpec::Sphere {
+                        radius: 0.5,
+                        segments: 24,
+                        rings: 12,
+                    },
+                )
+                .at([3.0, 0.5, 0.0]),
+            )
+            .expect("orb")
+            .spawn(
+                EntitySpec::new(
+                    "declarative_csg",
+                    ShapeSpec::csg(
+                        CsgOp::Subtract,
+                        ShapeSpec::cube(1.0),
+                        ShapeSpec::sphere(0.55),
+                        24,
+                    ),
+                )
+                .at([-3.0, 0.5, 0.0])
+                .with_modifier(MeshModifier::Smooth {
+                    iterations: 2,
+                    lambda: 0.35,
+                }),
+            )
+            .expect("declarative_csg");
+
+        stage
+            .csg("carved", CsgOp::Subtract, "cube", "cutter", 24)
+            .expect("csg subtract");
+        let carved_mesh = stage.entity_mesh("carved").expect("carved mesh");
+        let carved_topo = crate::mesh_ops::check_manifold(&carved_mesh);
+        assert!(
+            carved_topo.watertight
+                && carved_topo.boundary_edges == 0
+                && carved_topo.non_manifold_edges == 0,
+            "CSG subtract must be strictly watertight: {carved_topo:?}"
+        );
+
+        let before_cube_tris = stage.entity_mesh("cube").expect("cube").indices.len() / 3;
+        stage.subdivide("cube", 1).expect("subdivide");
+        let after_cube_mesh = stage.entity_mesh("cube").expect("cube subdivided");
+        assert_eq!(after_cube_mesh.indices.len() / 3, before_cube_tris * 4);
+        assert!(crate::mesh_ops::check_manifold(&after_cube_mesh).watertight);
+
+        stage.smooth("cube", 2, 0.4).expect("smooth");
+        assert!(
+            crate::mesh_ops::check_manifold(&stage.entity_mesh("cube").expect("smoothed"))
+                .watertight
+        );
+
+        let before_orb_tris = stage.entity_mesh("orb").expect("orb").indices.len() / 3;
+        stage.simplify("orb", 0.45).expect("simplify");
+        let after_orb_tris = stage
+            .entity_mesh("orb")
+            .expect("orb simplified")
+            .indices
+            .len()
+            / 3;
+        assert!(
+            after_orb_tris < before_orb_tris,
+            "expected triangle reduction: {before_orb_tris} -> {after_orb_tris}"
+        );
+
+        let json = stage.to_json().expect("serialize");
+        let reparsed = Stage::from_json(&json).expect("reparse");
+        assert_eq!(reparsed.spec().entities.len(), stage.spec().entities.len());
+        stage
+            .to_scene()
+            .expect("to_scene")
+            .validate()
+            .expect("scene validates");
+    }
+
+    #[test]
+    fn procedural_pbr_textures_cache_and_attach_cleanly() {
+        let mut stage = Stage::new();
+        stage
+            .spawn(
+                EntitySpec::new("cf_a", ShapeSpec::cube(1.0))
+                    .at([-1.5, 0.5, 0.0])
+                    .material(CustomMaterialSpec {
+                        texture: Some("carbon_fiber".into()),
+                        texture_scale: Some(2.0),
+                        ..CustomMaterialSpec::default()
+                    }),
+            )
+            .expect("cf_a")
+            .spawn(
+                EntitySpec::new("cf_b", ShapeSpec::cube(1.0))
+                    .at([0.0, 0.5, 0.0])
+                    .material(CustomMaterialSpec {
+                        texture: Some("carbon_fiber".into()),
+                        ..CustomMaterialSpec::default()
+                    }),
+            )
+            .expect("cf_b")
+            .spawn(
+                EntitySpec::new("wall", ShapeSpec::cube(1.0))
+                    .at([1.5, 0.5, 0.0])
+                    .material(CustomMaterialSpec {
+                        texture: Some("brick".into()),
+                        texture_scale: Some(3.0),
+                        ..CustomMaterialSpec::default()
+                    }),
+            )
+            .expect("wall");
+
+        let scene = stage.to_scene().expect("to_scene");
+        scene.validate().expect("scene validates");
+        assert_eq!(
+            scene.textures.len(),
+            6,
+            "2 unique presets x 3 maps (albedo/normal/mr)"
+        );
+        assert_eq!(scene.materials.len(), 3);
+        let mat_a = &scene.materials[scene.instances[0].material];
+        let mat_b = &scene.materials[scene.instances[1].material];
+        assert_eq!(
+            mat_a.base_map.expect("a base").texture,
+            mat_b.base_map.expect("b base").texture
+        );
+        let scale_a = mat_a.base_map.expect("a base").scale;
+        assert!((scale_a[0] - 2.0).abs() < 1e-6 && (scale_a[1] - 2.0).abs() < 1e-6);
+        assert!(mat_a.normal_map.is_some() && mat_a.mr_map.is_some());
+
+        let report = stage.inspect([800, 600]).expect("inspect");
+        assert_eq!(report.materials, 3);
+
+        let err = stage
+            .spawn(
+                EntitySpec::new("bad", ShapeSpec::cube(1.0)).material(CustomMaterialSpec {
+                    texture: Some("not_a_texture".into()),
+                    ..CustomMaterialSpec::default()
+                }),
+            )
+            .expect_err("unknown procedural texture must fail");
+        assert_eq!(err.code, "INVALID_MATERIAL");
+    }
+
+    #[test]
+    fn post_fx_place_on_settle_physics_and_pathtrace_work() {
+        let mut stage = Stage::new();
+        stage
+            .spawn(EntitySpec::new("floor", ShapeSpec::plane(10.0, 10.0)))
+            .expect("floor")
+            .spawn(
+                EntitySpec::new("base", ShapeSpec::box_xyz(2.0, 0.6, 2.0))
+                    .at([1.0, 0.3, -0.5])
+                    .material(MaterialPreset::Gold),
+            )
+            .expect("base")
+            .spawn(
+                EntitySpec::new("top", ShapeSpec::cube(0.8))
+                    .at([0.0, 5.0, 0.0])
+                    .material(MaterialSpec::named("ceramic")),
+            )
+            .expect("top")
+            .spawn(
+                EntitySpec::new("dropper", ShapeSpec::sphere(0.4))
+                    .at([-2.0, 2.0, 0.0])
+                    .material(MaterialPreset::Chrome),
+            )
+            .expect("dropper");
+
+        stage
+            .set_ssao(0.7, 0.5)
+            .expect("ssao")
+            .set_dof(5.0, 0.25, 4.0)
+            .expect("dof")
+            .set_color_grade(1.1, 1.05, 0.05)
+            .expect("grade")
+            .set_fxaa(true)
+            .set_shadow_softness(1.5)
+            .expect("shadow_softness");
+
+        assert!(stage.environment().needs_finish_pro());
+        assert!(stage.environment().needs_depth_resolve());
+        assert!((stage.environment().ssao_intensity - 0.7).abs() < 1e-6);
+        assert!((stage.environment().dof_aperture - 0.25).abs() < 1e-6);
+        assert!((stage.environment().saturation - 1.1).abs() < 1e-6);
+        assert!(stage.environment().fxaa);
+        assert!((stage.environment().shadow_softness - 1.5).abs() < 1e-6);
+
+        stage.place_on("top", "base").expect("place_on");
+        let (base_min, base_max) = stage.entity_world_bounds("base").expect("base bounds");
+        let (top_min, top_max) = stage.entity_world_bounds("top").expect("top bounds");
+        assert!((top_min[1] - base_max[1]).abs() < 1e-4);
+        let base_cx = (base_min[0] + base_max[0]) * 0.5;
+        let top_cx = (top_min[0] + top_max[0]) * 0.5;
+        assert!((top_cx - base_cx).abs() < 1e-4);
+
+        let stats = stage
+            .settle_physics(90, 1.0 / 60.0)
+            .expect("settle_physics");
+        assert!(stats.body_count >= 3);
+        let (drop_min, _) = stage.entity_world_bounds("dropper").expect("drop bounds");
+        assert!(
+            drop_min[1].abs() < 0.05,
+            "dropper should settle onto floor y=0, got min_y={}",
+            drop_min[1]
+        );
+        let (floor_min, _) = stage.entity_world_bounds("floor").expect("floor bounds");
+        assert!(floor_min[1].abs() < 1e-5, "static floor must not fall");
+
+        let pt = stage
+            .render_pathtraced(32, 24, 2)
+            .expect("render_pathtraced");
+        assert_eq!(pt.width, 32);
+        assert_eq!(pt.height, 24);
+        assert_eq!(pt.samples, 2);
+        assert!(pt.rays_traced > 0);
+        assert_eq!(pt.rgba.len(), 32 * 24 * 4);
+        assert!(
+            pt.rgba
+                .chunks_exact(4)
+                .any(|p| p[0] > 0 || p[1] > 0 || p[2] > 0)
+        );
     }
 }

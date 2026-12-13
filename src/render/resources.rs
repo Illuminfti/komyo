@@ -2,7 +2,7 @@ use crate::{
     EnvironmentConfig, Geometry, MAX_SCENE_LIGHTS, Material, Scene, Texture, TextureRef, Vertex,
 };
 use bytemuck::{Pod, Zeroable};
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use std::sync::OnceLock;
 use wgpu::{
     AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
@@ -138,6 +138,30 @@ pub(super) fn texture_entry(binding: u32, shadow: bool) -> BindGroupLayoutEntry 
         count: None,
     }
 }
+pub(super) fn unfilterable_texture_entry(binding: u32) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::Texture {
+            sample_type: TextureSampleType::Float { filterable: false },
+            view_dimension: TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+pub(super) fn depth_msaa_entry(binding: u32) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::Texture {
+            sample_type: TextureSampleType::Depth,
+            view_dimension: TextureViewDimension::D2,
+            multisampled: true,
+        },
+        count: None,
+    }
+}
 pub(super) fn sampler_entry(binding: u32, shadow: bool) -> BindGroupLayoutEntry {
     let mode = if shadow {
         SamplerBindingType::Comparison
@@ -263,42 +287,94 @@ pub(super) struct EnvBlock {
     pub sun_tonemap: [f32; 4],
     pub post_fx: [f32; 4],
     pub post_extra: [f32; 4],
+    pub cam_right_shadow: [f32; 4],
+    pub cam_up_fxaa: [f32; 4],
+    pub ssao_dof: [f32; 4],
+    pub grade_dof: [f32; 4],
+    pub depth_flags: [f32; 4],
     pub lights: [GpuLight; MAX_SCENE_LIGHTS],
 }
 
-impl EnvBlock {
-    pub fn from_env(env: &EnvironmentConfig, vp: Mat4, has_bloom_tex: bool) -> Self {
-        let inv = vp.inverse();
-        let inv_vp = if inv.is_finite() {
-            inv.to_cols_array_2d()
-        } else {
-            Mat4::IDENTITY.to_cols_array_2d()
+fn unproject(inv_vp: Mat4, ndc: Vec3) -> Option<Vec3> {
+    let p = inv_vp * ndc.extend(1.0);
+    if p.w.is_finite() && p.w.abs() > 1e-6 {
+        let xyz = Vec3::new(p.x, p.y, p.z) / p.w;
+        xyz.is_finite().then_some(xyz)
+    } else {
+        None
+    }
+}
+
+fn camera_basis(inv_vp: Mat4) -> (Vec3, Vec3, Vec3) {
+    let right = match (
+        unproject(inv_vp, Vec3::new(-1.0, 0.0, 0.5)),
+        unproject(inv_vp, Vec3::new(1.0, 0.0, 0.5)),
+    ) {
+        (Some(left), Some(right_pt)) => (right_pt - left).try_normalize().unwrap_or(Vec3::X),
+        _ => Vec3::X,
+    };
+    let up_raw = match (
+        unproject(inv_vp, Vec3::new(0.0, -1.0, 0.5)),
+        unproject(inv_vp, Vec3::new(0.0, 1.0, 0.5)),
+    ) {
+        (Some(bottom), Some(top)) => (top - bottom).try_normalize().unwrap_or(Vec3::Y),
+        _ => Vec3::Y,
+    };
+    let up = (up_raw - right * up_raw.dot(right))
+        .try_normalize()
+        .unwrap_or(Vec3::Y);
+    let fwd = match (
+        unproject(inv_vp, Vec3::new(0.0, 0.0, 0.25)),
+        unproject(inv_vp, Vec3::new(0.0, 0.0, 0.75)),
+    ) {
+        (Some(near_pt), Some(far_pt)) => (far_pt - near_pt)
+            .try_normalize()
+            .unwrap_or_else(|| up.cross(right).try_normalize().unwrap_or(Vec3::NEG_Z)),
+        _ => up.cross(right).try_normalize().unwrap_or(Vec3::NEG_Z),
+    };
+    (right, up, fwd)
+}
+
+fn pack_lights(env: &EnvironmentConfig) -> [GpuLight; MAX_SCENE_LIGHTS] {
+    let mut lights = [GpuLight::zeroed(); MAX_SCENE_LIGHTS];
+    for (dst, src) in lights.iter_mut().zip(&env.lights) {
+        let dir = src.normalized_direction();
+        *dst = GpuLight {
+            pos_kind: [
+                src.position[0],
+                src.position[1],
+                src.position[2],
+                f32::from(src.kind as u8),
+            ],
+            dir_range: [dir[0], dir[1], dir[2], src.range],
+            color_intensity: [
+                src.color[0] * src.intensity,
+                src.color[1] * src.intensity,
+                src.color[2] * src.intensity,
+                src.intensity,
+            ],
+            cone: [src.inner_cone.cos(), src.outer_cone.cos(), 0.0, 0.0],
         };
+    }
+    lights
+}
+
+impl EnvBlock {
+    pub fn from_env(
+        env: &EnvironmentConfig,
+        vp: Mat4,
+        has_bloom_tex: bool,
+        has_depth_tex: bool,
+    ) -> Self {
+        let inv = vp.inverse();
+        let inv_mat = if inv.is_finite() { inv } else { Mat4::IDENTITY };
+        let inv_vp = inv_mat.to_cols_array_2d();
+        let (cam_right, cam_up, cam_fwd) = camera_basis(inv_mat);
         let count = env.lights.len().min(MAX_SCENE_LIGHTS);
         let count_u8 = u8::try_from(count).expect("max 16 lights");
         let use_env_lighting =
             !env.lights.is_empty() || env.ambient_intensity > 0.0 || env.ibl_intensity > 0.0;
         let sun = env.normalized_sun_direction();
-        let mut lights = [GpuLight::zeroed(); MAX_SCENE_LIGHTS];
-        for (dst, src) in lights.iter_mut().zip(&env.lights) {
-            let dir = src.normalized_direction();
-            *dst = GpuLight {
-                pos_kind: [
-                    src.position[0],
-                    src.position[1],
-                    src.position[2],
-                    f32::from(src.kind as u8),
-                ],
-                dir_range: [dir[0], dir[1], dir[2], src.range],
-                color_intensity: [
-                    src.color[0] * src.intensity,
-                    src.color[1] * src.intensity,
-                    src.color[2] * src.intensity,
-                    src.intensity,
-                ],
-                cone: [src.inner_cone.cos(), src.outer_cone.cos(), 0.0, 0.0],
-            };
-        }
         Self {
             inv_vp,
             lighting: [
@@ -350,7 +426,22 @@ impl EnvBlock {
                 f32::from(env.needs_finish_pro()),
                 f32::from(has_bloom_tex),
             ],
-            lights,
+            cam_right_shadow: [cam_right.x, cam_right.y, cam_right.z, env.shadow_softness],
+            cam_up_fxaa: [cam_up.x, cam_up.y, cam_up.z, f32::from(env.fxaa)],
+            ssao_dof: [
+                env.ssao_intensity,
+                env.ssao_radius,
+                env.dof_focus,
+                env.dof_aperture,
+            ],
+            grade_dof: [
+                env.dof_max_blur,
+                env.saturation,
+                env.contrast,
+                env.temperature,
+            ],
+            depth_flags: [cam_fwd.x, cam_fwd.y, cam_fwd.z, f32::from(has_depth_tex)],
+            lights: pack_lights(env),
         }
     }
 }
@@ -627,12 +718,26 @@ fn webgl_restart_index_uses_a_wider_buffer() {
 #[test]
 fn uniform_block_layouts_are_16_byte_aligned() {
     assert_eq!(size_of::<GpuLight>(), 64);
-    assert_eq!(size_of::<EnvBlock>(), 1232);
+    assert_eq!(size_of::<EnvBlock>(), 1312);
     assert_eq!(size_of::<SurfaceParams>(), 272);
     let env = EnvironmentConfig::default();
-    let block = EnvBlock::from_env(&env, Mat4::IDENTITY, false);
+    let vp = Mat4::perspective_rh(0.8, 1.5, 0.1, 100.0)
+        * Mat4::look_at_rh(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y);
+    let block = EnvBlock::from_env(&env, vp, false, false);
     assert_eq!(block.lighting[0].to_bits(), 0.0_f32.to_bits());
     assert_eq!(block.lighting[1].to_bits(), 0.0_f32.to_bits());
     assert_eq!(block.post_extra[1].to_bits(), 1.0_f32.to_bits());
     assert_eq!(block.post_extra[2].to_bits(), 0.0_f32.to_bits());
+    assert_eq!(block.cam_right_shadow[3].to_bits(), 0.0_f32.to_bits());
+    assert_eq!(block.cam_up_fxaa[3].to_bits(), 0.0_f32.to_bits());
+    assert_eq!(block.depth_flags[3].to_bits(), 0.0_f32.to_bits());
+    let right = Vec3::from_slice(&block.cam_right_shadow[..3]);
+    let up = Vec3::from_slice(&block.cam_up_fxaa[..3]);
+    let fwd = Vec3::from_slice(&block.depth_flags[..3]);
+    assert!((right.length() - 1.0).abs() < 1e-4);
+    assert!((up.length() - 1.0).abs() < 1e-4);
+    assert!((fwd.length() - 1.0).abs() < 1e-4);
+    assert!(right.dot(Vec3::X) > 0.99);
+    assert!(right.dot(up).abs() < 1e-4);
+    assert!(fwd.dot((Vec3::ZERO - Vec3::new(0.0, 2.0, 6.0)).normalize()) > 0.99);
 }

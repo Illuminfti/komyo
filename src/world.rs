@@ -638,10 +638,27 @@ mod tests {
             sky_mode: SkyMode::Sunset,
             tonemap: TonemapMode::AgX,
             bloom_intensity: 0.4,
+            ssao_intensity: 0.65,
+            dof_aperture: 0.2,
+            shadow_softness: 1.5,
+            fxaa: true,
             ..EnvironmentConfig::default()
         };
         world.set_environment(env.clone()).unwrap();
         assert_eq!(world.environment(), &env);
+        assert!(world.environment().needs_finish_pro());
+        assert!(world.environment().needs_depth_resolve());
+
+        world.environment_mut().saturation = 1.2;
+        assert!((world.environment().saturation - 1.2).abs() < 1e-6);
+        assert!(
+            world
+                .set_environment(EnvironmentConfig {
+                    ssao_intensity: 5.0,
+                    ..EnvironmentConfig::default()
+                })
+                .is_err()
+        );
 
         let geom = Geometry {
             vertices: vec![

@@ -39,6 +39,23 @@ export type FogMode = 'none' | 'linear' | 'exp2';
 /** Final display tonemapping curve. */
 export type TonemapMode = 'aces' | 'agx' | 'neutral' | 'pbr_neutral' | 'reinhard';
 
+/** Built-in seamless procedural PBR texture preset names. */
+export type ProceduralTextureName =
+  | 'checker'
+  | 'brick'
+  | 'wood'
+  | 'marble'
+  | 'brushed_metal'
+  | 'carbon_fiber'
+  | 'hex_grid'
+  | 'concrete';
+
+/** Built-in CSG boolean operation names. */
+export type CsgOpName = 'union' | 'subtract' | 'intersect' | 'csg_union' | 'csg_subtract' | 'csg_intersect';
+
+/** All 8 built-in procedural PBR texture preset names. */
+export declare const PROCEDURAL_TEXTURES: readonly ProceduralTextureName[];
+
 /** Built-in PBR material preset names (19 presets including physical PBR presets). */
 export type MaterialPreset =
   | 'matte'
@@ -91,6 +108,10 @@ export interface KomyoMaterial {
   ior: number;
   iridescence: number;
   occlusion_strength: number;
+  texture: ProceduralTextureName | null;
+  texture_scale: number;
+  texture_size: number;
+  texture_seed: number;
 }
 
 /** Built-in material preset definitions. */
@@ -132,6 +153,22 @@ export interface MaterialPatch {
   iridescence?: number;
   occlusionStrength?: number;
   occlusion_strength?: number;
+  tex?: ProceduralTextureName | string | null;
+  texture?: ProceduralTextureName | string | null;
+  texScale?: number;
+  tex_scale?: number;
+  textureScale?: number;
+  texture_scale?: number;
+  uvScale?: number;
+  uv_scale?: number;
+  texSize?: number;
+  tex_size?: number;
+  textureSize?: number;
+  texture_size?: number;
+  texSeed?: number;
+  tex_seed?: number;
+  textureSeed?: number;
+  texture_seed?: number;
 }
 
 /** Material input: preset name, hex/int color, or structured material patch. */
@@ -431,6 +468,16 @@ export interface EnvironmentConfig {
   exposure: number;
   vignette: number;
   chromatic_aberration: number;
+  ssao_intensity: number;
+  ssao_radius: number;
+  dof_focus: number;
+  dof_aperture: number;
+  dof_max_blur: number;
+  shadow_softness: number;
+  saturation: number;
+  contrast: number;
+  temperature: number;
+  fxaa: boolean;
 }
 
 /** Partial camelCase or snake_case patch accepted by `stage.setEnvironment`. */
@@ -476,6 +523,40 @@ export interface EnvironmentPatch {
   chromaticAberration?: number;
   chromatic_aberration?: number;
   chromatic?: number;
+  ssaoIntensity?: number;
+  ssao_intensity?: number;
+  ssaoRadius?: number;
+  ssao_radius?: number;
+  dofFocus?: number;
+  dof_focus?: number;
+  dofAperture?: number;
+  dof_aperture?: number;
+  dofMaxBlur?: number;
+  dof_max_blur?: number;
+  shadowSoftness?: number;
+  shadow_softness?: number;
+  saturation?: number;
+  contrast?: number;
+  temperature?: number;
+  fxaa?: boolean;
+}
+
+export interface SsaoOptions {
+  intensity?: number;
+  radius?: number;
+}
+
+export interface DofOptions {
+  focus?: number;
+  aperture?: number;
+  maxBlur?: number;
+  max_blur?: number;
+}
+
+export interface ColorGradeOptions {
+  saturation?: number;
+  contrast?: number;
+  temperature?: number;
 }
 
 export interface SkyOptions {
@@ -553,6 +634,94 @@ export interface ParticleEmitterConfig {
   seed?: number;
   additive?: boolean;
   burst?: number;
+  floorY?: number | null;
+  floor_y?: number | null;
+  restitution?: number;
+  attractorPos?: Vec3;
+  attractor_pos?: Vec3;
+  attractorStrength?: number;
+  attractor_strength?: number;
+}
+
+/** Rigid-body collider shape for built-in Rust physics. */
+export type ColliderShapeSpec =
+  | 'sphere'
+  | 'box'
+  | { type: 'sphere'; radius?: number }
+  | { type: 'box'; half_extents?: Vec3; halfExtents?: Vec3 };
+
+/** Rigid-body descriptor accepted by `stage.createPhysics` and `stage.addPhysicsBodies`. */
+export interface RigidBodyDescSpec {
+  position?: Vec3;
+  pos?: Vec3;
+  at?: Vec3;
+  velocity?: Vec3;
+  vel?: Vec3;
+  rotation?: Vec4;
+  rotDeg?: Vec3;
+  angularVelocity?: Vec3;
+  angular_velocity?: Vec3;
+  shape?: ColliderShapeSpec;
+  radius?: number;
+  halfExtents?: Vec3;
+  half_extents?: Vec3;
+  mass?: number;
+  restitution?: number;
+  friction?: number;
+  linearDamping?: number;
+  linear_damping?: number;
+  angularDamping?: number;
+  angular_damping?: number;
+}
+
+/** Built-in deterministic Rust rigid-body physics configuration. */
+export interface PhysicsConfigSpec {
+  gravity?: Vec3;
+  floorY?: number | null;
+  floor_y?: number | null;
+  floorRestitution?: number;
+  floor_restitution?: number;
+  floorFriction?: number;
+  floor_friction?: number;
+  boundsMin?: Vec3 | null;
+  bounds_min?: Vec3 | null;
+  boundsMax?: Vec3 | null;
+  bounds_max?: Vec3 | null;
+  cellSize?: number;
+  cell_size?: number;
+  substeps?: number;
+  scaleByShape?: boolean;
+  scale_by_shape?: boolean;
+  instanceOffset?: number;
+  instance_offset?: number;
+  instanceIndices?: number[];
+  instance_indices?: number[];
+  bodies?: RigidBodyDescSpec[];
+  planes?: Array<{ normal?: Vec3; offset?: number; restitution?: number; friction?: number }>;
+}
+
+/** Step statistics returned by `stage.stepPhysics` and `stage.settlePhysics`. */
+export interface PhysicsStats {
+  body_count: number;
+  dynamic_count: number;
+  contacts_resolved: number;
+  sleeping_count: number;
+  total_kinetic_energy: number;
+}
+
+/** Optional overrides for pure-Rust Monte Carlo path tracing (`stage.renderPathTraced`). */
+export interface PathTraceOptions {
+  eye?: Vec3;
+  target?: Vec3;
+  fovDeg?: number;
+  fov_deg?: number;
+  maxBounces?: number;
+  max_bounces?: number;
+  denoise?: boolean;
+  seed?: number;
+  aperture?: number;
+  focusDist?: number;
+  focus_dist?: number;
 }
 
 /** Complete declarative initial scene specification passed to `Stage.boot`. */
@@ -567,6 +736,13 @@ export interface SceneSpec {
   bloom?: boolean | number | BloomOptions;
   tonemap?: TonemapMode | TonemapOptions;
   ibl?: IblPreset | { preset?: IblPreset; intensity?: number };
+  ssao?: boolean | number | SsaoOptions;
+  dof?: boolean | number | DofOptions;
+  colorGrade?: ColorGradeOptions;
+  grade?: ColorGradeOptions;
+  fxaa?: boolean;
+  shadowSoftness?: number;
+  shadow_softness?: number;
   entities?: EntitySpec[];
 }
 
@@ -696,6 +872,8 @@ export interface KomyoPkgModule {
   World: typeof World;
   RotationClip?: typeof RotationClip;
   RotationInterpolation?: typeof RotationInterpolation;
+  meshOp?: (opJson: string, verticesA: Float32Array, indicesA: Uint32Array, verticesB: Float32Array, indicesB: Uint32Array) => [Float32Array, Uint32Array];
+  proceduralTexture?: (kind: string, size: number, seed: number) => [Uint8Array, Uint8Array, Uint8Array];
 }
 
 /** Options for `Stage.boot`. */
@@ -760,11 +938,22 @@ export type StageOp =
   | ({ op: 'bloom' | 'set_bloom'; bloom?: boolean | number | BloomOptions } & BloomOptions)
   | ({ op: 'tonemap' | 'set_tonemap'; mode?: TonemapMode; tonemap?: TonemapMode } & TonemapOptions)
   | { op: 'ibl' | 'set_ibl'; preset?: IblPreset; ibl?: IblPreset; intensity?: number }
+  | ({ op: 'ssao' | 'set_ssao'; ssao?: boolean | number | SsaoOptions } & SsaoOptions)
+  | ({ op: 'dof' | 'set_dof'; dof?: boolean | number | DofOptions } & DofOptions)
+  | ({ op: 'grade' | 'color_grade' | 'set_color_grade'; grade?: ColorGradeOptions; colorGrade?: ColorGradeOptions } & ColorGradeOptions)
+  | { op: 'fxaa' | 'set_fxaa'; enabled?: boolean; fxaa?: boolean; value?: boolean }
+  | { op: 'shadow_softness' | 'set_shadow_softness'; softness?: number; shadowSoftness?: number; shadow_softness?: number; value?: number }
   | { op: 'wireframe'; enabled?: boolean; value?: boolean; wireframe?: boolean }
   | { op: 'play'; id: string; clip?: number | string; loop?: boolean; speed?: number; time?: number; crossfade?: number }
   | { op: 'setBone'; id: string; bone?: string | number; pitchDeg?: number; yawDeg?: number; rollDeg?: number; reset?: boolean }
   | { op: 'align_y0' | 'alignY0'; id: string }
   | { op: 'snap_to' | 'snapTo'; id: string; target: string; side?: SnapSide }
+  | { op: 'place_on' | 'placeOn'; id: string; target: string }
+  | { op: 'subdivide'; id: string; levels?: number }
+  | { op: 'simplify'; id: string; ratio?: number }
+  | { op: 'smooth'; id: string; iterations?: number; iters?: number; lambda?: number }
+  | { op: 'csg'; id: string; mode?: CsgOpName; csgOp?: CsgOpName; csg_op?: CsgOpName; a: string; b: string; resolution?: number; res?: number }
+  | { op: 'settle_physics' | 'settlePhysics'; steps?: number; dt?: number }
   | { op: 'remove'; id: string };
 
 /** Result of transactional `stage.apply(ops)`. */
@@ -1164,6 +1353,21 @@ export declare class Stage {
   /** Snap entity flush against a target entity's world AABB side. */
   snapTo(id: string, targetId: string, side?: SnapSide, options?: { syncGpu?: boolean }): Stage;
 
+  /** Place entity bottom (`min.y`) flush on target top (`max.y`), centered on target XZ. */
+  placeOn(id: string, targetId: string, options?: { syncGpu?: boolean }): Stage;
+
+  /** Loop triangle subdivision (`levels` in `1..=3`, strict watertightness preserved) via Rust WASM. */
+  subdivide(id: string, levels?: number, options?: { syncGpu?: boolean }): Stage;
+
+  /** Garland-Heckbert QEM auto-LOD decimation (`ratio` in `0.05..=1.0`) via Rust WASM. */
+  simplify(id: string, ratio?: number, options?: { syncGpu?: boolean }): Stage;
+
+  /** Volume-preserving Taubin mesh smoothing (`iterations` in `1..=20`, `lambda` in `0.05..=0.7`) via Rust WASM. */
+  smooth(id: string, iterations?: number, lambda?: number, options?: { syncGpu?: boolean }): Stage;
+
+  /** Guaranteed-watertight SDF Marching-Tetrahedra CSG boolean (`union`, `subtract`, `intersect`) via Rust WASM. */
+  csg(id: string, op: CsgOpName, aId: string, bId: string, resolution?: number, options?: { syncGpu?: boolean }): Stage;
+
   /** Deterministically scatter clones of an existing entity or primitive spec across a disk. */
   scatter(templateOrId: string | PrimitiveEntitySpec, options?: ScatterOptions): string[];
 
@@ -1264,14 +1468,47 @@ export declare class Stage {
   /** Configure analytic split-sum GGX + SH IBL preset (`studio`, `sky`, `sunset`, `night`) and intensity. */
   setIbl(presetOrCfg: IblPreset | { preset?: IblPreset; intensity?: number }, intensity?: number): Stage;
 
+  /** Configure real-time depth-resolved screen-space ambient occlusion (`intensity` in `0..=2`, `radius` in `0.05..=5`). */
+  setSsao(intensityOrCfg: boolean | number | SsaoOptions, radius?: number): Stage;
+
+  /** Configure real-time Golden-Angle bokeh depth-of-field (`focus`, `aperture`, `maxBlur`). */
+  setDof(focusOrCfg: boolean | number | DofOptions, aperture?: number, maxBlur?: number): Stage;
+
+  /** Configure display color grading (`saturation` in `0..=2.5`, `contrast` in `0.5..=2`, `temperature` in `-1..=1`). */
+  setColorGrade(satOrCfg: number | ColorGradeOptions, contrast?: number, temperature?: number): Stage;
+
+  /** Toggle post-tonemap FXAA luminance-edge antialiasing. */
+  setFxaa(enabled: boolean | { enabled?: boolean; fxaa?: boolean }): Stage;
+
+  /** Configure 12-tap IGN-rotated Vogel Disk soft shadow radius (`0` = legacy 4-tap PCF, up to `4.0`). */
+  setShadowSoftness(softness: number | { softness?: number }): Stage;
+
   /** Sub-10-us WASM SAH-BVH raycast in world space. Returns `RayHit` (with `entity` ID) or `null`. */
   raycast(origin: Vec3, dir: Vec3, maxT?: number): RayHit | null;
+
+  /** Zero-alloc batched SAH-BVH raycast over `Float32Array(6*N)` or ray descriptors. Returns `Float32Array(8*N)` (`[hit, dist, px, py, pz, nx, ny, nz]`). */
+  raycastBatch(rays: Float32Array | Array<[number, number, number, number, number, number] | { origin: Vec3; dir?: Vec3; direction?: Vec3 }>, maxT?: number): Float32Array;
 
   /** Screen-space SAH-BVH click picking at canvas coordinates `(px, py)`. */
   pick(px: number, py: number, options?: PickOptions): RayHit | null;
 
-  /** Create a pure-Rust SoA billboard particle emitter (up to 100k particles) and return its emitter ID. */
+  /** Create a pure-Rust SoA GPU-instanced billboard particle emitter (up to 100k particles) and return its slot ID. */
   addParticles(cfg?: ParticleEmitterConfig): number;
+
+  /** Initialize built-in zero-copy Rust rigid-body physics (auto-derives bodies from Stage entities when `bodies` is omitted). */
+  createPhysics(cfg?: PhysicsConfigSpec): number;
+
+  /** Append one or more rigid bodies to the active Rust physics world. */
+  addPhysicsBodies(bodies: RigidBodyDescSpec | RigidBodyDescSpec[]): number;
+
+  /** Step built-in Rust rigid-body physics by `dt` seconds and write transforms directly into GPU staging in WASM memory. */
+  stepPhysics(dt?: number): PhysicsStats;
+
+  /** Settle all Stage entities under gravity + floor + collisions (`steps` iterations) and update transforms in place. */
+  settlePhysics(steps?: number, dt?: number, options?: { syncGpu?: boolean }): PhysicsStats;
+
+  /** Render the current scene via pure-Rust hardware-independent Monte Carlo GI path tracer + A-Trous denoiser (returns RGBA8 `Uint8Array`). */
+  renderPathTraced(width?: number, height?: number, spp?: number, options?: PathTraceOptions): Uint8Array;
 
   /** Advance controls, actor clips, and Rust particle emitters by `dt` seconds. Returns active particle count. */
   step(dt: number): number;

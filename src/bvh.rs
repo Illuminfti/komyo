@@ -5,6 +5,11 @@
 //! external dependencies, zero GPU/browser coupling, and zero per-ray heap
 //! allocations during traversal.
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use std::arch::wasm32::{
+    f32x4, f32x4_extract_lane, f32x4_mul, f32x4_pmax, f32x4_pmin, f32x4_splat, f32x4_sub, u32x4,
+    v128, v128_bitselect,
+};
 use std::cmp::Ordering;
 
 use glam::{Mat3, Mat4, Vec3, Vec3A, Vec4};
@@ -76,11 +81,24 @@ pub struct BvhNode {
     pub count: u32,
 }
 
+/// Contiguous leaf-ordered triangle vertices stored inside [`MeshBvh`] so
+/// traversal reads sequential L1-hot data with zero `Geometry::indices` /
+/// `Geometry::vertices` indirection.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct PackedTri {
+    v0: [f32; 3],
+    v1: [f32; 3],
+    v2: [f32; 3],
+    tri_idx: u32,
+}
+
 /// Bottom-level acceleration structure (BLAS) built over a [`Geometry`] mesh.
 #[derive(Debug, Clone, Default)]
 pub struct MeshBvh {
     nodes: Vec<BvhNode>,
     tri_indices: Vec<u32>,
+    packed_tris: Vec<PackedTri>,
 }
 
 /// Cached per-instance data stored inside a [`SceneBvh`] top-level structure.
@@ -162,15 +180,69 @@ struct BuildTask {
     depth: u8,
 }
 
+/// Fixed-capacity stack buffer for zero-allocation iterative BVH traversal.
+struct TraversalStack {
+    nodes: [u32; TRAVERSAL_STACK_SIZE],
+    t: [f32; TRAVERSAL_STACK_SIZE],
+}
+
+impl TraversalStack {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            nodes: [0; TRAVERSAL_STACK_SIZE],
+            t: [0.0; TRAVERSAL_STACK_SIZE],
+        }
+    }
+
+    #[inline]
+    fn pop_closer(&self, sp: &mut usize, best_t: f32) -> Option<usize> {
+        while *sp > 0 {
+            *sp -= 1;
+            if self.t[*sp] <= best_t {
+                return Some(self.nodes[*sp] as usize);
+            }
+        }
+        None
+    }
+}
+
+/// Reusable fixed-capacity TLAS + BLAS traversal stacks shared across a ray
+/// batch or path-tracing loop with zero per-ray heap allocations.
+pub(crate) struct TraversalScratch {
+    tlas: TraversalStack,
+    blas: TraversalStack,
+}
+
+impl TraversalScratch {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            tlas: TraversalStack::new(),
+            blas: TraversalStack::new(),
+        }
+    }
+}
+
 /// Precomputed per-ray slab and watertight triangle projection parameters.
 #[derive(Clone, Copy)]
 struct RayQuery {
     origin: Vec3,
     dir: Vec3,
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     inv_dir: Vec3,
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     neg_x: bool,
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     neg_y: bool,
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     neg_z: bool,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    origin_v: v128,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    inv_dir_v: v128,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    neg_mask: v128,
     kx: usize,
     ky: usize,
     kz: usize,
@@ -206,10 +278,48 @@ fn cross2_f64(lhs_x: f32, lhs_y: f32, rhs_x: f32, rhs_y: f32) -> f32 {
     f64_to_f32(f64::from(lhs_x) * f64::from(rhs_y) - f64::from(lhs_y) * f64::from(rhs_x))
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline]
 fn slab_axis(origin: f32, inv_dir: f32, lo: f32, hi: f32, neg: bool) -> (f32, f32) {
     let (near, far) = if neg { (hi, lo) } else { (lo, hi) };
     ((near - origin) * inv_dir, (far - origin) * inv_dir)
+}
+
+/// Safe WASM SIMD128 3-axis watertight slab AABB test.
+///
+/// Mirrors the scalar `slab_axis` `NaN` handling bit-for-bit using `f32x4_pmax`
+/// (`a < b ? b : a`) and `f32x4_pmin` (`b < a ? b : a`) with non-`NaN` first
+/// operands (`0.0` and `max_t`), so `0.0 * inf` `NaN` values on boundary-aligned
+/// rays never cause false misses.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn intersect_aabb_simd(
+    origin_v: v128,
+    inv_dir_v: v128,
+    neg_mask: v128,
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+    max_t: f32,
+) -> Option<f32> {
+    let min_v = f32x4(bmin[0], bmin[1], bmin[2], 0.0);
+    let max_v = f32x4(bmax[0], bmax[1], bmax[2], 0.0);
+    let near_v = v128_bitselect(max_v, min_v, neg_mask);
+    let far_v = v128_bitselect(min_v, max_v, neg_mask);
+    let t0 = f32x4_mul(f32x4_sub(near_v, origin_v), inv_dir_v);
+    let t1 = f32x4_mul(f32x4_sub(far_v, origin_v), inv_dir_v);
+    let near_clamped = f32x4_pmax(f32x4_splat(0.0), t0);
+    let far_clamped = f32x4_pmin(f32x4_splat(max_t), t1);
+    let t_near = f32x4_extract_lane::<0>(near_clamped)
+        .max(f32x4_extract_lane::<1>(near_clamped))
+        .max(f32x4_extract_lane::<2>(near_clamped));
+    let t_far = f32x4_extract_lane::<0>(far_clamped)
+        .min(f32x4_extract_lane::<1>(far_clamped))
+        .min(f32x4_extract_lane::<2>(far_clamped));
+    if t_near.is_finite() && t_near <= max_t && t_near <= t_far * AABB_ROBUST_FACTOR {
+        Some(t_near)
+    } else {
+        None
+    }
 }
 
 impl RayQuery {
@@ -246,13 +356,31 @@ impl RayQuery {
         let sy = dir_arr[ky] * sz;
 
         let inv_dir = Vec3::new(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z);
+        let neg_x = inv_dir.x.is_sign_negative();
+        let neg_y = inv_dir.y.is_sign_negative();
+        let neg_z = inv_dir.z.is_sign_negative();
         Some(Self {
             origin,
             dir,
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
             inv_dir,
-            neg_x: inv_dir.x.is_sign_negative(),
-            neg_y: inv_dir.y.is_sign_negative(),
-            neg_z: inv_dir.z.is_sign_negative(),
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            neg_x,
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            neg_y,
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            neg_z,
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            origin_v: f32x4(origin.x, origin.y, origin.z, 0.0),
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            inv_dir_v: f32x4(inv_dir.x, inv_dir.y, inv_dir.z, 0.0),
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            neg_mask: u32x4(
+                if neg_x { u32::MAX } else { 0 },
+                if neg_y { u32::MAX } else { 0 },
+                if neg_z { u32::MAX } else { 0 },
+                0,
+            ),
             kx,
             ky,
             kz,
@@ -266,19 +394,33 @@ impl RayQuery {
     /// when the ray intersects `[bmin, bmax]` within `[0, max_t]`.
     #[inline]
     fn intersect_aabb(&self, bmin: [f32; 3], bmax: [f32; 3], max_t: f32) -> Option<f32> {
-        let (x0, x1) = slab_axis(self.origin.x, self.inv_dir.x, bmin[0], bmax[0], self.neg_x);
-        let (y0, y1) = slab_axis(self.origin.y, self.inv_dir.y, bmin[1], bmax[1], self.neg_y);
-        let (z0, z1) = slab_axis(self.origin.z, self.inv_dir.z, bmin[2], bmax[2], self.neg_z);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            intersect_aabb_simd(
+                self.origin_v,
+                self.inv_dir_v,
+                self.neg_mask,
+                bmin,
+                bmax,
+                max_t,
+            )
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let (x0, x1) = slab_axis(self.origin.x, self.inv_dir.x, bmin[0], bmax[0], self.neg_x);
+            let (y0, y1) = slab_axis(self.origin.y, self.inv_dir.y, bmin[1], bmax[1], self.neg_y);
+            let (z0, z1) = slab_axis(self.origin.z, self.inv_dir.z, bmin[2], bmax[2], self.neg_z);
 
-        // `f32::max` and `f32::min` ignore NaN (0.0 * inf on boundary-aligned
-        // axis rays), preserving full-interval containment on AABB boundaries.
-        let t_near = 0.0_f32.max(x0).max(y0).max(z0);
-        let t_far = max_t.min(x1).min(y1).min(z1);
+            // `f32::max` and `f32::min` ignore NaN (0.0 * inf on boundary-aligned
+            // axis rays), preserving full-interval containment on AABB boundaries.
+            let t_near = 0.0_f32.max(x0).max(y0).max(z0);
+            let t_far = max_t.min(x1).min(y1).min(z1);
 
-        if t_near.is_finite() && t_near <= max_t && t_near <= t_far * AABB_ROBUST_FACTOR {
-            Some(t_near)
-        } else {
-            None
+            if t_near.is_finite() && t_near <= max_t && t_near <= t_far * AABB_ROBUST_FACTOR {
+                Some(t_near)
+            } else {
+                None
+            }
         }
     }
 
@@ -636,22 +778,6 @@ fn build_flat_sah(
 }
 
 #[inline]
-fn pop_closer_node(
-    stack_nodes: &[u32; TRAVERSAL_STACK_SIZE],
-    stack_t: &[f32; TRAVERSAL_STACK_SIZE],
-    sp: &mut usize,
-    best_t: f32,
-) -> Option<usize> {
-    while *sp > 0 {
-        *sp -= 1;
-        if stack_t[*sp] <= best_t {
-            return Some(stack_nodes[*sp] as usize);
-        }
-    }
-    None
-}
-
-#[inline]
 fn build_mesh_hit(mesh: &Geometry, raw: RawTriHit) -> Option<MeshRayHit> {
     let base = raw.triangle * 3;
     let i0 = *mesh.indices.get(base)? as usize;
@@ -691,37 +817,21 @@ fn build_mesh_hit(mesh: &Geometry, raw: RawTriHit) -> Option<MeshRayHit> {
 
 #[inline]
 fn test_mesh_leaf_closest(
-    mesh: &Geometry,
-    tri_slice: &[u32],
+    tris: &[PackedTri],
     ray: &RayQuery,
     double_sided: bool,
     best_t: &mut f32,
     best_raw: &mut Option<RawTriHit>,
 ) {
-    for &tri_u32 in tri_slice {
-        let tri_idx = tri_u32 as usize;
-        let base = tri_idx * 3;
-        let (Some(&i0), Some(&i1), Some(&i2)) = (
-            mesh.indices.get(base),
-            mesh.indices.get(base + 1),
-            mesh.indices.get(base + 2),
-        ) else {
-            continue;
-        };
-        let (Some(vert0), Some(vert1), Some(vert2)) = (
-            mesh.vertices.get(i0 as usize),
-            mesh.vertices.get(i1 as usize),
-            mesh.vertices.get(i2 as usize),
-        ) else {
-            continue;
-        };
+    for tri in tris {
         if let Some((hit_t, bary_u, bary_v, front_face)) = ray.intersect_triangle(
-            Vec3::from(vert0.position),
-            Vec3::from(vert1.position),
-            Vec3::from(vert2.position),
+            Vec3::from(tri.v0),
+            Vec3::from(tri.v1),
+            Vec3::from(tri.v2),
             *best_t,
             double_sided,
         ) {
+            let tri_idx = tri.tri_idx as usize;
             let is_better = match *best_raw {
                 None => hit_t <= *best_t,
                 Some(prev) => match hit_t.total_cmp(best_t) {
@@ -745,40 +855,43 @@ fn test_mesh_leaf_closest(
 }
 
 #[inline]
+fn test_mesh_leaf_any(tris: &[PackedTri], ray: &RayQuery, max_t: f32, double_sided: bool) -> bool {
+    for tri in tris {
+        if ray
+            .intersect_triangle(
+                Vec3::from(tri.v0),
+                Vec3::from(tri.v1),
+                Vec3::from(tri.v2),
+                max_t,
+                double_sided,
+            )
+            .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
 fn test_mesh_leaf_all(
     mesh: &Geometry,
-    tri_slice: &[u32],
+    tris: &[PackedTri],
     ray: &RayQuery,
     max_t: f32,
     double_sided: bool,
     out: &mut Vec<MeshRayHit>,
 ) {
-    for &tri_u32 in tri_slice {
-        let tri_idx = tri_u32 as usize;
-        let base = tri_idx * 3;
-        let (Some(&i0), Some(&i1), Some(&i2)) = (
-            mesh.indices.get(base),
-            mesh.indices.get(base + 1),
-            mesh.indices.get(base + 2),
-        ) else {
-            continue;
-        };
-        let (Some(vert0), Some(vert1), Some(vert2)) = (
-            mesh.vertices.get(i0 as usize),
-            mesh.vertices.get(i1 as usize),
-            mesh.vertices.get(i2 as usize),
-        ) else {
-            continue;
-        };
+    for tri in tris {
         if let Some((hit_t, bary_u, bary_v, front_face)) = ray.intersect_triangle(
-            Vec3::from(vert0.position),
-            Vec3::from(vert1.position),
-            Vec3::from(vert2.position),
+            Vec3::from(tri.v0),
+            Vec3::from(tri.v1),
+            Vec3::from(tri.v2),
             max_t,
             double_sided,
         ) {
             let raw = RawTriHit {
-                triangle: tri_idx,
+                triangle: tri.tri_idx as usize,
                 distance: hit_t,
                 bary_u,
                 bary_v,
@@ -877,7 +990,24 @@ impl MeshBvh {
                 *id = map[*id as usize];
             }
         }
-        Self { nodes, tri_indices }
+        let mut packed_tris = Vec::with_capacity(tri_indices.len());
+        for &tri_u32 in &tri_indices {
+            let base = (tri_u32 as usize) * 3;
+            let i0 = mesh.indices[base] as usize;
+            let i1 = mesh.indices[base + 1] as usize;
+            let i2 = mesh.indices[base + 2] as usize;
+            packed_tris.push(PackedTri {
+                v0: mesh.vertices[i0].position,
+                v1: mesh.vertices[i1].position,
+                v2: mesh.vertices[i2].position,
+                tri_idx: tri_u32,
+            });
+        }
+        Self {
+            nodes,
+            tri_indices,
+            packed_tris,
+        }
     }
 
     /// Number of flat 32-byte BVH nodes in this mesh acceleration structure.
@@ -967,14 +1097,26 @@ impl MeshBvh {
         max_t: f32,
         double_sided: bool,
     ) -> Option<MeshRayHit> {
+        let mut stack = TraversalStack::new();
+        self.raycast_unnormalized_with_scratch(mesh, origin, dir, max_t, double_sided, &mut stack)
+    }
+
+    /// Closest-hit traversal reusing caller-provided stack memory.
+    fn raycast_unnormalized_with_scratch(
+        &self,
+        mesh: &Geometry,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        double_sided: bool,
+        stack: &mut TraversalStack,
+    ) -> Option<MeshRayHit> {
         if self.nodes.is_empty() || max_t.is_nan() || max_t <= 0.0 {
             return None;
         }
         let ray = RayQuery::new(origin, dir)?;
         ray.intersect_aabb(self.nodes[0].min, self.nodes[0].max, max_t)?;
 
-        let mut stack_nodes = [0_u32; TRAVERSAL_STACK_SIZE];
-        let mut stack_t = [0.0_f32; TRAVERSAL_STACK_SIZE];
         let mut sp = 0usize;
         let mut best_t = max_t;
         let mut best_raw: Option<RawTriHit> = None;
@@ -986,14 +1128,13 @@ impl MeshBvh {
                 let first = node.left_or_first as usize;
                 let end = first + node.count as usize;
                 test_mesh_leaf_closest(
-                    mesh,
-                    &self.tri_indices[first..end],
+                    &self.packed_tris[first..end],
                     &ray,
                     double_sided,
                     &mut best_t,
                     &mut best_raw,
                 );
-                let Some(next) = pop_closer_node(&stack_nodes, &stack_t, &mut sp, best_t) else {
+                let Some(next) = stack.pop_closer(&mut sp, best_t) else {
                     break;
                 };
                 node_idx = next;
@@ -1021,8 +1162,8 @@ impl MeshBvh {
                         (right_u32, left_u32, tl)
                     };
                     if sp < TRAVERSAL_STACK_SIZE {
-                        stack_nodes[sp] = far_u32;
-                        stack_t[sp] = far_t;
+                        stack.nodes[sp] = far_u32;
+                        stack.t[sp] = far_t;
                         sp += 1;
                     }
                     node_idx = near_u32 as usize;
@@ -1030,8 +1171,7 @@ impl MeshBvh {
                 (Some(_), None) => node_idx = left_u32 as usize,
                 (None, Some(_)) => node_idx = right_u32 as usize,
                 (None, None) => {
-                    let Some(next) = pop_closer_node(&stack_nodes, &stack_t, &mut sp, best_t)
-                    else {
+                    let Some(next) = stack.pop_closer(&mut sp, best_t) else {
                         break;
                     };
                     node_idx = next;
@@ -1040,6 +1180,87 @@ impl MeshBvh {
         }
 
         build_mesh_hit(mesh, best_raw?)
+    }
+
+    /// Any-hit shadow traversal returning `true` on the very first triangle
+    /// intersection within `[0, max_t]`, reusing caller-provided stack memory.
+    fn occluded_unnormalized_with_scratch(
+        &self,
+        _mesh: &Geometry,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        double_sided: bool,
+        stack: &mut [u32; TRAVERSAL_STACK_SIZE],
+    ) -> bool {
+        if self.nodes.is_empty() || max_t.is_nan() || max_t <= 0.0 {
+            return false;
+        }
+        let Some(ray) = RayQuery::new(origin, dir) else {
+            return false;
+        };
+        if ray
+            .intersect_aabb(self.nodes[0].min, self.nodes[0].max, max_t)
+            .is_none()
+        {
+            return false;
+        }
+
+        let mut sp = 0usize;
+        let mut node_idx = 0usize;
+
+        loop {
+            let node = self.nodes[node_idx];
+            if node.count > 0 {
+                let first = node.left_or_first as usize;
+                let end = first + node.count as usize;
+                if test_mesh_leaf_any(&self.packed_tris[first..end], &ray, max_t, double_sided) {
+                    return true;
+                }
+                if sp == 0 {
+                    return false;
+                }
+                sp -= 1;
+                node_idx = stack[sp] as usize;
+                continue;
+            }
+
+            let left_u32 = node.left_or_first;
+            let right_u32 = left_u32 + 1;
+            let left_hit = ray
+                .intersect_aabb(
+                    self.nodes[left_u32 as usize].min,
+                    self.nodes[left_u32 as usize].max,
+                    max_t,
+                )
+                .is_some();
+            let right_hit = ray
+                .intersect_aabb(
+                    self.nodes[right_u32 as usize].min,
+                    self.nodes[right_u32 as usize].max,
+                    max_t,
+                )
+                .is_some();
+
+            match (left_hit, right_hit) {
+                (true, true) => {
+                    if sp < TRAVERSAL_STACK_SIZE {
+                        stack[sp] = right_u32;
+                        sp += 1;
+                    }
+                    node_idx = left_u32 as usize;
+                }
+                (true, false) => node_idx = left_u32 as usize,
+                (false, true) => node_idx = right_u32 as usize,
+                (false, false) => {
+                    if sp == 0 {
+                        return false;
+                    }
+                    sp -= 1;
+                    node_idx = stack[sp] as usize;
+                }
+            }
+        }
     }
 
     /// Collect all triangle hits within `[0, max_t]` along an unnormalized ray.
@@ -1076,7 +1297,7 @@ impl MeshBvh {
                 let end = first + node.count as usize;
                 test_mesh_leaf_all(
                     mesh,
-                    &self.tri_indices[first..end],
+                    &self.packed_tris[first..end],
                     &ray,
                     max_t,
                     double_sided,
@@ -1270,13 +1491,14 @@ impl SceneBvh {
     }
 
     #[inline]
-    fn test_tlas_leaf_closest(
+    fn test_tlas_leaf_closest<const INCLUDE_TRANSMISSIVE: bool>(
         &self,
         scene: &Scene,
         entry_slice: &[u32],
         world_ray: &RayQuery,
         best_t: &mut f32,
         best: &mut Option<(usize, MeshRayHit)>,
+        blas_stack: &mut TraversalStack,
     ) {
         for &entry_u32 in entry_slice {
             let entry_idx = entry_u32 as usize;
@@ -1294,15 +1516,19 @@ impl SceneBvh {
             ) else {
                 continue;
             };
-            let double_sided = scene
-                .materials
-                .get(inst.material)
-                .is_some_and(|mat| mat.double_sided);
+            let double_sided = scene.materials.get(inst.material).is_some_and(|mat| {
+                mat.double_sided || (INCLUDE_TRANSMISSIVE && mat.transmission > 0.0)
+            });
             let local_origin = entry.inv_transform.transform_point3(world_ray.origin);
             let local_dir = entry.inv_transform.transform_vector3(world_ray.dir);
-            if let Some(local_hit) =
-                mesh_bvh.raycast_unnormalized(mesh, local_origin, local_dir, *best_t, double_sided)
-            {
+            if let Some(local_hit) = mesh_bvh.raycast_unnormalized_with_scratch(
+                mesh,
+                local_origin,
+                local_dir,
+                *best_t,
+                double_sided,
+                blas_stack,
+            ) {
                 let is_better = match *best {
                     None => local_hit.distance <= *best_t,
                     Some((prev_entry_idx, prev_hit)) => {
@@ -1325,13 +1551,59 @@ impl SceneBvh {
         }
     }
 
-    /// Cast a world-space ray against `scene`, returning the closest hit within
-    /// `[0, max_t]`.
-    ///
-    /// `dir` is normalized internally so `distance` and `max_t` are always
-    /// world-space Euclidean distances. Performs zero heap allocations.
-    #[must_use]
-    pub fn raycast(&self, scene: &Scene, origin: Vec3, dir: Vec3, max_t: f32) -> Option<RayHit> {
+    #[inline]
+    fn test_tlas_leaf_any(
+        &self,
+        scene: &Scene,
+        entry_slice: &[u32],
+        world_ray: &RayQuery,
+        max_t: f32,
+        blas_stack: &mut [u32; TRAVERSAL_STACK_SIZE],
+    ) -> bool {
+        for &entry_u32 in entry_slice {
+            let entry = &self.entries[entry_u32 as usize];
+            if world_ray
+                .intersect_aabb(entry.world_min, entry.world_max, max_t)
+                .is_none()
+            {
+                continue;
+            }
+            let (Some(inst), Some(mesh), Some(mesh_bvh)) = (
+                scene.instances.get(entry.instance_index),
+                scene.geometries.get(entry.geometry_index),
+                self.meshes.get(entry.geometry_index),
+            ) else {
+                continue;
+            };
+            let double_sided = scene
+                .materials
+                .get(inst.material)
+                .is_some_and(|mat| mat.double_sided);
+            let local_origin = entry.inv_transform.transform_point3(world_ray.origin);
+            let local_dir = entry.inv_transform.transform_vector3(world_ray.dir);
+            if mesh_bvh.occluded_unnormalized_with_scratch(
+                mesh,
+                local_origin,
+                local_dir,
+                max_t,
+                double_sided,
+                blas_stack,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn raycast_with_scratch_mode<const INCLUDE_TRANSMISSIVE: bool>(
+        &self,
+        scene: &Scene,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        scratch: &mut TraversalScratch,
+    ) -> Option<RayHit> {
         if self.tlas_nodes.is_empty() || max_t.is_nan() || max_t <= 0.0 {
             return None;
         }
@@ -1343,8 +1615,6 @@ impl SceneBvh {
         let world_ray = RayQuery::new(origin, dir_unit)?;
         world_ray.intersect_aabb(self.tlas_nodes[0].min, self.tlas_nodes[0].max, max_t)?;
 
-        let mut stack_nodes = [0_u32; TRAVERSAL_STACK_SIZE];
-        let mut stack_t = [0.0_f32; TRAVERSAL_STACK_SIZE];
         let mut sp = 0usize;
         let mut best_t = max_t;
         let mut best: Option<(usize, MeshRayHit)> = None;
@@ -1355,14 +1625,15 @@ impl SceneBvh {
             if node.count > 0 {
                 let first = node.left_or_first as usize;
                 let end = first + node.count as usize;
-                self.test_tlas_leaf_closest(
+                self.test_tlas_leaf_closest::<INCLUDE_TRANSMISSIVE>(
                     scene,
                     &self.tlas_indices[first..end],
                     &world_ray,
                     &mut best_t,
                     &mut best,
+                    &mut scratch.blas,
                 );
-                let Some(next) = pop_closer_node(&stack_nodes, &stack_t, &mut sp, best_t) else {
+                let Some(next) = scratch.tlas.pop_closer(&mut sp, best_t) else {
                     break;
                 };
                 node_idx = next;
@@ -1390,8 +1661,8 @@ impl SceneBvh {
                         (right_u32, left_u32, tl)
                     };
                     if sp < TRAVERSAL_STACK_SIZE {
-                        stack_nodes[sp] = far_u32;
-                        stack_t[sp] = far_t;
+                        scratch.tlas.nodes[sp] = far_u32;
+                        scratch.tlas.t[sp] = far_t;
                         sp += 1;
                     }
                     node_idx = near_u32 as usize;
@@ -1399,8 +1670,7 @@ impl SceneBvh {
                 (Some(_), None) => node_idx = left_u32 as usize,
                 (None, Some(_)) => node_idx = right_u32 as usize,
                 (None, None) => {
-                    let Some(next) = pop_closer_node(&stack_nodes, &stack_t, &mut sp, best_t)
-                    else {
+                    let Some(next) = scratch.tlas.pop_closer(&mut sp, best_t) else {
                         break;
                     };
                     node_idx = next;
@@ -1416,6 +1686,185 @@ impl SceneBvh {
             origin,
             dir_unit,
         ))
+    }
+
+    /// Cast a world-space ray against `scene`, returning the closest hit within
+    /// `[0, max_t]`.
+    ///
+    /// `dir` is normalized internally so `distance` and `max_t` are always
+    /// world-space Euclidean distances. Performs zero heap allocations.
+    #[must_use]
+    pub fn raycast(&self, scene: &Scene, origin: Vec3, dir: Vec3, max_t: f32) -> Option<RayHit> {
+        let mut scratch = TraversalScratch::new();
+        self.raycast_with_scratch_mode::<false>(scene, origin, dir, max_t, &mut scratch)
+    }
+
+    /// Path-tracing closest-hit raycast that reuses caller scratch stacks and
+    /// automatically keeps interior backfaces hit-testable on transmissive
+    /// dielectric materials so refracted rays can exit cleanly.
+    #[inline]
+    pub(crate) fn raycast_pathtrace(
+        &self,
+        scene: &Scene,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        scratch: &mut TraversalScratch,
+    ) -> Option<RayHit> {
+        self.raycast_with_scratch_mode::<true>(scene, origin, dir, max_t, scratch)
+    }
+
+    /// Cast a flat batch of world-space rays against `scene` with zero per-ray
+    /// heap allocations, reusing a single stack traversal scratch buffer across
+    /// the entire batch.
+    ///
+    /// - `rays_6n`: `count * 6` floats laid out as `[ox, oy, oz, dx, dy, dz]` per ray.
+    /// - `out_8n`: `count * 8` floats laid out as
+    ///   `[hit_flag (1.0 or 0.0), dist, px, py, pz, nx, ny, nz]` per ray.
+    ///   Misses write `[0.0; 8]`.
+    /// - Returns the total number of rays that hit geometry.
+    pub fn raycast_batch(
+        &self,
+        scene: &Scene,
+        rays_6n: &[f32],
+        max_t: f32,
+        out_8n: &mut [f32],
+    ) -> usize {
+        let count = (rays_6n.len() / 6).min(out_8n.len() / 8);
+        if count == 0 {
+            return 0;
+        }
+        if self.tlas_nodes.is_empty() || max_t.is_nan() || max_t <= 0.0 {
+            out_8n[..count * 8].fill(0.0);
+            return 0;
+        }
+
+        let mut scratch = TraversalScratch::new();
+        let mut hits = 0usize;
+        for (ray_in, hit_out) in rays_6n
+            .chunks_exact(6)
+            .zip(out_8n.chunks_exact_mut(8))
+            .take(count)
+        {
+            let origin = Vec3::new(ray_in[0], ray_in[1], ray_in[2]);
+            let dir = Vec3::new(ray_in[3], ray_in[4], ray_in[5]);
+            if let Some(hit) =
+                self.raycast_with_scratch_mode::<false>(scene, origin, dir, max_t, &mut scratch)
+            {
+                hit_out[0] = 1.0;
+                hit_out[1] = hit.distance;
+                hit_out[2] = hit.point[0];
+                hit_out[3] = hit.point[1];
+                hit_out[4] = hit.point[2];
+                hit_out[5] = hit.normal[0];
+                hit_out[6] = hit.normal[1];
+                hit_out[7] = hit.normal[2];
+                hits += 1;
+            } else {
+                hit_out.fill(0.0);
+            }
+        }
+        hits
+    }
+
+    /// Test whether any triangle in `scene` intersects `(origin, dir)` within
+    /// `[0, max_t]`, exiting immediately on the first hit with zero heap
+    /// allocations.
+    #[must_use]
+    pub fn occluded(&self, scene: &Scene, origin: Vec3, dir: Vec3, max_t: f32) -> bool {
+        let mut scratch = TraversalScratch::new();
+        self.occluded_with_scratch(scene, origin, dir, max_t, &mut scratch)
+    }
+
+    /// Any-hit shadow occlusion test reusing caller-provided scratch stacks.
+    #[inline]
+    pub(crate) fn occluded_with_scratch(
+        &self,
+        scene: &Scene,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        scratch: &mut TraversalScratch,
+    ) -> bool {
+        if self.tlas_nodes.is_empty() || max_t.is_nan() || max_t <= 0.0 {
+            return false;
+        }
+        let dir_len = dir.length();
+        if !dir_len.is_finite() || dir_len <= 1e-12 {
+            return false;
+        }
+        let dir_unit = dir / dir_len;
+        let Some(world_ray) = RayQuery::new(origin, dir_unit) else {
+            return false;
+        };
+        if world_ray
+            .intersect_aabb(self.tlas_nodes[0].min, self.tlas_nodes[0].max, max_t)
+            .is_none()
+        {
+            return false;
+        }
+
+        let mut sp = 0usize;
+        let mut node_idx = 0usize;
+
+        loop {
+            let node = self.tlas_nodes[node_idx];
+            if node.count > 0 {
+                let first = node.left_or_first as usize;
+                let end = first + node.count as usize;
+                if self.test_tlas_leaf_any(
+                    scene,
+                    &self.tlas_indices[first..end],
+                    &world_ray,
+                    max_t,
+                    &mut scratch.blas.nodes,
+                ) {
+                    return true;
+                }
+                if sp == 0 {
+                    return false;
+                }
+                sp -= 1;
+                node_idx = scratch.tlas.nodes[sp] as usize;
+                continue;
+            }
+
+            let left_u32 = node.left_or_first;
+            let right_u32 = left_u32 + 1;
+            let left_hit = world_ray
+                .intersect_aabb(
+                    self.tlas_nodes[left_u32 as usize].min,
+                    self.tlas_nodes[left_u32 as usize].max,
+                    max_t,
+                )
+                .is_some();
+            let right_hit = world_ray
+                .intersect_aabb(
+                    self.tlas_nodes[right_u32 as usize].min,
+                    self.tlas_nodes[right_u32 as usize].max,
+                    max_t,
+                )
+                .is_some();
+
+            match (left_hit, right_hit) {
+                (true, true) => {
+                    if sp < TRAVERSAL_STACK_SIZE {
+                        scratch.tlas.nodes[sp] = right_u32;
+                        sp += 1;
+                    }
+                    node_idx = left_u32 as usize;
+                }
+                (true, false) => node_idx = left_u32 as usize,
+                (false, true) => node_idx = right_u32 as usize,
+                (false, false) => {
+                    if sp == 0 {
+                        return false;
+                    }
+                    sp -= 1;
+                    node_idx = scratch.tlas.nodes[sp] as usize;
+                }
+            }
+        }
     }
 
     #[inline]
@@ -2615,5 +3064,123 @@ mod tests {
             hit_count >= 250,
             "oracle test should hit geometry frequently, got only {hit_count} hits"
         );
+    }
+
+    #[test]
+    fn raycast_batch_1000_rays_bit_exact_agreement_with_raycast() {
+        let scene = multi_instance_oracle_scene();
+        let bvh = SceneBvh::build(&scene);
+        let mut rng = SplitMix64(0x1337_babe_cafe_9988);
+
+        let ray_count = 1000usize;
+        let mut rays_6n = Vec::with_capacity(ray_count * 6);
+        for ray_idx in 0..ray_count {
+            if ray_idx == 17 {
+                // Degenerate zero direction must cleanly miss and zero output.
+                rays_6n.extend_from_slice(&[0.0, 0.0, 5.0, 0.0, 0.0, 0.0]);
+                continue;
+            }
+            if ray_idx == 42 {
+                // Non-finite origin must cleanly miss and zero output.
+                rays_6n.extend_from_slice(&[f32::NAN, 0.0, 5.0, 0.0, 0.0, -1.0]);
+                continue;
+            }
+            let origin = Vec3::new(
+                rng.range(-6.0, 6.0),
+                rng.range(-4.0, 4.0),
+                rng.range(-6.0, 6.0),
+            );
+            let target = Vec3::new(
+                rng.range(-3.0, 3.0),
+                rng.range(-2.0, 2.0),
+                rng.range(-3.0, 3.0),
+            );
+            let dir = (target - origin).normalize() * rng.range(0.5, 2.5);
+            rays_6n.extend_from_slice(&[origin.x, origin.y, origin.z, dir.x, dir.y, dir.z]);
+        }
+
+        for max_t in [10.0_f32, f32::INFINITY] {
+            // Pre-fill with sentinel values to prove misses overwrite all 8 floats with 0.0.
+            let mut out_8n = vec![999.0_f32; ray_count * 8];
+            let batch_hits = bvh.raycast_batch(&scene, &rays_6n, max_t, &mut out_8n);
+            let mut expected_hits = 0usize;
+
+            for ray_idx in 0..ray_count {
+                let r = &rays_6n[ray_idx * 6..ray_idx * 6 + 6];
+                let o = &out_8n[ray_idx * 8..ray_idx * 8 + 8];
+                let origin = Vec3::new(r[0], r[1], r[2]);
+                let dir = Vec3::new(r[3], r[4], r[5]);
+                let single = bvh.raycast(&scene, origin, dir, max_t);
+                assert_eq!(
+                    bvh.occluded(&scene, origin, dir, max_t),
+                    single.is_some(),
+                    "ray {ray_idx}: occluded parity mismatch at max_t={max_t}"
+                );
+                match single {
+                    Some(hit) => {
+                        expected_hits += 1;
+                        assert_eq!(o[0].to_bits(), 1.0_f32.to_bits(), "ray {ray_idx}: hit_flag");
+                        assert_eq!(
+                            o[1].to_bits(),
+                            hit.distance.to_bits(),
+                            "ray {ray_idx}: distance bit mismatch"
+                        );
+                        assert_eq!(o[2].to_bits(), hit.point[0].to_bits());
+                        assert_eq!(o[3].to_bits(), hit.point[1].to_bits());
+                        assert_eq!(o[4].to_bits(), hit.point[2].to_bits());
+                        assert_eq!(o[5].to_bits(), hit.normal[0].to_bits());
+                        assert_eq!(o[6].to_bits(), hit.normal[1].to_bits());
+                        assert_eq!(o[7].to_bits(), hit.normal[2].to_bits());
+                    }
+                    None => {
+                        for (lane, &val) in o.iter().enumerate() {
+                            assert_eq!(
+                                val.to_bits(),
+                                0.0_f32.to_bits(),
+                                "ray {ray_idx} lane {lane}: miss must write 0.0"
+                            );
+                        }
+                    }
+                }
+            }
+
+            assert_eq!(batch_hits, expected_hits);
+            assert!(
+                batch_hits >= 250,
+                "batch test should exercise frequent hits, got only {batch_hits}"
+            );
+        }
+    }
+
+    #[test]
+    fn raycast_batch_edge_cases_empty_short_buffers_and_bad_max_t() {
+        let empty_scene = Scene::default();
+        let empty_bvh = SceneBvh::build(&empty_scene);
+        let rays = [
+            0.0_f32, 0.0, 5.0, 0.0, 0.0, -1.0, 1.0, 0.0, 5.0, 0.0, 0.0, -1.0,
+        ];
+        let mut out = [7.0_f32; 16];
+        assert_eq!(
+            empty_bvh.raycast_batch(&empty_scene, &rays, 100.0, &mut out),
+            0
+        );
+        assert!(out.iter().all(|v| v.to_bits() == 0.0_f32.to_bits()));
+
+        let scene = single_instance_scene(box_mesh([2.0, 2.0, 2.0]), Mat4::IDENTITY, false);
+        let bvh = SceneBvh::build(&scene);
+        out.fill(5.0);
+        assert_eq!(bvh.raycast_batch(&scene, &rays, 0.0, &mut out), 0);
+        assert!(out.iter().all(|v| v.to_bits() == 0.0_f32.to_bits()));
+        out.fill(5.0);
+        assert_eq!(bvh.raycast_batch(&scene, &rays, f32::NAN, &mut out), 0);
+        assert!(out.iter().all(|v| v.to_bits() == 0.0_f32.to_bits()));
+
+        // Short output buffer processes only complete output slots safely.
+        let mut short_out = [0.0_f32; 10];
+        assert_eq!(bvh.raycast_batch(&scene, &rays, 100.0, &mut short_out), 1);
+        assert_eq!(short_out[0].to_bits(), 1.0_f32.to_bits());
+        assert!((short_out[1] - 4.0).abs() < 1e-5);
+        assert_eq!(short_out[8].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(short_out[9].to_bits(), 0.0_f32.to_bits());
     }
 }
