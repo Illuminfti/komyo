@@ -399,6 +399,7 @@ impl Renderer {
             .context("unknown actor")?
             .place(&mut c.scene, root)?;
         c.skins.mark_moved(id);
+        c.plan.invalidate_scene_bounds();
         c.previous = None;
         Ok(())
     }
@@ -491,20 +492,19 @@ impl Renderer {
             matrices.len() == c.scene.instances.len() * 16,
             "invalid matrix count"
         );
+        let raw_mats: &[[f32; 16]] = bytemuck::cast_slice(matrices);
         let mut first_diff = None;
-        for (idx, (instance, values)) in c
-            .scene
-            .instances
-            .iter()
-            .zip(matrices.chunks_exact(16))
-            .enumerate()
-        {
-            if instance.transform.to_cols_array().as_slice() != values {
-                let matrix = Mat4::from_cols_slice(values);
-                ensure!(crate::affine(matrix), "invalid matrix stream");
+        let mut all_changed_front = true;
+        for (idx, (instance, raw)) in c.scene.instances.iter().zip(raw_mats).enumerate() {
+            if bytemuck::bytes_of(&instance.transform) != bytemuck::bytes_of(raw) {
+                let (valid, front) = plan::fast_affine_raw(raw);
+                ensure!(valid, "invalid matrix stream");
+                all_changed_front &= front;
                 if first_diff.is_none() {
                     first_diff = Some(idx);
                 }
+            } else if first_diff.is_some() {
+                all_changed_front = false;
             }
         }
         c.animation = None;
@@ -513,12 +513,14 @@ impl Renderer {
         };
         c.previous = None;
         c.skins.independent = true;
-        for (i, m) in c.scene.instances[start..]
+        for (instance, raw) in c.scene.instances[start..]
             .iter_mut()
-            .zip(matrices[start * 16..].chunks_exact(16))
+            .zip(&raw_mats[start..])
         {
-            i.transform = Mat4::from_cols_slice(m);
+            instance.transform = Mat4::from_cols_array(raw);
         }
+        let front_hint = (start == 0 && all_changed_front).then_some(true);
+        c.plan.refresh_bounds_fast_with_front(&c.scene, front_hint);
         Ok(())
     }
     /// # Errors
@@ -592,6 +594,7 @@ impl Renderer {
         let c = &mut self.content;
         if let Some(motion) = &c.animation {
             motion.pose(&mut c.scene, seconds);
+            c.plan.invalidate_scene_bounds();
             c.previous = None;
         }
         let mut frame = Frame::new(

@@ -13,30 +13,31 @@ fn main() -> anyhow::Result<()> {
     use std::{env, fs};
     let args: Vec<_> = env::args().skip(1).collect();
     let command = args.first().map_or("help", String::as_str);
-    if command == "pack-game" {
-        return pack(
-            "hoshi",
-            None,
-            args.get(1).context("missing output path")?,
-            args.get(2).map_or("web", String::as_str),
-            true,
-        );
-    }
-    if command == "stage" {
-        return run_stage(&args);
-    }
-    if command == "stage-render" {
-        return run_stage_render(&args);
-    }
-    if !matches!(command, "render" | "inspect" | "pack") {
-        println!(
-            "Kōmyō · 光明\n  komyo render <demo|input.glb> <output.png> [width height seconds light]\n  komyo inspect <input.glb>\n  komyo stage <spec.json> [width height]\n  komyo stage-render <spec.json> <output.png> [width height]\n  komyo pack <demo|input.glb> <output.html> [web-directory]\n  komyo pack-game <output.html> [web-directory]"
-        );
-        ensure!(
-            matches!(command, "help" | "--help" | "-h"),
-            "unknown command"
-        );
-        return Ok(());
+    match command {
+        "pack-game" => {
+            return pack(
+                "hoshi",
+                None,
+                args.get(1).context("missing output path")?,
+                args.get(2).map_or("web", String::as_str),
+                true,
+            );
+        }
+        "stage" => return run_stage(&args),
+        "stage-render" => return run_stage_render(&args),
+        "eval" => return run_eval(&args),
+        "mcp" => return komyo::mcp::run_stdio_mcp(),
+        "schema" => return run_schema(&args),
+        "inspect" => return run_inspect(&args),
+        "render" | "pack" => {}
+        _ => {
+            print_help();
+            ensure!(
+                matches!(command, "help" | "--help" | "-h"),
+                "unknown command"
+            );
+            return Ok(());
+        }
     }
     let input = args
         .get(1)
@@ -53,24 +54,7 @@ fn main() -> anyhow::Result<()> {
         (s, Some(m))
     };
     scene.validate()?;
-    println!(
-        "{} instances, {} geometries, {} materials, {} textures, {} triangles",
-        scene.instances.len(),
-        scene.geometries.len(),
-        scene.materials.len(),
-        scene.textures.len(),
-        scene
-            .instances
-            .iter()
-            .map(|i| scene.geometries[i.geometry].indices.len() / 3)
-            .sum::<usize>()
-    );
-    for warning in &scene.warnings {
-        eprintln!("warning: {warning}");
-    }
-    if command == "inspect" {
-        return Ok(());
-    }
+    print_scene_summary(&scene);
     let output = args.get(2).context("missing output path")?;
     ensure!(
         !std::path::Path::new(output).exists(),
@@ -101,6 +85,320 @@ fn main() -> anyhow::Result<()> {
         time,
         std::path::Path::new(output),
     )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn print_help() {
+    println!(
+        "Kōmyō · 光明\n  \
+         komyo render <demo|input.glb> <output.png> [width height seconds light]\n  \
+         komyo inspect <input.glb|spec.json|script.pipe> [--json] [--strict] [--topology] [--width W] [--height H]\n  \
+         komyo eval <script.pipe|-> [--script <src>] [--strict] [--out <file.glb|file.json|file.png>] [--width W] [--height H]\n  \
+         komyo mcp\n  \
+         komyo schema [pipe|mcp|json|gbnf]\n  \
+         komyo stage <spec.json> [width height]\n  \
+         komyo stage-render <spec.json> <output.png> [width height]\n  \
+         komyo pack <demo|input.glb> <output.html> [web-directory]\n  \
+         komyo pack-game <output.html> [web-directory]"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn print_scene_summary(scene: &komyo::Scene) {
+    println!(
+        "{} instances, {} geometries, {} materials, {} textures, {} triangles",
+        scene.instances.len(),
+        scene.geometries.len(),
+        scene.materials.len(),
+        scene.textures.len(),
+        scene
+            .instances
+            .iter()
+            .map(|i| scene.geometries[i.geometry].indices.len() / 3)
+            .sum::<usize>()
+    );
+    for warning in &scene.warnings {
+        eprintln!("warning: {warning}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_schema(args: &[String]) -> anyhow::Result<()> {
+    let kind = args.get(1).map_or("pipe", String::as_str);
+    match kind {
+        "pipe" => print!("{}", komyo::pipe::pipe_spec_compact()),
+        "mcp" => println!(
+            "{}",
+            serde_json::to_string_pretty(&komyo::mcp::tools_list_value())?
+        ),
+        "json" => print!("{}", include_str!("../docs/stage-schema.json")),
+        "gbnf" => print!("{}", include_str!("../docs/komyo-pipe.gbnf")),
+        _ => anyhow::bail!("unknown schema '{kind}' (expected pipe, mcp, json, or gbnf)"),
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn lower_extension(path: &str) -> Option<String> {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_inspect(args: &[String]) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let input = args
+        .get(1)
+        .context("missing path (input.glb, spec.json, or script.pipe)")?;
+    let mut json_out = false;
+    let mut strict = false;
+    let mut topology = false;
+    let mut width = 1280_u32;
+    let mut height = 720_u32;
+
+    let mut idx = 2_usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--json" => json_out = true,
+            "--strict" => strict = true,
+            "--topology" => topology = true,
+            "--width" => {
+                idx += 1;
+                width = args.get(idx).context("missing --width value")?.parse()?;
+            }
+            "--height" => {
+                idx += 1;
+                height = args.get(idx).context("missing --height value")?.parse()?;
+            }
+            other => anyhow::bail!("unknown inspect flag '{other}'"),
+        }
+        idx += 1;
+    }
+
+    let ext = lower_extension(input);
+    if matches!(ext.as_deref(), Some("json" | "pipe" | "kp")) {
+        return inspect_stage_input(
+            input,
+            ext.as_deref() == Some("json"),
+            [width, height],
+            strict,
+            topology,
+        );
+    }
+    inspect_glb_input(input, json_out, topology)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn inspect_stage_input(
+    input: &str,
+    is_json: bool,
+    viewport: [u32; 2],
+    strict: bool,
+    topology: bool,
+) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    let raw = std::fs::read_to_string(input).context("reading stage input")?;
+    let stage = if is_json {
+        komyo::stage::Stage::from_json(&raw)?
+    } else {
+        let mut s = komyo::stage::Stage::new();
+        komyo::pipe::eval_pipe(&mut s, &raw)?;
+        s
+    };
+    let report = stage.inspect(viewport)?;
+    let topo = if topology || strict {
+        Some(collect_stage_topology(&stage)?)
+    } else {
+        None
+    };
+    let oracle = strict.then(|| {
+        komyo::oracle::evaluate_oracle(&stage, None, &komyo::oracle::OracleConfig::default())
+    });
+    let payload = serde_json::json!({
+        "report": report,
+        "topology": topo,
+        "oracle": oracle,
+    });
+    println!("{}", serde_json::to_string_pretty(&payload)?);
+    if let Some(o) = &oracle {
+        ensure!(o.pass, "strict oracle failed ({}/{})", o.passed, o.total);
+    }
+    ensure!(!report.has_errors(), "stage report contains errors");
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn inspect_glb_input(input: &str, json_out: bool, topology: bool) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let scene = if input == "demo" {
+        komyo::showcase()
+    } else {
+        let bytes = std::fs::read(input).context("reading GLB")?;
+        komyo::from_glb(&bytes)?
+    };
+    scene.validate()?;
+    if !json_out && !topology {
+        print_scene_summary(&scene);
+        return Ok(());
+    }
+    let triangles: usize = scene
+        .instances
+        .iter()
+        .map(|i| scene.geometries[i.geometry].indices.len() / 3)
+        .sum();
+    let topo = topology.then(|| {
+        scene
+            .geometries
+            .iter()
+            .map(komyo::mesh_ops::check_manifold)
+            .collect::<Vec<_>>()
+    });
+    let payload = serde_json::json!({
+        "instances": scene.instances.len(),
+        "geometries": scene.geometries.len(),
+        "materials": scene.materials.len(),
+        "textures": scene.textures.len(),
+        "triangles": triangles,
+        "warnings": scene.warnings,
+        "topology": topo,
+    });
+    println!("{}", serde_json::to_string_pretty(&payload)?);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_stage_topology(
+    stage: &komyo::stage::Stage,
+) -> anyhow::Result<Vec<(String, komyo::mesh_ops::TopologyReport)>> {
+    let mut out = Vec::with_capacity(stage.spec().entities.len());
+    for entity in &stage.spec().entities {
+        let mesh = stage.entity_mesh(&entity.id)?;
+        out.push((entity.id.clone(), komyo::mesh_ops::check_manifold(&mesh)));
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_eval(args: &[String]) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use std::io::Read;
+
+    let mut source_arg: Option<String> = None;
+    let mut inline_script: Option<String> = None;
+    let mut strict = false;
+    let mut out_path: Option<String> = None;
+    let mut width = 1280_u32;
+    let mut height = 720_u32;
+
+    let mut idx = 1_usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--strict" => strict = true,
+            "-e" | "--script" => {
+                idx += 1;
+                inline_script = Some(args.get(idx).context("missing --script value")?.clone());
+            }
+            "--out" => {
+                idx += 1;
+                out_path = Some(args.get(idx).context("missing --out path")?.clone());
+            }
+            "--width" => {
+                idx += 1;
+                width = args.get(idx).context("missing --width value")?.parse()?;
+            }
+            "--height" => {
+                idx += 1;
+                height = args.get(idx).context("missing --height value")?.parse()?;
+            }
+            arg if arg.starts_with("--") => anyhow::bail!("unknown eval flag '{arg}'"),
+            pos if source_arg.is_none() => source_arg = Some(pos.to_owned()),
+            extra => anyhow::bail!("unexpected eval argument '{extra}'"),
+        }
+        idx += 1;
+    }
+
+    let script = if let Some(src) = inline_script {
+        src
+    } else {
+        let path = source_arg.context("missing Komyo-Pipe script path, '-', or --script <src>")?;
+        if path == "-" {
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            buf
+        } else {
+            std::fs::read_to_string(&path).with_context(|| format!("reading '{path}'"))?
+        }
+    };
+
+    let mut stage = komyo::stage::Stage::new();
+    let pipe_report = komyo::pipe::eval_pipe(&mut stage, &script)?;
+    let stage_report = stage.inspect([width, height])?;
+    let oracle = strict.then(|| {
+        komyo::oracle::evaluate_oracle(&stage, None, &komyo::oracle::OracleConfig::default())
+    });
+
+    let exported = if let Some(target) = &out_path {
+        Some(export_eval_output(&stage, target, [width, height])?)
+    } else {
+        None
+    };
+
+    let pass = oracle
+        .as_ref()
+        .map_or(!stage_report.has_errors(), |o| o.pass);
+    let summary = serde_json::json!({
+        "ok": pass,
+        "pipe": pipe_report,
+        "report": stage_report,
+        "oracle": oracle,
+        "exported": exported,
+    });
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    if let Some(o) = &oracle {
+        ensure!(o.pass, "strict oracle failed ({}/{})", o.passed, o.total);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_eval_output(
+    stage: &komyo::stage::Stage,
+    path: &str,
+    viewport: [u32; 2],
+) -> anyhow::Result<serde_json::Value> {
+    match lower_extension(path).as_deref() {
+        Some("glb") => {
+            let scene = stage.to_scene()?;
+            let bytes =
+                komyo::export_glb::export_scene_glb(&scene).map_err(|e| anyhow::anyhow!(e))?;
+            std::fs::write(path, &bytes)?;
+            Ok(serde_json::json!({ "format": "glb", "path": path, "bytes": bytes.len() }))
+        }
+        Some("json") => {
+            let json = stage.to_json()?;
+            std::fs::write(path, json.as_bytes())?;
+            Ok(serde_json::json!({ "format": "json", "path": path, "bytes": json.len() }))
+        }
+        Some("png") => {
+            let scene = stage.to_scene()?;
+            scene.validate()?;
+            komyo::render::save_frame(
+                scene,
+                None,
+                stage_camera(stage),
+                viewport,
+                0.0,
+                std::path::Path::new(path),
+            )?;
+            let bytes = std::fs::metadata(path)?.len();
+            Ok(serde_json::json!({ "format": "png", "path": path, "bytes": bytes }))
+        }
+        _ => anyhow::bail!(
+            "unsupported --out extension for '{path}' (expected .glb, .json, or .png)"
+        ),
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -22,33 +22,35 @@ pub(super) enum ProgramKind {
     ProjectSkin4Solid = 11,
     ProjectSkin4Cutout = 12,
     Opaque = 13,
-    OpaqueSolid = 14,
-    Cutout = 15,
-    OpaqueMvp = 16,
-    OpaqueSolidMvp = 17,
-    CutoutMvp = 18,
-    SkinOpaque = 19,
-    SkinCutout = 20,
-    SkinOpaqueMvp = 21,
-    SkinCutoutMvp = 22,
-    Color = 23,
-    SkinColor = 24,
-    Lit = 25,
-    SkinLit = 26,
-    LitSimple = 27,
-    LitSimpleTex = 28,
-    SkinLitSimple = 29,
-    SkinLitSimpleTex = 30,
-    Wire = 31,
-    SkinWire = 32,
-    ShadowOpaque = 33,
-    ShadowAlpha = 34,
-    SkinShadowOpaque = 35,
-    SkinShadowAlpha = 36,
+    OpaqueIdRaw = 14,
+    OpaqueSolid = 15,
+    Cutout = 16,
+    OpaqueMvp = 17,
+    OpaqueIdRawMvp = 18,
+    OpaqueSolidMvp = 19,
+    CutoutMvp = 20,
+    SkinOpaque = 21,
+    SkinCutout = 22,
+    SkinOpaqueMvp = 23,
+    SkinCutoutMvp = 24,
+    Color = 25,
+    SkinColor = 26,
+    Lit = 27,
+    SkinLit = 28,
+    LitSimple = 29,
+    LitSimpleTex = 30,
+    SkinLitSimple = 31,
+    SkinLitSimpleTex = 32,
+    Wire = 33,
+    SkinWire = 34,
+    ShadowOpaque = 35,
+    ShadowAlpha = 36,
+    SkinShadowOpaque = 37,
+    SkinShadowAlpha = 38,
 }
 
 impl ProgramKind {
-    pub const COUNT: usize = 37;
+    pub const COUNT: usize = 39;
 
     pub fn sources(self) -> (&'static str, &'static str) {
         match self {
@@ -66,9 +68,11 @@ impl ProgramKind {
             Self::ProjectSkin4Solid => (VS_PROJECTED_SKIN4_SOLID, FS_OPAQUE_SOLID),
             Self::ProjectSkin4Cutout => (VS_PROJECTED_SKIN4, FS_CUTOUT),
             Self::Opaque => (VS_OPAQUE, FS_OPAQUE),
+            Self::OpaqueIdRaw => (VS_OPAQUE_ID, FS_OPAQUE_RAW),
             Self::OpaqueSolid => (VS_OPAQUE_SOLID, FS_OPAQUE_SOLID),
             Self::Cutout => (VS_OPAQUE, FS_CUTOUT),
             Self::OpaqueMvp => (VS_OPAQUE_MVP, FS_OPAQUE),
+            Self::OpaqueIdRawMvp => (VS_OPAQUE_ID_MVP, FS_OPAQUE_RAW),
             Self::OpaqueSolidMvp => (VS_OPAQUE_SOLID_MVP, FS_OPAQUE_SOLID),
             Self::CutoutMvp => (VS_OPAQUE_MVP, FS_CUTOUT),
             Self::SkinOpaque => (VS_SKIN_OPAQUE, FS_OPAQUE),
@@ -104,28 +108,29 @@ layout(std140) uniform FrameBlock {
     vec4 u_sun;
     vec4 u_options;
 };
-out vec2 v_uv;
+out vec2 v_p;
 flat out float v_height;
+flat out vec3 v_halo_tint;
 void main() {
-    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    // CW fullscreen triangle matches gl.front_face(GL::CW) so Finish skips CULL_FACE toggles.
+    vec2 p = vec2(float(gl_VertexID & 2), float((gl_VertexID << 1) & 2));
     gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
-    v_uv = vec2(p.x, 1.0 - p.y);
+    vec2 uv = vec2(p.x, 1.0 - p.y);
+    v_p = (uv - 0.5) * vec2(u_options.w, 1.0);
     v_height = floor(1.0 / u_options.y + 0.5);
+    vec3 tint = vec3(0.092, 0.097, 0.123);
+    if (u_eye.w == 1.0) { tint += vec3(0.135, 0.031, 0.004); }
+    if (u_eye.w == 2.0) { tint += vec3(0.01, 0.05, 0.115); }
+    v_halo_tint = tint;
 }
 ";
 
 const FS_FINISH: &str = r"#version 300 es
 precision highp float;
-layout(std140) uniform FrameBlock {
-    mat4 u_vp;
-    mat4 u_light_vp;
-    vec4 u_eye;
-    vec4 u_sun;
-    vec4 u_options;
-};
 uniform sampler2D u_scene;
-in vec2 v_uv;
+in vec2 v_p;
 flat in float v_height;
+flat in vec3 v_halo_tint;
 out vec4 o_color;
 
 vec3 film_iec_srgb(vec3 x) {
@@ -168,14 +173,10 @@ void main() {
     ivec2 src_xy = ivec2(int(gl_FragCoord.x), int(v_height) - 1 - int(gl_FragCoord.y));
     vec4 data = texelFetch(u_scene, src_xy, 0);
     if (data.a <= 0.002) {
-        vec2 p = (v_uv - 0.5) * vec2(u_options.w, 1.0);
-        float halo = fast_halo(dot(p, p));
-        vec3 backdrop = vec3(0.044, 0.046, 0.06) + vec3(0.092, 0.097, 0.123) * halo;
-        if (u_eye.w == 1.0) { backdrop += vec3(0.135, 0.031, 0.004) * halo; }
-        if (u_eye.w == 2.0) { backdrop += vec3(0.01, 0.05, 0.115) * halo; }
+        float halo = fast_halo(dot(v_p, v_p));
         vec2 top_coord = vec2(gl_FragCoord.x, v_height - gl_FragCoord.y);
         float noise = fract(52.982 * fract(dot(top_coord, vec2(0.06711056, 0.00583715)))) - 0.5;
-        backdrop += noise / 255.0;
+        vec3 backdrop = vec3(0.044, 0.046, 0.06) + v_halo_tint * halo + noise / 255.0;
         o_color = vec4(bg_srgb(backdrop), 1.0);
         return;
     }
@@ -183,14 +184,10 @@ void main() {
         o_color = vec4(film_iec_srgb(data.rgb), 1.0);
         return;
     }
-    vec2 p = (v_uv - 0.5) * vec2(u_options.w, 1.0);
-    float halo = fast_halo(dot(p, p));
-    vec3 backdrop = vec3(0.044, 0.046, 0.06) + vec3(0.092, 0.097, 0.123) * halo;
-    if (u_eye.w == 1.0) { backdrop += vec3(0.135, 0.031, 0.004) * halo; }
-    if (u_eye.w == 2.0) { backdrop += vec3(0.01, 0.05, 0.115) * halo; }
+    float halo = fast_halo(dot(v_p, v_p));
     vec2 top_coord = vec2(gl_FragCoord.x, v_height - gl_FragCoord.y);
     float noise = fract(52.982 * fract(dot(top_coord, vec2(0.06711056, 0.00583715)))) - 0.5;
-    backdrop += noise / 255.0;
+    vec3 backdrop = vec3(0.044, 0.046, 0.06) + v_halo_tint * halo + noise / 255.0;
     vec3 bg_lin = fast_pow_22(backdrop);
     vec3 lin = max(data.rgb / data.a, vec3(0.0));
     vec3 body = clamp((lin * (2.51 * lin + 0.03)) / (lin * (2.43 * lin + 0.59) + 0.14), vec3(0.0), vec3(1.0)) * data.a;
@@ -383,10 +380,33 @@ layout(location = 6) in vec4 a_m2;
 layout(location = 7) in vec4 a_m3;
 out vec2 v_uv;
 void main() {
-    mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
-    gl_Position = u_vp * (model * vec4(a_pos, 1.0));
+    vec3 world = a_m0.xyz * a_pos.x + a_m1.xyz * a_pos.y + a_m2.xyz * a_pos.z + a_m3.xyz;
+    gl_Position = u_vp[0] * world.x + u_vp[1] * world.y + u_vp[2] * world.z + u_vp[3];
     vec3 q = vec3(a_uv, 1.0);
     v_uv = vec2(dot(u_uv_rows[0].xyz, q), dot(u_uv_rows[1].xyz, q));
+}
+";
+
+const VS_OPAQUE_ID: &str = r"#version 300 es
+precision highp float;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+layout(location = 0) in vec3 a_pos;
+layout(location = 2) in vec2 a_uv;
+layout(location = 4) in vec4 a_m0;
+layout(location = 5) in vec4 a_m1;
+layout(location = 6) in vec4 a_m2;
+layout(location = 7) in vec4 a_m3;
+out vec2 v_uv;
+void main() {
+    vec3 world = a_m0.xyz * a_pos.x + a_m1.xyz * a_pos.y + a_m2.xyz * a_pos.z + a_m3.xyz;
+    gl_Position = u_vp[0] * world.x + u_vp[1] * world.y + u_vp[2] * world.z + u_vp[3];
+    v_uv = a_uv;
 }
 ";
 
@@ -405,12 +425,12 @@ layout(location = 5) in vec4 a_m1;
 layout(location = 6) in vec4 a_m2;
 layout(location = 7) in vec4 a_m3;
 void main() {
-    mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
-    gl_Position = u_vp * (model * vec4(a_pos, 1.0));
+    vec3 world = a_m0.xyz * a_pos.x + a_m1.xyz * a_pos.y + a_m2.xyz * a_pos.z + a_m3.xyz;
+    gl_Position = u_vp[0] * world.x + u_vp[1] * world.y + u_vp[2] * world.z + u_vp[3];
 }
 ";
 
-// Pre-multiplied MVP variants (models_vbo holds gl_vp * model directly: 1 mat4*vec4 per vertex).
+// Pre-multiplied MVP variants (models_vbo holds gl_vp * model directly: 0-varying solid path).
 const VS_OPAQUE_SOLID_MVP: &str = r"#version 300 es
 precision highp float;
 layout(location = 0) in vec3 a_pos;
@@ -419,7 +439,22 @@ layout(location = 5) in vec4 a_m1;
 layout(location = 6) in vec4 a_m2;
 layout(location = 7) in vec4 a_m3;
 void main() {
-    gl_Position = mat4(a_m0, a_m1, a_m2, a_m3) * vec4(a_pos, 1.0);
+    gl_Position = a_m0 * a_pos.x + a_m1 * a_pos.y + a_m2 * a_pos.z + a_m3;
+}
+";
+
+const VS_OPAQUE_ID_MVP: &str = r"#version 300 es
+precision highp float;
+layout(location = 0) in vec3 a_pos;
+layout(location = 2) in vec2 a_uv;
+layout(location = 4) in vec4 a_m0;
+layout(location = 5) in vec4 a_m1;
+layout(location = 6) in vec4 a_m2;
+layout(location = 7) in vec4 a_m3;
+out vec2 v_uv;
+void main() {
+    gl_Position = a_m0 * a_pos.x + a_m1 * a_pos.y + a_m2 * a_pos.z + a_m3;
+    v_uv = a_uv;
 }
 ";
 
@@ -440,7 +475,7 @@ layout(location = 6) in vec4 a_m2;
 layout(location = 7) in vec4 a_m3;
 out vec2 v_uv;
 void main() {
-    gl_Position = mat4(a_m0, a_m1, a_m2, a_m3) * vec4(a_pos, 1.0);
+    gl_Position = a_m0 * a_pos.x + a_m1 * a_pos.y + a_m2 * a_pos.z + a_m3;
     vec3 q = vec3(a_uv, 1.0);
     v_uv = vec2(dot(u_uv_rows[0].xyz, q), dot(u_uv_rows[1].xyz, q));
 }
@@ -480,7 +515,7 @@ void main() {
             }
         }
     }
-    gl_Position = mat4(a_m0, a_m1, a_m2, a_m3) * vec4(posed, 1.0);
+    gl_Position = a_m0 * posed.x + a_m1 * posed.y + a_m2 * posed.z + a_m3;
     vec3 q = vec3(a_uv, 1.0);
     v_uv = vec2(dot(u_uv_rows[0].xyz, q), dot(u_uv_rows[1].xyz, q));
 }

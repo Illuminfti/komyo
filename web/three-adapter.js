@@ -205,6 +205,48 @@ function findFirstDirtyFlat(scene, meshes, trs, count) {
   return count;
 }
 
+function findFirstDirtyUnitQS(scene, meshes, pos3, count) {
+  for (let i = 0, c = 0; i < count; i++, c += 3) {
+    const m = meshes[i];
+    if (m.parent !== scene || !m.matrixAutoUpdate || m.matrixWorldNeedsUpdate || !m.matrixWorldAutoUpdate) {
+      return -1;
+    }
+    const p = m.position, q = m.quaternion, s = m.scale;
+    if (p.x !== pos3[c] || p.y !== pos3[c + 1] || p.z !== pos3[c + 2] ||
+        q._x !== 0 || q._y !== 0 || q._z !== 0 || q._w !== 1 ||
+        s.x !== 1 || s.y !== 1 || s.z !== 1) {
+      return i;
+    }
+  }
+  return count;
+}
+
+function updateUnitQSFrom(start, scene, meshes, pos3, trs, matrices, count) {
+  for (let i = start, p3 = start * 3, c = (start + 1) * 10; i < count; i++, p3 += 3, c += 10) {
+    const m = meshes[i];
+    if (m.parent !== scene || !m.matrixAutoUpdate || m.matrixWorldNeedsUpdate || !m.matrixWorldAutoUpdate) {
+      return -1;
+    }
+    const q = m.quaternion, s = m.scale;
+    if (q._x !== 0 || q._y !== 0 || q._z !== 0 || q._w !== 1 ||
+        s.x !== 1 || s.y !== 1 || s.z !== 1) {
+      return i;
+    }
+    const p = m.position;
+    const px = p.x, py = p.y, pz = p.z;
+    if (px !== pos3[p3] || py !== pos3[p3 + 1] || pz !== pos3[p3 + 2]) {
+      pos3[p3] = trs[c] = px;
+      pos3[p3 + 1] = trs[c + 1] = py;
+      pos3[p3 + 2] = trs[c + 2] = pz;
+      const me = m.matrix.elements, we = m.matrixWorld.elements, o = i * 16;
+      matrices[o + 12] = we[12] = me[12] = px;
+      matrices[o + 13] = we[13] = me[13] = py;
+      matrices[o + 14] = we[14] = me[14] = pz;
+    }
+  }
+  return count;
+}
+
 function updateFlatFrom(start, scene, meshes, trs, matrices, count) {
   for (let i = start, c = (start + 1) * 10; i < count; i++, c += 10) {
     const m = meshes[i];
@@ -349,7 +391,8 @@ export function importThree(viewer, scene) {
   const nodes = [];
   const nodeExpectedParent = [];
   let nodeParents = null, trs = null, dirty = null, identity = null, hasChild = null, simpleNodeIdx = null;
-  let hasPrivateQuat = false, isFlatDirect = false;
+  let pos3 = null;
+  let hasPrivateQuat = false, isFlatDirect = false, isUnitQS = false;
   if (poseCount === 0) {
     const nodeIndex = new Map();
     const parentIdxList = [];
@@ -600,6 +643,26 @@ export function importThree(viewer, scene) {
     initialized = true;
   }
   update();
+  if (isFlatDirect && identity[0] === 1) {
+    isUnitQS = true;
+    for (let i = 0, c = 10; i < simpleCount; i++, c += 10) {
+      const m = simpleMeshes[i];
+      if (!m.matrixAutoUpdate || !m.matrixWorldAutoUpdate ||
+          trs[c + 3] !== 0 || trs[c + 4] !== 0 || trs[c + 5] !== 0 || trs[c + 6] !== 1 ||
+          trs[c + 7] !== 1 || trs[c + 8] !== 1 || trs[c + 9] !== 1) {
+        isUnitQS = false;
+        break;
+      }
+    }
+    if (isUnitQS) {
+      pos3 = new Float64Array(simpleCount * 3);
+      for (let i = 0, p3 = 0, c = 10; i < simpleCount; i++, p3 += 3, c += 10) {
+        pos3[p3] = trs[c];
+        pos3[p3 + 1] = trs[c + 1];
+        pos3[p3 + 2] = trs[c + 2];
+      }
+    }
+  }
   viewer.upload(JSON.stringify(description), vertices, indices, images.pack(), matrices);
   function syncGeneral() {
     update();
@@ -613,17 +676,41 @@ export function importThree(viewer, scene) {
       if (p.x === trs[0] && p.y === trs[1] && p.z === trs[2] &&
           q._x === trs[3] && q._y === trs[4] && q._z === trs[5] && q._w === trs[6] &&
           s.x === trs[7] && s.y === trs[8] && s.z === trs[9]) {
-        const first = findFirstDirtyFlat(scene, simpleMeshes, trs, simpleCount);
-        if (first === simpleCount) {
-          viewer.setTransforms(matrices);
-          return;
-        }
-        if (first >= 0 && updateFlatFrom(first, scene, simpleMeshes, trs, matrices, simpleCount)) {
-          viewer.setTransforms(matrices);
-          return;
+        if (isUnitQS) {
+          const first = findFirstDirtyUnitQS(scene, simpleMeshes, pos3, simpleCount);
+          if (first === simpleCount) {
+            viewer.setTransforms(matrices);
+            return;
+          }
+          if (first >= 0) {
+            const next = updateUnitQSFrom(first, scene, simpleMeshes, pos3, trs, matrices, simpleCount);
+            if (next === simpleCount) {
+              viewer.setTransforms(matrices);
+              return;
+            }
+            if (next >= 0) {
+              isUnitQS = false;
+              if (updateFlatFrom(next, scene, simpleMeshes, trs, matrices, simpleCount)) {
+                viewer.setTransforms(matrices);
+                return;
+              }
+            }
+          }
+          isUnitQS = false;
+        } else {
+          const first = findFirstDirtyFlat(scene, simpleMeshes, trs, simpleCount);
+          if (first === simpleCount) {
+            viewer.setTransforms(matrices);
+            return;
+          }
+          if (first >= 0 && updateFlatFrom(first, scene, simpleMeshes, trs, matrices, simpleCount)) {
+            viewer.setTransforms(matrices);
+            return;
+          }
         }
       }
     }
+    isUnitQS = false;
     update();
     viewer.setTransforms(matrices);
   }
@@ -633,12 +720,40 @@ export function importThree(viewer, scene) {
   };
 }
 
+let lastCamera = null;
+let lastCameraCs = 0;
+const lastCameraState = new Float64Array(26);
+const lastCameraOut = new Float32Array(19);
+
 /** Fill an existing buffer with a Three camera, including its world-space eye.
  * Three's WebGL cameras use [-1, 1] depth. WebGPU cameras already use [0, 1]. */
 export function cameraView(camera, target = new Float32Array(19)) {
   if (!camera?.isCamera || target.length !== 19) throw Error('Expected a camera and 19 floats.');
-  camera.updateWorldMatrix(true, false);
   const a = camera.projectionMatrix.elements;
+  const cs = camera.coordinateSystem;
+  const canCache = camera.parent === null && camera.matrixAutoUpdate === true &&
+    camera.matrixWorldAutoUpdate === true && typeof camera.quaternion?._x === 'number';
+  if (canCache && camera === lastCamera && cs === lastCameraCs) {
+    const p = camera.position, q = camera.quaternion, s = camera.scale, c = lastCameraState;
+    if (p.x === c[0] && p.y === c[1] && p.z === c[2] &&
+        q._x === c[3] && q._y === c[4] && q._z === c[5] && q._w === c[6] &&
+        s.x === c[7] && s.y === c[8] && s.z === c[9] &&
+        a[0] === c[10] && a[1] === c[11] && a[2] === c[12] && a[3] === c[13] &&
+        a[4] === c[14] && a[5] === c[15] && a[6] === c[16] && a[7] === c[17] &&
+        a[8] === c[18] && a[9] === c[19] && a[10] === c[20] && a[11] === c[21] &&
+        a[12] === c[22] && a[13] === c[23] && a[14] === c[24] && a[15] === c[25]) {
+      const out = lastCameraOut;
+      target[0] = out[0]; target[1] = out[1]; target[2] = out[2]; target[3] = out[3];
+      target[4] = out[4]; target[5] = out[5]; target[6] = out[6]; target[7] = out[7];
+      target[8] = out[8]; target[9] = out[9]; target[10] = out[10]; target[11] = out[11];
+      target[12] = out[12]; target[13] = out[13]; target[14] = out[14]; target[15] = out[15];
+      target[16] = out[16]; target[17] = out[17]; target[18] = out[18];
+      return target;
+    }
+  } else if (!canCache && camera === lastCamera) {
+    lastCamera = null;
+  }
+  camera.updateWorldMatrix(true, false);
   const b = camera.matrixWorldInverse.elements;
   const w = camera.matrixWorld.elements;
   const a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3];
@@ -657,7 +772,7 @@ export function cameraView(camera, target = new Float32Array(19)) {
   const c11 = a3 * b8 + a7 * b9 + a11 * b10 + a15 * b11;
   let c14 = a2 * b12 + a6 * b13 + a10 * b14 + a14 * b15;
   const c15 = a3 * b12 + a7 * b13 + a11 * b14 + a15 * b15;
-  if (camera.coordinateSystem !== 2001) { // WebGPUCoordinateSystem
+  if (cs !== 2001) { // WebGPUCoordinateSystem
     c2 = (c2 + c3) * 0.5;
     c6 = (c6 + c7) * 0.5;
     c10 = (c10 + c11) * 0.5;
@@ -682,5 +797,23 @@ export function cameraView(camera, target = new Float32Array(19)) {
   target[16] = w[12];
   target[17] = w[13];
   target[18] = w[14];
+  if (canCache) {
+    lastCamera = camera;
+    lastCameraCs = cs;
+    const p = camera.position, q = camera.quaternion, s = camera.scale, c = lastCameraState;
+    c[0] = p.x; c[1] = p.y; c[2] = p.z;
+    c[3] = q._x; c[4] = q._y; c[5] = q._z; c[6] = q._w;
+    c[7] = s.x; c[8] = s.y; c[9] = s.z;
+    c[10] = a0; c[11] = a1; c[12] = a2; c[13] = a3;
+    c[14] = a4; c[15] = a5; c[16] = a6; c[17] = a7;
+    c[18] = a8; c[19] = a9; c[20] = a10; c[21] = a11;
+    c[22] = a12; c[23] = a13; c[24] = a14; c[25] = a15;
+    const out = lastCameraOut;
+    out[0] = target[0]; out[1] = target[1]; out[2] = target[2]; out[3] = target[3];
+    out[4] = target[4]; out[5] = target[5]; out[6] = target[6]; out[7] = target[7];
+    out[8] = target[8]; out[9] = target[9]; out[10] = target[10]; out[11] = target[11];
+    out[12] = target[12]; out[13] = target[13]; out[14] = target[14]; out[15] = target[15];
+    out[16] = target[16]; out[17] = target[17]; out[18] = target[18];
+  }
   return target;
 }

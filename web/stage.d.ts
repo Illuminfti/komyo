@@ -24,7 +24,7 @@ export type ColorInput = string | number | Vec3 | Vec4;
 /** Built-in Komyo lighting presets (`0..3`). */
 export type LightPreset = 'studio' | 'sunset' | 'moon' | 'ink' | 0 | 1 | 2 | 3;
 
-/** Built-in PBR material preset names. */
+/** Built-in PBR material preset names (15 presets including all Komyo-Pipe studio presets). */
 export type MaterialPreset =
   | 'matte'
   | 'metal'
@@ -33,7 +33,14 @@ export type MaterialPreset =
   | 'clay'
   | 'unlit'
   | 'glass'
-  | 'emissive';
+  | 'emissive'
+  | 'brushed_titanium'
+  | 'matte_clay'
+  | 'anodized_dark'
+  | 'obsidian'
+  | 'ceramic'
+  | 'neon_cyan'
+  | 'neon_amber';
 
 /** Built-in camera framing presets. */
 export type CameraPreset = 'auto' | 'hero' | 'iso' | 'front' | 'side' | 'top';
@@ -87,7 +94,18 @@ export interface MaterialPatch {
 export type MaterialInput = MaterialPreset | string | number | MaterialPatch;
 
 /** Procedural primitive shape specifications. */
-export type ShapeType = 'box' | 'plane' | 'sphere' | 'cylinder' | 'capsule' | 'torus';
+export type ShapeType =
+  | 'box'
+  | 'plane'
+  | 'sphere'
+  | 'cylinder'
+  | 'capsule'
+  | 'torus'
+  | 'cone'
+  | 'grid'
+  | 'ring'
+  | 'octahedron'
+  | 'icosahedron';
 
 export interface BoxShape {
   type: 'box';
@@ -135,6 +153,38 @@ export interface TorusShape {
   minorSegments?: number;
 }
 
+export interface ConeShape {
+  type: 'cone';
+  radius?: number;
+  height?: number;
+  segments?: number;
+}
+
+export interface GridShape {
+  type: 'grid';
+  size?: number | [number, number];
+  width?: number;
+  depth?: number;
+  divisions?: number;
+}
+
+export interface RingShape {
+  type: 'ring';
+  innerRadius?: number;
+  outerRadius?: number;
+  segments?: number;
+}
+
+export interface OctahedronShape {
+  type: 'octahedron';
+  radius?: number;
+}
+
+export interface IcosahedronShape {
+  type: 'icosahedron';
+  radius?: number;
+}
+
 /** Shape shorthand string or parameterized primitive spec. */
 export type ShapeSpec =
   | ShapeType
@@ -143,7 +193,12 @@ export type ShapeSpec =
   | SphereShape
   | CylinderShape
   | CapsuleShape
-  | TorusShape;
+  | TorusShape
+  | ConeShape
+  | GridShape
+  | RingShape
+  | OctahedronShape
+  | IcosahedronShape;
 
 /** Transform fields shared by spawn and move calls (no manual 4x4 matrices). */
 export interface TransformSpec {
@@ -270,6 +325,9 @@ export declare class StageError extends Error implements StageErrorInfo {
   toJSON(): StageErrorInfo;
 }
 
+/** Snap direction for `stage.snapTo` and `snap_to` ops. */
+export type SnapSide = 'top' | 'bottom' | 'left' | 'right' | 'front' | 'back';
+
 /** Transactional operations accepted by `stage.apply(ops)`. */
 export type StageOp =
   | ({ op: 'spawn'; id: string; shape?: ShapeSpec; material?: MaterialInput; glb?: Uint8Array; animated?: boolean; clips?: boolean } & TransformSpec)
@@ -281,6 +339,8 @@ export type StageOp =
   | { op: 'wireframe'; enabled?: boolean; value?: boolean; wireframe?: boolean }
   | { op: 'play'; id: string; clip?: number | string; loop?: boolean; speed?: number; time?: number; crossfade?: number }
   | { op: 'setBone'; id: string; bone?: string | number; pitchDeg?: number; yawDeg?: number; rollDeg?: number; reset?: boolean }
+  | { op: 'align_y0' | 'alignY0'; id: string }
+  | { op: 'snap_to' | 'snapTo'; id: string; target: string; side?: SnapSide }
   | { op: 'remove'; id: string };
 
 /** Result of transactional `stage.apply(ops)`. */
@@ -435,11 +495,172 @@ export interface SnapshotOptions {
   quality?: number;
 }
 
+/** Options for `stage.scatter()`. */
+export interface ScatterOptions {
+  count?: number;
+  radius?: number;
+  seed?: number;
+  center?: Vec3;
+  idPrefix?: string;
+  alignY0?: boolean;
+  randomYaw?: boolean;
+  scaleRange?: [number, number];
+  syncGpu?: boolean;
+}
+
+/** Topology inspection report returned by `stage.checkManifold` and `checkManifoldMesh`. */
+export interface TopologyReport {
+  vertices: number;
+  triangles: number;
+  edges: number;
+  boundaryEdges: number;
+  nonManifoldEdges: number;
+  degenerateTriangles: number;
+  watertight: boolean;
+  signedVolume: number;
+  boundsMin: Vec3;
+  boundsMax: Vec3;
+  centroid: Vec3;
+}
+
+/** Content-addressed revision record returned by `stage.commit` and `stage.history`. */
+export interface RevisionRecord {
+  rev: string;
+  parent: string | null;
+  label: string;
+  bytes: number;
+  entityCount: number;
+  current?: boolean;
+}
+
+/** Result of `stage.revert(rev)`. */
+export interface RevertResult {
+  ok: true;
+  rev: string;
+  restored: true;
+  elapsedMs: number;
+}
+
+/** Semantic diff returned by `stage.diff(revA, revB)`. */
+export interface RevisionDiff {
+  from: string;
+  to: string;
+  added: string[];
+  removed: string[];
+  moved: string[];
+  materialChanged: string[];
+  cameraChanged: boolean;
+  lightChanged: boolean;
+}
+
+/** Single invariant result inside `OracleReport`. */
+export interface OracleCheck {
+  name:
+    | 'non_empty'
+    | 'finite_geometry'
+    | 'framing_in_view'
+    | 'framing_unclipped'
+    | 'coverage_band'
+    | 'exposure_ok'
+    | 'contrast_ok'
+    | 'ground_contact'
+    | 'manifold_clean';
+  pass: boolean;
+  message: string;
+  hint: string | null;
+}
+
+/** Options for the 9-check render and geometry oracle (`stage.oracle`). */
+export interface OracleOptions {
+  strict?: boolean;
+  focusEntity?: string | null;
+  /** Minimum subject coverage (fraction 0..1 or percentage 0..100, default 8%). */
+  minCoverage?: number;
+  /** Maximum subject coverage (fraction 0..1 or percentage 0..100, default 92%). */
+  maxCoverage?: number;
+  groundedEntities?: string[];
+  checkManifold?: boolean;
+  minLuma?: number;
+  maxBlownWhitePct?: number;
+  minContrast?: number;
+}
+
+/** 9-invariant strict oracle report returned by `stage.oracle()`. */
+export interface OracleReport {
+  pass: boolean;
+  strict: boolean;
+  passed: number;
+  total: number;
+  checks: OracleCheck[];
+  metrics: {
+    meanLuma: number;
+    blownPct: number;
+    lumaRange: number;
+    opaqueRatio: number;
+    coveragePct: number;
+  };
+}
+
+/** Options for `stage.eval(pipeScript, options)`. */
+export interface EvalPipeOptions {
+  render?: boolean;
+  commit?: boolean | string;
+  strict?: boolean;
+  focusEntity?: string | null;
+}
+
+/** Structured error returned when `stage.eval()` fails and rolls back. */
+export interface PipeErrorInfo {
+  code: string;
+  line: number;
+  col: number;
+  path: string;
+  message: string;
+  hint: string;
+}
+
+/** Result returned by transactional `stage.eval(pipeScript)`. */
+export type EvalPipeResult =
+  | {
+      ok: true;
+      entitiesCreated: string[];
+      assertionsPassed: number;
+      lighting: string | null;
+      cameraFramed: boolean;
+      warnings: string[];
+      topology: Array<[string, TopologyReport]>;
+      rev?: string;
+      oracle?: OracleReport;
+      report: StageReport;
+    }
+  | { ok: false; error: PipeErrorInfo };
+
+/** Options for `stage.contactSheet()`. */
+export interface ContactSheetOptions extends SnapshotOptions {
+  target?: string | null;
+  fill?: number;
+  cellWidth?: number;
+  cellHeight?: number;
+  labels?: [string, string, string, string];
+}
+
 /** Convert a single sRGB channel `[0, 1]` to linear light. */
 export declare function srgbToLinear(c: number): number;
 
 /** Parse `#hex`, `0xrrggbb`, or `[r, g, b, a?]` sRGB color to linear RGBA `[r, g, b, a]`. */
 export declare function parseColor(input: ColorInput, path?: string): Vec4;
+
+/** Synchronous pure-JS FIPS 180-4 SHA-256 hex digest. */
+export declare function sha256Hex(input: string | Uint8Array | ArrayBuffer): string;
+
+/** Return compact ~450-token Komyo-Pipe DSL reference for LLM system prompts. */
+export declare function pipeSpecCompact(): string;
+
+/** Inspect mesh watertightness, boundary/non-manifold edges, and signed volume. */
+export declare function checkManifoldMesh(
+  mesh: { vertices: Float32Array; indices: Uint32Array },
+  eps?: number,
+): TopologyReport;
 
 /** High-level agent-first 3D stage wrapping Komyo `Viewer` and `World`. */
 export declare class Stage {
@@ -470,6 +691,53 @@ export declare class Stage {
   capsule(options?: Omit<PrimitiveEntitySpec, 'shape'> & Omit<CapsuleShape, 'type'>): EntityHandle;
   /** Spawn a torus primitive in the XZ plane. */
   torus(options?: Omit<PrimitiveEntitySpec, 'shape'> & Omit<TorusShape, 'type'>): EntityHandle;
+  /** Spawn a watertight cone primitive. */
+  cone(options?: Omit<PrimitiveEntitySpec, 'shape'> & Omit<ConeShape, 'type'>): EntityHandle;
+  /** Spawn a subdivided XZ grid plane facing `+Y`. */
+  grid(options?: Omit<PrimitiveEntitySpec, 'shape'> & Omit<GridShape, 'type'>): EntityHandle;
+  /** Spawn a flat XZ annulus ring facing `+Y`. */
+  ring(options?: Omit<PrimitiveEntitySpec, 'shape'> & Omit<RingShape, 'type'>): EntityHandle;
+  /** Spawn a watertight regular octahedron primitive. */
+  octahedron(options?: Omit<PrimitiveEntitySpec, 'shape'> & Omit<OctahedronShape, 'type'>): EntityHandle;
+  /** Spawn a watertight regular icosahedron primitive. */
+  icosahedron(options?: Omit<PrimitiveEntitySpec, 'shape'> & Omit<IcosahedronShape, 'type'>): EntityHandle;
+
+  /** Shift entity along Y so its world bounding-box bottom rests exactly at `Y = 0`. */
+  alignY0(id: string, options?: { syncGpu?: boolean }): Stage;
+
+  /** Snap entity flush against a target entity's world AABB side. */
+  snapTo(id: string, targetId: string, side?: SnapSide, options?: { syncGpu?: boolean }): Stage;
+
+  /** Deterministically scatter clones of an existing entity or primitive spec across a disk. */
+  scatter(templateOrId: string | PrimitiveEntitySpec, options?: ScatterOptions): string[];
+
+  /** Inspect mesh manifoldness, boundary edges, watertightness, and signed volume. */
+  checkManifold(id: string, eps?: number): TopologyReport;
+
+  /** Export the current stage to a self-contained binary glTF 2.0 (`.glb`) `Uint8Array`. */
+  exportGlb(): Uint8Array;
+
+  /** Parse and apply a Komyo-Pipe DSL script transactionally (atomic rollback on failure). */
+  eval(pipeScript: string, options?: EvalPipeOptions): EvalPipeResult;
+
+  /** Commit a content-addressed SHA-256 snapshot of the current stage state. */
+  commit(label?: string): RevisionRecord;
+
+  /** Instantly restore the stage to a prior content-addressed revision (`< 1 ms` typical). */
+  revert(rev: string, options?: { render?: boolean }): RevertResult;
+
+  /** List committed content-addressed revisions with current head marker. */
+  history(): RevisionRecord[];
+
+  /** Compute a compact semantic diff between two committed revisions. */
+  diff(revA: string, revB: string): RevisionDiff;
+
+  /** Run the 9-invariant strict render and geometry oracle on live stage + canvas pixels. */
+  oracle(options?: OracleOptions): OracleReport;
+
+  /** Render Front, Right, Top, and 3/4 Hero views into a labeled 2x2 PNG contact sheet. */
+  contactSheet(options?: ContactSheetOptions & { format?: 'blob' }): Promise<Blob>;
+  contactSheet(options: ContactSheetOptions & { format: 'dataUrl' | 'dataURL' }): Promise<string>;
 
   /** Load a GLB or VRM asset, auto-detect humanoid rig and rotation clips, and return an actor handle. */
   addGlb(

@@ -44,15 +44,21 @@ impl CompactActorPalette {
 }
 
 #[derive(Clone, Copy, Default)]
-struct VertexState {
-    offset: u32,
-    end: u32,
+struct LiveVertex {
     valence: u32,
     cache_time: u32,
 }
 
+#[derive(Clone, Copy, Default)]
+struct AdjSpan {
+    offset: u32,
+    end: u32,
+}
+
 struct VcacheScratch {
-    states: Vec<VertexState>,
+    live: Vec<LiveVertex>,
+    spans: Vec<AdjSpan>,
+    active_verts: Vec<u32>,
     adj: Vec<u32>,
     emitted: Vec<u64>,
     dead_end: Vec<u32>,
@@ -61,10 +67,12 @@ struct VcacheScratch {
 impl VcacheScratch {
     fn new(vertex_count: usize, max_indices: usize) -> Self {
         Self {
-            states: vec![VertexState::default(); vertex_count],
+            live: vec![LiveVertex::default(); vertex_count],
+            spans: vec![AdjSpan::default(); vertex_count],
+            active_verts: Vec::with_capacity(vertex_count.min(max_indices)),
             adj: Vec::with_capacity(max_indices),
             emitted: Vec::with_capacity((max_indices / 3).div_ceil(64)),
-            dead_end: Vec::with_capacity(vertex_count),
+            dead_end: Vec::with_capacity(vertex_count.min(max_indices)),
         }
     }
 }
@@ -80,50 +88,63 @@ fn count_active_bones(inf: &Influence) -> u8 {
     active.clamp(1, 4)
 }
 
+#[inline]
+fn add_valence(vert: u32, live: &mut [LiveVertex], active_verts: &mut Vec<u32>) {
+    let entry = &mut live[vert as usize];
+    if entry.valence == 0 {
+        active_verts.push(vert);
+    }
+    entry.valence += 1;
+}
+
 fn build_bucket_adjacency(indices: &[u32], scratch: &mut VcacheScratch) -> usize {
+    scratch.active_verts.clear();
     for tri in indices.chunks_exact(3) {
         let (v0, v1, v2) = (tri[0], tri[1], tri[2]);
-        scratch.states[v0 as usize].valence += 1;
+        add_valence(v0, &mut scratch.live, &mut scratch.active_verts);
         if v1 != v0 {
-            scratch.states[v1 as usize].valence += 1;
+            add_valence(v1, &mut scratch.live, &mut scratch.active_verts);
         }
         if v2 != v0 && v2 != v1 {
-            scratch.states[v2 as usize].valence += 1;
+            add_valence(v2, &mut scratch.live, &mut scratch.active_verts);
         }
+    }
+    if scratch.active_verts.is_empty() {
+        return usize::MAX;
     }
 
     let mut total_refs = 0u32;
-    let mut first_active = usize::MAX;
-    for (idx, state) in scratch.states.iter_mut().enumerate() {
-        let val = state.valence;
-        state.offset = total_refs;
-        state.end = total_refs;
-        state.cache_time = 0;
-        if val > 0 && first_active == usize::MAX {
-            first_active = idx;
-        }
+    for &vert in &scratch.active_verts {
+        let vi = vert as usize;
+        let val = scratch.live[vi].valence;
+        scratch.live[vi].cache_time = 0;
+        scratch.spans[vi] = AdjSpan {
+            offset: total_refs,
+            end: total_refs,
+        };
         total_refs += val;
     }
 
     scratch.adj.resize(total_refs as usize, 0);
     for (tri_idx, tri) in indices.chunks_exact(3).enumerate() {
-        let tri_u32 = u32::try_from(tri_idx).expect("triangle count fits in u32");
+        #[allow(clippy::cast_possible_truncation)]
+        let tri_u32 = tri_idx as u32;
         let (v0, v1, v2) = (tri[0], tri[1], tri[2]);
-        let s0 = &mut scratch.states[v0 as usize];
+        let s0 = &mut scratch.spans[v0 as usize];
         scratch.adj[s0.end as usize] = tri_u32;
         s0.end += 1;
         if v1 != v0 {
-            let s1 = &mut scratch.states[v1 as usize];
+            let s1 = &mut scratch.spans[v1 as usize];
             scratch.adj[s1.end as usize] = tri_u32;
             s1.end += 1;
         }
         if v2 != v0 && v2 != v1 {
-            let s2 = &mut scratch.states[v2 as usize];
+            let s2 = &mut scratch.spans[v2 as usize];
             scratch.adj[s2.end as usize] = tri_u32;
             s2.end += 1;
         }
     }
-    first_active
+    scratch.active_verts[0] as usize
 }
 
 #[inline]
@@ -131,7 +152,7 @@ fn touch_corner(
     vert: u32,
     cur_u32: u32,
     time: &mut u32,
-    states: &mut [VertexState],
+    live: &mut [LiveVertex],
     dead_end: &mut Vec<u32>,
     candidates: &mut [u32; MAX_CANDIDATES],
     cand_len: &mut usize,
@@ -139,7 +160,7 @@ fn touch_corner(
     if vert == cur_u32 {
         return;
     }
-    let state = &mut states[vert as usize];
+    let state = &mut live[vert as usize];
     let missed = time.wrapping_sub(state.cache_time) > CACHE_SIZE;
     if missed {
         state.cache_time = *time;
@@ -161,13 +182,13 @@ fn pick_next_vertex(
     candidates: &[u32],
     time: u32,
     scratch: &mut VcacheScratch,
-    scan_vert: &mut usize,
+    scan_pos: &mut usize,
 ) -> usize {
     let mut best_vert = usize::MAX;
     let mut best_prio = 0u32;
     for &vert in candidates {
         let vi = vert as usize;
-        let state = scratch.states[vi];
+        let state = scratch.live[vi];
         if state.valence == 0 {
             continue;
         }
@@ -187,15 +208,15 @@ fn pick_next_vertex(
     }
     while let Some(vert) = scratch.dead_end.pop() {
         let vi = vert as usize;
-        if scratch.states[vi].valence > 0 {
+        if scratch.live[vi].valence > 0 {
             return vi;
         }
     }
-    let len = scratch.states.len();
-    while *scan_vert < len {
-        let vi = *scan_vert;
-        *scan_vert += 1;
-        if scratch.states[vi].valence > 0 {
+    let active_len = scratch.active_verts.len();
+    while *scan_pos < active_len {
+        let vi = scratch.active_verts[*scan_pos] as usize;
+        *scan_pos += 1;
+        if scratch.live[vi].valence > 0 {
             return vi;
         }
     }
@@ -203,7 +224,7 @@ fn pick_next_vertex(
 }
 
 fn optimize_bucket(indices: &[u32], scratch: &mut VcacheScratch, out: &mut Vec<u32>) {
-    if indices.len() < 3 {
+    if indices.len() <= 48 {
         out.extend_from_slice(indices);
         return;
     }
@@ -218,23 +239,25 @@ fn optimize_bucket(indices: &[u32], scratch: &mut VcacheScratch, out: &mut Vec<u
     scratch.dead_end.clear();
 
     let mut time = CACHE_SIZE + 1;
-    let mut scan_vert = first_active + 1;
+    let mut scan_pos = 1usize;
     let mut cur_vert = first_active;
+    let mut candidates = [0u32; MAX_CANDIDATES];
 
     while cur_vert != usize::MAX {
-        let mut candidates = [0u32; MAX_CANDIDATES];
         let mut cand_len = 0usize;
 
-        let (start, end) = {
-            let cur = &mut scratch.states[cur_vert];
+        {
+            let cur = &mut scratch.live[cur_vert];
             if time.wrapping_sub(cur.cache_time) > CACHE_SIZE {
                 cur.cache_time = time;
                 time += 1;
             }
             cur.valence = 0;
-            (cur.offset as usize, cur.end as usize)
-        };
-        let cur_u32 = u32::try_from(cur_vert).expect("vertex index fits in u32");
+        }
+        let span = scratch.spans[cur_vert];
+        let (start, end) = (span.offset as usize, span.end as usize);
+        #[allow(clippy::cast_possible_truncation)]
+        let cur_u32 = cur_vert as u32;
 
         for &tri_u32 in &scratch.adj[start..end] {
             let tri_idx = tri_u32 as usize;
@@ -253,7 +276,7 @@ fn optimize_bucket(indices: &[u32], scratch: &mut VcacheScratch, out: &mut Vec<u
                 i0,
                 cur_u32,
                 &mut time,
-                &mut scratch.states,
+                &mut scratch.live,
                 &mut scratch.dead_end,
                 &mut candidates,
                 &mut cand_len,
@@ -263,7 +286,7 @@ fn optimize_bucket(indices: &[u32], scratch: &mut VcacheScratch, out: &mut Vec<u
                     i1,
                     cur_u32,
                     &mut time,
-                    &mut scratch.states,
+                    &mut scratch.live,
                     &mut scratch.dead_end,
                     &mut candidates,
                     &mut cand_len,
@@ -274,7 +297,7 @@ fn optimize_bucket(indices: &[u32], scratch: &mut VcacheScratch, out: &mut Vec<u
                     i2,
                     cur_u32,
                     &mut time,
-                    &mut scratch.states,
+                    &mut scratch.live,
                     &mut scratch.dead_end,
                     &mut candidates,
                     &mut cand_len,
@@ -282,7 +305,7 @@ fn optimize_bucket(indices: &[u32], scratch: &mut VcacheScratch, out: &mut Vec<u
             }
         }
 
-        cur_vert = pick_next_vertex(&candidates[..cand_len], time, scratch, &mut scan_vert);
+        cur_vert = pick_next_vertex(&candidates[..cand_len], time, scratch, &mut scan_pos);
     }
 }
 
@@ -321,10 +344,6 @@ pub(crate) fn optimize_skinned_vertex_cache(
     {
         return optimize_vertex_cache(indices, vertex_count);
     }
-    if indices.iter().any(|&idx| (idx as usize) >= vertex_count) {
-        return indices.to_vec();
-    }
-
     let vert_bones: Vec<u8> = influences[..vertex_count]
         .iter()
         .map(count_active_bones)
@@ -332,9 +351,11 @@ pub(crate) fn optimize_skinned_vertex_cache(
 
     let mut counts = [0usize; 4];
     for tri in indices.chunks_exact(3) {
-        let max_b = vert_bones[tri[0] as usize]
-            .max(vert_bones[tri[1] as usize])
-            .max(vert_bones[tri[2] as usize]);
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= vertex_count || i1 >= vertex_count || i2 >= vertex_count {
+            return indices.to_vec();
+        }
+        let max_b = vert_bones[i0].max(vert_bones[i1]).max(vert_bones[i2]);
         counts[usize::from(max_b - 1)] += 3;
     }
 
@@ -343,20 +364,34 @@ pub(crate) fn optimize_skinned_vertex_cache(
         return optimize_vertex_cache(indices, vertex_count);
     }
 
-    let mut buckets: [Vec<u32>; 4] = counts.map(Vec::with_capacity);
+    let mut starts = [0usize; 4];
+    let mut cursor = 0usize;
+    for slot in 0..4 {
+        starts[slot] = cursor;
+        cursor += counts[slot];
+    }
+    let mut write_pos = starts;
+    let mut packed_buckets = vec![0u32; indices.len()];
     for tri in indices.chunks_exact(3) {
         let max_b = vert_bones[tri[0] as usize]
             .max(vert_bones[tri[1] as usize])
             .max(vert_bones[tri[2] as usize]);
-        buckets[usize::from(max_b - 1)].extend_from_slice(tri);
+        let slot = usize::from(max_b - 1);
+        let dst = write_pos[slot];
+        packed_buckets[dst] = tri[0];
+        packed_buckets[dst + 1] = tri[1];
+        packed_buckets[dst + 2] = tri[2];
+        write_pos[slot] = dst + 3;
     }
 
     let max_bucket = counts.into_iter().max().unwrap_or(0);
     let mut scratch = VcacheScratch::new(vertex_count, max_bucket);
     let mut out = Vec::with_capacity(indices.len());
-    for bucket in &buckets {
-        if !bucket.is_empty() {
-            optimize_bucket(bucket, &mut scratch, &mut out);
+    for slot in 0..4 {
+        let len = counts[slot];
+        if len > 0 {
+            let begin = starts[slot];
+            optimize_bucket(&packed_buckets[begin..begin + len], &mut scratch, &mut out);
         }
     }
     out
@@ -369,97 +404,96 @@ pub(crate) fn optimize_skinned_vertex_cache(
 pub(crate) fn optimize_vertex_fetch(indices: &mut [u32], vertex_count: usize) -> Vec<usize> {
     let mut old_to_new = vec![u32::MAX; vertex_count];
     let mut new_to_old = Vec::with_capacity(vertex_count);
+    let mut next_id = 0u32;
 
     for idx in indices.iter_mut() {
         let old = *idx as usize;
         if old < vertex_count {
             let slot = &mut old_to_new[old];
             if *slot == u32::MAX {
-                *slot = u32::try_from(new_to_old.len()).expect("vertex count fits in u32");
+                *slot = next_id;
+                next_id += 1;
                 new_to_old.push(old);
             }
             *idx = *slot;
         }
     }
 
-    for (old, &mapped) in old_to_new.iter().enumerate() {
-        if mapped == u32::MAX {
-            new_to_old.push(old);
+    if new_to_old.len() < vertex_count {
+        for (old, &mapped) in old_to_new.iter().enumerate() {
+            if mapped == u32::MAX {
+                new_to_old.push(old);
+            }
         }
     }
 
     new_to_old
 }
 
-/// Normalize weights, sort `(joint, weight)` descending, map active joints via
-/// `remap`, and quantize weights to `u16` summing to exactly `65535` with
-/// `weights[k] == 0` iff the original weight was `0`.
-/// Returns `(packed_vertex, active_count)` where `active_count` is in `1..=4`.
-#[must_use]
-pub(crate) fn pack_skin_vertex(
-    vertex: &Vertex,
-    inf: &Influence,
-    remap: &[u8],
-) -> (CompactSkinVertex, u8) {
-    let mut pairs = [0usize, 1, 2, 3].map(|slot| {
-        let weight = if inf.weights[slot] > 0.0 && inf.weights[slot].is_finite() {
-            inf.weights[slot]
-        } else {
-            0.0
-        };
-        (inf.joints[slot], weight)
-    });
-    pairs.sort_by(|lhs, rhs| rhs.1.total_cmp(&lhs.1));
-
-    let active = pairs
-        .iter()
-        .take_while(|&&(_, weight)| weight > 0.0)
-        .count();
-    if active == 0 {
-        let j0 = remap.get(usize::from(pairs[0].0)).copied().unwrap_or(0);
-        return (
-            CompactSkinVertex {
-                position: vertex.position,
-                uv: vertex.uv,
-                joints: [j0; 4],
-                weights: [65_535, 0, 0, 0],
-            },
-            1,
-        );
+#[inline]
+fn sort_pairs_desc(pairs: &mut [(u16, f32); 4]) {
+    // Optimal 5-comparator sorting network for 4 elements (zero slice::sort overhead).
+    if pairs[0].1 < pairs[1].1 {
+        pairs.swap(0, 1);
     }
+    if pairs[2].1 < pairs[3].1 {
+        pairs.swap(2, 3);
+    }
+    if pairs[0].1 < pairs[2].1 {
+        pairs.swap(0, 2);
+    }
+    if pairs[1].1 < pairs[3].1 {
+        pairs.swap(1, 3);
+    }
+    if pairs[1].1 < pairs[2].1 {
+        pairs.swap(1, 2);
+    }
+}
 
-    let sum: f32 = pairs[..active].iter().map(|&(_, weight)| weight).sum();
-    let inv_sum = 1.0 / sum;
+#[inline]
+fn quantize_multi_weights(pairs: &[(u16, f32); 4], active: usize) -> [u16; 4] {
+    let mut sum = 0.0f32;
+    for &(_, weight) in &pairs[..active] {
+        sum += weight;
+    }
+    let scale = 65_535.0 / sum;
 
-    let mut scaled = [0.0f32; 4];
+    let mut fracs = [-1.0f32; 4];
     let mut quant = [0u32; 4];
     let mut q_sum = 0u32;
     for idx in 0..active {
-        let scaled_val = (pairs[idx].1 * inv_sum * 65_535.0).clamp(0.0, 65_535.0);
-        scaled[idx] = scaled_val;
+        let scaled_val = (pairs[idx].1 * scale).clamp(0.0, 65_535.0);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let quantized = (scaled_val.floor() as u32).max(1);
+        let quantized = (scaled_val as u32).max(1);
+        #[allow(clippy::cast_precision_loss)]
+        {
+            fracs[idx] = scaled_val - quantized as f32;
+        }
         quant[idx] = quantized;
         q_sum += quantized;
     }
 
     if q_sum < 65_535 {
         let mut rem = (65_535 - q_sum) as usize;
-        let mut order = [0usize, 1, 2, 3];
-        order[..active].sort_by(|&lhs, &rhs| {
-            #[allow(clippy::cast_precision_loss)]
-            let frac_lhs = scaled[lhs] - quant[lhs] as f32;
-            #[allow(clippy::cast_precision_loss)]
-            let frac_rhs = scaled[rhs] - quant[rhs] as f32;
-            frac_rhs.total_cmp(&frac_lhs).then_with(|| lhs.cmp(&rhs))
-        });
         let take = rem.min(active);
-        for &idx in &order[..take] {
-            quant[idx] += 1;
+        for _ in 0..take {
+            let mut best = 0usize;
+            let mut best_frac = fracs[0];
+            for (idx, &frac) in fracs[..active].iter().enumerate().skip(1) {
+                if frac > best_frac {
+                    best_frac = frac;
+                    best = idx;
+                }
+            }
+            quant[best] += 1;
+            fracs[best] = -2.0;
             rem -= 1;
         }
         if rem > 0 {
-            quant[0] += u32::try_from(rem).expect("remainder fits in u32");
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                quant[0] += rem as u32;
+            }
         }
     } else if q_sum > 65_535 {
         let excess = q_sum - 65_535;
@@ -472,12 +506,108 @@ pub(crate) fn pack_skin_vertex(
         }
     }
 
+    #[allow(clippy::cast_possible_truncation)]
+    [
+        quant[0] as u16,
+        quant[1] as u16,
+        quant[2] as u16,
+        quant[3] as u16,
+    ]
+}
+
+/// Normalize weights, sort `(joint, weight)` descending, map active joints via
+/// `remap`, and quantize weights to `u16` summing to exactly `65535` with
+/// `weights[k] == 0` iff the original weight was `0`.
+/// Returns `(packed_vertex, active_count)` where `active_count` is in `1..=4`.
+#[inline]
+#[must_use]
+pub(crate) fn pack_skin_vertex(
+    vertex: &Vertex,
+    inf: &Influence,
+    remap: &[u8],
+) -> (CompactSkinVertex, u8) {
+    let [w0, w1, w2, w3] = inf
+        .weights
+        .map(|w| if w > 0.0 && w.is_finite() { w } else { 0.0 });
+
+    // Fast path for 1-bone vertices (~40% of rigged characters): zero sort, zero div.
+    if w1 == 0.0 && w2 == 0.0 && w3 == 0.0 {
+        let j0 = if w0 > 0.0 {
+            remap[usize::from(inf.joints[0])]
+        } else {
+            remap.get(usize::from(inf.joints[0])).copied().unwrap_or(0)
+        };
+        return (
+            CompactSkinVertex {
+                position: vertex.position,
+                uv: vertex.uv,
+                joints: [j0; 4],
+                weights: [65_535, 0, 0, 0],
+            },
+            1,
+        );
+    }
+
+    // Fast path for 2-bone vertices in slots 0..2 (~35% of rigged characters).
+    if w0 > 0.0 && w1 > 0.0 && w2 == 0.0 && w3 == 0.0 {
+        let (hi_j, hi_w, lo_j, lo_w) = if w0 >= w1 {
+            (inf.joints[0], w0, inf.joints[1], w1)
+        } else {
+            (inf.joints[1], w1, inf.joints[0], w0)
+        };
+        let mj0 = remap[usize::from(hi_j)];
+        let mj1 = remap[usize::from(lo_j)];
+        let norm0 = (hi_w / (hi_w + lo_w) * 65_535.0).clamp(0.0, 65_535.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let q0 = ((norm0 + 0.5) as u32).clamp(32_768, 65_534);
+        let q1 = 65_535 - q0;
+        #[allow(clippy::cast_possible_truncation)]
+        return (
+            CompactSkinVertex {
+                position: vertex.position,
+                uv: vertex.uv,
+                joints: [mj0, mj1, mj0, mj0],
+                weights: [q0 as u16, q1 as u16, 0, 0],
+            },
+            2,
+        );
+    }
+
+    let mut pairs = [
+        (inf.joints[0], w0),
+        (inf.joints[1], w1),
+        (inf.joints[2], w2),
+        (inf.joints[3], w3),
+    ];
+    sort_pairs_desc(&mut pairs);
+
+    let active = pairs
+        .iter()
+        .take_while(|&&(_, weight)| weight > 0.0)
+        .count();
+    if active <= 1 {
+        let j0 = if active == 1 {
+            remap[usize::from(pairs[0].0)]
+        } else {
+            remap.get(usize::from(pairs[0].0)).copied().unwrap_or(0)
+        };
+        return (
+            CompactSkinVertex {
+                position: vertex.position,
+                uv: vertex.uv,
+                joints: [j0; 4],
+                weights: [65_535, 0, 0, 0],
+            },
+            1,
+        );
+    }
+
+    let weights = quantize_multi_weights(&pairs, active);
     let first_joint = remap[usize::from(pairs[0].0)];
     let mut joints = [first_joint; 4];
     for idx in 0..active {
         joints[idx] = remap[usize::from(pairs[idx].0)];
     }
-    let weights = quant.map(|val| u16::try_from(val).expect("quantized weight fits in u16"));
     let active_u8 = u8::try_from(active).expect("active count in 1..=4");
     (
         CompactSkinVertex {

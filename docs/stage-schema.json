@@ -47,7 +47,23 @@
     },
     "MaterialPreset": {
       "type": "string",
-      "enum": ["matte", "metal", "gold", "chrome", "clay", "unlit", "glass", "emissive"]
+      "enum": [
+        "matte",
+        "metal",
+        "gold",
+        "chrome",
+        "clay",
+        "unlit",
+        "glass",
+        "emissive",
+        "brushed_titanium",
+        "matte_clay",
+        "anodized_dark",
+        "obsidian",
+        "ceramic",
+        "neon_cyan",
+        "neon_amber"
+      ]
     },
     "ColorInput": {
       "description": "sRGB hex string (#rgb, #rgba, #rrggbb, #rrggbbaa), 24-bit integer, or [r,g,b(,a)] array.",
@@ -107,7 +123,22 @@
     },
     "ShapeSpec": {
       "oneOf": [
-        { "type": "string", "enum": ["box", "plane", "sphere", "cylinder", "capsule", "torus"] },
+        {
+          "type": "string",
+          "enum": [
+            "box",
+            "plane",
+            "sphere",
+            "cylinder",
+            "capsule",
+            "torus",
+            "cone",
+            "grid",
+            "ring",
+            "octahedron",
+            "icosahedron"
+          ]
+        },
         {
           "type": "object",
           "required": ["type"],
@@ -202,6 +233,71 @@
             "major_segments": { "type": "integer", "minimum": 3, "maximum": 256 },
             "minorSegments": { "type": "integer", "minimum": 3, "maximum": 256 },
             "minor_segments": { "type": "integer", "minimum": 3, "maximum": 256 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "cone" },
+            "radius": { "type": "number", "exclusiveMinimum": 0 },
+            "height": { "type": "number", "exclusiveMinimum": 0 },
+            "segments": { "type": "integer", "minimum": 3, "maximum": 256 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "grid" },
+            "size": {
+              "oneOf": [
+                { "type": "number", "exclusiveMinimum": 0 },
+                {
+                  "type": "array",
+                  "items": { "type": "number", "exclusiveMinimum": 0 },
+                  "minItems": 2,
+                  "maxItems": 2
+                }
+              ]
+            },
+            "width": { "type": "number", "exclusiveMinimum": 0 },
+            "depth": { "type": "number", "exclusiveMinimum": 0 },
+            "divisions": { "type": "integer", "minimum": 1, "maximum": 256 },
+            "divs": { "type": "integer", "minimum": 1, "maximum": 256 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "ring" },
+            "innerRadius": { "type": "number", "exclusiveMinimum": 0 },
+            "inner_radius": { "type": "number", "exclusiveMinimum": 0 },
+            "outerRadius": { "type": "number", "exclusiveMinimum": 0 },
+            "outer_radius": { "type": "number", "exclusiveMinimum": 0 },
+            "segments": { "type": "integer", "minimum": 3, "maximum": 256 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "octahedron" },
+            "radius": { "type": "number", "exclusiveMinimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "icosahedron" },
+            "radius": { "type": "number", "exclusiveMinimum": 0 }
           }
         }
       ]
@@ -408,6 +504,26 @@
           "required": ["op", "id"],
           "additionalProperties": false,
           "properties": {
+            "op": { "enum": ["align_y0", "alignY0"] },
+            "id": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "id", "target"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["snap_to", "snapTo"] },
+            "id": { "type": "string", "minLength": 1 },
+            "target": { "type": "string", "minLength": 1 },
+            "side": { "type": "string", "enum": ["top", "bottom", "left", "right", "front", "back"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "id"],
+          "additionalProperties": false,
+          "properties": {
             "op": { "const": "remove" },
             "id": { "type": "string", "minLength": 1 }
           }
@@ -417,6 +533,74 @@
     "StageOpList": {
       "type": "array",
       "items": { "$ref": "#/$defs/StageOp" }
+    },
+    "TopologyReport": {
+      "type": "object",
+      "required": [
+        "vertices",
+        "triangles",
+        "edges",
+        "boundaryEdges",
+        "nonManifoldEdges",
+        "degenerateTriangles",
+        "watertight",
+        "signedVolume",
+        "boundsMin",
+        "boundsMax",
+        "centroid"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "vertices": { "type": "integer", "minimum": 0 },
+        "triangles": { "type": "integer", "minimum": 0 },
+        "edges": { "type": "integer", "minimum": 0 },
+        "boundaryEdges": { "type": "integer", "minimum": 0 },
+        "nonManifoldEdges": { "type": "integer", "minimum": 0 },
+        "degenerateTriangles": { "type": "integer", "minimum": 0 },
+        "watertight": { "type": "boolean" },
+        "signedVolume": { "type": "number" },
+        "boundsMin": { "$ref": "#/$defs/Vec3" },
+        "boundsMax": { "$ref": "#/$defs/Vec3" },
+        "centroid": { "$ref": "#/$defs/Vec3" }
+      }
+    },
+    "OracleCheck": {
+      "type": "object",
+      "required": ["name", "pass", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "enum": [
+            "non_empty",
+            "finite_geometry",
+            "framing_in_view",
+            "framing_unclipped",
+            "coverage_band",
+            "exposure_ok",
+            "contrast_ok",
+            "ground_contact",
+            "manifold_clean"
+          ]
+        },
+        "pass": { "type": "boolean" },
+        "message": { "type": "string" },
+        "hint": { "oneOf": [{ "type": "string" }, { "type": "null" }] }
+      }
+    },
+    "OracleReport": {
+      "type": "object",
+      "required": ["pass", "strict", "passed", "total", "checks"],
+      "properties": {
+        "pass": { "type": "boolean" },
+        "strict": { "type": "boolean" },
+        "passed": { "type": "integer", "minimum": 0 },
+        "total": { "type": "integer", "minimum": 1 },
+        "checks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/OracleCheck" }
+        }
+      }
     }
   }
 }

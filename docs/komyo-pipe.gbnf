@@ -1,0 +1,198 @@
+# Komyo-Pipe DSL Formal Grammar (GBNF for constrained LLM decoding)
+# Declarative 3D staging pipeline language for the Komyo engine.
+# Coordinates: right-handed, +Y up, +Z toward viewer, YXZ Euler degrees by default.
+
+root ::= (line-item newline)* last-line?
+
+line-item ::= hws (stmt-list hws)? comment?
+
+last-line ::=
+    hws stmt-list hws comment?
+  | hws comment
+
+stmt-list ::= stmt (hws ";" hws stmt)* (hws ";")?
+
+stmt ::=
+    binding-stmt
+  | camera-pipe-stmt
+  | frame-call
+  | light-call
+  | assert-call
+  | viewport-call
+  | entity-pipe
+
+binding-stmt ::= ident hws "=" hws entity-pipe
+
+entity-pipe ::= entity-head (pipe-sep entity-verb)*
+
+pipe-sep ::= hws (newline hws)* "|" hws (newline hws)*
+
+entity-head ::=
+    primitive-call
+  | load-call
+  | clone-call
+  | ident
+
+primitive-call ::=
+    ("box" | "sphere" | "cylinder" | "capsule" | "cone" | "torus"
+   | "plane" | "grid" | "ring" | "octahedron" | "icosahedron")
+    hws "(" arg-list? ")"
+
+load-call ::= "load" hws "(" arg-list ")"
+clone-call ::= "clone" hws "(" arg-list ")"
+
+entity-verb ::=
+    mat-call
+  | place-call
+  | rot-call
+  | scale-call
+  | align-y0-call
+  | snap-to-call
+  | look-at-call
+  | array-call
+  | scatter-call
+  | weld-call
+  | recompute-normals-call
+  | center-call
+  | normalize-scale-call
+  | check-manifold-call
+  | play-call
+
+mat-call ::= "mat" hws "(" mat-arg-list? ")"
+mat-arg-list ::= mat-arg (ws "," ws mat-arg)* (ws ",")?
+mat-arg ::=
+    mat-preset-str
+  | mat-kwarg
+  | arg
+
+mat-preset-str ::=
+    "\"" mat-preset-name "\""
+  | mat-preset-name
+
+mat-preset-name ::=
+    "brushed_titanium"
+  | "matte_clay"
+  | "anodized_dark"
+  | "gold"
+  | "chrome"
+  | "glass"
+  | "obsidian"
+  | "ceramic"
+  | "neon_cyan"
+  | "neon_amber"
+  | "matte"
+  | "metal"
+  | "clay"
+  | "unlit"
+  | "emissive"
+
+mat-kwarg ::=
+    ("color" | "emissive") hws "=" hws (hex-color | string | tuple | array-lit)
+  | ("metal" | "metallic" | "rough" | "roughness" | "alpha" | "opacity" | "strength" | "emissive_strength") hws "=" hws number
+  | ("double_sided" | "unlit" | "blend") hws "=" hws bool
+  | ("preset" | "name") hws "=" hws (string | ident)
+
+place-call ::= ("place" | "at" | "move") hws "(" arg-list ")"
+rot-call ::= "rot" hws "(" arg-list ")"
+scale-call ::= "scale" hws "(" arg-list ")"
+align-y0-call ::= "align_y0" hws "(" ws ")"
+snap-to-call ::= "snap_to" hws "(" snap-arg-list ")"
+snap-arg-list ::= snap-arg (ws "," ws snap-arg)* (ws ",")?
+snap-arg ::=
+    "side" hws "=" hws (("\"" side-name "\"") | side-name)
+  | arg
+side-name ::= "top" | "bottom" | "left" | "right" | "front" | "back"
+
+look-at-call ::= "look_at" hws "(" arg-list ")"
+array-call ::= "array" hws "(" arg-list ")"
+scatter-call ::= "scatter" hws "(" arg-list ")"
+weld-call ::= "weld" hws "(" arg-list? ")"
+recompute-normals-call ::= "recompute_normals" hws "(" ws ")"
+center-call ::= "center" hws "(" ws ")"
+normalize-scale-call ::= "normalize_scale" hws "(" arg-list? ")"
+check-manifold-call ::= "check_manifold" hws "(" ws ")"
+play-call ::= "play" hws "(" arg-list ")"
+
+camera-pipe-stmt ::= camera-call (pipe-sep frame-call)*
+camera-call ::= "camera" hws "(" arg-list? ")"
+frame-call ::= "frame" hws "(" arg-list? ")"
+viewport-call ::= "viewport" hws "(" arg-list ")"
+
+light-call ::= "light" hws "(" ws (("\"" light-preset "\"") | light-preset | ("preset" hws "=" hws (("\"" light-preset "\"") | light-preset))) ws ")"
+light-preset ::= "studio" | "sunset" | "moon" | "ink"
+
+assert-call ::= "assert" hws "(" ws assert-expr (ws ("," | "&&") ws assert-expr)* (ws ",")? ws ")"
+
+assert-expr ::=
+    "!" ws assert-atom
+  | assert-atom (hws comp-op hws assert-rhs)?
+
+assert-atom ::=
+    assert-pred hws "(" arg-list? ")"
+
+assert-pred ::=
+    "in_view"
+  | "clipped"
+  | "behind_camera"
+  | "grounded"
+  | "watertight"
+  | "manifold"
+  | "exists"
+  | "healthy"
+  | "coverage"
+  | "coverage_pct"
+  | "triangles"
+  | "vertices"
+  | "boundary_edges"
+  | "non_manifold_edges"
+  | "min_y"
+  | "max_y"
+  | "height"
+  | "width"
+  | "depth"
+  | "distance"
+  | "volume"
+  | "entities"
+
+comp-op ::= "==" | "!=" | ">=" | "<=" | ">" | "<"
+
+assert-rhs ::= bool | number | assert-atom
+
+arg-list ::= ws arg (ws "," ws arg)* (ws ",")? ws
+
+arg ::= kwarg | value
+kwarg ::= ident hws "=" hws value
+
+value ::=
+    hex-color
+  | string
+  | bool
+  | number
+  | tuple
+  | array-lit
+  | ident
+
+tuple ::= "(" ws value (ws "," ws value)* (ws ",")? ws ")"
+array-lit ::= "[" ws value (ws "," ws value)* (ws ",")? ws "]"
+
+bool ::= "true" | "false"
+
+hex-color ::=
+    "#" hex-digit hex-digit hex-digit hex-digit hex-digit hex-digit hex-digit hex-digit
+  | "#" hex-digit hex-digit hex-digit hex-digit hex-digit hex-digit
+  | "#" hex-digit hex-digit hex-digit
+
+hex-digit ::= [0-9a-fA-F]
+
+number ::= ("-" | "+")? ([0-9]+ ("." [0-9]+)? | "." [0-9]+) ([eE] ("-" | "+")? [0-9]+)?
+
+string ::= "\"" string-char* "\""
+string-char ::= [^"\\\r\n] | "\\" ["\\/bfnrt]
+
+ident ::= [a-zA-Z_] [a-zA-Z0-9_]*
+
+comment ::= ("#" | "//") [^\r\n]*
+
+hws ::= [ \t]*
+ws ::= [ \t\r\n]*
+newline ::= "\r"? "\n"

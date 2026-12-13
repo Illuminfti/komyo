@@ -6,6 +6,8 @@ use crate::{
 use wasm_bindgen::prelude::*;
 use wgpu::{CurrentSurfaceTexture as Current, SurfaceConfiguration};
 
+const TRANSFORM_CACHE_MAX_FLOATS: usize = 8192;
+
 fn error(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
 }
@@ -115,6 +117,9 @@ async fn create_webgpu(
         label: "WebGPU",
         showcase_pending: true,
         scratch_f32: Vec::new(),
+        prev_transforms: Vec::new(),
+        transforms_cached: false,
+        last_view: None,
     })
 }
 
@@ -124,6 +129,9 @@ pub struct Viewer {
     label: &'static str,
     showcase_pending: bool,
     scratch_f32: Vec<f32>,
+    prev_transforms: Vec<f32>,
+    transforms_cached: bool,
+    last_view: Option<([u32; 19], View)>,
 }
 #[wasm_bindgen]
 impl Viewer {
@@ -150,6 +158,9 @@ impl Viewer {
                 label: "WebGL 2",
                 showcase_pending: true,
                 scratch_f32: Vec::new(),
+                prev_transforms: Vec::new(),
+                transforms_cached: false,
+                last_view: None,
             })
         }
         #[cfg(not(feature = "webgl"))]
@@ -185,6 +196,7 @@ impl Viewer {
             Backend::WebGl2(gpu) => gpu.mount(world).map_err(error)?,
         }
         self.showcase_pending = false;
+        self.transforms_cached = false;
         Ok(())
     }
     #[wasm_bindgen(js_name=poseActor)]
@@ -195,19 +207,23 @@ impl Viewer {
     ) -> Result<(), JsValue> {
         let data = copy_f32(&mut self.scratch_f32, rotations);
         match &mut self.backend {
-            Backend::WebGpu { gpu, .. } => gpu.pose_actor(id, data).map_err(error),
+            Backend::WebGpu { gpu, .. } => gpu.pose_actor(id, data).map_err(error)?,
             #[cfg(feature = "webgl")]
-            Backend::WebGl2(gpu) => gpu.pose_actor(id, data).map_err(error),
+            Backend::WebGl2(gpu) => gpu.pose_actor(id, data).map_err(error)?,
         }
+        self.transforms_cached = false;
+        Ok(())
     }
     #[wasm_bindgen(js_name=moveActor)]
     pub fn move_actor(&mut self, id: usize, root: &js_sys::Float32Array) -> Result<(), JsValue> {
         let root = matrix_js(root)?;
         match &mut self.backend {
-            Backend::WebGpu { gpu, .. } => gpu.move_actor(id, root).map_err(error),
+            Backend::WebGpu { gpu, .. } => gpu.move_actor(id, root).map_err(error)?,
             #[cfg(feature = "webgl")]
-            Backend::WebGl2(gpu) => gpu.move_actor(id, root).map_err(error),
+            Backend::WebGl2(gpu) => gpu.move_actor(id, root).map_err(error)?,
         }
+        self.transforms_cached = false;
+        Ok(())
     }
     pub fn showcase(&mut self) -> Result<(), JsValue> {
         let (scene, animation) = showcase_with_motion();
@@ -223,6 +239,7 @@ impl Viewer {
             }
         }
         self.showcase_pending = false;
+        self.transforms_cached = false;
         Ok(())
     }
     pub fn upload(
@@ -234,16 +251,35 @@ impl Viewer {
         matrices: &[f32],
     ) -> Result<(), JsValue> {
         self.load_scene(from_streams(layout, vertices, indices, rgba, matrices).map_err(error)?)
-            .map_err(error)
+            .map_err(error)?;
+        if matrices.len() <= TRANSFORM_CACHE_MAX_FLOATS {
+            self.prev_transforms.clear();
+            self.prev_transforms.extend_from_slice(matrices);
+            self.transforms_cached = true;
+        }
+        Ok(())
     }
     #[wasm_bindgen(js_name=setTransforms)]
     pub fn set_transforms(&mut self, matrices: &js_sys::Float32Array) -> Result<(), JsValue> {
         let data = copy_f32(&mut self.scratch_f32, matrices);
-        match &mut self.backend {
-            Backend::WebGpu { gpu, .. } => gpu.set_transforms(data).map_err(error),
-            #[cfg(feature = "webgl")]
-            Backend::WebGl2(gpu) => gpu.set_transforms(data).map_err(error),
+        if self.transforms_cached
+            && bytemuck::cast_slice::<f32, u8>(data)
+                == bytemuck::cast_slice::<f32, u8>(&self.prev_transforms)
+        {
+            return Ok(());
         }
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.set_transforms(data).map_err(error)?,
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.set_transforms(data).map_err(error)?,
+        }
+        if self.scratch_f32.len() <= TRANSFORM_CACHE_MAX_FLOATS {
+            std::mem::swap(&mut self.scratch_f32, &mut self.prev_transforms);
+            self.transforms_cached = true;
+        } else {
+            self.transforms_cached = false;
+        }
+        Ok(())
     }
     #[wasm_bindgen(js_name=setVertices)]
     pub fn set_vertices(&mut self, vertices: &js_sys::Float32Array) -> Result<(), JsValue> {
@@ -323,11 +359,19 @@ impl Viewer {
         }
         let mut arr = [0.0_f32; 19];
         view.copy_to(&mut arr);
-        let view = View::new(
-            glam::Mat4::from_cols_slice(&arr[..16]),
-            glam::Vec3::from_slice(&arr[16..]),
-        )
-        .map_err(error)?;
+        let bits = arr.map(f32::to_bits);
+        let view = match self.last_view {
+            Some((prev_bits, prev_view)) if prev_bits == bits => prev_view,
+            _ => {
+                let parsed = View::new(
+                    glam::Mat4::from_cols_slice(&arr[..16]),
+                    glam::Vec3::from_slice(&arr[16..]),
+                )
+                .map_err(error)?;
+                self.last_view = Some((bits, parsed));
+                parsed
+            }
+        };
         self.ensure_showcase()?;
         self.present(
             Camera {
@@ -384,9 +428,11 @@ impl Viewer {
             Backend::WebGl2(gpu) => gpu.load(scene)?,
         }
         self.showcase_pending = false;
+        self.transforms_cached = false;
         Ok(())
     }
     pub(crate) fn apply_transforms(&mut self, matrices: &[f32]) -> anyhow::Result<()> {
+        self.transforms_cached = false;
         match &mut self.backend {
             Backend::WebGpu { gpu, .. } => gpu.set_transforms(matrices),
             #[cfg(feature = "webgl")]

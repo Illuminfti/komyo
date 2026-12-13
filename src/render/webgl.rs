@@ -19,13 +19,14 @@ use super::meshopt::{
     CompactSkinVertex, compact_active_joints, compact_actor_joints, optimize_skinned_vertex_cache,
     optimize_vertex_fetch, pack_skin_vertex,
 };
-use super::plan::{Plan, Pose};
+use super::plan::{Plan, Pose, fast_affine_raw};
 use super::webgl_shaders::ProgramKind;
 use super::{Camera, Frame, View, check_size};
 use crate::world::Actor;
 use crate::{Armillary, Bounds, Geometry, Material, Rig, Scene, Texture, Vertex};
 
 const SHADOW_SIZE: i32 = 1024;
+const UNMASKED_RENDERER_WEBGL: u32 = 0x9246;
 const UBO_FRAME: u32 = 0;
 const UBO_MATERIAL: u32 = 1;
 const UBO_JOINTS: u32 = 2;
@@ -487,6 +488,15 @@ fn bind_vertex_attribs(gl: &GL, vbo: &WebGlBuffer) {
     gl.vertex_attrib_pointer_with_i32(2, 2, GL::FLOAT, false, stride, 24);
     gl.enable_vertex_attrib_array(3);
     gl.vertex_attrib_pointer_with_i32(3, 4, GL::FLOAT, false, stride, 32);
+}
+
+fn bind_compact_vertex_attribs(gl: &GL, vbo: &WebGlBuffer) {
+    let stride = usize_i32(size_of::<Vertex>());
+    gl.bind_buffer(GL::ARRAY_BUFFER, Some(vbo));
+    gl.enable_vertex_attrib_array(0);
+    gl.vertex_attrib_pointer_with_i32(0, 3, GL::FLOAT, false, stride, 0);
+    gl.enable_vertex_attrib_array(2);
+    gl.vertex_attrib_pointer_with_i32(2, 2, GL::FLOAT, false, stride, 24);
 }
 
 fn bind_skin_attribs(gl: &GL, packed_vbo: &WebGlBuffer, vertex_byte_offset: i32) {
@@ -1263,6 +1273,13 @@ impl GlTargets {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstanceStream {
+    Poses,
+    WorldModels,
+    MvpModels,
+}
+
 struct Resident {
     previous: Option<Frame>,
     actors: Vec<Actor>,
@@ -1272,6 +1289,8 @@ struct Resident {
     surfaces: GlSurfaces,
     poses_vbo: Option<WebGlBuffer>,
     models_vbo: Option<WebGlBuffer>,
+    instance_stream: InstanceStream,
+    models_vbo_synced_world: bool,
     plan: Plan,
     extent: Bounds,
     animation: Option<Armillary>,
@@ -1328,6 +1347,8 @@ impl Resident {
             surfaces,
             poses_vbo: None,
             models_vbo: None,
+            instance_stream: InstanceStream::Poses,
+            models_vbo_synced_world: false,
             plan,
             extent,
             animation: None,
@@ -1420,6 +1441,18 @@ fn choose_unlit_draw(
     if plain && can_cull_or_two_sided {
         let opaque = !material.blend && material.alpha_cutoff == 0.0;
         let solid = opaque && material.base_map.is_none() && !skinned;
+        let mut flags = 0u8;
+        if !material.double_sided && front {
+            flags |= DRAW_CULL;
+        }
+        if opaque && !solid && !skinned && gl_mat.identity_base_uv && gl_mat.white_base_rgb {
+            let program = if use_mvp {
+                ProgramKind::OpaqueIdRawMvp
+            } else {
+                ProgramKind::OpaqueIdRaw
+            };
+            return DrawChoice::new(program, flags | DRAW_BASE_TEX);
+        }
         let program = match (solid, opaque, skinned, use_mvp) {
             (true, _, _, true) => ProgramKind::OpaqueSolidMvp,
             (true, _, _, false) => ProgramKind::OpaqueSolid,
@@ -1432,10 +1465,7 @@ fn choose_unlit_draw(
             (false, false, true, true) => ProgramKind::SkinCutoutMvp,
             (false, false, true, false) => ProgramKind::SkinCutout,
         };
-        let mut flags = DRAW_MAT_UBO;
-        if !material.double_sided && front {
-            flags |= DRAW_CULL;
-        }
+        flags |= DRAW_MAT_UBO;
         if !solid {
             flags |= DRAW_BASE_TEX;
         }
@@ -1601,14 +1631,112 @@ fn create_context(canvas: &HtmlCanvasElement) -> Result<GL> {
         .map_err(|_| anyhow!("canvas returned a non-WebGL2 context"))
 }
 
+fn detect_software_gl(gl: &GL) -> bool {
+    let renderer = if gl
+        .get_extension("WEBGL_debug_renderer_info")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        gl.get_parameter(UNMASKED_RENDERER_WEBGL)
+            .ok()
+            .and_then(|v| v.as_string())
+    } else {
+        None
+    }
+    .or_else(|| {
+        gl.get_parameter(GL::RENDERER)
+            .ok()
+            .and_then(|v| v.as_string())
+    });
+    renderer.is_some_and(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower.contains("swiftshader")
+            || lower.contains("llvmpipe")
+            || lower.contains("software")
+            || lower.contains("lavapipe")
+            || lower.contains("softpipe")
+    })
+}
+
+fn upload_instance_stream(gl: &GL, c: &mut Resident, direct_raw: bool) -> Result<()> {
+    if direct_raw {
+        if c.models_vbo.is_none() {
+            let bytes = c.scene.instances.len().max(1) * size_of::<Mat4>();
+            c.models_vbo = Some(create_buffer_sized(
+                gl,
+                GL::ARRAY_BUFFER,
+                bytes,
+                GL::DYNAMIC_DRAW,
+            )?);
+        }
+        if !c.models_vbo_synced_world
+            && let Some(vbo) = &c.models_vbo
+        {
+            gl.bind_buffer(GL::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_sub_data_with_i32_and_u8_array(
+                GL::ARRAY_BUFFER,
+                0,
+                bytemuck::cast_slice(&c.plan.single_models),
+            );
+            c.models_vbo_synced_world = true;
+        }
+        c.instance_stream = InstanceStream::WorldModels;
+    } else if c.plan.use_compact_models() {
+        if c.models_vbo.is_none() {
+            let bytes = c.scene.instances.len().max(1) * size_of::<Mat4>();
+            c.models_vbo = Some(create_buffer_sized(
+                gl,
+                GL::ARRAY_BUFFER,
+                bytes,
+                GL::DYNAMIC_DRAW,
+            )?);
+        }
+        if let Some(vbo) = &c.models_vbo {
+            gl.bind_buffer(GL::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_sub_data_with_i32_and_u8_array(
+                GL::ARRAY_BUFFER,
+                0,
+                bytemuck::cast_slice(&c.plan.unlit_models),
+            );
+        }
+        c.models_vbo_synced_world = false;
+        c.instance_stream = InstanceStream::MvpModels;
+    } else if c.plan.need_poses {
+        if c.poses_vbo.is_none() {
+            let bytes = c.scene.instances.len().max(1) * size_of::<Pose>();
+            c.poses_vbo = Some(create_buffer_sized(
+                gl,
+                GL::ARRAY_BUFFER,
+                bytes,
+                GL::DYNAMIC_DRAW,
+            )?);
+        }
+        if let Some(vbo) = &c.poses_vbo {
+            gl.bind_buffer(GL::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_sub_data_with_i32_and_u8_array(
+                GL::ARRAY_BUFFER,
+                0,
+                bytemuck::cast_slice(&c.plan.poses),
+            );
+        }
+        c.instance_stream = InstanceStream::Poses;
+    } else {
+        c.instance_stream = InstanceStream::Poses;
+    }
+    Ok(())
+}
+
 pub(crate) struct WebGl2Renderer {
     gl: GL,
     size: [u32; 2],
     max_texture_size: u32,
     samples: i32,
+    is_software_gl: bool,
     state: GlState,
     programs: [Option<WebGlProgram>; ProgramKind::COUNT],
     frame_ubo: WebGlBuffer,
+    last_gl_frame: Option<Frame>,
     empty_vao: WebGlVertexArrayObject,
     empty_vao_tag: u64,
     white_tex: (WebGlTexture, u64),
@@ -1617,13 +1745,13 @@ pub(crate) struct WebGl2Renderer {
     targets: GlTargets,
     invalidate_attachments: Array,
     proj_staging: Vec<Mat4>,
-    transform_staging: Vec<Mat4>,
     content: Resident,
 }
 
 impl WebGl2Renderer {
     pub fn new(canvas: &HtmlCanvasElement, scene: Scene) -> Result<Self> {
         let gl = create_context(canvas)?;
+        let is_software_gl = detect_software_gl(&gl);
         let max_texture_size = gl
             .get_parameter(GL::MAX_TEXTURE_SIZE)
             .ok()
@@ -1702,9 +1830,11 @@ impl WebGl2Renderer {
             size,
             max_texture_size,
             samples,
+            is_software_gl,
             state,
             programs: std::array::from_fn(|_| None),
             frame_ubo,
+            last_gl_frame: None,
             empty_vao,
             empty_vao_tag,
             white_tex: (white, white_tag),
@@ -1713,7 +1843,6 @@ impl WebGl2Renderer {
             targets,
             invalidate_attachments,
             proj_staging: vec![Mat4::IDENTITY; Rig::GPU_MAX_JOINTS],
-            transform_staging: Vec::new(),
             content,
         })
     }
@@ -1788,16 +1917,20 @@ impl WebGl2Renderer {
 
     pub fn move_actor(&mut self, id: usize, root: Mat4) -> Result<()> {
         let c = &mut self.content;
+        c.plan.sync_single_models_to_scene(&mut c.scene);
         c.actors
             .get_mut(id)
             .context("unknown actor")?
             .place(&mut c.scene, root)?;
+        c.plan.refresh_bounds_fast(&c.scene);
+        c.models_vbo_synced_world = false;
         c.previous = None;
         Ok(())
     }
 
     pub fn pose_actor(&mut self, id: usize, rotations: &[f32]) -> Result<()> {
         let c = &mut self.content;
+        c.plan.sync_single_models_to_scene(&mut c.scene);
         let actor = c.actors.get_mut(id).context("unknown actor")?;
         if c.skins.active(id) {
             actor.stage_pose_gpu(&mut c.scene, rotations)?;
@@ -1862,8 +1995,10 @@ impl WebGl2Renderer {
         c.scene.materials[index] = material;
         c.previous = None;
         if plan_changed {
+            c.plan.sync_single_models_to_scene(&mut c.scene);
             let bounds = c.scene.geometries.iter().map(Geometry::bounds).collect();
             c.plan = Plan::new(&c.scene, bounds);
+            c.models_vbo_synced_world = false;
             for (actor_id, actor) in c.actors.iter().enumerate() {
                 c.skins
                     .refresh_bounds_for_actor(actor, actor_id, &mut c.plan);
@@ -1879,40 +2014,44 @@ impl WebGl2Renderer {
             "invalid matrix count"
         );
         let raw_mats: &[[f32; 16]] = bytemuck::cast_slice(matrices);
+        if c.plan.single_opaque_info().is_some() {
+            let changed = c.plan.update_single_models_validated(raw_mats)?;
+            c.animation = None;
+            if changed {
+                c.previous = None;
+                c.skins.independent = true;
+                c.models_vbo_synced_world = false;
+            }
+            return Ok(());
+        }
         let mut first_diff = None;
         for (idx, (instance, raw)) in c.scene.instances.iter().zip(raw_mats).enumerate() {
-            let matrix = Mat4::from_cols_array(raw);
-            if matrix != instance.transform {
-                ensure!(crate::affine(matrix), "invalid matrix stream");
-                first_diff = Some((idx, matrix));
+            if bytemuck::bytes_of(&instance.transform) != bytemuck::bytes_of(raw) {
+                first_diff = Some(idx);
                 break;
             }
         }
-        c.animation = None;
-        let Some((start, first_mat)) = first_diff else {
+        let Some(start) = first_diff else {
+            c.animation = None;
             return Ok(());
         };
-        self.transform_staging.clear();
-        self.transform_staging.reserve(raw_mats.len() - start);
-        self.transform_staging.push(first_mat);
-        for (instance, raw) in c.scene.instances[start + 1..]
-            .iter()
-            .zip(&raw_mats[start + 1..])
-        {
-            let matrix = Mat4::from_cols_array(raw);
-            if matrix != instance.transform {
-                ensure!(crate::affine(matrix), "invalid matrix stream");
-            }
-            self.transform_staging.push(matrix);
+        let mut all_front = start == 0;
+        for raw in &raw_mats[start..] {
+            let (valid, front) = fast_affine_raw(raw);
+            ensure!(valid, "invalid matrix stream");
+            all_front &= front;
         }
+        c.animation = None;
         c.previous = None;
         c.skins.independent = true;
-        for (instance, &matrix) in c.scene.instances[start..]
+        for (instance, raw) in c.scene.instances[start..]
             .iter_mut()
-            .zip(&self.transform_staging)
+            .zip(&raw_mats[start..])
         {
-            instance.transform = matrix;
+            instance.transform = Mat4::from_cols_array(raw);
         }
+        let front_hint = (start == 0).then_some(all_front);
+        c.plan.refresh_bounds_fast_with_front(&c.scene, front_hint);
         Ok(())
     }
 
@@ -1967,7 +2106,9 @@ impl WebGl2Renderer {
                 mesh.reordered = false;
             }
         }
+        c.plan.sync_single_models_to_scene(&mut c.scene);
         c.plan.refresh_bounds(&c.scene);
+        c.models_vbo_synced_world = false;
         c.previous = None;
         self.state.invalidate_scene_bindings();
         Ok(())
@@ -1975,7 +2116,12 @@ impl WebGl2Renderer {
 
     pub fn render_from(&mut self, camera: Camera, seconds: f32, view: Option<View>) -> Result<()> {
         if let Some(motion) = &self.content.animation {
+            self.content
+                .plan
+                .sync_single_models_to_scene(&mut self.content.scene);
             motion.pose(&mut self.content.scene, seconds);
+            self.content.plan.refresh_bounds_fast(&self.content.scene);
+            self.content.models_vbo_synced_world = false;
             self.content.previous = None;
         }
         let mut frame = Frame::new(
@@ -2034,13 +2180,16 @@ impl WebGl2Renderer {
 
         let mut gl_frame = frame;
         gl_frame.view_proj = gl_vp.to_cols_array_2d();
-        self.gl
-            .bind_buffer(GL::UNIFORM_BUFFER, Some(&self.frame_ubo));
-        self.gl.buffer_sub_data_with_i32_and_u8_array(
-            GL::UNIFORM_BUFFER,
-            0,
-            bytemuck::bytes_of(&gl_frame),
-        );
+        if self.last_gl_frame != Some(gl_frame) {
+            self.gl
+                .bind_buffer(GL::UNIFORM_BUFFER, Some(&self.frame_ubo));
+            self.gl.buffer_sub_data_with_i32_and_u8_array(
+                GL::UNIFORM_BUFFER,
+                0,
+                bytemuck::bytes_of(&gl_frame),
+            );
+            self.last_gl_frame = Some(gl_frame);
+        }
 
         let eye = Vec3::new(frame.eye[0], frame.eye[1], frame.eye[2]);
         let projected_geoms: &[bool] =
@@ -2050,52 +2199,26 @@ impl WebGl2Renderer {
                 &c.skins.projected_geoms
             };
         let force_normals = camera.light == 3 || camera.wireframe;
-        c.plan.collect_compact_mvp(
-            &c.scene,
-            wgpu_vp,
-            gl_vp,
-            eye,
-            projected_geoms,
-            force_normals,
-        );
+        let direct_raw =
+            if c.plan
+                .can_collect_single_unlit(&c.scene, projected_geoms, force_normals)
+            {
+                c.plan
+                    .collect_single_unlit(&c.scene, wgpu_vp, gl_vp, self.is_software_gl)
+            } else {
+                c.plan.sync_single_models_to_scene(&mut c.scene);
+                c.plan.collect_compact_mvp(
+                    &c.scene,
+                    wgpu_vp,
+                    gl_vp,
+                    eye,
+                    projected_geoms,
+                    force_normals,
+                );
+                false
+            };
 
-        if c.plan.use_compact_models() {
-            if c.models_vbo.is_none() {
-                let bytes = c.scene.instances.len().max(1) * size_of::<Mat4>();
-                c.models_vbo = Some(create_buffer_sized(
-                    &self.gl,
-                    GL::ARRAY_BUFFER,
-                    bytes,
-                    GL::DYNAMIC_DRAW,
-                )?);
-            }
-            if let Some(vbo) = &c.models_vbo {
-                self.gl.bind_buffer(GL::ARRAY_BUFFER, Some(vbo));
-                self.gl.buffer_sub_data_with_i32_and_u8_array(
-                    GL::ARRAY_BUFFER,
-                    0,
-                    bytemuck::cast_slice(&c.plan.unlit_models),
-                );
-            }
-        } else if c.plan.need_poses {
-            if c.poses_vbo.is_none() {
-                let bytes = c.scene.instances.len().max(1) * size_of::<Pose>();
-                c.poses_vbo = Some(create_buffer_sized(
-                    &self.gl,
-                    GL::ARRAY_BUFFER,
-                    bytes,
-                    GL::DYNAMIC_DRAW,
-                )?);
-            }
-            if let Some(vbo) = &c.poses_vbo {
-                self.gl.bind_buffer(GL::ARRAY_BUFFER, Some(vbo));
-                self.gl.buffer_sub_data_with_i32_and_u8_array(
-                    GL::ARRAY_BUFFER,
-                    0,
-                    bytemuck::cast_slice(&c.plan.poses),
-                );
-            }
-        }
+        upload_instance_stream(&self.gl, c, direct_raw)?;
         c.previous = Some(frame);
         Ok(())
     }
@@ -2228,9 +2351,8 @@ impl WebGl2Renderer {
             .invalidate_framebuffer(GL::READ_FRAMEBUFFER, &self.invalidate_attachments);
 
         self.gl.bind_framebuffer(GL::FRAMEBUFFER, None);
-        self.state.set_depth_test(&self.gl, false);
-        self.state.set_depth_write(&self.gl, false);
-        self.state.set_cull(&self.gl, false);
+        // Default canvas has depth:false and VS_FINISH emits a CW triangle matching GL::CW,
+        // so Finish needs neither depth nor cull state toggles across frames.
         self.state.set_blend(&self.gl, false);
         use_program(
             &self.gl,
@@ -2250,44 +2372,12 @@ impl WebGl2Renderer {
         Ok(())
     }
 
-    fn draw_main_batch(&mut self, batch_idx: usize, camera: Camera, gl_vp: Mat4) -> Result<()> {
-        let batch = &self.content.plan.batches[batch_idx];
-        let geom = batch.geometry;
-        let mat_idx = batch.material;
-        let range_start = batch.range.start;
-        let instances = batch.range.end - batch.range.start;
-        let front = batch.front;
-
-        let use_compact = !camera.wireframe && self.content.plan.use_compact_models();
-        let choice = choose_draw(
-            &self.content.scene.materials[mat_idx],
-            &self.content.surfaces.materials[mat_idx],
-            camera,
-            &self.content.meshes[geom],
-            front,
-            self.content
-                .skins
-                .streams
-                .get(geom)
-                .and_then(Option::as_ref),
-            self.content.skins.independent,
-            use_compact,
-        );
-
-        use_program(
-            &self.gl,
-            &mut self.programs,
-            &mut self.state,
-            choice.program,
-        )?;
-        self.state.set_cull(&self.gl, choice.has(DRAW_CULL));
-
+    fn bind_draw_resources(&mut self, mat_idx: usize, choice: DrawChoice) {
         if choice.has(DRAW_MAT_UBO) {
             let mat = &self.content.surfaces.materials[mat_idx];
             self.state
                 .bind_material_ubo(&self.gl, mat.ubo_tag, &mat.ubo);
         }
-
         if choice.has(DRAW_BASE_TEX) {
             let (tex, tag) = self
                 .content
@@ -2323,6 +2413,43 @@ impl WebGl2Renderer {
                 Some(&self.shadow_tex.0),
             );
         }
+    }
+
+    fn draw_main_batch(&mut self, batch_idx: usize, camera: Camera, gl_vp: Mat4) -> Result<()> {
+        let batch = &self.content.plan.batches[batch_idx];
+        let geom = batch.geometry;
+        let mat_idx = batch.material;
+        let range_start = batch.range.start;
+        let instances = batch.range.end - batch.range.start;
+        let front = batch.front;
+
+        let use_compact_vbo =
+            !camera.wireframe && self.content.instance_stream != InstanceStream::Poses;
+        let use_mvp =
+            !camera.wireframe && self.content.instance_stream == InstanceStream::MvpModels;
+        let choice = choose_draw(
+            &self.content.scene.materials[mat_idx],
+            &self.content.surfaces.materials[mat_idx],
+            camera,
+            &self.content.meshes[geom],
+            front,
+            self.content
+                .skins
+                .streams
+                .get(geom)
+                .and_then(Option::as_ref),
+            self.content.skins.independent,
+            use_mvp,
+        );
+
+        use_program(
+            &self.gl,
+            &mut self.programs,
+            &mut self.state,
+            choice.program,
+        )?;
+        self.state.set_cull(&self.gl, choice.has(DRAW_CULL));
+        self.bind_draw_resources(mat_idx, choice);
 
         if let Some(stream) = self
             .content
@@ -2346,7 +2473,13 @@ impl WebGl2Renderer {
             )?;
         }
 
-        self.draw_non_projected_mesh(geom, range_start, instances, camera.wireframe, use_compact)
+        self.draw_non_projected_mesh(
+            geom,
+            range_start,
+            instances,
+            camera.wireframe,
+            use_compact_vbo,
+        )
     }
 
     fn draw_projected_skin(
@@ -2568,10 +2701,11 @@ fn bind_or_create_vao(
             .context("failed to allocate mesh VAO")?;
         gl.bind_vertex_array(Some(&vao));
         gl.bind_buffer(GL::ELEMENT_ARRAY_BUFFER, Some(ibo));
-        bind_vertex_attribs(gl, vbo);
         if compact_inst {
+            bind_compact_vertex_attribs(gl, vbo);
             configure_model_attribs(gl, inst_vbo, range_start);
         } else {
+            bind_vertex_attribs(gl, vbo);
             configure_pose_attribs(gl, inst_vbo, range_start);
         }
         if let Some((packed_vbo, vert_off)) = skin_bind {

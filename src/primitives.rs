@@ -2,7 +2,8 @@
 //!
 //! All geometry follows right-handed coordinates (+Y up, counterclockwise
 //! outward front faces), unit outward normals, clean UVs, and white `[1, 1, 1, 1]`
-//! vertex colors.
+//! vertex colors. Closed primitives (box, sphere, cylinder, cone, capsule,
+//! torus, octahedron, icosahedron) are strictly watertight (`B=0`, `NM=0`).
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
@@ -57,6 +58,14 @@ fn vertex(position: Vec3, normal: Vec3, uv: [f32; 2]) -> Vertex {
 
 fn clamp_divisions(value: u32, min: u32) -> u16 {
     u16::try_from(value.clamp(min, MAX_SEGMENTS)).unwrap_or(512)
+}
+
+fn circle_sin_cos(index: u16, segments: u16) -> (f32, f32) {
+    if index == 0 || index == segments {
+        (0.0, 1.0)
+    } else {
+        (f32::from(index) / f32::from(segments) * TAU).sin_cos()
+    }
 }
 
 /// Build an axis-aligned box centered at the origin with sharp face normals.
@@ -163,6 +172,86 @@ pub fn plane_mesh(width: f32, depth: f32) -> Geometry {
     }
 }
 
+/// Build a subdivided XZ ground grid of side `size` with `divisions` cells per axis facing `+Y`.
+#[must_use]
+pub fn grid_mesh(size: f32, divisions: u32) -> Geometry {
+    let extent = positive(size, MIN_EXTENT);
+    let half = extent * 0.5;
+    let divs = clamp_divisions(divisions, 1);
+    let divs_f = f32::from(divs);
+    let stride = u32::from(divs) + 1;
+
+    let mut vertices = Vec::with_capacity((usize::from(divs) + 1) * (usize::from(divs) + 1));
+    for row in 0..=divs {
+        let v = f32::from(row) / divs_f;
+        let z = -half + v * extent;
+        for col in 0..=divs {
+            let u = f32::from(col) / divs_f;
+            let x = -half + u * extent;
+            vertices.push(vertex(Vec3::new(x, 0.0, z), Vec3::Y, [u, v]));
+        }
+    }
+
+    let mut indices = Vec::with_capacity(usize::from(divs) * usize::from(divs) * 6);
+    for row in 0..u32::from(divs) {
+        let r0 = row * stride;
+        let r1 = (row + 1) * stride;
+        for col in 0..u32::from(divs) {
+            let tl = r0 + col;
+            let tr = r0 + col + 1;
+            let bl = r1 + col;
+            let br = r1 + col + 1;
+            indices.extend([bl, br, tr, bl, tr, tl]);
+        }
+    }
+
+    Geometry { vertices, indices }
+}
+
+/// Build an XZ annular ring centered at the origin facing `+Y`.
+#[must_use]
+pub fn ring_mesh(inner_radius: f32, outer_radius: f32, segments: u32) -> Geometry {
+    let mut outer = positive(outer_radius, MIN_EXTENT * 2.0);
+    let mut inner = positive(inner_radius, MIN_EXTENT);
+    if inner >= outer {
+        std::mem::swap(&mut inner, &mut outer);
+        if inner >= outer * 0.999 {
+            inner = outer * 0.5;
+        }
+    }
+    let segs = clamp_divisions(segments, 3);
+    let segs_u32 = u32::from(segs);
+    let inv_diameter = 0.5 / outer;
+
+    let mut vertices = Vec::with_capacity((usize::from(segs) + 1) * 2);
+    for s in 0..=segs {
+        let (sin_t, cos_t) = circle_sin_cos(s, segs);
+        let in_p = Vec3::new(inner * sin_t, 0.0, inner * cos_t);
+        let out_p = Vec3::new(outer * sin_t, 0.0, outer * cos_t);
+        vertices.push(vertex(
+            in_p,
+            Vec3::Y,
+            [0.5 + in_p.x * inv_diameter, 0.5 - in_p.z * inv_diameter],
+        ));
+        vertices.push(vertex(
+            out_p,
+            Vec3::Y,
+            [0.5 + out_p.x * inv_diameter, 0.5 - out_p.z * inv_diameter],
+        ));
+    }
+
+    let mut indices = Vec::with_capacity(usize::from(segs) * 6);
+    for s in 0..segs_u32 {
+        let in_i = s * 2;
+        let out_i = in_i + 1;
+        let in_next = in_i + 2;
+        let out_next = in_i + 3;
+        indices.extend([in_i, out_i, out_next, in_i, out_next, in_next]);
+    }
+
+    Geometry { vertices, indices }
+}
+
 struct ProfileRing {
     y: f32,
     radius: f32,
@@ -175,7 +264,6 @@ struct ProfileRing {
 fn revolve_profile(profile: &[ProfileRing], segments: u16) -> Geometry {
     let segs_f = f32::from(segments);
     let segs_u32 = u32::from(segments);
-    let stride = segs_u32 + 1;
 
     let mut vertices = Vec::with_capacity(profile.len() * (usize::from(segments) + 1));
     let mut row_starts = Vec::with_capacity(profile.len());
@@ -193,7 +281,7 @@ fn revolve_profile(profile: &[ProfileRing], segments: u16) -> Geometry {
         } else {
             for s in 0..=segments {
                 let u = f32::from(s) / segs_f;
-                let (sin_t, cos_t) = (u * TAU).sin_cos();
+                let (sin_t, cos_t) = circle_sin_cos(s, segments);
                 let pos = Vec3::new(ring.radius * sin_t, ring.y, ring.radius * cos_t);
                 let normal = Vec3::new(ring.nr * sin_t, ring.ny, ring.nr * cos_t).normalize();
                 vertices.push(vertex(pos, normal, [u, ring.v]));
@@ -218,13 +306,12 @@ fn revolve_profile(profile: &[ProfileRing], segments: u16) -> Geometry {
                 indices.extend([top_start + s, bot_start + s, top_start + s + 1]);
             }
         } else if !top.pole && !bot.pole {
-            debug_assert!(stride == segs_u32 + 1);
             for s in 0..segs_u32 {
-                let a = top_start + s;
-                let b = bot_start + s;
-                let c = bot_start + s + 1;
-                let d = top_start + s + 1;
-                indices.extend([a, b, c, a, c, d]);
+                let top_i = top_start + s;
+                let bot_i = bot_start + s;
+                let bot_next = bot_start + s + 1;
+                let top_next = top_start + s + 1;
+                indices.extend([top_i, bot_i, bot_next, top_i, bot_next, top_next]);
             }
         }
     }
@@ -302,7 +389,7 @@ pub fn cylinder_mesh(radius_top: f32, radius_bottom: f32, height: f32, segments:
     let top_start = 0_u32;
     for s in 0..=segs {
         let u = f32::from(s) / segs_f;
-        let (sin_t, cos_t) = (u * TAU).sin_cos();
+        let (sin_t, cos_t) = circle_sin_cos(s, segs);
         let normal = Vec3::new(sin_t, slope, cos_t).normalize();
         vertices.push(vertex(
             Vec3::new(rt * sin_t, hy, rt * cos_t),
@@ -313,7 +400,7 @@ pub fn cylinder_mesh(radius_top: f32, radius_bottom: f32, height: f32, segments:
     let bot_start = u32::try_from(vertices.len()).unwrap_or(0);
     for s in 0..=segs {
         let u = f32::from(s) / segs_f;
-        let (sin_t, cos_t) = (u * TAU).sin_cos();
+        let (sin_t, cos_t) = circle_sin_cos(s, segs);
         let normal = Vec3::new(sin_t, slope, cos_t).normalize();
         vertices.push(vertex(
             Vec3::new(rb * sin_t, -hy, rb * cos_t),
@@ -345,7 +432,7 @@ pub fn cylinder_mesh(radius_top: f32, radius_bottom: f32, height: f32, segments:
         vertices.push(vertex(Vec3::new(0.0, hy, 0.0), Vec3::Y, [0.5, 0.5]));
         let rim = u32::try_from(vertices.len()).unwrap_or(0);
         for s in 0..=segs {
-            let (sin_t, cos_t) = (f32::from(s) / segs_f * TAU).sin_cos();
+            let (sin_t, cos_t) = circle_sin_cos(s, segs);
             vertices.push(vertex(
                 Vec3::new(rt * sin_t, hy, rt * cos_t),
                 Vec3::Y,
@@ -363,7 +450,7 @@ pub fn cylinder_mesh(radius_top: f32, radius_bottom: f32, height: f32, segments:
         vertices.push(vertex(Vec3::new(0.0, -hy, 0.0), Vec3::NEG_Y, [0.5, 0.5]));
         let rim = u32::try_from(vertices.len()).unwrap_or(0);
         for s in 0..=segs {
-            let (sin_t, cos_t) = (f32::from(s) / segs_f * TAU).sin_cos();
+            let (sin_t, cos_t) = circle_sin_cos(s, segs);
             vertices.push(vertex(
                 Vec3::new(rb * sin_t, -hy, rb * cos_t),
                 Vec3::NEG_Y,
@@ -376,6 +463,12 @@ pub fn cylinder_mesh(radius_top: f32, radius_bottom: f32, height: f32, segments:
     }
 
     Geometry { vertices, indices }
+}
+
+/// Build a closed Y-axis cone centered at the origin with apex at `+height / 2`.
+#[must_use]
+pub fn cone_mesh(radius: f32, height: f32, segments: u32) -> Geometry {
+    cylinder_mesh(0.0, positive(radius, MIN_EXTENT), height, segments)
 }
 
 /// Build a Y-axis capsule centered at the origin with total height `height.max(2.0 * radius)`.
@@ -459,11 +552,11 @@ pub fn torus_mesh(
         Vec::with_capacity((usize::from(maj_segs) + 1) * (usize::from(min_segs) + 1));
     for i in 0..=maj_segs {
         let u = f32::from(i) / maj_f;
-        let (sin_u, cos_u) = (u * TAU).sin_cos();
+        let (sin_u, cos_u) = circle_sin_cos(i, maj_segs);
         let radial = Vec3::new(sin_u, 0.0, cos_u);
         for j in 0..=min_segs {
             let v = f32::from(j) / min_f;
-            let (sin_v, cos_v) = (v * TAU).sin_cos();
+            let (sin_v, cos_v) = circle_sin_cos(j, min_segs);
             let normal = (radial * cos_v + Vec3::Y * sin_v).normalize();
             let pos = radial * major_r + normal * minor_r;
             vertices.push(vertex(pos, normal, [u, v]));
@@ -475,15 +568,105 @@ pub fn torus_mesh(
         let row = i * ring_stride;
         let next_row = (i + 1) * ring_stride;
         for j in 0..u32::from(min_segs) {
-            let a = row + j;
-            let b = next_row + j;
-            let c = next_row + j + 1;
-            let d = row + j + 1;
-            indices.extend([a, b, c, a, c, d]);
+            let v0 = row + j;
+            let v1 = next_row + j;
+            let v2 = next_row + j + 1;
+            let v3 = row + j + 1;
+            indices.extend([v0, v1, v2, v0, v2, v3]);
         }
     }
 
     Geometry { vertices, indices }
+}
+
+fn flat_polyhedron(positions: &[Vec3], faces: &[[usize; 3]]) -> Geometry {
+    let mut vertices = Vec::with_capacity(faces.len() * 3);
+    let mut indices = Vec::with_capacity(faces.len() * 3);
+    let tri_uvs = [[0.0, 1.0], [1.0, 1.0], [0.5, 0.0]];
+
+    for &[i0, i1, i2] in faces {
+        let p0 = positions[i0];
+        let p1 = positions[i1];
+        let p2 = positions[i2];
+        let normal = (p1 - p0).cross(p2 - p0).normalize();
+        let base = u32::try_from(vertices.len()).unwrap_or(0);
+        vertices.push(vertex(p0, normal, tri_uvs[0]));
+        vertices.push(vertex(p1, normal, tri_uvs[1]));
+        vertices.push(vertex(p2, normal, tri_uvs[2]));
+        indices.extend([base, base + 1, base + 2]);
+    }
+
+    Geometry { vertices, indices }
+}
+
+/// Build a closed flat-shaded regular octahedron inscribed in a sphere of `radius`.
+#[must_use]
+pub fn octahedron_mesh(radius: f32) -> Geometry {
+    let r = positive(radius, MIN_EXTENT);
+    let positions = [
+        Vec3::new(0.0, r, 0.0),  // 0: +Y
+        Vec3::new(0.0, -r, 0.0), // 1: -Y
+        Vec3::new(r, 0.0, 0.0),  // 2: +X
+        Vec3::new(-r, 0.0, 0.0), // 3: -X
+        Vec3::new(0.0, 0.0, r),  // 4: +Z
+        Vec3::new(0.0, 0.0, -r), // 5: -Z
+    ];
+    let faces = [
+        [0, 4, 2],
+        [0, 2, 5],
+        [0, 5, 3],
+        [0, 3, 4],
+        [1, 2, 4],
+        [1, 5, 2],
+        [1, 3, 5],
+        [1, 4, 3],
+    ];
+    flat_polyhedron(&positions, &faces)
+}
+
+/// Build a closed flat-shaded regular icosahedron inscribed in a sphere of `radius`.
+#[must_use]
+pub fn icosahedron_mesh(radius: f32) -> Geometry {
+    let r = positive(radius, MIN_EXTENT);
+    let phi = 0.5 * (1.0 + 5.0_f32.sqrt());
+    let raw = [
+        Vec3::new(-1.0, phi, 0.0),
+        Vec3::new(1.0, phi, 0.0),
+        Vec3::new(-1.0, -phi, 0.0),
+        Vec3::new(1.0, -phi, 0.0),
+        Vec3::new(0.0, -1.0, phi),
+        Vec3::new(0.0, 1.0, phi),
+        Vec3::new(0.0, -1.0, -phi),
+        Vec3::new(0.0, 1.0, -phi),
+        Vec3::new(phi, 0.0, -1.0),
+        Vec3::new(phi, 0.0, 1.0),
+        Vec3::new(-phi, 0.0, -1.0),
+        Vec3::new(-phi, 0.0, 1.0),
+    ];
+    let positions = raw.map(|v| v.normalize() * r);
+    let faces = [
+        [0, 11, 5],
+        [0, 5, 1],
+        [0, 1, 7],
+        [0, 7, 10],
+        [0, 10, 11],
+        [1, 5, 9],
+        [5, 11, 4],
+        [11, 10, 2],
+        [10, 7, 6],
+        [7, 1, 8],
+        [3, 9, 4],
+        [3, 4, 2],
+        [3, 2, 6],
+        [3, 6, 8],
+        [3, 8, 9],
+        [4, 9, 5],
+        [2, 4, 11],
+        [6, 2, 10],
+        [8, 6, 7],
+        [9, 8, 1],
+    ];
+    flat_polyhedron(&positions, &faces)
 }
 
 /// Named physically based material presets for zero-boilerplate scene setup.
@@ -618,6 +801,71 @@ impl MaterialPreset {
         }
     }
 
+    /// Resolve any built-in or Komyo-Pipe named PBR preset to a [`Material`].
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Material> {
+        let lower = name.trim().to_ascii_lowercase();
+        let mat = match lower.as_str() {
+            "matte" => Self::Matte.to_material(),
+            "metal" => Self::Metal.to_material(),
+            "gold" => Self::gold(),
+            "chrome" => Self::chrome(),
+            "unlit" => Self::Unlit.to_material(),
+            "glass" => Self::Glass.to_material(),
+            "emissive" => Self::Emissive.to_material(),
+            "clay" | "matte_clay" => Material {
+                name: "matte_clay".into(),
+                ..Self::clay([0.82, 0.74, 0.64])
+            },
+            "brushed_titanium" => Material {
+                name: "brushed_titanium".into(),
+                base_color: [0.64, 0.67, 0.72, 1.0],
+                metallic: 0.92,
+                roughness: 0.30,
+                ..Material::default()
+            },
+            "anodized_dark" => Material {
+                name: "anodized_dark".into(),
+                base_color: [0.06, 0.07, 0.09, 1.0],
+                metallic: 0.85,
+                roughness: 0.32,
+                ..Material::default()
+            },
+            "obsidian" => Material {
+                name: "obsidian".into(),
+                base_color: [0.018, 0.023, 0.032, 1.0],
+                metallic: 0.25,
+                roughness: 0.14,
+                ..Material::default()
+            },
+            "ceramic" => Material {
+                name: "ceramic".into(),
+                base_color: [0.92, 0.90, 0.86, 1.0],
+                metallic: 0.0,
+                roughness: 0.20,
+                ..Material::default()
+            },
+            "neon_cyan" => Material {
+                name: "neon_cyan".into(),
+                base_color: [0.12, 0.92, 1.0, 1.0],
+                metallic: 0.0,
+                roughness: 0.25,
+                emissive: [0.3, 2.4, 2.8],
+                ..Material::default()
+            },
+            "neon_amber" => Material {
+                name: "neon_amber".into(),
+                base_color: [1.0, 0.62, 0.12, 1.0],
+                metallic: 0.0,
+                roughness: 0.25,
+                emissive: [2.8, 1.5, 0.22],
+                ..Material::default()
+            },
+            _ => return None,
+        };
+        Some(mat)
+    }
+
     /// Materialize this preset variant using its default palette color.
     #[must_use]
     pub fn to_material(self) -> Material {
@@ -644,6 +892,7 @@ impl From<MaterialPreset> for Material {
 mod tests {
     use super::*;
     use crate::{Instance, Scene};
+    use std::collections::HashMap;
 
     fn assert_valid_mesh(mesh: &Geometry, expected_min: Vec3, expected_max: Vec3, tol: f32) {
         assert!(!mesh.vertices.is_empty());
@@ -703,6 +952,36 @@ mod tests {
         }
     }
 
+    #[allow(clippy::cast_possible_truncation)]
+    fn assert_watertight(mesh: &Geometry) {
+        let mut edges: HashMap<([i64; 3], [i64; 3]), [u32; 2]> = HashMap::new();
+        let quant = |p: [f32; 3]| -> [i64; 3] {
+            [
+                (f64::from(p[0]) * 1e5).round() as i64,
+                (f64::from(p[1]) * 1e5).round() as i64,
+                (f64::from(p[2]) * 1e5).round() as i64,
+            ]
+        };
+        for tri in mesh.indices.chunks_exact(3) {
+            let pts = [
+                quant(mesh.vertices[tri[0] as usize].position),
+                quant(mesh.vertices[tri[1] as usize].position),
+                quant(mesh.vertices[tri[2] as usize].position),
+            ];
+            for i in 0..3 {
+                let a = pts[i];
+                let b = pts[(i + 1) % 3];
+                assert_ne!(a, b, "zero-length edge in closed mesh");
+                let key = if a < b { (a, b) } else { (b, a) };
+                let entry = edges.entry(key).or_insert([0, 0]);
+                entry[usize::from(a < b)] += 1;
+            }
+        }
+        for (edge, counts) in edges {
+            assert_eq!(counts, [1, 1], "non-watertight edge {edge:?}: {counts:?}");
+        }
+    }
+
     fn signed_volume(mesh: &Geometry) -> f32 {
         mesh.indices
             .chunks_exact(3)
@@ -726,29 +1005,49 @@ mod tests {
             Vec3::new(1.0, 1.5, 2.0),
             1e-5,
         );
+        assert_watertight(&mesh);
         assert!((signed_volume(&mesh) - 24.0).abs() < 1e-4);
     }
 
     #[test]
-    fn plane_mesh_faces_positive_y() {
-        let mesh = plane_mesh(6.0, 4.0);
-        assert_eq!(mesh.vertices.len(), 4);
-        assert_eq!(mesh.indices.len(), 6);
+    fn plane_grid_and_ring_face_positive_y() {
+        let plane = plane_mesh(6.0, 4.0);
+        assert_eq!(plane.vertices.len(), 4);
+        assert_eq!(plane.indices.len(), 6);
         assert_valid_mesh(
-            &mesh,
+            &plane,
             Vec3::new(-3.0, 0.0, -2.0),
             Vec3::new(3.0, 0.0, 2.0),
             1e-5,
         );
-        for v in &mesh.vertices {
+        for v in &plane.vertices {
             assert!(Vec3::from_array(v.normal).abs_diff_eq(Vec3::Y, 1e-6));
         }
+
+        let grid = grid_mesh(4.0, 4);
+        assert_eq!(grid.vertices.len(), 25);
+        assert_eq!(grid.indices.len(), 96);
+        assert_valid_mesh(
+            &grid,
+            Vec3::new(-2.0, 0.0, -2.0),
+            Vec3::new(2.0, 0.0, 2.0),
+            1e-5,
+        );
+
+        let ring = ring_mesh(0.4, 1.0, 32);
+        assert_valid_mesh(
+            &ring,
+            Vec3::new(-1.0, 0.0, -1.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            1e-4,
+        );
     }
 
     #[test]
-    fn sphere_mesh_is_outward_and_matches_radius() {
+    fn sphere_mesh_is_watertight_outward_and_matches_radius() {
         let mesh = sphere_mesh(1.25, 32, 16);
         assert_valid_mesh(&mesh, Vec3::splat(-1.25), Vec3::splat(1.25), 1e-4);
+        assert_watertight(&mesh);
         for v in &mesh.vertices {
             let p = Vec3::from_array(v.position);
             let n = Vec3::from_array(v.normal);
@@ -759,7 +1058,7 @@ mod tests {
     }
 
     #[test]
-    fn cylinder_and_cone_meshes_are_closed_and_outward() {
+    fn cylinder_and_cone_meshes_are_watertight_and_outward() {
         let cyl = cylinder_mesh(0.5, 0.5, 2.0, 32);
         assert_valid_mesh(
             &cyl,
@@ -767,20 +1066,22 @@ mod tests {
             Vec3::new(0.5, 1.0, 0.5),
             1e-4,
         );
+        assert_watertight(&cyl);
         assert!((signed_volume(&cyl) - PI * 0.25 * 2.0).abs() < 0.05);
 
-        let cone = cylinder_mesh(0.0, 0.8, 1.5, 32);
+        let cone = cone_mesh(0.8, 1.5, 32);
         assert_valid_mesh(
             &cone,
             Vec3::new(-0.8, -0.75, -0.8),
             Vec3::new(0.8, 0.75, 0.8),
             1e-4,
         );
+        assert_watertight(&cone);
         assert!((signed_volume(&cone) - PI * 0.64 * 1.5 / 3.0).abs() < 0.05);
     }
 
     #[test]
-    fn capsule_mesh_respects_total_height_and_outward_normals() {
+    fn capsule_mesh_is_watertight_and_respects_total_height() {
         let cap = capsule_mesh(0.4, 2.0, 24);
         assert_valid_mesh(
             &cap,
@@ -788,14 +1089,16 @@ mod tests {
             Vec3::new(0.4, 1.0, 0.4),
             1e-4,
         );
+        assert_watertight(&cap);
         assert!(signed_volume(&cap) > 0.8);
 
         let sphere_like = capsule_mesh(0.5, 0.5, 24);
         assert_valid_mesh(&sphere_like, Vec3::splat(-0.5), Vec3::splat(0.5), 1e-4);
+        assert_watertight(&sphere_like);
     }
 
     #[test]
-    fn torus_mesh_matches_bounds_and_positive_volume() {
+    fn torus_mesh_is_watertight_and_matches_bounds() {
         let mesh = torus_mesh(1.0, 0.25, 36, 20);
         assert_valid_mesh(
             &mesh,
@@ -803,8 +1106,28 @@ mod tests {
             Vec3::new(1.25, 0.25, 1.25),
             1e-4,
         );
+        assert_watertight(&mesh);
         let expected_vol = 2.0 * PI * PI * 1.0 * 0.25 * 0.25;
         assert!((signed_volume(&mesh) - expected_vol).abs() < 0.1);
+    }
+
+    #[test]
+    fn octahedron_and_icosahedron_are_watertight_and_outward() {
+        let oct = octahedron_mesh(1.0);
+        assert_eq!(oct.vertices.len(), 24);
+        assert_eq!(oct.indices.len(), 24);
+        assert_valid_mesh(&oct, Vec3::splat(-1.0), Vec3::splat(1.0), 1e-5);
+        assert_watertight(&oct);
+        assert!((signed_volume(&oct) - 4.0 / 3.0).abs() < 1e-4);
+
+        let ico = icosahedron_mesh(1.0);
+        assert_eq!(ico.vertices.len(), 60);
+        assert_eq!(ico.indices.len(), 60);
+        let phi = 0.5 * (1.0 + 5.0_f32.sqrt());
+        let max_coord = phi / (1.0 + phi * phi).sqrt();
+        assert_valid_mesh(&ico, Vec3::splat(-max_coord), Vec3::splat(max_coord), 1e-4);
+        assert_watertight(&ico);
+        assert!(signed_volume(&ico) > 2.5);
     }
 
     #[test]
@@ -829,6 +1152,21 @@ mod tests {
         ];
         for mat in presets {
             mat.validate(0).expect("preset material must validate");
+        }
+        for name in [
+            "brushed_titanium",
+            "matte_clay",
+            "anodized_dark",
+            "gold",
+            "chrome",
+            "glass",
+            "obsidian",
+            "ceramic",
+            "neon_cyan",
+            "neon_amber",
+        ] {
+            let mat = MaterialPreset::from_name(name).expect("named preset");
+            mat.validate(0).expect("named preset validates");
         }
         assert!(MaterialPreset::unlit([1.0, 1.0, 1.0]).unlit);
         assert!(MaterialPreset::glass([1.0, 1.0, 1.0], 0.4).blend);

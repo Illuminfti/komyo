@@ -107,6 +107,83 @@ export const MATERIAL_PRESETS = Object.freeze({
     double_sided: false,
     unlit: false,
   }),
+  brushed_titanium: Object.freeze({
+    base_color: [0.68, 0.71, 0.75, 1],
+    metallic: 0.9,
+    roughness: 0.34,
+    emissive: [0, 0, 0],
+    normal_scale: 1,
+    alpha_cutoff: 0,
+    blend: false,
+    double_sided: false,
+    unlit: false,
+  }),
+  matte_clay: Object.freeze({
+    base_color: [0.72, 0.52, 0.42, 1],
+    metallic: 0,
+    roughness: 0.82,
+    emissive: [0, 0, 0],
+    normal_scale: 1,
+    alpha_cutoff: 0,
+    blend: false,
+    double_sided: false,
+    unlit: false,
+  }),
+  anodized_dark: Object.freeze({
+    base_color: [0.09, 0.1, 0.12, 1],
+    metallic: 0.82,
+    roughness: 0.38,
+    emissive: [0, 0, 0],
+    normal_scale: 1,
+    alpha_cutoff: 0,
+    blend: false,
+    double_sided: false,
+    unlit: false,
+  }),
+  obsidian: Object.freeze({
+    base_color: [0.03, 0.03, 0.04, 1],
+    metallic: 0.12,
+    roughness: 0.12,
+    emissive: [0, 0, 0],
+    normal_scale: 1,
+    alpha_cutoff: 0,
+    blend: false,
+    double_sided: false,
+    unlit: false,
+  }),
+  ceramic: Object.freeze({
+    base_color: [0.88, 0.87, 0.84, 1],
+    metallic: 0,
+    roughness: 0.24,
+    emissive: [0, 0, 0],
+    normal_scale: 1,
+    alpha_cutoff: 0,
+    blend: false,
+    double_sided: false,
+    unlit: false,
+  }),
+  neon_cyan: Object.freeze({
+    base_color: [0.05, 0.22, 0.26, 1],
+    metallic: 0,
+    roughness: 0.35,
+    emissive: [0.18, 1.85, 2.2],
+    normal_scale: 1,
+    alpha_cutoff: 0,
+    blend: false,
+    double_sided: false,
+    unlit: false,
+  }),
+  neon_amber: Object.freeze({
+    base_color: [0.24, 0.12, 0.03, 1],
+    metallic: 0,
+    roughness: 0.35,
+    emissive: [2.2, 1.15, 0.12],
+    normal_scale: 1,
+    alpha_cutoff: 0,
+    blend: false,
+    double_sided: false,
+    unlit: false,
+  }),
 });
 
 const CAMERA_PRESETS = Object.freeze({
@@ -118,7 +195,12 @@ const CAMERA_PRESETS = Object.freeze({
   top: Object.freeze({ yawDeg: 0, pitchDeg: 88, fill: 0.72 }),
 });
 
-const SHAPE_TYPES = new Set(['box', 'plane', 'sphere', 'cylinder', 'capsule', 'torus']);
+const SHAPE_TYPES = new Set([
+  'box', 'plane', 'sphere', 'cylinder', 'capsule', 'torus',
+  'cone', 'grid', 'ring', 'octahedron', 'icosahedron',
+]);
+
+const OPEN_SHAPES = new Set(['plane', 'grid', 'ring']);
 
 // ---------------------------------------------------------------------------
 // Error helper
@@ -715,7 +797,8 @@ function buildCapsule(radius, height, segments) {
     const phi = (i / halfRings) * (Math.PI * 0.5);
     rings.push({ y: half + radius * Math.cos(phi), r: radius * Math.sin(phi), ny: Math.cos(phi), nr: Math.sin(phi) });
   }
-  for (let i = 0; i <= halfRings; i++) {
+  const bottomStart = half > 1e-6 ? 0 : 1;
+  for (let i = bottomStart; i <= halfRings; i++) {
     const phi = Math.PI * 0.5 + (i / halfRings) * (Math.PI * 0.5);
     rings.push({ y: -half + radius * Math.cos(phi), r: radius * Math.sin(phi), ny: Math.cos(phi), nr: Math.sin(phi) });
   }
@@ -743,6 +826,108 @@ function buildCapsule(radius, height, segments) {
     }
   }
   return finalizePrimitive(`capsule:${radius},${height},${segments}`, v, idx);
+}
+
+function buildCone(radius, height, segments) {
+  const m = buildCylinder(0, radius, height, segments);
+  m.key = `cone:${radius},${height},${segments}`;
+  return m;
+}
+
+function buildGrid(width, depth, divisions) {
+  const v = [], idx = [];
+  const stride = divisions + 1;
+  for (let iz = 0; iz <= divisions; iz++) {
+    const tz = iz / divisions;
+    const z = (tz - 0.5) * depth;
+    for (let ix = 0; ix <= divisions; ix++) {
+      const tx = ix / divisions;
+      const x = (tx - 0.5) * width;
+      pushVertex(v, x, 0, z, 0, 1, 0, tx, tz);
+    }
+  }
+  for (let iz = 0; iz < divisions; iz++) {
+    for (let ix = 0; ix < divisions; ix++) {
+      const a = iz * stride + ix;
+      const b = (iz + 1) * stride + ix;
+      const c = (iz + 1) * stride + ix + 1;
+      const d = iz * stride + ix + 1;
+      idx.push(a, b, c, a, c, d);
+    }
+  }
+  return finalizePrimitive(`grid:${width},${depth},${divisions}`, v, idx);
+}
+
+function buildRing(innerRadius, outerRadius, segments) {
+  const v = [], idx = [];
+  for (let ix = 0; ix <= segments; ix++) {
+    const u = ix / segments;
+    const theta = u * Math.PI * 2;
+    const st = Math.sin(theta), ct = Math.cos(theta);
+    pushVertex(v, innerRadius * st, 0, innerRadius * ct, 0, 1, 0, u, 0);
+    pushVertex(v, outerRadius * st, 0, outerRadius * ct, 0, 1, 0, u, 1);
+  }
+  for (let ix = 0; ix < segments; ix++) {
+    const a = ix * 2;
+    const b = a + 1;
+    const c = a + 3;
+    const d = a + 2;
+    idx.push(a, b, c, a, c, d);
+  }
+  return finalizePrimitive(`ring:${innerRadius},${outerRadius},${segments}`, v, idx);
+}
+
+function buildPolyhedron(key, rawVerts, faces, radius) {
+  const pts = rawVerts.map(p => {
+    const inv = radius / Math.hypot(p[0], p[1], p[2]);
+    return [p[0] * inv, p[1] * inv, p[2] * inv];
+  });
+  const v = [], idx = [];
+  for (const face of faces) {
+    const p0 = pts[face[0]];
+    let p1 = pts[face[1]];
+    let p2 = pts[face[2]];
+    let n = v3Cross(v3Sub(p1, p0), v3Sub(p2, p0));
+    const centroid = [p0[0] + p1[0] + p2[0], p0[1] + p1[1] + p2[1], p0[2] + p1[2] + p2[2]];
+    if (v3Dot(n, centroid) < 0) {
+      const tmp = p1; p1 = p2; p2 = tmp;
+      n = [-n[0], -n[1], -n[2]];
+    }
+    const nn = v3Norm(n);
+    const base = v.length / STRIDE;
+    pushVertex(v, p0[0], p0[1], p0[2], nn[0], nn[1], nn[2], 0, 0);
+    pushVertex(v, p1[0], p1[1], p1[2], nn[0], nn[1], nn[2], 1, 0);
+    pushVertex(v, p2[0], p2[1], p2[2], nn[0], nn[1], nn[2], 0.5, 1);
+    idx.push(base, base + 1, base + 2);
+  }
+  return finalizePrimitive(key, v, idx);
+}
+
+function buildOctahedron(radius) {
+  const verts = [
+    [0, 1, 0], [0, -1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1],
+  ];
+  const faces = [
+    [0, 4, 2], [0, 2, 5], [0, 5, 3], [0, 3, 4],
+    [1, 2, 4], [1, 5, 2], [1, 3, 5], [1, 4, 3],
+  ];
+  return buildPolyhedron(`octahedron:${radius}`, verts, faces, radius);
+}
+
+function buildIcosahedron(radius) {
+  const t = (1 + Math.sqrt(5)) * 0.5;
+  const verts = [
+    [-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0],
+    [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t],
+    [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1],
+  ];
+  const faces = [
+    [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+    [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+    [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+    [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+  ];
+  return buildPolyhedron(`icosahedron:${radius}`, verts, faces, radius);
 }
 
 function buildTorus(majorRadius, minorRadius, majorSegments, minorSegments) {
@@ -896,6 +1081,50 @@ function normalizeShape(input, path = 'shape') {
         majorSegments: segInt(params.majorSegments ?? params.major_segments, 28, 3, `${path}.majorSegments`),
         minorSegments: segInt(params.minorSegments ?? params.minor_segments, 16, 3, `${path}.minorSegments`),
       };
+    case 'cone':
+      return {
+        type: 'cone',
+        radius: posFinite(params.radius ?? params.radiusBottom ?? params.radius_bottom, 0.5, `${path}.radius`),
+        height: posFinite(params.height, 1, `${path}.height`),
+        segments: segInt(params.segments, 24, 3, `${path}.segments`),
+      };
+    case 'grid': {
+      let width = params.width, depth = params.depth;
+      if (params.size !== undefined) {
+        if (isFiniteNum(params.size)) { width = params.size; depth = params.size; }
+        else if (Array.isArray(params.size) && params.size.length === 2) { width = params.size[0]; depth = params.size[1]; }
+        else fail('INVALID_SHAPE', 'grid size must be a number or [width, depth].', `${path}.size`, 'Pass e.g. 6 or [6, 6].');
+      }
+      return {
+        type: 'grid',
+        width: posFinite(width, 4, `${path}.width`),
+        depth: posFinite(depth, 4, `${path}.depth`),
+        divisions: segInt(params.divisions ?? params.divs, 4, 1, `${path}.divisions`),
+      };
+    }
+    case 'ring': {
+      const innerRadius = posFinite(params.innerRadius ?? params.inner_radius ?? params.inner, 0.3, `${path}.innerRadius`);
+      const outerRadius = posFinite(params.outerRadius ?? params.outer_radius ?? params.outer, 0.6, `${path}.outerRadius`);
+      if (outerRadius <= innerRadius) {
+        fail('INVALID_SHAPE', 'ring outerRadius must be > innerRadius.', path, 'Set outerRadius > innerRadius.');
+      }
+      return {
+        type: 'ring',
+        innerRadius,
+        outerRadius,
+        segments: segInt(params.segments, 32, 3, `${path}.segments`),
+      };
+    }
+    case 'octahedron':
+      return {
+        type: 'octahedron',
+        radius: posFinite(params.radius, 0.5, `${path}.radius`),
+      };
+    case 'icosahedron':
+      return {
+        type: 'icosahedron',
+        radius: posFinite(params.radius, 0.5, `${path}.radius`),
+      };
     default:
       fail('INVALID_SHAPE', `Unknown shape "${type}".`, path);
   }
@@ -909,6 +1138,11 @@ function buildPrimitiveMesh(shape) {
     case 'cylinder': return buildCylinder(shape.radiusTop, shape.radiusBottom, shape.height, shape.segments);
     case 'capsule': return buildCapsule(shape.radius, shape.height, shape.segments);
     case 'torus': return buildTorus(shape.majorRadius, shape.minorRadius, shape.majorSegments, shape.minorSegments);
+    case 'cone': return buildCone(shape.radius, shape.height, shape.segments);
+    case 'grid': return buildGrid(shape.width, shape.depth, shape.divisions);
+    case 'ring': return buildRing(shape.innerRadius, shape.outerRadius, shape.segments);
+    case 'octahedron': return buildOctahedron(shape.radius);
+    case 'icosahedron': return buildIcosahedron(shape.radius);
     default: fail('INVALID_SHAPE', `Unsupported shape "${shape.type}".`);
   }
 }
@@ -1120,6 +1354,671 @@ function encodePrimitiveGlb(mesh, mat) {
 }
 
 // ---------------------------------------------------------------------------
+// Pure-JS FIPS 180-4 SHA-256 (synchronous CAS hashing, zero dependencies)
+// ---------------------------------------------------------------------------
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+export function sha256Hex(input) {
+  const bytes = typeof input === 'string'
+    ? new TextEncoder().encode(input)
+    : input instanceof Uint8Array
+      ? input
+      : new Uint8Array(input);
+  const len = bytes.length;
+  const bitLenHi = Math.floor(len / 0x20000000);
+  const bitLenLo = (len << 3) >>> 0;
+  const paddedLen = ((len + 9 + 63) & ~63);
+  const buf = new Uint8Array(paddedLen);
+  buf.set(bytes, 0);
+  buf[len] = 0x80;
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(paddedLen - 8, bitLenHi, false);
+  dv.setUint32(paddedLen - 4, bitLenLo, false);
+
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ ((~e) & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map(x => x.toString(16).padStart(8, '0')).join('');
+}
+
+// ---------------------------------------------------------------------------
+// Topology Oracle, Mesh Conditioning & Multi-Entity GLB Export
+// ---------------------------------------------------------------------------
+
+function extractGlbGeometry(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const jsonLen = view.getUint32(12, true);
+  const doc = JSON.parse(new TextDecoder().decode(bytes.subarray(20, 20 + jsonLen)));
+  const binHeader = 20 + jsonLen;
+  if (binHeader + 8 > bytes.byteLength) return null;
+  const binLen = view.getUint32(binHeader, true);
+  const binStart = binHeader + 8;
+  const bin = bytes.subarray(binStart, binStart + binLen);
+  const binDv = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
+  const views = doc.bufferViews || [];
+  const accessors = doc.accessors || [];
+  const meshes = doc.meshes || [];
+
+  const verts = [];
+  const indices = [];
+  for (const mesh of meshes) {
+    for (const prim of mesh.primitives || []) {
+      const posAcc = prim.attributes ? accessors[prim.attributes.POSITION] : null;
+      if (!posAcc || posAcc.componentType !== 5126 || posAcc.type !== 'VEC3') continue;
+      const pv = views[posAcc.bufferView];
+      if (!pv) continue;
+      const baseVertex = verts.length / STRIDE;
+      const stride = pv.byteStride || 12;
+      const start = (pv.byteOffset || 0) + (posAcc.byteOffset || 0);
+      for (let i = 0; i < posAcc.count; i++) {
+        const o = start + i * stride;
+        pushVertex(verts, binDv.getFloat32(o, true), binDv.getFloat32(o + 4, true), binDv.getFloat32(o + 8, true), 0, 1, 0, 0, 0);
+      }
+      if (prim.indices !== undefined && accessors[prim.indices]) {
+        const idxAcc = accessors[prim.indices];
+        const iv = views[idxAcc.bufferView];
+        if (!iv) continue;
+        const iStart = (iv.byteOffset || 0) + (idxAcc.byteOffset || 0);
+        for (let i = 0; i < idxAcc.count; i++) {
+          let val;
+          if (idxAcc.componentType === 5125) val = binDv.getUint32(iStart + i * 4, true);
+          else if (idxAcc.componentType === 5123) val = binDv.getUint16(iStart + i * 2, true);
+          else val = bin[iStart + i];
+          indices.push(baseVertex + val);
+        }
+      } else {
+        for (let i = 0; i < posAcc.count; i++) indices.push(baseVertex + i);
+      }
+    }
+  }
+  if (!verts.length || !indices.length) return null;
+  return finalizePrimitive('glb_extracted', verts, indices);
+}
+
+export function checkManifoldMesh(mesh, eps = 1e-5) {
+  const vertices = mesh.vertices;
+  const indices = mesh.indices;
+  const vCount = vertices.length / STRIDE;
+  const triCount = Math.floor(indices.length / 3);
+  const invEps = 1 / Math.max(eps, 1e-9);
+  const weldMap = new Map();
+  const weldedPos = [];
+  const remap = new Uint32Array(vCount);
+
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  let sumX = 0, sumY = 0, sumZ = 0;
+
+  for (let i = 0; i < vCount; i++) {
+    const o = i * STRIDE;
+    const x = vertices[o], y = vertices[o + 1], z = vertices[o + 2];
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+    sumX += x; sumY += y; sumZ += z;
+    const key = `${Math.round(x * invEps)},${Math.round(y * invEps)},${Math.round(z * invEps)}`;
+    let wid = weldMap.get(key);
+    if (wid === undefined) {
+      wid = weldedPos.length / 3;
+      weldMap.set(key, wid);
+      weldedPos.push(x, y, z);
+    }
+    remap[i] = wid;
+  }
+
+  const edgeCounts = new Map();
+  let degenerateTriangles = 0;
+  let vol6 = 0;
+
+  for (let t = 0; t < triCount; t++) {
+    const i0 = indices[t * 3], i1 = indices[t * 3 + 1], i2 = indices[t * 3 + 2];
+    const w0 = remap[i0], w1 = remap[i1], w2 = remap[i2];
+    const p0 = [vertices[i0 * STRIDE], vertices[i0 * STRIDE + 1], vertices[i0 * STRIDE + 2]];
+    const p1 = [vertices[i1 * STRIDE], vertices[i1 * STRIDE + 1], vertices[i1 * STRIDE + 2]];
+    const p2 = [vertices[i2 * STRIDE], vertices[i2 * STRIDE + 1], vertices[i2 * STRIDE + 2]];
+    const cross = v3Cross(v3Sub(p1, p0), v3Sub(p2, p0));
+    if (w0 === w1 || w1 === w2 || w2 === w0 || v3Len(cross) < 1e-12) {
+      degenerateTriangles++;
+      continue;
+    }
+    vol6 += v3Dot(p0, v3Cross(p1, p2));
+    const pairs = [[w0, w1], [w1, w2], [w2, w0]];
+    for (const [a, b] of pairs) {
+      const ek = a < b ? `${a}:${b}` : `${b}:${a}`;
+      edgeCounts.set(ek, (edgeCounts.get(ek) || 0) + 1);
+    }
+  }
+
+  let boundaryEdges = 0, nonManifoldEdges = 0;
+  for (const count of edgeCounts.values()) {
+    if (count === 1) boundaryEdges++;
+    else if (count > 2) nonManifoldEdges++;
+  }
+  const validTris = triCount - degenerateTriangles;
+  const invV = vCount > 0 ? 1 / vCount : 0;
+  return {
+    vertices: vCount,
+    triangles: triCount,
+    edges: edgeCounts.size,
+    boundaryEdges,
+    nonManifoldEdges,
+    degenerateTriangles,
+    watertight: validTris > 0 && boundaryEdges === 0 && nonManifoldEdges === 0,
+    signedVolume: round4(vol6 / 6),
+    boundsMin: vCount > 0 ? [round4(minX), round4(minY), round4(minZ)] : [0, 0, 0],
+    boundsMax: vCount > 0 ? [round4(maxX), round4(maxY), round4(maxZ)] : [0, 0, 0],
+    centroid: [round4(sumX * invV), round4(sumY * invV), round4(sumZ * invV)],
+  };
+}
+
+function weldMesh(mesh, eps = 1e-5) {
+  const src = mesh.vertices;
+  const vCount = src.length / STRIDE;
+  const invEps = 1 / Math.max(eps, 1e-9);
+  const map = new Map();
+  const remap = new Uint32Array(vCount);
+  const outV = [];
+  for (let i = 0; i < vCount; i++) {
+    const o = i * STRIDE;
+    const x = src[o], y = src[o + 1], z = src[o + 2];
+    const key = `${Math.round(x * invEps)},${Math.round(y * invEps)},${Math.round(z * invEps)}`;
+    let ni = map.get(key);
+    if (ni === undefined) {
+      ni = outV.length / STRIDE;
+      map.set(key, ni);
+      for (let k = 0; k < STRIDE; k++) outV.push(src[o + k]);
+    }
+    remap[i] = ni;
+  }
+  const outIdx = [];
+  for (let i = 0; i < mesh.indices.length; i += 3) {
+    const a = remap[mesh.indices[i]];
+    const b = remap[mesh.indices[i + 1]];
+    const c = remap[mesh.indices[i + 2]];
+    if (a !== b && b !== c && c !== a) outIdx.push(a, b, c);
+  }
+  return finalizePrimitive(`${mesh.key}|weld:${eps}`, outV, outIdx);
+}
+
+function recomputeMeshNormals(mesh) {
+  const out = new Float32Array(mesh.vertices);
+  const vCount = out.length / STRIDE;
+  for (let i = 0; i < vCount; i++) {
+    out[i * STRIDE + 3] = 0;
+    out[i * STRIDE + 4] = 0;
+    out[i * STRIDE + 5] = 0;
+  }
+  const idx = mesh.indices;
+  for (let t = 0; t < idx.length; t += 3) {
+    const o0 = idx[t] * STRIDE, o1 = idx[t + 1] * STRIDE, o2 = idx[t + 2] * STRIDE;
+    const p0 = [out[o0], out[o0 + 1], out[o0 + 2]];
+    const p1 = [out[o1], out[o1 + 1], out[o1 + 2]];
+    const p2 = [out[o2], out[o2 + 1], out[o2 + 2]];
+    const n = v3Cross(v3Sub(p1, p0), v3Sub(p2, p0));
+    for (const o of [o0, o1, o2]) {
+      out[o + 3] += n[0];
+      out[o + 4] += n[1];
+      out[o + 5] += n[2];
+    }
+  }
+  for (let i = 0; i < vCount; i++) {
+    const o = i * STRIDE;
+    const len = Math.hypot(out[o + 3], out[o + 4], out[o + 5]);
+    if (len > 1e-12) {
+      out[o + 3] /= len; out[o + 4] /= len; out[o + 5] /= len;
+    } else {
+      out[o + 3] = 0; out[o + 4] = 1; out[o + 5] = 0;
+    }
+  }
+  return {
+    key: `${mesh.key}|normals`,
+    vertices: out,
+    indices: new Uint32Array(mesh.indices),
+    localMin: [...mesh.localMin],
+    localMax: [...mesh.localMax],
+    triangles: mesh.triangles,
+  };
+}
+
+function centerMeshGeometry(mesh) {
+  const cx = (mesh.localMin[0] + mesh.localMax[0]) * 0.5;
+  const cy = (mesh.localMin[1] + mesh.localMax[1]) * 0.5;
+  const cz = (mesh.localMin[2] + mesh.localMax[2]) * 0.5;
+  const out = new Float32Array(mesh.vertices);
+  for (let i = 0; i < out.length; i += STRIDE) {
+    out[i] -= cx; out[i + 1] -= cy; out[i + 2] -= cz;
+  }
+  const { localMin, localMax } = computeVertexBounds(out);
+  return {
+    key: `${mesh.key}|center`,
+    vertices: out,
+    indices: new Uint32Array(mesh.indices),
+    localMin,
+    localMax,
+    triangles: mesh.triangles,
+  };
+}
+
+function normalizeScaleMeshGeometry(mesh, targetExtent = 1) {
+  const dx = mesh.localMax[0] - mesh.localMin[0];
+  const dy = mesh.localMax[1] - mesh.localMin[1];
+  const dz = mesh.localMax[2] - mesh.localMin[2];
+  const maxExt = Math.max(dx, dy, dz, EPS);
+  const k = targetExtent / maxExt;
+  const out = new Float32Array(mesh.vertices);
+  for (let i = 0; i < out.length; i += STRIDE) {
+    out[i] *= k; out[i + 1] *= k; out[i + 2] *= k;
+  }
+  const { localMin, localMax } = computeVertexBounds(out);
+  return {
+    key: `${mesh.key}|norm:${targetExtent}`,
+    vertices: out,
+    indices: new Uint32Array(mesh.indices),
+    localMin,
+    localMax,
+    triangles: mesh.triangles,
+  };
+}
+
+function encodeSceneGlb(entities) {
+  if (!entities.length) {
+    fail('EMPTY_STAGE', 'Cannot export an empty stage to GLB.', 'exportGlb', 'Add at least one entity first.');
+  }
+  const binChunks = [];
+  let binOffset = 0;
+  const bufferViews = [];
+  const accessors = [];
+  const materials = [];
+  const meshes = [];
+  const nodes = [];
+  const extensionsUsed = new Set();
+  const geomCache = new Map();
+
+  const pushChunk = (typed) => {
+    const raw = new Uint8Array(typed.buffer, typed.byteOffset, typed.byteLength);
+    const pad = (4 - (raw.byteLength % 4)) % 4;
+    const viewIdx = bufferViews.length;
+    bufferViews.push({ buffer: 0, byteOffset: binOffset, byteLength: raw.byteLength });
+    binChunks.push(raw);
+    if (pad) binChunks.push(new Uint8Array(pad));
+    binOffset += raw.byteLength + pad;
+    return viewIdx;
+  };
+
+  for (const ent of entities) {
+    const mesh = ent.mesh || (ent.bytes ? extractGlbGeometry(ent.bytes) : null);
+    if (!mesh) continue;
+
+    let attrs = geomCache.get(mesh.key);
+    if (!attrs) {
+      const vCount = mesh.vertices.length / STRIDE;
+      const pos = new Float32Array(vCount * 3);
+      const norm = new Float32Array(vCount * 3);
+      const uv = new Float32Array(vCount * 2);
+      for (let i = 0; i < vCount; i++) {
+        const o = i * STRIDE;
+        pos[i * 3] = mesh.vertices[o]; pos[i * 3 + 1] = mesh.vertices[o + 1]; pos[i * 3 + 2] = mesh.vertices[o + 2];
+        norm[i * 3] = mesh.vertices[o + 3]; norm[i * 3 + 1] = mesh.vertices[o + 4]; norm[i * 3 + 2] = mesh.vertices[o + 5];
+        uv[i * 2] = mesh.vertices[o + 6]; uv[i * 2 + 1] = mesh.vertices[o + 7];
+      }
+      const bvPos = pushChunk(pos);
+      const bvNorm = pushChunk(norm);
+      const bvUv = pushChunk(uv);
+      const bvIdx = pushChunk(mesh.indices);
+      const accPos = accessors.push({ bufferView: bvPos, componentType: 5126, count: vCount, type: 'VEC3', min: mesh.localMin, max: mesh.localMax }) - 1;
+      const accNorm = accessors.push({ bufferView: bvNorm, componentType: 5126, count: vCount, type: 'VEC3' }) - 1;
+      const accUv = accessors.push({ bufferView: bvUv, componentType: 5126, count: vCount, type: 'VEC2' }) - 1;
+      const accIdx = accessors.push({ bufferView: bvIdx, componentType: 5125, count: mesh.indices.length, type: 'SCALAR' }) - 1;
+      attrs = { POSITION: accPos, NORMAL: accNorm, TEXCOORD_0: accUv, indices: accIdx };
+      geomCache.set(mesh.key, attrs);
+    }
+
+    const mat = ent.material || MATERIAL_PRESETS.matte;
+    const matExt = {};
+    if (mat.unlit) {
+      extensionsUsed.add('KHR_materials_unlit');
+      matExt.KHR_materials_unlit = {};
+    }
+    const maxEm = Math.max(mat.emissive[0], mat.emissive[1], mat.emissive[2]);
+    let emissiveFactor = [...mat.emissive];
+    if (maxEm > 1) {
+      extensionsUsed.add('KHR_materials_emissive_strength');
+      matExt.KHR_materials_emissive_strength = { emissiveStrength: maxEm };
+      emissiveFactor = [mat.emissive[0] / maxEm, mat.emissive[1] / maxEm, mat.emissive[2] / maxEm];
+    }
+    const gltfMat = {
+      name: mat.name || ent.id,
+      pbrMetallicRoughness: {
+        baseColorFactor: [...mat.base_color],
+        metallicFactor: mat.metallic,
+        roughnessFactor: mat.roughness,
+      },
+      doubleSided: Boolean(mat.double_sided),
+      emissiveFactor,
+    };
+    if (mat.blend) gltfMat.alphaMode = 'BLEND';
+    else if (mat.alpha_cutoff > 0) {
+      gltfMat.alphaMode = 'MASK';
+      gltfMat.alphaCutoff = mat.alpha_cutoff;
+    }
+    if (Object.keys(matExt).length) gltfMat.extensions = matExt;
+    const matIdx = materials.push(gltfMat) - 1;
+
+    const meshIdx = meshes.push({
+      name: ent.id,
+      primitives: [{
+        attributes: { POSITION: attrs.POSITION, NORMAL: attrs.NORMAL, TEXCOORD_0: attrs.TEXCOORD_0 },
+        indices: attrs.indices,
+        material: matIdx,
+      }],
+    }) - 1;
+
+    nodes.push({
+      name: ent.id,
+      mesh: meshIdx,
+      matrix: Array.from(ent.matrix),
+    });
+  }
+
+  if (!nodes.length) {
+    fail('EXPORT_FAILED', 'No exportable geometry found in stage.', 'exportGlb', 'Add at least one mesh entity.');
+  }
+
+  const doc = {
+    asset: { version: '2.0', generator: 'komyo-stage' },
+    ...(extensionsUsed.size ? { extensionsUsed: [...extensionsUsed] } : {}),
+    buffers: [{ byteLength: binOffset }],
+    bufferViews,
+    accessors,
+    materials,
+    meshes,
+    nodes,
+    scenes: [{ nodes: nodes.map((_, i) => i) }],
+    scene: 0,
+  };
+
+  const jsonRaw = new TextEncoder().encode(JSON.stringify(doc));
+  const jsonPad = (4 - (jsonRaw.byteLength % 4)) % 4;
+  const totalJson = jsonRaw.byteLength + jsonPad;
+  const totalLen = 12 + 8 + totalJson + 8 + binOffset;
+  const out = new Uint8Array(totalLen);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, 0x46546c67, true);
+  dv.setUint32(4, 2, true);
+  dv.setUint32(8, totalLen, true);
+  dv.setUint32(12, totalJson, true);
+  dv.setUint32(16, 0x4e4f534a, true);
+  out.set(jsonRaw, 20);
+  out.fill(0x20, 20 + jsonRaw.byteLength, 20 + totalJson);
+  const binHeader = 20 + totalJson;
+  dv.setUint32(binHeader, binOffset, true);
+  dv.setUint32(binHeader + 4, 0x004e4942, true);
+  let cursor = binHeader + 8;
+  for (const chunk of binChunks) {
+    out.set(chunk, cursor);
+    cursor += chunk.byteLength;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Komyo-Pipe DSL Lexer, Parser & Compact Spec
+// ---------------------------------------------------------------------------
+
+export function pipeSpecCompact() {
+  return [
+    'Komyo-Pipe DSL (newlines or ; separate statements; # or // comments):',
+    '  Binding:   name = prim(...) | verb(...) | ...',
+    '  Primitives: box(w,h,d) sphere(r) cylinder(r,h) capsule(r,h) cone(r,h)',
+    '              torus(major,minor) plane(w,d) grid(size,divs) ring(in,out)',
+    '              octahedron(r) icosahedron(r) clone(name)',
+    '  Placement: place(x,y,z) rot(rx,ry,rz) scale(s|sx,sy,sz) align_y0()',
+    '             snap_to(target, side="top"|"bottom"|"left"|"right"|"front"|"back")',
+    '             look_at(x,y,z | target)',
+    '  Instancing: array(nx,ny,nz, step=(dx,dy,dz)) scatter(count=N, radius=R, seed=S)',
+    '  Materials: mat("brushed_titanium"|"matte_clay"|"anodized_dark"|"gold"|"chrome"|',
+    '                 "glass"|"obsidian"|"ceramic"|"neon_cyan"|"neon_amber")',
+    '             mat(color=#rrggbb, metal=0..1, rough=0..1, emissive=#hex, alpha=0..1, double_sided=true, unlit=true)',
+    '  Mesh ops:  weld(eps=1e-5) recompute_normals() center() normalize_scale(size=1) check_manifold()',
+    '  Anim/View: play(clip, speed=1) camera(fov=38) | frame(target, fill=0.62, az=32, el=20) light("studio"|"sunset"|"moon"|"ink")',
+    '  Asserts:   assert(in_view(id), clipped(id)==false, coverage(id)>=0.15, grounded(id), watertight(id))',
+  ].join('\n');
+}
+
+function tokenizePipe(source) {
+  const tokens = [];
+  let i = 0, line = 1, col = 1;
+  const n = source.length;
+  const push = (type, value, l, c) => tokens.push({ type, value, line: l, col: c });
+
+  while (i < n) {
+    const ch = source[i];
+    if (ch === '\r') { i++; continue; }
+    if (ch === '\n') {
+      push('SEP', '\n', line, col);
+      i++; line++; col = 1;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') { i++; col++; continue; }
+    if (ch === ';') { push('SEP', ';', line, col); i++; col++; continue; }
+    if (ch === '/' && source[i + 1] === '/') {
+      while (i < n && source[i] !== '\n') { i++; col++; }
+      continue;
+    }
+    if (ch === '#') {
+      const hexMatch = /^#([0-9a-fA-F]{3,8})(?![0-9a-zA-Z_])/.exec(source.slice(i));
+      const prev = tokens.length ? tokens[tokens.length - 1] : null;
+      const inExpr = prev && ['(', ',', '=', '[', 'OP'].includes(prev.type);
+      if (hexMatch && inExpr && [3, 4, 6, 8].includes(hexMatch[1].length)) {
+        push('HEX', hexMatch[0], line, col);
+        i += hexMatch[0].length; col += hexMatch[0].length;
+        continue;
+      }
+      while (i < n && source[i] !== '\n') { i++; col++; }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch, startL = line, startC = col;
+      i++; col++;
+      let str = '';
+      while (i < n && source[i] !== quote) {
+        if (source[i] === '\\' && i + 1 < n) {
+          i++; col++;
+          const esc = source[i];
+          str += esc === 'n' ? '\n' : esc === 't' ? '\t' : esc;
+        } else {
+          if (source[i] === '\n') { line++; col = 0; }
+          str += source[i];
+        }
+        i++; col++;
+      }
+      if (i >= n) {
+        fail('PIPE_SYNTAX', `Unterminated string literal at line ${startL}:${startC}.`, `line:${startL}`,
+          `Close the string with ${quote}.`);
+      }
+      i++; col++;
+      push('STR', str, startL, startC);
+      continue;
+    }
+    const two = source.slice(i, i + 2);
+    if (two === '==' || two === '!=' || two === '>=' || two === '<=') {
+      push('OP', two, line, col);
+      i += 2; col += 2;
+      continue;
+    }
+    if ('|()=,[],<>'.includes(ch) || ch === '<' || ch === '>') {
+      if (ch === '<' || ch === '>') push('OP', ch, line, col);
+      else push(ch, ch, line, col);
+      i++; col++;
+      continue;
+    }
+    const numMatch = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/.exec(source.slice(i));
+    if (numMatch && (ch !== '-' || !tokens.length || ['(', ',', '=', '[', 'OP', '|', 'SEP'].includes(tokens[tokens.length - 1].type))) {
+      push('NUM', Number(numMatch[0]), line, col);
+      i += numMatch[0].length; col += numMatch[0].length;
+      continue;
+    }
+    const idMatch = /^[A-Za-z_][A-Za-z0-9_-]*/.exec(source.slice(i));
+    if (idMatch) {
+      const word = idMatch[0];
+      if (word === 'true' || word === 'false') push('BOOL', word === 'true', line, col);
+      else push('IDENT', word, line, col);
+      i += word.length; col += word.length;
+      continue;
+    }
+    fail('PIPE_SYNTAX', `Unexpected character "${ch}" at line ${line}:${col}.`, `line:${line}:${col}`,
+      'Check Komyo-Pipe syntax (verbs, arguments, quotes, or comments).');
+  }
+  return tokens;
+}
+
+function parsePipe(source) {
+  const tokens = tokenizePipe(source);
+  let pos = 0;
+  const peek = (k = 0) => tokens[pos + k];
+  const skipSep = () => { while (pos < tokens.length && tokens[pos].type === 'SEP') pos++; };
+  const expect = (type, hint) => {
+    const t = tokens[pos];
+    if (!t || t.type !== type) {
+      const loc = t ? `line ${t.line}:${t.col}` : 'end of script';
+      fail('PIPE_SYNTAX', `Expected "${type}" at ${loc}.`, t ? `line:${t.line}:${t.col}` : 'eof', hint || `Insert "${type}".`);
+    }
+    pos++;
+    return t;
+  };
+
+  function parseValue() {
+    while (peek()?.type === 'SEP') pos++;
+    const t = peek();
+    if (!t) fail('PIPE_SYNTAX', 'Unexpected end of script while parsing value.', 'eof', 'Complete the expression.');
+    if (t.type === 'NUM' || t.type === 'STR' || t.type === 'BOOL' || t.type === 'HEX') {
+      pos++;
+      return { kind: 'lit', value: t.value, line: t.line, col: t.col };
+    }
+    if (t.type === '(' || t.type === '[') {
+      const close = t.type === '(' ? ')' : ']';
+      pos++;
+      const items = [];
+      while (peek() && peek().type !== close) {
+        if (peek().type === 'SEP') { pos++; continue; }
+        items.push(parseValue());
+        while (peek()?.type === 'SEP') pos++;
+        if (peek()?.type === ',') pos++;
+      }
+      expect(close, `Close tuple/array with "${close}".`);
+      return { kind: 'tuple', items, line: t.line, col: t.col };
+    }
+    if (t.type === 'IDENT') {
+      if (peek(1)?.type === '(') return parseCall();
+      pos++;
+      return { kind: 'ref', name: t.value, line: t.line, col: t.col };
+    }
+    fail('PIPE_SYNTAX', `Unexpected token "${t.value}" at line ${t.line}:${t.col}.`, `line:${t.line}:${t.col}`,
+      'Expected a number, string, hex color, boolean, tuple, or identifier.');
+  }
+
+  function parseArgExpr() {
+    while (peek()?.type === 'SEP') pos++;
+    if (peek()?.type === 'IDENT' && peek(1)?.type === '=') {
+      const nameTok = tokens[pos++];
+      pos++; // '='
+      const val = parseValue();
+      return { named: nameTok.value, value: val, line: nameTok.line, col: nameTok.col };
+    }
+    const left = parseValue();
+    if (peek()?.type === 'OP') {
+      const opTok = tokens[pos++];
+      const right = parseValue();
+      return { named: null, value: { kind: 'cmp', op: opTok.value, left, right, line: opTok.line, col: opTok.col }, line: left.line, col: left.col };
+    }
+    return { named: null, value: left, line: left.line, col: left.col };
+  }
+
+  function parseCall() {
+    const idTok = expect('IDENT', 'Expected a verb name like box, mat, place, or frame.');
+    expect('(', `Call "${idTok.value}(...)" requires parentheses.`);
+    const args = [];
+    const kwargs = {};
+    while (peek() && peek().type !== ')') {
+      if (peek().type === 'SEP') { pos++; continue; }
+      const entry = parseArgExpr();
+      if (entry.named !== null) kwargs[entry.named] = entry.value;
+      else args.push(entry.value);
+      while (peek()?.type === 'SEP') pos++;
+      if (peek()?.type === ',') pos++;
+    }
+    expect(')', `Close "${idTok.value}(...)" with ")".`);
+    return { kind: 'call', name: idTok.value, args, kwargs, line: idTok.line, col: idTok.col };
+  }
+
+  const statements = [];
+  skipSep();
+  while (pos < tokens.length) {
+    let binding = null;
+    if (peek()?.type === 'IDENT' && peek(1)?.type === '=') {
+      binding = tokens[pos].value;
+      pos += 2;
+    }
+    const pipeline = [parseCall()];
+    while (peek()?.type === '|') {
+      pos++;
+      while (peek()?.type === 'SEP') pos++;
+      pipeline.push(parseCall());
+    }
+    statements.push({ binding, pipeline, line: pipeline[0].line, col: pipeline[0].col });
+    if (pos < tokens.length && peek().type !== 'SEP') {
+      const t = peek();
+      fail('PIPE_SYNTAX', `Unexpected token "${t.value}" at line ${t.line}:${t.col}.`, `line:${t.line}:${t.col}`,
+        'Separate statements with a newline or ";", or chain verbs with "|".');
+    }
+    skipSep();
+  }
+  return statements;
+}
+
+function mulberry32(seed) {
+  let a = (seed >>> 0) || 1;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Spatial Projection & Diagnostic Helpers
 // ---------------------------------------------------------------------------
 
@@ -1266,6 +2165,9 @@ export class Stage {
     this._cleanups = [];
     this._readbackCanvas = null;
     this._readbackCtx = null;
+    this._cas = new Map();
+    this._revLog = [];
+    this._headRev = null;
 
     if (options.autoResize !== false) this._attachResize();
     if (options.controls) this._attachControls(options.controls);
@@ -1804,6 +2706,214 @@ export class Stage {
   torus(opts = {}) {
     const { majorRadius, minorRadius, majorSegments, minorSegments, ...rest } = opts;
     return this.add({ ...rest, shape: { type: 'torus', majorRadius, minorRadius, majorSegments, minorSegments } });
+  }
+
+  cone(opts = {}) {
+    const { radius, height, segments, ...rest } = opts;
+    return this.add({ ...rest, shape: { type: 'cone', radius, height, segments } });
+  }
+
+  grid(opts = {}) {
+    const { size, width, depth, divisions, ...rest } = opts;
+    return this.add({ ...rest, shape: { type: 'grid', size, width, depth, divisions } });
+  }
+
+  ring(opts = {}) {
+    const { innerRadius, outerRadius, segments, ...rest } = opts;
+    return this.add({ ...rest, shape: { type: 'ring', innerRadius, outerRadius, segments } });
+  }
+
+  octahedron(opts = {}) {
+    const { radius, ...rest } = opts;
+    return this.add({ ...rest, shape: { type: 'octahedron', radius } });
+  }
+
+  icosahedron(opts = {}) {
+    const { radius, ...rest } = opts;
+    return this.add({ ...rest, shape: { type: 'icosahedron', radius } });
+  }
+
+  alignY0(id, { syncGpu = true } = {}) {
+    this._assertAlive();
+    const ent = this._byId.get(id);
+    if (!ent) {
+      fail('UNKNOWN_ENTITY', `Cannot ground unknown entity "${id}".`, 'alignY0.id',
+        `Available ids: ${this._entities.map(e => e.id).join(', ') || '(none)'}.`);
+    }
+    const wb = this._entityWorldBounds(ent);
+    const nextAt = [ent.at[0], ent.at[1] - wb.min[1], ent.at[2]];
+    ent.at = nextAt;
+    ent.matrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
+    if (syncGpu) {
+      if (this._mode === 'streams') {
+        this._matrices.set(ent.matrix, ent.instanceIndex * 16);
+        this.viewer.setTransforms(this._matrices);
+      } else if (this._mode === 'world') {
+        this.viewer.moveActor(ent.actorId, ent.matrix);
+      }
+    }
+    return this;
+  }
+
+  snapTo(id, targetId, side = 'top', { syncGpu = true } = {}) {
+    this._assertAlive();
+    const ent = this._byId.get(id);
+    if (!ent) {
+      fail('UNKNOWN_ENTITY', `Cannot snap unknown entity "${id}".`, 'snapTo.id',
+        `Available ids: ${this._entities.map(e => e.id).join(', ') || '(none)'}.`);
+    }
+    const target = this._byId.get(targetId);
+    if (!target) {
+      fail('UNKNOWN_ENTITY', `Cannot snap to unknown target "${targetId}".`, 'snapTo.target',
+        `Available ids: ${this._entities.map(e => e.id).join(', ') || '(none)'}.`);
+    }
+    const eb = this._entityWorldBounds(ent);
+    const tb = this._entityWorldBounds(target);
+    const nextAt = [...ent.at];
+    const dir = String(side).toLowerCase();
+    switch (dir) {
+      case 'top':    nextAt[1] += tb.max[1] - eb.min[1]; break;
+      case 'bottom': nextAt[1] += tb.min[1] - eb.max[1]; break;
+      case 'right':  nextAt[0] += tb.max[0] - eb.min[0]; break;
+      case 'left':   nextAt[0] += tb.min[0] - eb.max[0]; break;
+      case 'front':  nextAt[2] += tb.max[2] - eb.min[2]; break;
+      case 'back':   nextAt[2] += tb.min[2] - eb.max[2]; break;
+      default:
+        fail('INVALID_SIDE', `Unknown snap side "${side}".`, 'snapTo.side',
+          'Use "top", "bottom", "left", "right", "front", or "back".');
+    }
+    ent.at = nextAt;
+    ent.matrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
+    if (syncGpu) {
+      if (this._mode === 'streams') {
+        this._matrices.set(ent.matrix, ent.instanceIndex * 16);
+        this.viewer.setTransforms(this._matrices);
+      } else if (this._mode === 'world') {
+        this.viewer.moveActor(ent.actorId, ent.matrix);
+      }
+    }
+    return this;
+  }
+
+  scatter(templateOrId, {
+    count = 8,
+    radius = 3,
+    seed = 42,
+    center = [0, 0, 0],
+    idPrefix,
+    alignY0 = true,
+    randomYaw = true,
+    scaleRange = [0.85, 1.15],
+    syncGpu = true,
+  } = {}) {
+    this._assertAlive();
+    if (!Number.isInteger(count) || count < 1 || count > 10000) {
+      fail('INVALID_SCATTER', 'scatter count must be an integer in [1, 10000].', 'scatter.count', 'Pass e.g. count: 12.');
+    }
+    if (!isFiniteNum(radius) || radius < 0) {
+      fail('INVALID_SCATTER', 'scatter radius must be >= 0.', 'scatter.radius', 'Pass e.g. radius: 3.');
+    }
+    const c = parseVec3(center, [0, 0, 0], 'scatter.center');
+    const rng = mulberry32(seed);
+    let sourceEnt = null;
+    let baseSpec = null;
+    if (typeof templateOrId === 'string') {
+      sourceEnt = this._byId.get(templateOrId);
+      if (!sourceEnt) {
+        fail('UNKNOWN_ENTITY', `Cannot scatter unknown template entity "${templateOrId}".`, 'scatter.template',
+          'Pass an existing entity id or a PrimitiveEntitySpec object.');
+      }
+    } else if (templateOrId && typeof templateOrId === 'object') {
+      baseSpec = templateOrId;
+    } else {
+      fail('INVALID_SCATTER', 'scatter requires an entity id or primitive spec.', 'scatter.template',
+        'Pass e.g. { shape: "sphere", radius: 0.2, material: "gold" } or an existing entity id.');
+    }
+
+    const prefix = idPrefix || (sourceEnt ? `${sourceEnt.id}_s` : `${baseSpec.id || 'scatter'}`);
+    const sMin = Array.isArray(scaleRange) ? scaleRange[0] : 1;
+    const sMax = Array.isArray(scaleRange) ? scaleRange[1] : 1;
+    const created = [];
+
+    for (let i = 0; i < count; i++) {
+      const r = Math.sqrt(rng()) * radius;
+      const theta = rng() * Math.PI * 2;
+      const x = c[0] + Math.cos(theta) * r;
+      const z = c[2] + Math.sin(theta) * r;
+      const y = c[1];
+      const yaw = randomYaw ? rng() * 360 : (sourceEnt ? sourceEnt.rotDeg[1] : (baseSpec.rotDeg?.[1] ?? 0));
+      const mul = sMin + (sMax - sMin) * rng();
+      let id = `${prefix}_${i}`;
+      while (this._byId.has(id)) id = this._nextId(prefix);
+
+      if (sourceEnt) {
+        const baseScale = sourceEnt.scale;
+        const nextScale = [baseScale[0] * mul, baseScale[1] * mul, baseScale[2] * mul];
+        const nextRot = [sourceEnt.rotDeg[0], yaw, sourceEnt.rotDeg[2]];
+        if (sourceEnt.kind === 'primitive') {
+          this._addPrimitiveInternal({
+            id,
+            shape: sourceEnt.shape,
+            at: [x, y, z],
+            rotDeg: nextRot,
+            scale: nextScale,
+            material: sourceEnt.material,
+          }, false, `scatter[${i}]`);
+          if (sourceEnt.mesh) {
+            const spawned = this._byId.get(id);
+            spawned.mesh = sourceEnt.mesh;
+            spawned.localMin = [...sourceEnt.localMin];
+            spawned.localMax = [...sourceEnt.localMax];
+            spawned.triangles = sourceEnt.triangles;
+          }
+        } else {
+          this._registerGlbBytes(sourceEnt.bytes, {
+            id,
+            at: [x, y, z],
+            rotDeg: nextRot,
+            scale: nextScale,
+            animated: false,
+            clips: false,
+          }, false, `scatter[${i}]`);
+        }
+      } else {
+        const baseScale = parseScale(baseSpec.scale, [1, 1, 1], 'scatter.scale');
+        const nextScale = [baseScale[0] * mul, baseScale[1] * mul, baseScale[2] * mul];
+        const baseRot = parseVec3(baseSpec.rotDeg, [0, 0, 0], 'scatter.rotDeg');
+        this._addPrimitiveInternal({
+          ...baseSpec,
+          id,
+          at: [x, y, z],
+          rotDeg: [baseRot[0], yaw, baseRot[2]],
+          scale: nextScale,
+        }, false, `scatter[${i}]`);
+      }
+      if (alignY0) this.alignY0(id, { syncGpu: false });
+      created.push(id);
+    }
+
+    if (syncGpu) this._rebuildGpu();
+    return created;
+  }
+
+  checkManifold(id, eps = 1e-5) {
+    this._assertAlive();
+    const ent = this._byId.get(id);
+    if (!ent) {
+      fail('UNKNOWN_ENTITY', `Cannot inspect topology of unknown entity "${id}".`, 'checkManifold.id',
+        `Available ids: ${this._entities.map(e => e.id).join(', ') || '(none)'}.`);
+    }
+    const mesh = ent.mesh || (ent.bytes ? extractGlbGeometry(ent.bytes) : null);
+    if (!mesh) {
+      fail('TOPOLOGY_UNAVAILABLE', `Entity "${id}" has no readable triangle geometry.`, 'checkManifold.id',
+        'Use a procedural mesh or standard uncompressed glTF 2.0 binary.');
+    }
+    return checkManifoldMesh(mesh, eps);
+  }
+
+  exportGlb() {
+    this._assertAlive();
+    return encodeSceneGlb(this._entities);
   }
 
   async addGlb(urlOrBytes, opts = {}) {
@@ -2561,6 +3671,33 @@ export class Stage {
             });
             break;
           }
+          case 'align_y0':
+          case 'alignY0': {
+            if (!shadowEntities.has(op.id)) {
+              fail('UNKNOWN_ENTITY', `Cannot ground unknown entity "${op.id}".`, `${basePath}.id`,
+                `Existing entities: ${[...shadowEntities.keys()].join(', ') || '(none)'}.`, i);
+            }
+            validated.push({ op: 'align_y0', id: op.id });
+            break;
+          }
+          case 'snap_to':
+          case 'snapTo': {
+            if (!shadowEntities.has(op.id)) {
+              fail('UNKNOWN_ENTITY', `Cannot snap unknown entity "${op.id}".`, `${basePath}.id`,
+                `Existing entities: ${[...shadowEntities.keys()].join(', ') || '(none)'}.`, i);
+            }
+            if (!shadowEntities.has(op.target)) {
+              fail('UNKNOWN_ENTITY', `Cannot snap to unknown target "${op.target}".`, `${basePath}.target`,
+                `Existing entities: ${[...shadowEntities.keys()].join(', ') || '(none)'}.`, i);
+            }
+            const side = String(op.side ?? 'top').toLowerCase();
+            if (!['top', 'bottom', 'left', 'right', 'front', 'back'].includes(side)) {
+              fail('INVALID_SIDE', `Unknown snap side "${op.side}".`, `${basePath}.side`,
+                'Use "top", "bottom", "left", "right", "front", or "back".', i);
+            }
+            validated.push({ op: 'snap_to', id: op.id, target: op.target, side });
+            break;
+          }
           case 'remove': {
             if (!shadowEntities.has(op.id)) {
               fail('UNKNOWN_ENTITY', `Cannot remove unknown entity "${op.id}".`, `${basePath}.id`,
@@ -2575,7 +3712,7 @@ export class Stage {
               'UNKNOWN_OP',
               `Unknown operation "${String(kind)}".`,
               `${basePath}.op`,
-              'Valid ops: spawn, move, material, camera, focus, light, wireframe, play, setBone, remove.',
+              'Valid ops: spawn, move, material, camera, focus, light, wireframe, play, setBone, align_y0, snap_to, remove.',
               i,
             );
         }
@@ -2660,6 +3797,14 @@ export class Stage {
             else this._setActorBone(ent, act.bone, act);
             break;
           }
+          case 'align_y0':
+            this.alignY0(act.id, { syncGpu: false });
+            needsTransformSync = true;
+            break;
+          case 'snap_to':
+            this.snapTo(act.id, act.target, act.side, { syncGpu: false });
+            needsTransformSync = true;
+            break;
           case 'remove': {
             const ent = this._byId.get(act.id);
             removedEnts.push(ent);
@@ -2724,36 +3869,985 @@ export class Stage {
         lookAt: ent.lookAt ? [...ent.lookAt] : null,
         matrix: new Float32Array(ent.matrix),
         material: ent.material ? cloneMaterial(ent.material) : null,
+        mesh: ent.mesh || null,
+        localMin: [...ent.localMin],
+        localMax: [...ent.localMax],
+        triangles: ent.triangles,
         pose: ent.pose ? new Float32Array(ent.pose) : null,
         playback: ent.playback ? { ...ent.playback, blend: ent.playback.blend ? { ...ent.playback.blend } : null } : null,
       })),
     };
   }
 
-  _restoreSnapshot(snap) {
+  _isEntityInCas(ent) {
+    for (const rec of this._cas.values()) {
+      if (rec.snapshot.entities.some(s => s.ref === ent)) return true;
+    }
+    return false;
+  }
+
+  _restoreSnapshot(snap, { freeRemoved = true } = {}) {
     this._light = snap.light;
     this._wireframe = snap.wireframe;
-    this._camera = snap.camera;
+    this._camera = {
+      ...snap.camera,
+      eye: [...snap.camera.eye],
+      target: [...snap.camera.target],
+    };
     const kept = new Set(snap.entities.map(s => s.ref));
-    for (const ent of this._entities) {
-      if (!kept.has(ent)) this._freeEntityClips(ent);
+    if (freeRemoved) {
+      for (const ent of this._entities) {
+        if (!kept.has(ent) && !this._isEntityInCas(ent)) this._freeEntityClips(ent);
+      }
     }
     this._entities = [];
     this._byId.clear();
     for (const s of snap.entities) {
       const ent = s.ref;
-      ent.at = s.at;
-      ent.rotDeg = s.rotDeg;
-      ent.scale = s.scale;
-      ent.lookAt = s.lookAt;
-      ent.matrix = s.matrix;
-      ent.material = s.material;
+      ent.at = [...s.at];
+      ent.rotDeg = [...s.rotDeg];
+      ent.scale = [...s.scale];
+      ent.lookAt = s.lookAt ? [...s.lookAt] : null;
+      ent.matrix = new Float32Array(s.matrix);
+      ent.material = s.material ? cloneMaterial(s.material) : null;
+      if (s.mesh) ent.mesh = s.mesh;
+      ent.localMin = [...s.localMin];
+      ent.localMax = [...s.localMax];
+      ent.triangles = s.triangles;
       if (ent.pose && s.pose) ent.pose.set(s.pose);
-      ent.playback = s.playback;
+      ent.playback = s.playback ? { ...s.playback, blend: s.playback.blend ? { ...s.playback.blend } : null } : null;
       this._entities.push(ent);
       this._byId.set(ent.id, ent);
     }
     this._rebuildGpu();
+  }
+
+  // -------------------------------------------------------------------------
+  // Content-Addressed Revisions (CAS commit / revert / history / diff)
+  // -------------------------------------------------------------------------
+
+  _serializeCanonicalState() {
+    const payload = {
+      light: this._light,
+      wireframe: this._wireframe,
+      camera: {
+        eye: this._camera.eye.map(round4),
+        target: this._camera.target.map(round4),
+        fovDeg: round4(this._camera.fovDeg),
+      },
+      entities: this._entities.map(e => ({
+        id: e.id,
+        kind: e.kind,
+        shape: e.shape || null,
+        meshKey: e.mesh?.key || null,
+        at: e.at.map(round4),
+        rotDeg: e.rotDeg.map(round4),
+        scale: e.scale.map(round4),
+        lookAt: e.lookAt ? e.lookAt.map(round4) : null,
+        material: e.material,
+        pose: e.pose ? Array.from(e.pose, round4) : null,
+      })),
+    };
+    const json = JSON.stringify(payload);
+    return { payload, json, bytes: new TextEncoder().encode(json) };
+  }
+
+  commit(label = 'checkpoint') {
+    this._assertAlive();
+    const { payload, bytes } = this._serializeCanonicalState();
+    const rev = sha256Hex(bytes).slice(0, 16);
+    const revision = {
+      rev,
+      parent: this._headRev,
+      label: String(label),
+      bytes: bytes.byteLength,
+      entityCount: this._entities.length,
+    };
+    if (!this._cas.has(rev)) {
+      this._cas.set(rev, { snapshot: this._takeSnapshot(), payload, revision });
+    }
+    this._headRev = rev;
+    this._revLog.push(revision);
+    return { ...revision };
+  }
+
+  revert(rev, { render = true } = {}) {
+    this._assertAlive();
+    const rec = this._cas.get(String(rev));
+    if (!rec) {
+      fail('UNKNOWN_REVISION', `Revision "${rev}" not found in history.`, 'revert.rev',
+        `Available revisions: ${this._revLog.map(r => r.rev).join(', ') || '(none)'}.`);
+    }
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this._restoreSnapshot(rec.snapshot, { freeRemoved: false });
+    this._headRev = rec.revision.rev;
+    if (render && this._hasContent) this.render();
+    const elapsedMs = round4((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+    return { ok: true, rev: rec.revision.rev, restored: true, elapsedMs };
+  }
+
+  history() {
+    this._assertAlive();
+    return this._revLog.map(r => ({ ...r, current: r.rev === this._headRev }));
+  }
+
+  diff(revA, revB) {
+    this._assertAlive();
+    const a = this._cas.get(String(revA));
+    const b = this._cas.get(String(revB));
+    if (!a) fail('UNKNOWN_REVISION', `Revision "${revA}" not found.`, 'diff.revA', 'Use stage.history() to list revisions.');
+    if (!b) fail('UNKNOWN_REVISION', `Revision "${revB}" not found.`, 'diff.revB', 'Use stage.history() to list revisions.');
+    const mapA = new Map(a.payload.entities.map(e => [e.id, e]));
+    const mapB = new Map(b.payload.entities.map(e => [e.id, e]));
+    const added = [], removed = [], moved = [], materialChanged = [];
+    for (const [id, eb] of mapB) {
+      const ea = mapA.get(id);
+      if (!ea) { added.push(id); continue; }
+      if (JSON.stringify([ea.at, ea.rotDeg, ea.scale, ea.lookAt]) !== JSON.stringify([eb.at, eb.rotDeg, eb.scale, eb.lookAt])) {
+        moved.push(id);
+      }
+      if (JSON.stringify(ea.material) !== JSON.stringify(eb.material)) materialChanged.push(id);
+    }
+    for (const id of mapA.keys()) {
+      if (!mapB.has(id)) removed.push(id);
+    }
+    return {
+      from: revA,
+      to: revB,
+      added,
+      removed,
+      moved,
+      materialChanged,
+      cameraChanged: JSON.stringify(a.payload.camera) !== JSON.stringify(b.payload.camera),
+      lightChanged: a.payload.light !== b.payload.light,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Komyo-Pipe DSL Evaluator (transactional, atomic rollback on error)
+  // -------------------------------------------------------------------------
+
+  eval(pipeScript, { render = true, commit = false, strict = false, focusEntity = null } = {}) {
+    this._assertAlive();
+    if (typeof pipeScript !== 'string') {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_SCRIPT',
+          line: 1,
+          col: 1,
+          path: '$',
+          message: 'eval(pipeScript) requires a Komyo-Pipe DSL string.',
+          hint: 'Pass e.g. \'hero = box(1, 2, 1) | mat("brushed_titanium") | align_y0()\'.',
+        },
+      };
+    }
+
+    let statements;
+    try {
+      statements = parsePipe(pipeScript);
+    } catch (err) {
+      const m = /^line:(\d+)(?::(\d+))?/.exec(err instanceof StageError ? err.path : '');
+      return {
+        ok: false,
+        error: {
+          code: err instanceof StageError ? err.code : 'PIPE_SYNTAX',
+          line: m ? Number(m[1]) : 1,
+          col: m && m[2] ? Number(m[2]) : 1,
+          path: err instanceof StageError ? err.path : '$',
+          message: err?.message || String(err),
+          hint: err instanceof StageError ? err.hint : 'Check Komyo-Pipe syntax.',
+        },
+      };
+    }
+
+    const snapshot = this._takeSnapshot();
+    const entitiesCreated = [];
+    const warnings = [];
+    const topology = [];
+    let assertionsPassed = 0;
+    let lighting = null;
+    let cameraFramed = false;
+    let framedTarget = null;
+    let gpuSynced = false;
+
+    const evalArgVal = (node, loc) => {
+      if (!node) return undefined;
+      if (node.kind === 'lit') return node.value;
+      if (node.kind === 'ref') return node.name;
+      if (node.kind === 'tuple') return node.items.map(it => evalArgVal(it, loc));
+      fail('PIPE_EXPR', `Unsupported expression in argument at line ${loc.line}:${loc.col}.`, `line:${loc.line}:${loc.col}`,
+        'Use literals, tuples, or entity identifiers.');
+    };
+
+    const getPos = (call, idx, fallback) => (idx < call.args.length ? evalArgVal(call.args[idx], call) : fallback);
+    const getKw = (call, keys, fallback) => {
+      for (const k of (Array.isArray(keys) ? keys : [keys])) {
+        if (Object.hasOwn(call.kwargs, k)) return evalArgVal(call.kwargs[k], call);
+      }
+      return fallback;
+    };
+
+    const ensureSynced = () => {
+      if (!gpuSynced) {
+        this._rebuildGpu();
+        gpuSynced = true;
+      }
+    };
+
+    const evalPredicate = (node, reportMap) => {
+      if (node.kind === 'lit') return node.value;
+      if (node.kind === 'ref') return node.name;
+      if (node.kind === 'cmp') {
+        const l = evalPredicate(node.left, reportMap);
+        const r = evalPredicate(node.right, reportMap);
+        switch (node.op) {
+          case '==': return l === r;
+          case '!=': return l !== r;
+          case '>=': return l >= r;
+          case '<=': return l <= r;
+          case '>': return l > r;
+          case '<': return l < r;
+          default: fail('PIPE_ASSERT', `Unsupported operator "${node.op}".`, `line:${node.line}:${node.col}`);
+        }
+      }
+      if (node.kind === 'call') {
+        const targetId = getPos(node, 0, getKw(node, ['id', 'target'], null));
+        const rep = targetId ? reportMap.get(targetId) : null;
+        if (!rep && ['in_view', 'clipped', 'coverage', 'grounded', 'watertight'].includes(node.name)) {
+          fail('UNKNOWN_ENTITY', `Assertion "${node.name}(${targetId})" references unknown entity.`, `line:${node.line}:${node.col}`,
+            `Existing entities: ${this._entities.map(e => e.id).join(', ') || '(none)'}.`);
+        }
+        switch (node.name) {
+          case 'in_view': return rep.inView;
+          case 'clipped': return rep.clipped;
+          case 'coverage': return round4(rep.coveragePct / 100);
+          case 'grounded': return Math.abs(rep.worldMin[1]) <= 0.02;
+          case 'watertight': return this.checkManifold(targetId).watertight;
+          default:
+            fail('PIPE_ASSERT', `Unknown assertion predicate "${node.name}".`, `line:${node.line}:${node.col}`,
+              'Use in_view(id), clipped(id), coverage(id), grounded(id), or watertight(id).');
+        }
+      }
+      fail('PIPE_ASSERT', 'Invalid assertion expression.', `line:${node.line}:${node.col}`);
+    };
+
+    try {
+      for (const stmt of statements) {
+        let currentId = null;
+        let currentIds = [];
+
+        for (let stepIdx = 0; stepIdx < stmt.pipeline.length; stepIdx++) {
+          const call = stmt.pipeline[stepIdx];
+          const v = call.name;
+          const locPath = `line:${call.line}:${call.col}`;
+
+          if (SHAPE_TYPES.has(v)) {
+            const id = stmt.binding || this._nextId(v);
+            let shape;
+            switch (v) {
+              case 'box': {
+                const w = getKw(call, ['w', 'width'], getPos(call, 0, 1));
+                const h = getKw(call, ['h', 'height'], getPos(call, 1, w));
+                const d = getKw(call, ['d', 'depth'], getPos(call, 2, w));
+                shape = { type: 'box', size: [w, h, d] };
+                break;
+              }
+              case 'sphere':
+                shape = {
+                  type: 'sphere',
+                  radius: getKw(call, ['r', 'radius'], getPos(call, 0, 0.5)),
+                  segments: getKw(call, 'segments', getPos(call, 1, 24)),
+                  rings: getKw(call, 'rings', getPos(call, 2, 16)),
+                };
+                break;
+              case 'cylinder': {
+                const r = getKw(call, ['r', 'radius'], getPos(call, 0, 0.5));
+                shape = {
+                  type: 'cylinder',
+                  radiusTop: getKw(call, ['radius_top', 'radiusTop'], r),
+                  radiusBottom: getKw(call, ['radius_bottom', 'radiusBottom'], r),
+                  height: getKw(call, ['h', 'height'], getPos(call, 1, 1)),
+                  segments: getKw(call, 'segments', getPos(call, 2, 24)),
+                };
+                break;
+              }
+              case 'capsule':
+                shape = {
+                  type: 'capsule',
+                  radius: getKw(call, ['r', 'radius'], getPos(call, 0, 0.35)),
+                  height: getKw(call, ['h', 'height'], getPos(call, 1, 1.6)),
+                  segments: getKw(call, 'segments', getPos(call, 2, 24)),
+                };
+                break;
+              case 'cone':
+                shape = {
+                  type: 'cone',
+                  radius: getKw(call, ['r', 'radius'], getPos(call, 0, 0.5)),
+                  height: getKw(call, ['h', 'height'], getPos(call, 1, 1)),
+                  segments: getKw(call, 'segments', getPos(call, 2, 24)),
+                };
+                break;
+              case 'torus':
+                shape = {
+                  type: 'torus',
+                  majorRadius: getKw(call, ['major', 'major_radius', 'majorRadius'], getPos(call, 0, 0.5)),
+                  minorRadius: getKw(call, ['minor', 'minor_radius', 'minorRadius'], getPos(call, 1, 0.18)),
+                  majorSegments: getKw(call, ['major_segments', 'majorSegments'], getPos(call, 2, 28)),
+                  minorSegments: getKw(call, ['minor_segments', 'minorSegments'], getPos(call, 3, 16)),
+                };
+                break;
+              case 'plane': {
+                const w = getKw(call, ['w', 'width'], getPos(call, 0, 4));
+                const d = getKw(call, ['d', 'depth'], getPos(call, 1, w));
+                shape = { type: 'plane', width: w, depth: d };
+                break;
+              }
+              case 'grid':
+                shape = {
+                  type: 'grid',
+                  size: getKw(call, 'size', getPos(call, 0, 4)),
+                  divisions: getKw(call, ['divs', 'divisions'], getPos(call, 1, 4)),
+                };
+                break;
+              case 'ring':
+                shape = {
+                  type: 'ring',
+                  innerRadius: getKw(call, ['inner', 'inner_radius', 'innerRadius'], getPos(call, 0, 0.3)),
+                  outerRadius: getKw(call, ['outer', 'outer_radius', 'outerRadius'], getPos(call, 1, 0.6)),
+                  segments: getKw(call, 'segments', getPos(call, 2, 32)),
+                };
+                break;
+              case 'octahedron':
+                shape = { type: 'octahedron', radius: getKw(call, ['r', 'radius'], getPos(call, 0, 0.5)) };
+                break;
+              case 'icosahedron':
+                shape = { type: 'icosahedron', radius: getKw(call, ['r', 'radius'], getPos(call, 0, 0.5)) };
+                break;
+            }
+            if (this._byId.has(id)) {
+              const old = this._byId.get(id);
+              this._byId.delete(id);
+              this._entities = this._entities.filter(e => e !== old);
+            }
+            this._addPrimitiveInternal({ id, shape }, false, locPath);
+            currentId = id;
+            currentIds = [id];
+            entitiesCreated.push(id);
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'clone') {
+            const srcId = getPos(call, 0, getKw(call, ['src', 'target', 'id'], null));
+            const src = this._byId.get(srcId);
+            if (!src) {
+              fail('UNKNOWN_ENTITY', `clone("${srcId}") references unknown entity.`, locPath,
+                `Existing entities: ${this._entities.map(e => e.id).join(', ') || '(none)'}.`);
+            }
+            const id = stmt.binding || this._nextId(`${srcId}_copy`);
+            if (src.kind === 'primitive') {
+              this._addPrimitiveInternal({
+                id,
+                shape: src.shape,
+                at: [...src.at],
+                rotDeg: [...src.rotDeg],
+                scale: [...src.scale],
+                lookAt: src.lookAt ? [...src.lookAt] : null,
+                material: src.material,
+              }, false, locPath);
+              const cloned = this._byId.get(id);
+              cloned.mesh = src.mesh;
+              cloned.localMin = [...src.localMin];
+              cloned.localMax = [...src.localMax];
+              cloned.triangles = src.triangles;
+            } else {
+              this._registerGlbBytes(src.bytes, {
+                id,
+                at: [...src.at],
+                rotDeg: [...src.rotDeg],
+                scale: [...src.scale],
+                animated: src.animated,
+                clips: false,
+              }, false, locPath);
+            }
+            currentId = id;
+            currentIds = [id];
+            entitiesCreated.push(id);
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'array') {
+            if (!currentId) fail('PIPE_CHAIN', 'array() must follow an entity expression.', locPath, 'Use e.g. row = box(1,1,1) | array(3,1,1, step=(1.5,0,0)).');
+            const nx = Math.max(1, Math.floor(getKw(call, 'nx', getPos(call, 0, 1))));
+            const ny = Math.max(1, Math.floor(getKw(call, 'ny', getPos(call, 1, 1))));
+            const nz = Math.max(1, Math.floor(getKw(call, 'nz', getPos(call, 2, 1))));
+            const stepRaw = getKw(call, 'step', getPos(call, 3, [1, 1, 1]));
+            const step = parseVec3(Array.isArray(stepRaw) ? stepRaw : [stepRaw, stepRaw, stepRaw], [1, 1, 1], locPath);
+            const src = this._byId.get(currentId);
+            const spawned = [currentId];
+            let k = 1;
+            for (let ix = 0; ix < nx; ix++) {
+              for (let iy = 0; iy < ny; iy++) {
+                for (let iz = 0; iz < nz; iz++) {
+                  if (ix === 0 && iy === 0 && iz === 0) continue;
+                  const cid = `${currentId}_${k++}`;
+                  const at = [src.at[0] + ix * step[0], src.at[1] + iy * step[1], src.at[2] + iz * step[2]];
+                  this._addPrimitiveInternal({
+                    id: cid,
+                    shape: src.shape,
+                    at,
+                    rotDeg: [...src.rotDeg],
+                    scale: [...src.scale],
+                    material: src.material,
+                  }, false, locPath);
+                  const cEnt = this._byId.get(cid);
+                  cEnt.mesh = src.mesh;
+                  cEnt.localMin = [...src.localMin];
+                  cEnt.localMax = [...src.localMax];
+                  cEnt.triangles = src.triangles;
+                  spawned.push(cid);
+                  entitiesCreated.push(cid);
+                }
+              }
+            }
+            currentIds = spawned;
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'scatter') {
+            if (!currentId) fail('PIPE_CHAIN', 'scatter() must follow an entity expression.', locPath, 'Use e.g. rocks = sphere(0.2) | scatter(count=6, radius=3, seed=7).');
+            const count = getKw(call, 'count', getPos(call, 0, 6));
+            const radius = getKw(call, 'radius', getPos(call, 1, 3));
+            const seed = getKw(call, 'seed', getPos(call, 2, 42));
+            const created = this.scatter(currentId, { count, radius, seed, idPrefix: `${currentId}_s`, syncGpu: false });
+            for (const cid of created) entitiesCreated.push(cid);
+            currentIds = [currentId, ...created];
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'mat') {
+            if (!currentIds.length) fail('PIPE_CHAIN', 'mat() must follow an entity.', locPath, 'Pipe an entity into mat(...).');
+            const pos0 = getPos(call, 0, undefined);
+            const patch = {};
+            if (typeof pos0 === 'string') {
+              if (pos0.startsWith('#')) patch.color = pos0;
+              else patch.preset = pos0;
+            }
+            const color = getKw(call, 'color', undefined);
+            if (color !== undefined) patch.color = color;
+            const metal = getKw(call, ['metal', 'metallic'], undefined);
+            if (metal !== undefined) patch.metallic = metal;
+            const rough = getKw(call, ['rough', 'roughness'], undefined);
+            if (rough !== undefined) patch.roughness = rough;
+            const emissive = getKw(call, 'emissive', undefined);
+            if (emissive !== undefined) patch.emissive = emissive;
+            const alpha = getKw(call, ['alpha', 'opacity'], undefined);
+            if (alpha !== undefined) patch.opacity = alpha;
+            const ds = getKw(call, ['double_sided', 'doubleSided'], undefined);
+            if (ds !== undefined) patch.double_sided = ds;
+            const unlit = getKw(call, 'unlit', undefined);
+            if (unlit !== undefined) patch.unlit = unlit;
+            for (const id of currentIds) {
+              const ent = this._byId.get(id);
+              ent.material = normalizeMaterial(patch, ent.material, locPath);
+            }
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'place') {
+            if (!currentIds.length) fail('PIPE_CHAIN', 'place() must follow an entity.', locPath);
+            const x = getKw(call, 'x', getPos(call, 0, 0));
+            const y = getKw(call, 'y', getPos(call, 1, 0));
+            const z = getKw(call, 'z', getPos(call, 2, 0));
+            const at = parseVec3([x, y, z], [0, 0, 0], locPath);
+            const delta = v3Sub(at, this._byId.get(currentIds[0]).at);
+            for (const id of currentIds) {
+              const ent = this._byId.get(id);
+              ent.at = currentIds.length === 1 ? [...at] : v3Add(ent.at, delta);
+              ent.matrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
+            }
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'rot') {
+            if (!currentIds.length) fail('PIPE_CHAIN', 'rot() must follow an entity.', locPath);
+            const rx = getKw(call, ['rx', 'x', 'pitch'], getPos(call, 0, 0));
+            const ry = getKw(call, ['ry', 'y', 'yaw'], getPos(call, 1, 0));
+            const rz = getKw(call, ['rz', 'z', 'roll'], getPos(call, 2, 0));
+            const rotDeg = parseVec3([rx, ry, rz], [0, 0, 0], locPath);
+            for (const id of currentIds) {
+              const ent = this._byId.get(id);
+              ent.rotDeg = [...rotDeg];
+              ent.lookAt = null;
+              ent.matrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
+            }
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'scale') {
+            if (!currentIds.length) fail('PIPE_CHAIN', 'scale() must follow an entity.', locPath);
+            const sx = getKw(call, ['sx', 'x', 's'], getPos(call, 0, 1));
+            const sy = getKw(call, ['sy', 'y'], getPos(call, 1, sx));
+            const sz = getKw(call, ['sz', 'z'], getPos(call, 2, sx));
+            const sc = parseScale([sx, sy, sz], [1, 1, 1], locPath);
+            for (const id of currentIds) {
+              const ent = this._byId.get(id);
+              ent.scale = [...sc];
+              ent.matrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
+            }
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'align_y0') {
+            if (!currentIds.length) fail('PIPE_CHAIN', 'align_y0() must follow an entity.', locPath);
+            for (const id of currentIds) this.alignY0(id, { syncGpu: false });
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'snap_to') {
+            if (!currentIds.length) fail('PIPE_CHAIN', 'snap_to() must follow an entity.', locPath);
+            const targetId = getPos(call, 0, getKw(call, 'target', null));
+            const side = getKw(call, 'side', getPos(call, 1, 'top'));
+            for (const id of currentIds) this.snapTo(id, targetId, side, { syncGpu: false });
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'look_at') {
+            if (!currentIds.length) fail('PIPE_CHAIN', 'look_at() must follow an entity.', locPath);
+            let targetPt;
+            const p0 = getPos(call, 0, undefined);
+            if (typeof p0 === 'string') {
+              const tEnt = this._byId.get(p0);
+              if (!tEnt) fail('UNKNOWN_ENTITY', `look_at("${p0}") references unknown entity.`, locPath);
+              targetPt = this._entityWorldBounds(tEnt).center;
+            } else {
+              targetPt = parseVec3([p0 ?? 0, getPos(call, 1, 0), getPos(call, 2, 0)], [0, 0, 0], locPath);
+            }
+            for (const id of currentIds) {
+              const ent = this._byId.get(id);
+              ent.lookAt = [...targetPt];
+              ent.matrix = composeTRS(ent.at, ent.rotDeg, ent.scale, ent.lookAt);
+            }
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'weld' || v === 'recompute_normals' || v === 'center' || v === 'normalize_scale') {
+            if (!currentIds.length) fail('PIPE_CHAIN', `${v}() must follow an entity.`, locPath);
+            for (const id of currentIds) {
+              const ent = this._byId.get(id);
+              if (!ent.mesh) continue;
+              if (v === 'weld') ent.mesh = weldMesh(ent.mesh, getKw(call, 'eps', getPos(call, 0, 1e-5)));
+              else if (v === 'recompute_normals') ent.mesh = recomputeMeshNormals(ent.mesh);
+              else if (v === 'center') ent.mesh = centerMeshGeometry(ent.mesh);
+              else if (v === 'normalize_scale') ent.mesh = normalizeScaleMeshGeometry(ent.mesh, getKw(call, 'size', getPos(call, 0, 1)));
+              ent.localMin = [...ent.mesh.localMin];
+              ent.localMax = [...ent.mesh.localMax];
+              ent.triangles = ent.mesh.triangles;
+            }
+            gpuSynced = false;
+            continue;
+          }
+
+          if (v === 'check_manifold') {
+            if (!currentIds.length) fail('PIPE_CHAIN', 'check_manifold() must follow an entity.', locPath);
+            for (const id of currentIds) {
+              const rep = this.checkManifold(id);
+              topology.push([id, rep]);
+              if (!rep.watertight) warnings.push(`Entity "${id}" is not watertight (B=${rep.boundaryEdges}, NM=${rep.nonManifoldEdges}).`);
+            }
+            continue;
+          }
+
+          if (v === 'play') {
+            if (!currentId) fail('PIPE_CHAIN', 'play() must follow a GLB actor.', locPath);
+            const ent = this._byId.get(currentId);
+            const clip = getKw(call, 'clip', getPos(call, 0, 0));
+            const speed = getKw(call, 'speed', getPos(call, 1, 1));
+            const loop = getKw(call, 'loop', true);
+            ensureSynced();
+            this._playActor(ent, clip, { loop, speed });
+            continue;
+          }
+
+          if (v === 'camera') {
+            const fov = getKw(call, ['fov', 'fovDeg', 'fov_deg'], undefined);
+            const preset = getKw(call, 'preset', getPos(call, 0, undefined));
+            const eye = getKw(call, 'eye', undefined);
+            const target = getKw(call, 'target', undefined);
+            const near = getKw(call, 'near', undefined);
+            const far = getKw(call, 'far', undefined);
+            if (preset !== undefined) this.camera({ preset, fovDeg: fov });
+            else if (eye !== undefined || target !== undefined) this.camera({ eye, target, fovDeg: fov });
+            else if (fov !== undefined) this.camera({ fovDeg: fov });
+            if (isFiniteNum(near) && near > 0) this._camera.near = near;
+            if (isFiniteNum(far) && far > this._camera.near) this._camera.far = far;
+            continue;
+          }
+
+          if (v === 'frame') {
+            const targetId = getPos(call, 0, getKw(call, ['target', 'id'], null));
+            const fill = getKw(call, 'fill', 0.62);
+            const az = getKw(call, ['az', 'yaw', 'yawDeg', 'yaw_deg'], 32);
+            const el = getKw(call, ['el', 'pitch', 'pitchDeg', 'pitch_deg'], 20);
+            this.focus(targetId === 'scene' ? null : targetId, { fill, yawDeg: az, pitchDeg: el });
+            cameraFramed = true;
+            framedTarget = targetId === 'scene' ? null : targetId;
+            continue;
+          }
+
+          if (v === 'light') {
+            const preset = getPos(call, 0, getKw(call, ['preset', 'light'], 'studio'));
+            this.light(preset);
+            lighting = LIGHT_NAMES[this._light];
+            continue;
+          }
+
+          if (v === 'assert') {
+            ensureSynced();
+            const rep = this.inspect();
+            const reportMap = new Map(rep.entities.map(e => [e.id, e]));
+            for (const expr of call.args) {
+              const ok = Boolean(evalPredicate(expr, reportMap));
+              if (!ok) {
+                fail(
+                  'PIPE_ASSERT_FAILED',
+                  `Assertion failed at line ${expr.line}:${expr.col}.`,
+                  `line:${expr.line}:${expr.col}`,
+                  'Adjust placement, grounding (align_y0), or camera framing (frame) to satisfy the invariant.',
+                );
+              }
+              assertionsPassed++;
+            }
+            continue;
+          }
+
+          if (v === 'load') {
+            fail('PIPE_ASYNC_REQUIRED', 'load("url.glb") requires async fetch in browser.', locPath,
+              'Preload with await stage.addGlb(url, { id }) before calling stage.eval(...).');
+          }
+
+          fail('UNKNOWN_VERB', `Unknown Komyo-Pipe verb "${v}" at line ${call.line}:${call.col}.`, locPath,
+            'Call pipeSpecCompact() to inspect valid verbs.');
+        }
+      }
+
+      ensureSynced();
+      if (render && this._hasContent) this.render();
+
+      let oracleReport = null;
+      if (strict) {
+        oracleReport = this.oracle({ strict: true, focusEntity: focusEntity ?? framedTarget });
+        if (!oracleReport.pass) {
+          const firstFail = oracleReport.checks.find(c => !c.pass);
+          fail(
+            'STRICT_ORACLE_FAILED',
+            `Strict oracle failed on "${firstFail?.name}": ${firstFail?.message}`,
+            'oracle',
+            firstFail?.hint || 'Inspect oracle checks and adjust scene or framing.',
+          );
+        }
+      }
+
+      let revInfo = null;
+      if (commit) {
+        revInfo = this.commit(typeof commit === 'string' ? commit : 'eval');
+      }
+
+      return {
+        ok: true,
+        entitiesCreated,
+        assertionsPassed,
+        lighting,
+        cameraFramed,
+        warnings,
+        topology,
+        ...(revInfo ? { rev: revInfo.rev } : {}),
+        ...(oracleReport ? { oracle: oracleReport } : {}),
+        report: this.inspect(),
+      };
+    } catch (err) {
+      this._restoreSnapshot(snapshot, { freeRemoved: true });
+      const m = /^line:(\d+)(?::(\d+))?/.exec(err instanceof StageError ? err.path : '');
+      return {
+        ok: false,
+        error: {
+          code: err instanceof StageError ? err.code : 'PIPE_ERROR',
+          line: m ? Number(m[1]) : 1,
+          col: m && m[2] ? Number(m[2]) : 1,
+          path: err instanceof StageError ? err.path : '$',
+          message: err?.message || String(err),
+          hint: err instanceof StageError ? err.hint : 'Stage state was rolled back atomically.',
+        },
+      };
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 9-Invariant Strict Render & Geometry Oracle + 4-View Contact Sheet
+  // -------------------------------------------------------------------------
+
+  oracle({
+    strict = true,
+    focusEntity = null,
+    minCoverage = 8,
+    maxCoverage = 92,
+    groundedEntities = [],
+    checkManifold = true,
+    minLuma = 8,
+    maxBlownWhitePct = 35,
+    minContrast = 12,
+  } = {}) {
+    this._assertAlive();
+    const minCovPct = minCoverage > 0 && minCoverage <= 1 ? minCoverage * 100 : minCoverage;
+    const maxCovPct = maxCoverage > 0 && maxCoverage <= 1 ? maxCoverage * 100 : maxCoverage;
+
+    let pixels = null;
+    if (this._hasContent) {
+      this.render();
+      pixels = this._readSamplePixels();
+    }
+    const report = this.inspect();
+    const byId = new Map(report.entities.map(e => [e.id, e]));
+    const checks = [];
+    const addCheck = (name, pass, message, hint = null) => {
+      checks.push({ name, pass: Boolean(pass), message, hint: pass ? null : hint });
+    };
+
+    // 1. non_empty
+    addCheck(
+      'non_empty',
+      this._entities.length > 0 && report.draws > 0,
+      this._entities.length > 0 ? `${this._entities.length} entities, ${report.draws} draws.` : 'Stage is empty.',
+      'Add at least one entity via stage.add, stage.addGlb, or stage.eval.',
+    );
+
+    // 2. finite_geometry
+    let allFinite = true;
+    for (const ent of this._entities) {
+      if (!ent.matrix.every(Number.isFinite) || !ent.localMin.every(Number.isFinite) || !ent.localMax.every(Number.isFinite)) {
+        allFinite = false;
+        break;
+      }
+    }
+    addCheck(
+      'finite_geometry',
+      allFinite,
+      allFinite ? 'All entity transforms and local bounds are finite.' : 'Non-finite transform or bounds detected.',
+      'Check entity coordinates, scale, and geometry parameters for NaN/Infinity.',
+    );
+
+    // Subjects for framing checks (focusEntity if set, else non-open-plane subjects, else all entities).
+    let subjects;
+    if (focusEntity) {
+      const f = byId.get(focusEntity);
+      subjects = f ? [f] : [];
+    } else {
+      const nonGround = report.entities.filter(e => {
+        const raw = this._byId.get(e.id);
+        return !(raw?.kind === 'primitive' && OPEN_SHAPES.has(raw.shape?.type));
+      });
+      subjects = nonGround.length ? nonGround : report.entities;
+    }
+
+    // 3. framing_in_view
+    const missingFocus = focusEntity && !byId.has(focusEntity);
+    const offscreen = subjects.filter(e => !e.inView).map(e => e.id);
+    addCheck(
+      'framing_in_view',
+      !missingFocus && subjects.length > 0 && offscreen.length === 0,
+      missingFocus
+        ? `Focus entity "${focusEntity}" does not exist.`
+        : offscreen.length === 0 && subjects.length > 0
+          ? `All ${subjects.length} subject(s) in view.`
+          : `Offscreen subject(s): ${offscreen.join(', ') || '(none)'}.`,
+      focusEntity ? `Call stage.focus("${focusEntity}").` : 'Call stage.camera({ preset: "auto" }) or stage.focus(id).',
+    );
+
+    // 4. framing_unclipped
+    const clipped = subjects.filter(e => e.clipped).map(e => e.id);
+    addCheck(
+      'framing_unclipped',
+      subjects.length > 0 && clipped.length === 0,
+      clipped.length === 0 ? 'No subject clipped by viewport or near plane.' : `Clipped subject(s): ${clipped.join(', ')}.`,
+      'Pull camera back with stage.focus(id, { fill: 0.65 }).',
+    );
+
+    // 5. coverage_band
+    let covPct = 0;
+    if (subjects.length === 1) {
+      covPct = subjects[0].coveragePct;
+    } else if (subjects.length > 1) {
+      let x0 = 1, y0 = 1, x1 = 0, y1 = 0, any = false;
+      for (const s of subjects) {
+        if (!s.screenBox) continue;
+        any = true;
+        x0 = Math.min(x0, s.screenBox[0]); y0 = Math.min(y0, s.screenBox[1]);
+        x1 = Math.max(x1, s.screenBox[2]); y1 = Math.max(y1, s.screenBox[3]);
+      }
+      covPct = any ? round2(Math.max(0, x1 - x0) * Math.max(0, y1 - y0) * 100) : 0;
+    }
+    const covOk = subjects.length > 0 && covPct >= minCovPct && covPct <= maxCovPct;
+    addCheck(
+      'coverage_band',
+      covOk,
+      `Subject coverage ${covPct}% (target ${round2(minCovPct)}%..${round2(maxCovPct)}%).`,
+      covPct < minCovPct ? 'Zoom closer with stage.focus(id, { fill: 0.72 }).' : 'Pull camera back with stage.focus(id, { fill: 0.62 }).',
+    );
+
+    // 6. exposure_ok & 7. contrast_ok (on real rendered pixels)
+    let meanLuma = 0, blownPct = 0, lumaRange = 0, opaqueRatio = 0;
+    if (pixels) {
+      const d = pixels.data;
+      const n = Math.max(1, pixels.width * pixels.height);
+      let sumL = 0, blown = 0, opaque = 0, minL = 255, maxL = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        const r = d[i], g = d[i + 1], b = d[i + 2], a = d[i + 3];
+        if (a > 16) opaque++;
+        if (r >= 252 && g >= 252 && b >= 252) blown++;
+        const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if (l < minL) minL = l;
+        if (l > maxL) maxL = l;
+        sumL += l;
+      }
+      meanLuma = round2(sumL / n);
+      blownPct = round2((blown / n) * 100);
+      lumaRange = round2(maxL - minL);
+      opaqueRatio = round4(opaque / n);
+    }
+    addCheck(
+      'exposure_ok',
+      Boolean(pixels) && meanLuma >= minLuma && blownPct <= maxBlownWhitePct,
+      `Mean luma ${meanLuma}, blown-white ${blownPct}% (max ${maxBlownWhitePct}%).`,
+      meanLuma < minLuma ? 'Switch lighting preset or raise base color brightness.' : 'Reduce emissive intensity or harsh specular highlights.',
+    );
+    addCheck(
+      'contrast_ok',
+      Boolean(pixels) && opaqueRatio > 0.5 && lumaRange >= minContrast,
+      `Luma range ${lumaRange} (min ${minContrast}), opaque ${round2(opaqueRatio * 100)}%.`,
+      'Ensure visible subject contrasts with backdrop and lighting is active.',
+    );
+
+    // 8. ground_contact
+    const ungrounded = [];
+    for (const id of groundedEntities) {
+      const rep = byId.get(id);
+      if (!rep || Math.abs(rep.worldMin[1]) > 0.02) ungrounded.push(id);
+    }
+    addCheck(
+      'ground_contact',
+      ungrounded.length === 0,
+      groundedEntities.length === 0
+        ? 'No explicit grounded entity constraints.'
+        : ungrounded.length === 0
+          ? `All ${groundedEntities.length} grounded entity(s) rest on Y=0.`
+          : `Floating or sunk entity(s): ${ungrounded.join(', ')}.`,
+      ungrounded.length ? `Call stage.alignY0("${ungrounded[0]}").` : null,
+    );
+
+    // 9. manifold_clean
+    const badManifolds = [];
+    if (checkManifold) {
+      for (const ent of this._entities) {
+        if (ent.kind === 'primitive' && OPEN_SHAPES.has(ent.shape?.type)) continue;
+        const mesh = ent.mesh || (ent.bytes ? extractGlbGeometry(ent.bytes) : null);
+        if (!mesh) continue;
+        const topo = checkManifoldMesh(mesh);
+        if (!topo.watertight || topo.nonManifoldEdges > 0) {
+          badManifolds.push(`${ent.id}(B=${topo.boundaryEdges},NM=${topo.nonManifoldEdges})`);
+        }
+      }
+    }
+    addCheck(
+      'manifold_clean',
+      badManifolds.length === 0,
+      badManifolds.length === 0 ? 'All closed solid meshes are watertight and manifold.' : `Non-manifold/open solids: ${badManifolds.join(', ')}.`,
+      'Run weld() / recompute_normals() or inspect mesh seams.',
+    );
+
+    const passed = checks.filter(c => c.pass).length;
+    return {
+      pass: strict ? passed === checks.length : checks.slice(0, 5).every(c => c.pass),
+      strict: Boolean(strict),
+      passed,
+      total: checks.length,
+      checks,
+      metrics: { meanLuma, blownPct, lumaRange, opaqueRatio, coveragePct: covPct },
+    };
+  }
+
+  async contactSheet({
+    format = 'blob',
+    mimeType = 'image/png',
+    quality,
+    target = null,
+    fill = 0.68,
+    cellWidth,
+    cellHeight,
+    labels = ['FRONT', 'RIGHT', 'TOP', '3/4 HERO'],
+  } = {}) {
+    this._assertAlive();
+    const cw = Math.max(64, cellWidth || this.canvas.width || 320);
+    const ch = Math.max(64, cellHeight || this.canvas.height || 240);
+    const divider = 2;
+    const sheet = document.createElement('canvas');
+    sheet.width = cw * 2 + divider;
+    sheet.height = ch * 2 + divider;
+    const ctx = sheet.getContext('2d');
+    ctx.fillStyle = '#0e1117';
+    ctx.fillRect(0, 0, sheet.width, sheet.height);
+
+    const savedCam = {
+      ...this._camera,
+      eye: [...this._camera.eye],
+      target: [...this._camera.target],
+    };
+    const views = [
+      { yawDeg: 0, pitchDeg: 4, x: 0, y: 0, label: labels[0] ?? 'FRONT' },
+      { yawDeg: 90, pitchDeg: 4, x: cw + divider, y: 0, label: labels[1] ?? 'RIGHT' },
+      { yawDeg: 0, pitchDeg: 88, x: 0, y: ch + divider, label: labels[2] ?? 'TOP' },
+      { yawDeg: 32, pitchDeg: 22, x: cw + divider, y: ch + divider, label: labels[3] ?? '3/4 HERO' },
+    ];
+
+    try {
+      for (const v of views) {
+        this.focus(target, { fill, yawDeg: v.yawDeg, pitchDeg: v.pitchDeg });
+        if (this._hasContent) this.render();
+        ctx.drawImage(this.canvas, 0, 0, this.canvas.width, this.canvas.height, v.x, v.y, cw, ch);
+        ctx.fillStyle = 'rgba(10, 14, 20, 0.72)';
+        ctx.fillRect(v.x + 8, v.y + 8, 86, 20);
+        ctx.fillStyle = '#e6edf3';
+        ctx.font = 'bold 11px monospace';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(v.label), v.x + 14, v.y + 18);
+      }
+    } finally {
+      this._camera = savedCam;
+      if (this._hasContent) this.render();
+    }
+
+    if (format === 'dataUrl' || format === 'dataURL') {
+      return sheet.toDataURL(mimeType, quality);
+    }
+    return new Promise((resolve, reject) => {
+      sheet.toBlob(blob => {
+        if (blob) resolve(blob);
+        else reject(new StageError('CONTACT_SHEET_FAILED', 'Contact sheet PNG encoding failed.', {
+          path: 'contactSheet',
+          hint: 'Ensure canvas has non-zero dimensions.',
+        }));
+      }, mimeType, quality);
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -3159,7 +5253,14 @@ export class Stage {
       try { fn(); } catch { /* ignore */ }
     }
     this._cleanups = [];
-    for (const ent of this._entities) this._freeEntityClips(ent);
+    const allEnts = new Set(this._entities);
+    for (const rec of this._cas.values()) {
+      for (const s of rec.snapshot.entities) allEnts.add(s.ref);
+    }
+    for (const ent of allEnts) this._freeEntityClips(ent);
+    this._cas.clear();
+    this._revLog = [];
+    this._headRev = null;
     this._entities = [];
     this._byId.clear();
     try { this.viewer.free(); } catch { /* already freed */ }

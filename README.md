@@ -13,6 +13,7 @@ Download either HTML file and open it locally in a graphics-enabled browser. Eac
 - **Rendering.** Repeated opaque parts sharing geometry and material are instanced automatically. The renderer culls bounds against the camera frustum, sorts blended instances back to front and reuses GPU buffers. It supports textured metallic/roughness materials, cutouts, directional shadows, 4× MSAA, tone mapping and an Ink preset. WebGPU uses a floating-point intermediate for highlights. WebGL 2 uses an 8-bit intermediate.
 - **Animation.** Load a skeleton once and stream local quaternions. A world can hold several independently posed characters and static scenery. Eligible mounted rigs stream joint matrices to the GPU. Flat geometry, zero-weight vertices or a skin larger than 256 joints select the CPU path for that actor. Both paths support four influences per vertex. Use rotation clips for looping and crossfades. A separate Rust deformation API combines explicit morph deltas with skinning.
 - **Game loop.** Use fixed simulation steps, joint interpolation, short feedback envelopes and a bounded pool of seeded sparks. [Hoshi](src/hoshi.rs) uses one simulation for keyboard, touch and terminal play. Its [browser host](web/hoshi.js) owns audio, input and the HUD.
+- **Agent-first staging, Pipe DSL, MCP and strict oracle.** Build and verify 3D scenes declaratively with [Komyo-Pipe](src/pipe.rs) ([formal GBNF](docs/komyo-pipe.gbnf)), [Stage](src/stage.rs) ([browser SDK](web/stage.js), [JSON Schema](docs/stage-schema.json), [llms.txt](llms.txt)), a 4-tool stdio MCP server (`komyo mcp`: `eval`, `inspect`, `tx`, `export`), SHA-256 content-addressed `<1 ms` revisions ([cas.rs](src/cas.rs)), pure-Rust mesh conditioning and topology checks (`WT=OK`, `B=0`, `NM=0` in [mesh_ops.rs](src/mesh_ops.rs)), binary glTF 2.0 export ([export_glb.rs](src/export_glb.rs)), 4-view contact sheets, and a 9-invariant `--strict` visual/geometric oracle ([oracle.rs](src/oracle.rs)). Interoperates directly over `.glb` with Sculta, Hullyeah, BoneDry, Jolteon, Rootcause and Clipen.
 - **Migration.** Import supported Three.js meshes and camera transforms with an optional [adapter](web/three-adapter.js). The core, offline viewer and game have no Three.js runtime dependency.
 
 The showcase uses 489 instances, 18 geometries and five materials. Its opening view submits 83,952 triangles in 25 color draws. Shadow and post-processing work is additional.
@@ -69,6 +70,42 @@ console.log(JSON.parse(viewer.stats()));
 ```
 
 The pose buffer holds absolute local XYZW quaternions in glTF node order. Use `rig.humanoid.head` when present. Compose edits with the authored rest rotation. Keep the root placement independent with `viewer.moveActor(actor, root(x))`. The built-in orbit camera fits the initial scene bounds. A moving game camera should call `drawCamera` with 16 column-major view-projection floats, depth in [0, 1], followed by world-space eye XYZ. Call `viewer.free()` on teardown.
+
+## Agent-first staging (Komyo-Pipe, Stage & MCP)
+
+For AI agents and declarative scripting, use the compact [Komyo-Pipe DSL](src/pipe.rs), [Stage](web/stage.js), and 4-tool stdio MCP server (`komyo mcp`):
+
+```sh
+# Declarative Pipe DSL with --strict 9-invariant oracle and GLB/PNG export
+komyo eval - --strict --out showcase.glb <<'PIPE'
+ped  = cylinder(1.2, 0.3) | mat("anodized_dark") | align_y0()
+hero = torus(0.7, 0.2) | mat("brushed_titanium") | snap_to(ped, side="top")
+camera(fov=38) | frame(hero, fill=0.62, az=32, el=20)
+light("studio")
+assert(in_view(hero), watertight(hero), grounded(ped))
+PIPE
+
+# Compact ~500-token progressive spec, GBNF grammar, topology check, and 4-tool MCP server
+komyo schema pipe
+komyo inspect showcase.glb --topology --json
+komyo mcp
+```
+
+```js
+import { Stage } from './stage.js';
+const stage = await Stage.boot(document.querySelector('canvas'), { lighting: 'studio' });
+stage.eval(`
+  ped  = cylinder(1.2, 0.3) | mat("anodized_dark") | align_y0()
+  hero = torus(0.7, 0.2) | mat("brushed_titanium") | snap_to(ped, side="top")
+  camera(fov=38) | frame(hero, fill=0.62, az=32, el=20)
+`);
+const rev = stage.commit('initial');
+const verdict = stage.oracle({ focusEntity: 'hero', groundedEntities: ['ped'] });
+const sheetBlob = await stage.contactSheet({ width: 320, height: 240 });
+const glbBytes = stage.exportGlb();
+```
+
+See [llms.txt](llms.txt), [docs/stage-schema.json](docs/stage-schema.json), and [docs/komyo-pipe.gbnf](docs/komyo-pipe.gbnf) for the complete machine-readable contracts.
 
 ## Play a rotation clip
 

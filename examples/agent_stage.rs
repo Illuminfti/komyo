@@ -1,10 +1,15 @@
 //! Agent-first declarative stage workflow: JSON authoring, transactional ops,
-//! atomic rollback, and CPU spatial oracle verification.
+//! atomic rollback, Komyo-Pipe DSL, manifold verification, GLB export, and
+//! CPU spatial oracle verification.
 //!
 //!     cargo run --example agent_stage
 //!     cargo run --example agent_stage -- --json
 
 use anyhow::{Result, bail, ensure};
+use komyo::export_glb::export_scene_glb;
+use komyo::mesh_ops::check_manifold;
+use komyo::oracle::{OracleConfig, evaluate_oracle};
+use komyo::pipe::eval_pipe;
 use komyo::stage::{Stage, StageReport};
 
 const INITIAL_STAGE_JSON: &str = r#"{
@@ -70,6 +75,14 @@ const BAD_OPS_JSON: &str = r#"[
   { "op": "scale", "id": "monolith", "scale": 0.0 }
 ]"#;
 
+const PIPE_SNIPPET: &str = r#"
+light("studio")
+ped = cylinder(1.2, 0.35) | mat("anodized_dark") | align_y0() | check_manifold()
+gem = octahedron(0.55) | mat("brushed_titanium") | snap_to(ped, side="top") | check_manifold()
+camera(fov=38) | frame(gem, fill=0.62, az=30, el=20)
+assert(in_view(gem), clipped(gem) == false, grounded(ped), watertight(ped), watertight(gem))
+"#;
+
 fn build_and_verify() -> Result<(Stage, StageReport)> {
     let mut stage = Stage::from_json(INITIAL_STAGE_JSON)?;
     stage.apply_ops_json(PATCH_OPS_JSON)?;
@@ -102,6 +115,35 @@ fn build_and_verify() -> Result<(Stage, StageReport)> {
     ensure!(
         world.scene().instances.len() == report.entity_count,
         "world instance count mismatch"
+    );
+
+    // Verify watertightness and lossless binary glTF 2.0 round-trip.
+    let monolith_topo = check_manifold(&stage.entity_mesh("monolith")?);
+    ensure!(monolith_topo.watertight, "monolith must be watertight");
+    let glb = export_scene_glb(&scene).map_err(|e| anyhow::anyhow!(e))?;
+    let reloaded = komyo::from_glb(&glb)?;
+    reloaded.validate()?;
+
+    // Verify Komyo-Pipe DSL + 9-invariant oracle + CAS revision rollback.
+    let mut pipe_stage = Stage::new();
+    let pipe_report = eval_pipe(&mut pipe_stage, PIPE_SNIPPET)?;
+    ensure!(
+        pipe_report.assertions_passed == 5,
+        "expected 5 pipe assertions"
+    );
+    let rev = pipe_stage.commit_rev("verified");
+    let oracle_cfg = OracleConfig {
+        focus_entity: Some("gem".into()),
+        grounded_entities: vec!["ped".into()],
+        ..OracleConfig::default()
+    };
+    let oracle = evaluate_oracle(&pipe_stage, None, &oracle_cfg);
+    ensure!(oracle.pass, "oracle checks failed: {:?}", oracle.checks);
+    pipe_stage.set_lighting_by_name("ink")?;
+    pipe_stage.revert_rev(&rev.rev)?;
+    ensure!(
+        pipe_stage.lighting_name() == "studio",
+        "revision revert should restore studio lighting"
     );
 
     Ok((stage, report))

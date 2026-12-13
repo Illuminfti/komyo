@@ -94,7 +94,19 @@ const files = new Map([
 ]);
 
 async function runSuite() {
-  const { Stage, parseColor } = await import('/stage.js');
+  const { Stage, parseColor, sha256Hex, pipeSpecCompact } = await import('/stage.js');
+
+  // Verify pure-JS FIPS 180-4 SHA-256 against NIST test vectors.
+  if (sha256Hex('') !== 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855') {
+    throw new Error('SHA-256 empty vector mismatch');
+  }
+  if (sha256Hex('abc') !== 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad') {
+    throw new Error('SHA-256 "abc" vector mismatch');
+  }
+  const compactSpec = pipeSpecCompact();
+  if (!compactSpec.includes('align_y0') || compactSpec.length > 2600) {
+    throw new Error('pipeSpecCompact invalid');
+  }
 
   // Verify sRGB -> linear color parsing.
   const orange = parseColor('#ff6633');
@@ -220,7 +232,112 @@ async function runSuite() {
   const pngBlob = await stage.snapshot();
   const pngDataUrl = await stage.snapshot({ format: 'dataUrl' });
 
-  // 9. Clean, idempotent dispose.
+  // 9. Wave 4: new primitives, manifold topology, alignY0, snapTo, scatter, Pipe DSL,
+  //    CAS commit/revert/diff, 9-check strict oracle, 4-view contactSheet, and GLB round-trip!
+  const makeCanvas = () => {
+    const c = document.createElement('canvas');
+    c.width = 320;
+    c.height = 240;
+    return c;
+  };
+  const w4 = await Stage.boot(makeCanvas(), {}, { skipInit: true });
+  w4.cone({ id: 'w4_cone', radius: 0.4, height: 0.9, material: 'brushed_titanium' });
+  w4.octahedron({ id: 'w4_oct', radius: 0.4, at: [1.2, 2.5, 0], material: 'obsidian' });
+  w4.icosahedron({ id: 'w4_ico', radius: 0.4, at: [-1.2, 1.5, 0], material: 'ceramic' });
+  w4.grid({ id: 'w4_grid', size: 4, divisions: 4, material: 'matte_clay' });
+  w4.ring({ id: 'w4_ring', innerRadius: 0.3, outerRadius: 0.6, at: [0, 0.02, 0], material: 'neon_amber' });
+
+  const topoChecks = {
+    cone: w4.checkManifold('w4_cone'),
+    oct: w4.checkManifold('w4_oct'),
+    ico: w4.checkManifold('w4_ico'),
+    grid: w4.checkManifold('w4_grid'),
+    ring: w4.checkManifold('w4_ring'),
+  };
+
+  // alignY0 + snapTo + scatter
+  w4.alignY0('w4_oct');
+  w4.snapTo('w4_ico', 'w4_oct', 'top');
+  const afterSnapRep = w4.inspect();
+  const octMinY = afterSnapRep.entities.find(e => e.id === 'w4_oct').worldMin[1];
+  const octMaxY = afterSnapRep.entities.find(e => e.id === 'w4_oct').worldMax[1];
+  const icoMinY = afterSnapRep.entities.find(e => e.id === 'w4_ico').worldMin[1];
+  const scatteredIds = w4.scatter({ shape: { type: 'sphere', radius: 0.1 }, material: 'gold' }, { count: 4, radius: 1.5, seed: 11 });
+
+  // Transactional Komyo-Pipe DSL eval + strict 9-check oracle + CAS commit
+  const pipeStage = await Stage.boot(makeCanvas(), {}, { skipInit: true });
+  const pipeOk = pipeStage.eval(`
+    # Komyo-Pipe Wave 4 test
+    ped  = cylinder(1.2, 0.25) | mat("matte_clay") | align_y0()
+    hero = box(0.9, 1.3, 0.9) | mat("brushed_titanium") | snap_to(ped, side="top") | check_manifold()
+    halo = torus(0.75, 0.08) | mat(color=#22eeff, emissive=#00ccff, rough=0.25) | place(0, 1.0, 0) | rot(24, 0, -10)
+    gems = octahedron(0.14) | mat("anodized_dark") | weld(eps=1e-5) | recompute_normals() | array(2, 1, 1, step=(0.5, 0, 0)) | place(-0.25, 0.25, 0.7) | align_y0()
+    // Lighting and framing
+    light("studio")
+    camera(fov=38) | frame(hero, fill=0.62, az=30, el=20)
+    assert(in_view(hero), clipped(hero) == false, coverage(hero) >= 0.15, grounded(ped), watertight(hero))
+  `, { commit: 'pipe-v1', strict: true });
+
+  const rev1 = pipeOk.rev;
+  const pipePxAtRev1 = (() => {
+    pipeStage.render();
+    const { width, height } = pipeStage.canvas;
+    const c = new OffscreenCanvas(width, height);
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(pipeStage.canvas, 0, 0);
+    return new Uint8ClampedArray(ctx.getImageData(0, 0, width, height).data);
+  })();
+
+  // Failed Pipe eval (floating entity fails assert(grounded(floater))) -> atomic rollback!
+  const pipeFail = pipeStage.eval(`
+    floater = box(0.5, 0.5, 0.5) | place(0, 3.0, 0)
+    assert(grounded(floater))
+  `);
+  const floaterRolledBack = !pipeStage.inspect().entities.some(e => e.id === 'floater');
+
+  // CAS commit v2 -> diff -> revert to rev1 -> verify identical pixels & history
+  pipeStage.material('hero', { preset: 'neon_amber' });
+  pipeStage.move('hero', { rotDeg: [0, 45, 0] });
+  const rev2 = pipeStage.commit('amber-turn').rev;
+  const revDiff = pipeStage.diff(rev1, rev2);
+  const revertRes = pipeStage.revert(rev1);
+  const historyList = pipeStage.history();
+  const pipePxAfterRevert = (() => {
+    pipeStage.render();
+    const { width, height } = pipeStage.canvas;
+    const c = new OffscreenCanvas(width, height);
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(pipeStage.canvas, 0, 0);
+    return new Uint8ClampedArray(ctx.getImageData(0, 0, width, height).data);
+  })();
+  const casRevertPixelDelta = diffCount(pipePxAtRev1, pipePxAfterRevert);
+
+  // 9-check strict oracle pass + ground_contact failure check
+  const oraclePass = pipeStage.oracle({ focusEntity: 'hero', groundedEntities: ['ped'] });
+  const oracleGroundFail = pipeStage.oracle({ focusEntity: 'hero', groundedEntities: ['halo'] });
+
+  // 4-view contactSheet preserves camera and returns valid 2x2 PNG
+  const camBeforeSheet = pipeStage.inspect().camera;
+  const sheetBlob = await pipeStage.contactSheet({ target: 'hero', cellWidth: 120, cellHeight: 90 });
+  const sheetDataUrl = await pipeStage.contactSheet({ target: 'hero', cellWidth: 120, cellHeight: 90, format: 'dataUrl' });
+  const sheetBmp = await createImageBitmap(sheetBlob);
+  const sheetDims = [sheetBmp.width, sheetBmp.height];
+  sheetBmp.close();
+  const camAfterSheet = pipeStage.inspect().camera;
+  const camPreserved = JSON.stringify(camBeforeSheet) === JSON.stringify(camAfterSheet);
+
+  // Binary glTF 2.0 exportGlb() + round-trip reimport into Komyo!
+  const exportedGlb = pipeStage.exportGlb();
+  const exportMagic = new DataView(exportedGlb.buffer, exportedGlb.byteOffset, exportedGlb.byteLength).getUint32(0, true);
+  const roundTripStage = await Stage.boot(makeCanvas(), {}, { skipInit: true });
+  await roundTripStage.addGlb(exportedGlb, { id: 'exported_scene', animated: false, clips: false });
+  roundTripStage.focus('exported_scene');
+  const roundTripVerify = roundTripStage.verify({ expectVisible: ['exported_scene'], nonBlank: true });
+  roundTripStage.dispose();
+  pipeStage.dispose();
+  w4.dispose();
+
+  // 10. Clean, idempotent dispose.
   stage.dispose();
   stage.dispose();
   let disposedCode = null;
@@ -256,6 +373,41 @@ async function runSuite() {
     pngBlobSize: pngBlob.size,
     pngDataUrlValid: pngDataUrl.startsWith('data:image/png;base64,') && pngDataUrl.length > 200,
     disposedCode,
+    wave4: {
+      topoChecks: {
+        coneWT: topoChecks.cone.watertight && topoChecks.cone.boundaryEdges === 0 && topoChecks.cone.nonManifoldEdges === 0,
+        octWT: topoChecks.oct.watertight && topoChecks.oct.triangles === 8 && topoChecks.oct.signedVolume > 0,
+        icoWT: topoChecks.ico.watertight && topoChecks.ico.triangles === 20 && topoChecks.ico.signedVolume > 0,
+        gridOpen: !topoChecks.grid.watertight && topoChecks.grid.boundaryEdges === 16,
+        ringOpen: !topoChecks.ring.watertight && topoChecks.ring.boundaryEdges > 0,
+      },
+      octMinY,
+      snapGap: Math.abs(icoMinY - octMaxY),
+      scatteredCount: scatteredIds.length,
+      pipeOk: pipeOk.ok,
+      pipeAssertions: pipeOk.assertionsPassed,
+      pipeCreated: pipeOk.entitiesCreated.length,
+      pipeTopologyCount: pipeOk.topology.length,
+      pipeFailOk: pipeFail.ok,
+      pipeFailCode: pipeFail.error?.code,
+      floaterRolledBack,
+      revLen: rev1.length,
+      revDiff,
+      revertOk: revertRes.ok && revertRes.rev === rev1,
+      historyLen: historyList.length,
+      casRevertPixelDelta,
+      oraclePass: oraclePass.pass,
+      oraclePassedCount: oraclePass.passed,
+      oracleTotal: oraclePass.total,
+      oracleGroundFailPass: oracleGroundFail.pass,
+      sheetDims,
+      sheetBlobSize: sheetBlob.size,
+      sheetDataUrlValid: sheetDataUrl.startsWith('data:image/png;base64,') && sheetDataUrl.length > 400,
+      camPreserved,
+      exportMagic,
+      exportBytes: exportedGlb.byteLength,
+      roundTripPass: roundTripVerify.pass,
+    },
   };
 }
 
@@ -342,6 +494,40 @@ for (const mode of modes) {
     assert.ok(res.pngBlobSize > 200, 'PNG blob must be non-empty');
     assert.equal(res.pngDataUrlValid, true, 'PNG data URL must be valid');
     assert.equal(res.disposedCode, 'DISPOSED', 'post-dispose call must fail with DISPOSED');
+
+    const w4 = res.wave4;
+    assert.equal(w4.topoChecks.coneWT, true, 'cone must be watertight');
+    assert.equal(w4.topoChecks.octWT, true, 'octahedron must be watertight');
+    assert.equal(w4.topoChecks.icoWT, true, 'icosahedron must be watertight');
+    assert.equal(w4.topoChecks.gridOpen, true, 'grid must report open boundary edges');
+    assert.equal(w4.topoChecks.ringOpen, true, 'ring must report open boundary edges');
+    assert.ok(Math.abs(w4.octMinY) < 1e-3, 'alignY0 must ground entity at Y=0');
+    assert.ok(w4.snapGap < 1e-3, 'snapTo top must flush-contact target');
+    assert.equal(w4.scatteredCount, 4, 'scatter must create requested count');
+    assert.equal(w4.pipeOk, true, 'Komyo-Pipe DSL eval + strict oracle must pass');
+    assert.equal(w4.pipeAssertions, 5, 'all 5 inline Pipe assertions must pass');
+    assert.equal(w4.pipeCreated, 5, 'Pipe script must create 5 entities (incl. 2-wide array)');
+    assert.equal(w4.pipeTopologyCount, 1, 'check_manifold() must record topology report');
+    assert.equal(w4.pipeFailOk, false, 'failing Pipe assertion must return ok=false');
+    assert.equal(w4.pipeFailCode, 'PIPE_ASSERT_FAILED');
+    assert.equal(w4.floaterRolledBack, true, 'failed Pipe eval must roll back atomically');
+    assert.equal(w4.revLen, 16, 'CAS rev must be 16 hex chars');
+    assert.deepEqual(w4.revDiff.moved, ['hero']);
+    assert.deepEqual(w4.revDiff.materialChanged, ['hero']);
+    assert.equal(w4.revertOk, true, 'CAS revert must succeed');
+    assert.equal(w4.historyLen, 2, 'history must track committed revisions');
+    assert.equal(w4.casRevertPixelDelta, 0, 'CAS revert must restore exact pixels');
+    assert.equal(w4.oraclePass, true, '9-check strict oracle must pass');
+    assert.equal(w4.oraclePassedCount, 9);
+    assert.equal(w4.oracleTotal, 9);
+    assert.equal(w4.oracleGroundFailPass, false, 'oracle must catch floating entity in groundedEntities');
+    assert.deepEqual(w4.sheetDims, [242, 182], '4-view contactSheet must be 2*120+2 x 2*90+2');
+    assert.ok(w4.sheetBlobSize > 500, 'contactSheet PNG must be non-empty');
+    assert.equal(w4.sheetDataUrlValid, true, 'contactSheet dataUrl must be valid PNG');
+    assert.equal(w4.camPreserved, true, 'contactSheet must preserve live camera');
+    assert.equal(w4.exportMagic, 0x46546c67, 'exportGlb must emit valid glTF 2.0 magic');
+    assert.ok(w4.exportBytes > 500, 'exportGlb must contain binary payload');
+    assert.equal(w4.roundTripPass, true, 'exported GLB must round-trip cleanly into Komyo');
   } catch (err) {
     if (errors.length) console.error('Browser errors:', errors);
     throw err;

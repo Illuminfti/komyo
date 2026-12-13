@@ -19,7 +19,7 @@ mod tests;
 use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Context, Result, ensure};
-use glam::{Mat4, Quat, Vec3, Vec4};
+use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 use serde::{
     Deserialize, Deserializer,
     de::{self, SeqAccess, Visitor},
@@ -210,10 +210,12 @@ struct Importer<'a> {
     scene: Scene,
     geometries: HashMap<(Attributes, Option<usize>, Option<usize>), usize>,
     rig: Rig,
+    palette_normals: HashMap<usize, Vec<Mat3>>,
     retain_rig: bool,
     rig_vertices_left: usize,
     materials: HashMap<Option<usize>, usize>,
     images: HashMap<usize, usize>,
+    png_scratch: material::PngScratch,
     edge: u32,
     pixel_budget: u64,
     held_bytes: usize,
@@ -291,6 +293,7 @@ fn import(
         );
     }
     let (front_yaw, humanoid) = std::mem::take(&mut doc.extensions).humanoid(doc.nodes.len())?;
+    ensure!(front_yaw.is_finite(), "invalid scene orientation");
     let mut scene = Scene {
         front_yaw,
         ..Scene::default()
@@ -312,10 +315,12 @@ fn import(
         scene,
         geometries: HashMap::new(),
         rig: Rig::default(),
+        palette_normals: HashMap::new(),
         retain_rig,
         rig_vertices_left: 500_000,
         materials: HashMap::new(),
         images: HashMap::new(),
+        png_scratch: material::PngScratch::default(),
         edge: max_edge,
         pixel_budget: 128 << 20,
         held_bytes: 128 << 20,
@@ -331,13 +336,144 @@ fn import(
         importer.warn("Texture samplers use renderer defaults");
     }
     importer.walk(rotations)?;
-    importer.scene.validate()?;
     let Importer { scene, mut rig, .. } = importer;
     if retain_rig {
         rig.nodes = doc.nodes;
         rig.humanoid = humanoid;
     }
     Ok((scene, rig))
+}
+
+fn palette_is_identity(palette: &[Mat4]) -> bool {
+    const EPS: f32 = 1e-5;
+    let ident = Mat4::IDENTITY.to_cols_array();
+    palette.iter().all(|mat| {
+        let cols = mat.to_cols_array();
+        cols.iter()
+            .zip(ident)
+            .all(|(&val, target)| (val - target).abs() <= EPS)
+    })
+}
+
+fn precompute_normal_matrices(palette: &[Mat4]) -> Vec<Mat3> {
+    palette
+        .iter()
+        .map(|&mat| {
+            let linear = Mat3::from_mat4(mat);
+            let det = linear.determinant();
+            if det.is_finite() && det != 0.0 {
+                linear.inverse().transpose()
+            } else {
+                linear
+            }
+        })
+        .collect()
+}
+
+#[inline]
+fn skin_vertex_fast(
+    vertex: &mut Vertex,
+    palette: &[Mat4],
+    normal_mats: &[Mat3],
+    joints: [u16; 4],
+    weights: [f32; 4],
+    transform_normal: bool,
+) -> Result<()> {
+    let pal_len = palette.len();
+    ensure!(
+        usize::from(joints[0]) < pal_len
+            && usize::from(joints[1]) < pal_len
+            && usize::from(joints[2]) < pal_len
+            && usize::from(joints[3]) < pal_len,
+        "joint index outside skin palette"
+    );
+    ensure!(
+        weights[0] >= 0.0
+            && weights[1] >= 0.0
+            && weights[2] >= 0.0
+            && weights[3] >= 0.0
+            && weights[0].is_finite()
+            && weights[1].is_finite()
+            && weights[2].is_finite()
+            && weights[3].is_finite(),
+        "invalid skin weight"
+    );
+    let sum = weights[0] + weights[1] + weights[2] + weights[3];
+    ensure!(sum.is_finite(), "skin weight sum overflow");
+    if sum == 0.0 {
+        return Ok(());
+    }
+    if normal_mats.is_empty() {
+        return Ok(());
+    }
+
+    let pos = Vec3::from_array(vertex.position);
+    let normal = Vec3::from_array(vertex.normal);
+
+    // Fast path for single-bone vertices (~40% of rigged characters):
+    // avoids Mat4 blending and Mat3 cofactor/inversion completely.
+    let single_slot = if weights[1] == 0.0 && weights[2] == 0.0 && weights[3] == 0.0 {
+        Some(usize::from(joints[0]))
+    } else if weights[0] == 0.0 && weights[2] == 0.0 && weights[3] == 0.0 {
+        Some(usize::from(joints[1]))
+    } else if weights[0] == 0.0 && weights[1] == 0.0 && weights[3] == 0.0 {
+        Some(usize::from(joints[2]))
+    } else if weights[0] == 0.0 && weights[1] == 0.0 && weights[2] == 0.0 {
+        Some(usize::from(joints[3]))
+    } else {
+        None
+    };
+
+    if let Some(joint) = single_slot {
+        let position = palette[joint].transform_point3(pos);
+        ensure!(position.is_finite(), "invalid skinned position");
+        if transform_normal {
+            ensure!(normal.is_finite(), "invalid skin normal");
+            let transformed = normal_mats[joint] * normal;
+            vertex.normal = transformed.try_normalize().unwrap_or(normal).to_array();
+        }
+        vertex.position = position.to_array();
+        return Ok(());
+    }
+
+    // Multi-bone path: blend only the 3x4 affine columns (every palette entry has
+    // row 3 == Vec4::W validated on construction) and use division-free cofactors.
+    let inv_sum = 1.0 / sum;
+    let mut col_x = Vec3::ZERO;
+    let mut col_y = Vec3::ZERO;
+    let mut col_z = Vec3::ZERO;
+    let mut col_t = Vec3::ZERO;
+    for (joint, weight) in joints.into_iter().zip(weights) {
+        if weight > 0.0 {
+            let mat = palette[usize::from(joint)];
+            let scaled = weight * inv_sum;
+            col_x += mat.x_axis.truncate() * scaled;
+            col_y += mat.y_axis.truncate() * scaled;
+            col_z += mat.z_axis.truncate() * scaled;
+            col_t += mat.w_axis.truncate() * scaled;
+        }
+    }
+    ensure!(
+        col_x.is_finite() && col_y.is_finite() && col_z.is_finite() && col_t.is_finite(),
+        "invalid skin transform"
+    );
+    let position = col_x * pos.x + col_y * pos.y + col_z * pos.z + col_t;
+    ensure!(position.is_finite(), "invalid skinned position");
+    if transform_normal {
+        ensure!(normal.is_finite(), "invalid skin normal");
+        let adj_x = col_y.cross(col_z);
+        let adj_y = col_z.cross(col_x);
+        let adj_z = col_x.cross(col_y);
+        let det = col_x.dot(adj_x);
+        let transformed = if det.is_finite() && det != 0.0 {
+            (adj_x * normal.x + adj_y * normal.y + adj_z * normal.z) * det.signum()
+        } else {
+            col_x * normal.x + col_y * normal.y + col_z * normal.z
+        };
+        vertex.normal = transformed.try_normalize().unwrap_or(normal).to_array();
+    }
+    vertex.position = position.to_array();
+    Ok(())
 }
 
 impl Importer<'_> {
@@ -396,7 +532,14 @@ impl Importer<'_> {
                     self.rig.palettes.entry(index)
             {
                 let source = doc.skins.get(index).context("invalid skin index")?;
-                slot.insert(Palette::new(source, &worlds, &self.data, self.retain_rig)?);
+                let palette = Palette::new(source, &worlds, &self.data, self.retain_rig)?;
+                let normals = if palette_is_identity(&palette.matrices) {
+                    Vec::new()
+                } else {
+                    precompute_normal_matrices(&palette.matrices)
+                };
+                slot.insert(palette);
+                self.palette_normals.insert(index, normals);
             }
             let mesh = doc.meshes.get(mesh).context("invalid mesh index")?;
             for primitive in &mesh.primitives {
@@ -451,6 +594,7 @@ impl Importer<'_> {
         let transform = if skin.is_some() {
             Mat4::IDENTITY
         } else {
+            ensure!(crate::affine(world), "singular or invalid transform");
             world
         };
         if self.retain_rig {
@@ -472,7 +616,10 @@ impl Importer<'_> {
             .map(|id| self.data.elements(id, "SCALAR"))
             .transpose()?;
         let count = elements.as_ref().map_or(vertex_count, Elements::len);
-        ensure!(count.is_multiple_of(3), "incomplete triangle");
+        ensure!(
+            count > 0 && count <= 9_000_000 && count.is_multiple_of(3),
+            "incomplete triangle"
+        );
         self.indices_left = self
             .indices_left
             .checked_sub(count)
@@ -529,7 +676,7 @@ impl Importer<'_> {
         let normal = other(attributes.normal, "VEC3")?;
         let uv = other(attributes.uv, "VEC2")?;
         let color = other(attributes.color, "COLOR")?;
-        let skinning = if let Some(id) = skin {
+        let skin_accessors = if let Some(id) = skin {
             ensure!(
                 attributes.more_joints.is_none(),
                 "at most four influences per vertex are supported"
@@ -540,31 +687,36 @@ impl Importer<'_> {
         } else {
             None
         };
-        let mut indices = self.indices(p, vertex_count, normal.is_none())?;
+        let flat = normal.is_none();
+        let mut indices = self.indices(p, vertex_count, flat)?;
         let count = indices.len();
-        let mut binding = self.binding(skin, normal.is_none(), count, vertex_count)?;
-        let skinning = skinning
-            .map(|(id, joints, weights)| (&self.rig.palettes[&id].matrices, joints, weights));
+        let mut binding = self.binding(skin, flat, count, vertex_count)?;
+        let skinning = skin_accessors.map(|(id, joints, weights)| {
+            (
+                &self.rig.palettes[&id].matrices,
+                &self.palette_normals[&id],
+                joints,
+                weights,
+            )
+        });
+
         let mut read = |i| -> Result<Vertex> {
             let mut vertex = Vertex {
                 position: position.read(i)?,
-                normal: normal
-                    .as_ref()
-                    .map(|v| v.read(i))
-                    .transpose()?
-                    .unwrap_or_default(),
-                uv: uv
-                    .as_ref()
-                    .map(|v| v.read(i))
-                    .transpose()?
-                    .unwrap_or_default(),
-                color: color
-                    .as_ref()
-                    .map(|v| v.read(i))
-                    .transpose()?
-                    .unwrap_or([1.; 4]),
+                normal: match &normal {
+                    Some(v) => v.read(i)?,
+                    None => [0.; 3],
+                },
+                uv: match &uv {
+                    Some(v) => v.read(i)?,
+                    None => [0.; 2],
+                },
+                color: match &color {
+                    Some(v) => v.read(i)?,
+                    None => [1.; 4],
+                },
             };
-            if let Some((palette, joints, weights)) = &skinning {
+            if let Some((palette, normal_mats, joints, weights)) = &skinning {
                 let influence = crate::motion::Influence {
                     joints: joints.joints(i),
                     weights: weights.read(i)?,
@@ -572,18 +724,18 @@ impl Importer<'_> {
                 if let Some(binding) = binding.as_mut() {
                     binding.push(vertex, influence);
                 }
-                crate::motion::skin_vertex(
+                skin_vertex_fast(
                     &mut vertex,
                     palette,
+                    normal_mats,
                     influence.joints,
                     influence.weights,
+                    !flat,
                 )?;
             }
             Ok(vertex)
         };
-        let vertices = if normal.is_some() {
-            (0..vertex_count).map(read).collect::<Result<Vec<_>>>()?
-        } else {
+        let vertices = if flat {
             // glTF requires flat normals here. A shared point can belong to
             // faces with different normals, so split it at each triangle.
             let mut out = Vec::with_capacity(count);
@@ -595,6 +747,12 @@ impl Importer<'_> {
                     out.push(v);
                 }
                 flat_normal(&mut out[offset..]);
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(vertex_count);
+            for i in 0..vertex_count {
+                out.push(read(i)?);
             }
             out
         };

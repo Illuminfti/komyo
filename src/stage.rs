@@ -1,10 +1,11 @@
-//! Declarative agent-first scene authoring, atomic patch transactions, and
-//! CPU-only spatial oracle diagnostics.
+//! Declarative agent-first scene authoring, atomic patch transactions,
+//! content-addressed revision snapshots, and CPU-only spatial oracle diagnostics.
 //!
-//! A [`Stage`] holds a serializable [`SceneSpec`], validates every mutation
-//! transactionally, predicts viewport visibility in WebGPU `[0, 1]` clip depth,
-//! and compiles cleanly to a standard [`Scene`] or [`World`] with zero GPU or
-//! browser dependencies.
+//! A [`Stage`] holds a serializable [`SceneSpec`] (plus optional per-entity
+//! conditioned mesh overrides), validates every mutation transactionally,
+//! predicts viewport visibility in WebGPU `[0, 1]` clip depth, and compiles
+//! cleanly to a standard [`Scene`] or [`World`] with zero GPU or browser
+//! dependencies.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -13,9 +14,10 @@ use glam::{EulerRot, Mat3, Mat4, Quat, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
 use crate::primitives::{
-    MaterialPreset, box_mesh, capsule_mesh, cylinder_mesh, plane_mesh, sphere_mesh, torus_mesh,
+    MaterialPreset, box_mesh, capsule_mesh, cone_mesh, cylinder_mesh, grid_mesh, icosahedron_mesh,
+    octahedron_mesh, plane_mesh, ring_mesh, sphere_mesh, torus_mesh,
 };
-use crate::{Bounds, Geometry, Instance, Material, Scene, World, affine};
+use crate::{Bounds, Geometry, Instance, Material, Scene, Vertex, World, affine};
 
 const DEFAULT_FOV_DEG: f32 = 38.0;
 const ORBIT_FOV_RAD: f32 = 0.66;
@@ -47,6 +49,15 @@ const fn default_major_radius() -> f32 {
 }
 const fn default_minor_radius() -> f32 {
     0.2
+}
+const fn default_ring_inner() -> f32 {
+    0.35
+}
+const fn default_ring_outer() -> f32 {
+    0.7
+}
+const fn default_grid_divisions() -> u32 {
+    10
 }
 const fn default_segments() -> u32 {
     32
@@ -107,6 +118,29 @@ impl LightPreset {
             Self::Ink => 3,
         }
     }
+
+    /// Lowercase canonical preset name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Studio => "studio",
+            Self::Sunset => "sunset",
+            Self::Moon => "moon",
+            Self::Ink => "ink",
+        }
+    }
+
+    /// Parse a lighting preset name (case-insensitive).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "studio" => Some(Self::Studio),
+            "sunset" => Some(Self::Sunset),
+            "moon" => Some(Self::Moon),
+            "ink" => Some(Self::Ink),
+            _ => None,
+        }
+    }
 }
 
 /// Declarative camera specification for a [`Stage`].
@@ -164,6 +198,20 @@ pub enum ShapeSpec {
         #[serde(default = "default_plane_extent")]
         depth: f32,
     },
+    Grid {
+        #[serde(default = "default_plane_extent")]
+        size: f32,
+        #[serde(default = "default_grid_divisions")]
+        divisions: u32,
+    },
+    Ring {
+        #[serde(default = "default_ring_inner")]
+        inner_radius: f32,
+        #[serde(default = "default_ring_outer")]
+        outer_radius: f32,
+        #[serde(default = "default_segments")]
+        segments: u32,
+    },
     Sphere {
         #[serde(default = "default_radius")]
         radius: f32,
@@ -177,6 +225,14 @@ pub enum ShapeSpec {
         radius_top: f32,
         #[serde(default = "default_radius")]
         radius_bottom: f32,
+        #[serde(default = "default_height")]
+        height: f32,
+        #[serde(default = "default_segments")]
+        segments: u32,
+    },
+    Cone {
+        #[serde(default = "default_radius")]
+        radius: f32,
         #[serde(default = "default_height")]
         height: f32,
         #[serde(default = "default_segments")]
@@ -199,6 +255,14 @@ pub enum ShapeSpec {
         major_segments: u32,
         #[serde(default = "default_minor_segments")]
         minor_segments: u32,
+    },
+    Octahedron {
+        #[serde(default = "default_radius")]
+        radius: f32,
+    },
+    Icosahedron {
+        #[serde(default = "default_radius")]
+        radius: f32,
     },
 }
 
@@ -233,6 +297,22 @@ impl ShapeSpec {
         Self::Plane { width, depth }
     }
 
+    /// Shorthand for a subdivided XZ ground grid.
+    #[must_use]
+    pub const fn grid(size: f32, divisions: u32) -> Self {
+        Self::Grid { size, divisions }
+    }
+
+    /// Shorthand for an XZ annular ring with default tessellation.
+    #[must_use]
+    pub const fn ring(inner_radius: f32, outer_radius: f32) -> Self {
+        Self::Ring {
+            inner_radius,
+            outer_radius,
+            segments: default_segments(),
+        }
+    }
+
     /// Shorthand for a sphere with default tessellation.
     #[must_use]
     pub const fn sphere(radius: f32) -> Self {
@@ -249,6 +329,16 @@ impl ShapeSpec {
         Self::Cylinder {
             radius_top,
             radius_bottom,
+            height,
+            segments: default_segments(),
+        }
+    }
+
+    /// Shorthand for a closed Y-axis cone with default tessellation.
+    #[must_use]
+    pub const fn cone(radius: f32, height: f32) -> Self {
+        Self::Cone {
+            radius,
             height,
             segments: default_segments(),
         }
@@ -275,22 +365,42 @@ impl ShapeSpec {
         }
     }
 
+    /// Shorthand for a regular octahedron of `radius`.
+    #[must_use]
+    pub const fn octahedron(radius: f32) -> Self {
+        Self::Octahedron { radius }
+    }
+
+    /// Shorthand for a regular icosahedron of `radius`.
+    #[must_use]
+    pub const fn icosahedron(radius: f32) -> Self {
+        Self::Icosahedron { radius }
+    }
+
     fn validate(&self, path: &str) -> Result<(), StageError> {
         match *self {
-            Self::Box { size } => {
-                if !size.into_iter().all(|v| v.is_finite() && v > 0.0) {
-                    return Err(StageError::new(
-                        "INVALID_DIMENSION",
-                        format!("{path}.size"),
-                        format!("box size must have finite positive components, got {size:?}"),
-                        "provide three positive numbers [width, height, depth] such as [1.0, 1.0, 1.0]",
-                    ));
-                }
-            }
+            Self::Box { size } => validate_box_size(size, path),
             Self::Plane { width, depth } => {
                 require_positive(width, &format!("{path}.width"), "plane width", "10.0")?;
-                require_positive(depth, &format!("{path}.depth"), "plane depth", "10.0")?;
+                require_positive(depth, &format!("{path}.depth"), "plane depth", "10.0")
             }
+            Self::Grid { size, divisions } => {
+                require_positive(size, &format!("{path}.size"), "grid size", "10.0")?;
+                require_min_div(divisions, 1, &format!("{path}.divisions"), "grid divisions")
+            }
+            Self::Ring {
+                inner_radius,
+                outer_radius,
+                segments,
+            } => validate_ordered_radii(
+                inner_radius,
+                outer_radius,
+                segments,
+                path,
+                "ring",
+                "inner_radius",
+                "outer_radius",
+            ),
             Self::Sphere {
                 radius,
                 segments,
@@ -298,36 +408,22 @@ impl ShapeSpec {
             } => {
                 require_positive(radius, &format!("{path}.radius"), "sphere radius", "0.5")?;
                 require_min_div(segments, 3, &format!("{path}.segments"), "sphere segments")?;
-                require_min_div(rings, 2, &format!("{path}.rings"), "sphere rings")?;
+                require_min_div(rings, 2, &format!("{path}.rings"), "sphere rings")
             }
             Self::Cylinder {
                 radius_top,
                 radius_bottom,
                 height,
                 segments,
+            } => validate_cylinder(radius_top, radius_bottom, height, segments, path),
+            Self::Cone {
+                radius,
+                height,
+                segments,
             } => {
-                let valid_radii = radius_top.is_finite()
-                    && radius_bottom.is_finite()
-                    && radius_top >= 0.0
-                    && radius_bottom >= 0.0
-                    && (radius_top > 0.0 || radius_bottom > 0.0);
-                if !valid_radii {
-                    return Err(StageError::new(
-                        "INVALID_DIMENSION",
-                        path,
-                        format!(
-                            "cylinder radii must be finite non-negative with at least one positive, got top={radius_top}, bottom={radius_bottom}"
-                        ),
-                        "set radius_top >= 0, radius_bottom >= 0 with at least one > 0",
-                    ));
-                }
-                require_positive(height, &format!("{path}.height"), "cylinder height", "1.0")?;
-                require_min_div(
-                    segments,
-                    3,
-                    &format!("{path}.segments"),
-                    "cylinder segments",
-                )?;
+                require_positive(radius, &format!("{path}.radius"), "cone radius", "0.5")?;
+                require_positive(height, &format!("{path}.height"), "cone height", "1.0")?;
+                require_min_div(segments, 3, &format!("{path}.segments"), "cone segments")
             }
             Self::Capsule {
                 radius,
@@ -336,7 +432,7 @@ impl ShapeSpec {
             } => {
                 require_positive(radius, &format!("{path}.radius"), "capsule radius", "0.35")?;
                 require_positive(height, &format!("{path}.height"), "capsule height", "1.6")?;
-                require_min_div(segments, 3, &format!("{path}.segments"), "capsule segments")?;
+                require_min_div(segments, 3, &format!("{path}.segments"), "capsule segments")
             }
             Self::Torus {
                 major_radius,
@@ -344,42 +440,47 @@ impl ShapeSpec {
                 major_segments,
                 minor_segments,
             } => {
-                if !(major_radius.is_finite()
-                    && major_radius > 0.0
-                    && minor_radius.is_finite()
-                    && minor_radius > 0.0
-                    && minor_radius < major_radius)
-                {
-                    return Err(StageError::new(
-                        "INVALID_DIMENSION",
-                        path,
-                        format!(
-                            "torus requires 0 < minor_radius ({minor_radius}) < major_radius ({major_radius})"
-                        ),
-                        "set major_radius > minor_radius > 0, e.g. major_radius: 0.6, minor_radius: 0.2",
-                    ));
-                }
-                require_min_div(
+                validate_ordered_radii(
+                    minor_radius,
+                    major_radius,
                     major_segments,
-                    3,
-                    &format!("{path}.major_segments"),
-                    "torus major_segments",
+                    path,
+                    "torus",
+                    "minor_radius",
+                    "major_radius",
                 )?;
                 require_min_div(
                     minor_segments,
                     3,
                     &format!("{path}.minor_segments"),
                     "torus minor_segments",
-                )?;
+                )
             }
+            Self::Octahedron { radius } => require_positive(
+                radius,
+                &format!("{path}.radius"),
+                "octahedron radius",
+                "0.5",
+            ),
+            Self::Icosahedron { radius } => require_positive(
+                radius,
+                &format!("{path}.radius"),
+                "icosahedron radius",
+                "0.5",
+            ),
         }
-        Ok(())
     }
 
     fn build_geometry(&self) -> Geometry {
         match *self {
             Self::Box { size } => box_mesh(size),
             Self::Plane { width, depth } => plane_mesh(width, depth),
+            Self::Grid { size, divisions } => grid_mesh(size, divisions),
+            Self::Ring {
+                inner_radius,
+                outer_radius,
+                segments,
+            } => ring_mesh(inner_radius, outer_radius, segments),
             Self::Sphere {
                 radius,
                 segments,
@@ -391,6 +492,11 @@ impl ShapeSpec {
                 height,
                 segments,
             } => cylinder_mesh(radius_top, radius_bottom, height, segments),
+            Self::Cone {
+                radius,
+                height,
+                segments,
+            } => cone_mesh(radius, height, segments),
             Self::Capsule {
                 radius,
                 height,
@@ -402,6 +508,8 @@ impl ShapeSpec {
                 major_segments,
                 minor_segments,
             } => torus_mesh(major_radius, minor_radius, major_segments, minor_segments),
+            Self::Octahedron { radius } => octahedron_mesh(radius),
+            Self::Icosahedron { radius } => icosahedron_mesh(radius),
         }
     }
 
@@ -409,6 +517,12 @@ impl ShapeSpec {
         match *self {
             Self::Box { size } => ShapeKey::Box(size.map(f32_bits)),
             Self::Plane { width, depth } => ShapeKey::Plane(f32_bits(width), f32_bits(depth)),
+            Self::Grid { size, divisions } => ShapeKey::Grid(f32_bits(size), divisions),
+            Self::Ring {
+                inner_radius,
+                outer_radius,
+                segments,
+            } => ShapeKey::Ring(f32_bits(inner_radius), f32_bits(outer_radius), segments),
             Self::Sphere {
                 radius,
                 segments,
@@ -425,6 +539,11 @@ impl ShapeSpec {
                 f32_bits(height),
                 segments,
             ),
+            Self::Cone {
+                radius,
+                height,
+                segments,
+            } => ShapeKey::Cone(f32_bits(radius), f32_bits(height), segments),
             Self::Capsule {
                 radius,
                 height,
@@ -441,6 +560,8 @@ impl ShapeSpec {
                 major_segments,
                 minor_segments,
             ),
+            Self::Octahedron { radius } => ShapeKey::Octahedron(f32_bits(radius)),
+            Self::Icosahedron { radius } => ShapeKey::Icosahedron(f32_bits(radius)),
         }
     }
 }
@@ -449,14 +570,88 @@ impl ShapeSpec {
 enum ShapeKey {
     Box([u32; 3]),
     Plane(u32, u32),
+    Grid(u32, u32),
+    Ring(u32, u32, u32),
     Sphere(u32, u32, u32),
     Cylinder(u32, u32, u32, u32),
+    Cone(u32, u32, u32),
     Capsule(u32, u32, u32),
     Torus(u32, u32, u32, u32),
+    Octahedron(u32),
+    Icosahedron(u32),
 }
 
 fn f32_bits(v: f32) -> u32 {
     (v + 0.0).to_bits()
+}
+
+fn validate_box_size(size: [f32; 3], path: &str) -> Result<(), StageError> {
+    if size.into_iter().all(|v| v.is_finite() && v > 0.0) {
+        Ok(())
+    } else {
+        Err(StageError::new(
+            "INVALID_DIMENSION",
+            format!("{path}.size"),
+            format!("box size must have finite positive components, got {size:?}"),
+            "provide three positive numbers [width, height, depth] such as [1.0, 1.0, 1.0]",
+        ))
+    }
+}
+
+fn validate_cylinder(
+    radius_top: f32,
+    radius_bottom: f32,
+    height: f32,
+    segments: u32,
+    path: &str,
+) -> Result<(), StageError> {
+    let valid_radii = radius_top.is_finite()
+        && radius_bottom.is_finite()
+        && radius_top >= 0.0
+        && radius_bottom >= 0.0
+        && (radius_top > 0.0 || radius_bottom > 0.0);
+    if !valid_radii {
+        return Err(StageError::new(
+            "INVALID_DIMENSION",
+            path,
+            format!(
+                "cylinder radii must be finite non-negative with at least one positive, got top={radius_top}, bottom={radius_bottom}"
+            ),
+            "set radius_top >= 0, radius_bottom >= 0 with at least one > 0",
+        ));
+    }
+    require_positive(height, &format!("{path}.height"), "cylinder height", "1.0")?;
+    require_min_div(
+        segments,
+        3,
+        &format!("{path}.segments"),
+        "cylinder segments",
+    )
+}
+
+fn validate_ordered_radii(
+    small: f32,
+    large: f32,
+    segments: u32,
+    path: &str,
+    kind: &str,
+    small_name: &str,
+    large_name: &str,
+) -> Result<(), StageError> {
+    if !(small.is_finite() && small > 0.0 && large.is_finite() && large > small) {
+        return Err(StageError::new(
+            "INVALID_DIMENSION",
+            path,
+            format!("{kind} requires 0 < {small_name} ({small}) < {large_name} ({large})"),
+            format!("set {large_name} > {small_name} > 0"),
+        ));
+    }
+    require_min_div(
+        segments,
+        3,
+        &format!("{path}.segments"),
+        &format!("{kind} segments"),
+    )
 }
 
 fn require_positive(value: f32, path: &str, label: &str, example: &str) -> Result<(), StageError> {
@@ -658,11 +853,12 @@ pub struct CustomMaterialSpec {
     pub double_sided: Option<bool>,
 }
 
-/// Either a named [`MaterialPreset`] string or a [`CustomMaterialSpec`] object.
+/// Either a named preset string or a [`CustomMaterialSpec`] object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MaterialSpec {
     Preset(MaterialPreset),
+    Named(String),
     Custom(CustomMaterialSpec),
 }
 
@@ -685,10 +881,24 @@ impl From<CustomMaterialSpec> for MaterialSpec {
 }
 
 impl MaterialSpec {
+    /// Reference any built-in or extended preset by name (e.g. `"brushed_titanium"`).
+    #[must_use]
+    pub fn named(name: impl Into<String>) -> Self {
+        Self::Named(name.into())
+    }
+
     /// Resolve and validate this specification into a concrete [`Material`].
     fn resolve(&self, path: &str) -> Result<Material, StageError> {
         match self {
             Self::Preset(preset) => Ok(preset.to_material()),
+            Self::Named(name) => MaterialPreset::from_name(name).ok_or_else(|| {
+                StageError::new(
+                    "INVALID_MATERIAL",
+                    path,
+                    format!("unknown material preset '{name}'"),
+                    "use matte, metal, gold, chrome, unlit, glass, emissive, clay, brushed_titanium, matte_clay, anodized_dark, obsidian, ceramic, neon_cyan, or neon_amber",
+                )
+            }),
             Self::Custom(spec) => {
                 let mut mat = spec
                     .preset
@@ -874,7 +1084,9 @@ pub struct StageError {
 }
 
 impl StageError {
-    fn new(
+    /// Construct a structured stage error with machine-readable code, path, message, and hint.
+    #[must_use]
+    pub fn new(
         code: &'static str,
         path: impl Into<String>,
         message: impl Into<String>,
@@ -971,10 +1183,49 @@ impl StageReport {
     }
 }
 
-/// Declarative, transactionally validated 3D stage with built-in spatial oracle.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Content-addressed revision metadata recorded by [`Stage::commit_rev`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageRevision {
+    pub rev: String,
+    pub parent: Option<String>,
+    pub label: String,
+    pub entities: usize,
+}
+
+#[derive(Clone, Debug)]
+struct StageSnapshot {
+    spec: SceneSpec,
+    mesh_overrides: HashMap<String, Geometry>,
+}
+
+/// Declarative, transactionally validated 3D stage with built-in spatial oracle
+/// and `<1ms` content-addressed revision snapshots.
+#[derive(Clone, Debug, Default)]
 pub struct Stage {
     spec: SceneSpec,
+    mesh_overrides: HashMap<String, Geometry>,
+    revs: Vec<StageRevision>,
+    snapshots: HashMap<String, StageSnapshot>,
+    head_rev: Option<String>,
+}
+
+impl PartialEq for Stage {
+    fn eq(&self, other: &Self) -> bool {
+        self.spec == other.spec && mesh_maps_eq(&self.mesh_overrides, &other.mesh_overrides)
+    }
+}
+
+fn geometry_eq(a: &Geometry, b: &Geometry) -> bool {
+    a.indices == b.indices
+        && a.vertices.len() == b.vertices.len()
+        && bytemuck::cast_slice::<Vertex, u8>(&a.vertices)
+            == bytemuck::cast_slice::<Vertex, u8>(&b.vertices)
+}
+
+fn mesh_maps_eq(a: &HashMap<String, Geometry>, b: &HashMap<String, Geometry>) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(k, v)| b.get(k).is_some_and(|other| geometry_eq(v, other)))
 }
 
 impl Stage {
@@ -990,7 +1241,10 @@ impl Stage {
     /// Returns a structured [`StageError`] if any entity, transform, material, or camera is invalid.
     pub fn from_spec(spec: SceneSpec) -> Result<Self, StageError> {
         validate_spec(&spec)?;
-        Ok(Self { spec })
+        Ok(Self {
+            spec,
+            ..Self::default()
+        })
     }
 
     /// Parse and validate a stage from a `JSON` [`SceneSpec`].
@@ -1007,6 +1261,17 @@ impl Stage {
             )
         })?;
         Self::from_spec(spec)
+    }
+
+    /// Replace the stage specification from `JSON`, clearing mesh overrides while keeping revision history.
+    ///
+    /// # Errors
+    /// Leaves the stage untouched on invalid JSON or validation failure.
+    pub fn replace_from_json(&mut self, json: &str) -> Result<(), StageError> {
+        let parsed = Self::from_json(json)?;
+        self.spec = parsed.spec;
+        self.mesh_overrides.clear();
+        Ok(())
     }
 
     /// Serialize the stage back into pretty-printed `JSON`.
@@ -1036,6 +1301,47 @@ impl Stage {
         self.spec.entities.iter().find(|e| e.id == id)
     }
 
+    /// Return `true` if an entity with `id` exists on the stage.
+    #[must_use]
+    pub fn has_entity(&self, id: &str) -> bool {
+        self.entity(id).is_some()
+    }
+
+    /// List all entity ids currently on the stage in insertion order.
+    #[must_use]
+    pub fn entity_ids(&self) -> Vec<&str> {
+        self.spec.entities.iter().map(|e| e.id.as_str()).collect()
+    }
+
+    /// Current camera specification.
+    #[must_use]
+    pub const fn camera_state(&self) -> CameraSpec {
+        self.spec.camera
+    }
+
+    /// Current lighting preset name (`"studio" | "sunset" | "moon" | "ink"`).
+    #[must_use]
+    pub const fn lighting_name(&self) -> &'static str {
+        self.spec.light.as_str()
+    }
+
+    /// Set the lighting preset by name (`"studio" | "sunset" | "moon" | "ink"`).
+    ///
+    /// # Errors
+    /// Returns `INVALID_LIGHT` if `name` is not a recognized preset.
+    pub fn set_lighting_by_name(&mut self, name: &str) -> Result<&mut Self, StageError> {
+        let preset = LightPreset::from_name(name).ok_or_else(|| {
+            StageError::new(
+                "INVALID_LIGHT",
+                "light",
+                format!("unknown lighting preset '{name}'"),
+                "use one of: \"studio\", \"sunset\", \"moon\", \"ink\"",
+            )
+        })?;
+        self.spec.light = preset;
+        Ok(self)
+    }
+
     /// Validate and append an entity to the stage.
     ///
     /// # Errors
@@ -1043,6 +1349,77 @@ impl Stage {
     /// or any entity attribute is invalid.
     pub fn spawn(&mut self, entity: EntitySpec) -> Result<&mut Self, StageError> {
         self.apply_ops(&[StageOp::Spawn(entity)])?;
+        Ok(self)
+    }
+
+    /// Validate and append an entity backed by an explicit custom [`Geometry`] mesh.
+    ///
+    /// # Errors
+    /// Fails atomically if `entity` is invalid, `entity.id` already exists, or `mesh` is malformed.
+    pub fn spawn_mesh(
+        &mut self,
+        entity: EntitySpec,
+        mesh: Geometry,
+    ) -> Result<&mut Self, StageError> {
+        validate_geometry(&mesh, &format!("entity('{}').mesh", entity.id))?;
+        let id = entity.id.clone();
+        self.spawn(entity)?;
+        self.mesh_overrides.insert(id, mesh);
+        Ok(self)
+    }
+
+    /// Clone an existing entity (including any custom mesh override) under `new_id`.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY` if `source_id` is missing or `DUPLICATE_ID`/`INVALID_ID` for `new_id`.
+    pub fn clone_entity(
+        &mut self,
+        source_id: &str,
+        new_id: impl Into<String>,
+    ) -> Result<&mut Self, StageError> {
+        let target_id = new_id.into();
+        let Some(mut cloned) = self.entity(source_id).cloned() else {
+            return Err(StageError::new(
+                "UNKNOWN_ENTITY",
+                "clone.source",
+                format!("cannot clone unknown entity '{source_id}'"),
+                available_ids_hint(&self.spec, source_id),
+            ));
+        };
+        cloned.id.clone_from(&target_id);
+        let mesh_copy = self.mesh_overrides.get(source_id).cloned();
+        self.spawn(cloned)?;
+        if let Some(mesh) = mesh_copy {
+            self.mesh_overrides.insert(target_id, mesh);
+        }
+        Ok(self)
+    }
+
+    /// Remove an entity (and any custom mesh override) by id.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY` if `id` does not exist.
+    pub fn remove_entity(&mut self, id: &str) -> Result<(), StageError> {
+        self.apply_ops(&[StageOp::Remove { id: id.to_owned() }])
+    }
+
+    /// Frame the camera cleanly around entity `id` at the requested viewport fill and angles.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY` or `CAMERA_DEGENERATE` on invalid inputs.
+    pub fn focus_entity(
+        &mut self,
+        id: &str,
+        fill: f32,
+        yaw_deg: f32,
+        pitch_deg: f32,
+    ) -> Result<&mut Self, StageError> {
+        self.apply_ops(&[StageOp::Focus {
+            id: id.to_owned(),
+            fill,
+            yaw_deg,
+            pitch_deg,
+        }])?;
         Ok(self)
     }
 
@@ -1062,6 +1439,274 @@ impl Stage {
         Ok(self)
     }
 
+    /// Retrieve the local-space [`Geometry`] for entity `id` (custom override or procedural shape).
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY` if `id` is not found.
+    pub fn entity_mesh(&self, id: &str) -> Result<Geometry, StageError> {
+        let Some(entity) = self.entity(id) else {
+            return Err(StageError::new(
+                "UNKNOWN_ENTITY",
+                "entity_mesh.id",
+                format!("no entity found with id '{id}'"),
+                available_ids_hint(&self.spec, id),
+            ));
+        };
+        Ok(self
+            .mesh_overrides
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| entity.shape.build_geometry()))
+    }
+
+    /// Retrieve the world-transformed [`Geometry`] for entity `id`.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY` or `SINGULAR_TRANSFORM` on failure.
+    pub fn entity_world_mesh(&self, id: &str) -> Result<Geometry, StageError> {
+        let Some(entity) = self.entity(id) else {
+            return Err(StageError::new(
+                "UNKNOWN_ENTITY",
+                "entity_world_mesh.id",
+                format!("no entity found with id '{id}'"),
+                available_ids_hint(&self.spec, id),
+            ));
+        };
+        let transform = build_transform(entity, &format!("entity('{id}')"))?;
+        let normal_mat = Mat3::from_mat4(transform).inverse().transpose();
+        let mut geom = self.entity_mesh(id)?;
+        for v in &mut geom.vertices {
+            let p = transform.transform_point3(Vec3::from_array(v.position));
+            let n = (normal_mat * Vec3::from_array(v.normal)).normalize_or_zero();
+            v.position = p.to_array();
+            v.normal = if n.length_squared() > 0.0 {
+                n.to_array()
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+        }
+        Ok(geom)
+    }
+
+    /// Replace the local-space [`Geometry`] backing entity `id` (for conditioned or imported meshes).
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY` if `id` is missing or `INVALID_MESH` if `mesh` fails validation.
+    pub fn replace_entity_mesh(&mut self, id: &str, mesh: Geometry) -> Result<(), StageError> {
+        if !self.has_entity(id) {
+            return Err(StageError::new(
+                "UNKNOWN_ENTITY",
+                "replace_entity_mesh.id",
+                format!("cannot replace mesh on unknown entity '{id}'"),
+                available_ids_hint(&self.spec, id),
+            ));
+        }
+        validate_geometry(&mesh, &format!("entity('{id}').mesh"))?;
+        self.mesh_overrides.insert(id.to_owned(), mesh);
+        Ok(())
+    }
+
+    /// Compute the exact world-space AABB `(world_min, world_max)` for entity `id`.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY` if `id` does not exist or `SINGULAR_TRANSFORM` on invalid transform.
+    pub fn entity_world_bounds(&self, id: &str) -> Result<([f32; 3], [f32; 3]), StageError> {
+        let Some(entity) = self.entity(id) else {
+            return Err(StageError::new(
+                "UNKNOWN_ENTITY",
+                "entity_world_bounds.id",
+                format!("no entity found with id '{id}'"),
+                available_ids_hint(&self.spec, id),
+            ));
+        };
+        let transform = build_transform(entity, &format!("entity('{id}')"))?;
+        let geom = self.entity_mesh(id)?;
+        let (min, max) = transformed_vertex_aabb(&geom, transform);
+        Ok((min.to_array(), max.to_array()))
+    }
+
+    /// Shift entity `id` vertically so its world minimum `Y` rests cleanly on `y = 0.0`.
+    ///
+    /// Returns the applied vertical offset `dy`.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY` if `id` does not exist.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn align_y0(&mut self, id: &str) -> Result<f32, StageError> {
+        let (world_min, _) = self.entity_world_bounds(id)?;
+        let dy = -f64::from(world_min[1]);
+        let entity = find_entity_mut(&mut self.spec, id, "align_y0")?;
+        let new_y = (f64::from(entity.at[1]) + dy) as f32;
+        entity.at[1] = new_y;
+        validate_entity(entity, "align_y0")?;
+        Ok(dy as f32)
+    }
+
+    /// Snap entity `id` flush against `target`'s world AABB on `side`.
+    ///
+    /// Supported sides: `"top"`, `"bottom"`, `"left"` (`-X`), `"right"` (`+X`),
+    /// `"front"` (`+Z`), `"back"` (`-Z`). Returns the entity's new `[x, y, z]` position.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_ENTITY` for missing ids or `INVALID_ARGUMENT` for unknown sides / self-snap.
+    pub fn snap_to(&mut self, id: &str, target: &str, side: &str) -> Result<[f32; 3], StageError> {
+        if id == target {
+            return Err(StageError::new(
+                "INVALID_ARGUMENT",
+                "snap_to",
+                format!("cannot snap entity '{id}' onto itself"),
+                "specify a different target entity id",
+            ));
+        }
+        let (src_min_a, src_max_a) = self.entity_world_bounds(id)?;
+        let (dst_min_a, dst_max_a) = self.entity_world_bounds(target)?;
+        let src_min = Vec3::from_array(src_min_a);
+        let src_max = Vec3::from_array(src_max_a);
+        let dst_min = Vec3::from_array(dst_min_a);
+        let dst_max = Vec3::from_array(dst_max_a);
+        let src_center = (src_min + src_max) * 0.5;
+        let dst_center = (dst_min + dst_max) * 0.5;
+
+        let delta = match side.trim().to_ascii_lowercase().as_str() {
+            "top" => Vec3::new(
+                dst_center.x - src_center.x,
+                dst_max.y - src_min.y,
+                dst_center.z - src_center.z,
+            ),
+            "bottom" => Vec3::new(
+                dst_center.x - src_center.x,
+                dst_min.y - src_max.y,
+                dst_center.z - src_center.z,
+            ),
+            "right" => Vec3::new(
+                dst_max.x - src_min.x,
+                dst_center.y - src_center.y,
+                dst_center.z - src_center.z,
+            ),
+            "left" => Vec3::new(
+                dst_min.x - src_max.x,
+                dst_center.y - src_center.y,
+                dst_center.z - src_center.z,
+            ),
+            "front" => Vec3::new(
+                dst_center.x - src_center.x,
+                dst_center.y - src_center.y,
+                dst_max.z - src_min.z,
+            ),
+            "back" => Vec3::new(
+                dst_center.x - src_center.x,
+                dst_center.y - src_center.y,
+                dst_min.z - src_max.z,
+            ),
+            _ => {
+                return Err(StageError::new(
+                    "INVALID_ARGUMENT",
+                    "snap_to.side",
+                    format!("unknown snap side '{side}'"),
+                    "use one of: \"top\", \"bottom\", \"left\", \"right\", \"front\", \"back\"",
+                ));
+            }
+        };
+
+        let entity = find_entity_mut(&mut self.spec, id, "snap_to")?;
+        let new_at = (Vec3::from_array(entity.at) + delta).to_array();
+        entity.at = new_at;
+        validate_entity(entity, "snap_to")?;
+        Ok(new_at)
+    }
+
+    /// Commit an immutable content-addressed snapshot of the current stage state.
+    pub fn commit_rev(&mut self, label: impl Into<String>) -> StageRevision {
+        let label = label.into();
+        let rev = hash_stage_state(&self.spec, &self.mesh_overrides, self.head_rev.as_deref());
+        let entry = StageRevision {
+            rev: rev.clone(),
+            parent: self.head_rev.clone(),
+            label,
+            entities: self.spec.entities.len(),
+        };
+        self.snapshots.insert(
+            rev.clone(),
+            StageSnapshot {
+                spec: self.spec.clone(),
+                mesh_overrides: self.mesh_overrides.clone(),
+            },
+        );
+        self.revs.push(entry.clone());
+        self.head_rev = Some(rev);
+        entry
+    }
+
+    /// Restore the stage to a previously committed revision id (exact or unique prefix).
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_REVISION` if no revision matches or the prefix is ambiguous.
+    pub fn revert_rev(&mut self, rev: &str) -> Result<StageRevision, StageError> {
+        let needle = rev.trim();
+        let matched = if self.snapshots.contains_key(needle) {
+            Some(needle.to_owned())
+        } else {
+            let candidates: Vec<&String> = self
+                .snapshots
+                .keys()
+                .filter(|k| k.starts_with(needle))
+                .collect();
+            match candidates.as_slice() {
+                [only] => Some((*only).clone()),
+                [] => None,
+                _ => {
+                    return Err(StageError::new(
+                        "AMBIGUOUS_REVISION",
+                        "revert_rev",
+                        format!("revision prefix '{needle}' matches multiple commits"),
+                        "provide more hex characters from Stage::rev_log()",
+                    ));
+                }
+            }
+        };
+
+        let Some(full_rev) = matched else {
+            let known: Vec<&str> = self.revs.iter().map(|r| r.rev.as_str()).collect();
+            return Err(StageError::new(
+                "UNKNOWN_REVISION",
+                "revert_rev",
+                format!("no committed revision matches '{needle}'"),
+                format!("available revisions: {known:?}"),
+            ));
+        };
+
+        if let Some(snap) = self.snapshots.get(&full_rev).cloned() {
+            self.spec = snap.spec;
+            self.mesh_overrides = snap.mesh_overrides;
+        }
+        self.head_rev = Some(full_rev.clone());
+        let found = self
+            .revs
+            .iter()
+            .rev()
+            .find(|r| r.rev == full_rev)
+            .cloned()
+            .unwrap_or(StageRevision {
+                rev: full_rev,
+                parent: None,
+                label: "reverted".into(),
+                entities: self.spec.entities.len(),
+            });
+        Ok(found)
+    }
+
+    /// Return the chronological revision log for this stage.
+    #[must_use]
+    pub fn rev_log(&self) -> &[StageRevision] {
+        &self.revs
+    }
+
+    /// Current head revision id, if at least one commit exists.
+    #[must_use]
+    pub fn head_rev(&self) -> Option<&str> {
+        self.head_rev.as_deref()
+    }
+
     /// Apply a sequence of [`StageOp`] mutations atomically.
     ///
     /// All operations and the resulting scene are validated before committing.
@@ -1071,12 +1716,14 @@ impl Stage {
     /// Returns a [`StageError`] identifying the failing operation index and field path.
     pub fn apply_ops(&mut self, ops: &[StageOp]) -> Result<(), StageError> {
         let mut staged = self.spec.clone();
+        let mut staged_meshes = self.mesh_overrides.clone();
         for (idx, op) in ops.iter().enumerate() {
             let prefix = format!("ops[{idx}]");
-            apply_single_op(&mut staged, op, &prefix)?;
+            apply_single_op(&mut staged, &mut staged_meshes, op, &prefix)?;
         }
         validate_spec(&staged)?;
         self.spec = staged;
+        self.mesh_overrides = staged_meshes;
         Ok(())
     }
 
@@ -1110,7 +1757,7 @@ impl Stage {
                 "pass a positive viewport width and height",
             ));
         }
-        let evaluated = evaluate_entities(&self.spec.entities)?;
+        let evaluated = evaluate_entities(&self.spec.entities, &self.mesh_overrides)?;
         compute_camera_vp(self.spec.camera, &evaluated, aspect)
     }
 
@@ -1130,7 +1777,7 @@ impl Stage {
             ));
         }
         let aspect = viewport[0] as f32 / viewport[1] as f32;
-        let evaluated = evaluate_entities(&self.spec.entities)?;
+        let evaluated = evaluate_entities(&self.spec.entities, &self.mesh_overrides)?;
         let (vp, eye) = compute_camera_vp(self.spec.camera, &evaluated, aspect)?;
 
         let mut diagnostics = Vec::new();
@@ -1212,7 +1859,7 @@ impl Stage {
 
     /// Compile this stage into a deduplicated, validated [`Scene`] ready for rendering.
     ///
-    /// Identical shapes and identical materials are automatically shared across
+    /// Identical procedural shapes and identical materials are automatically shared across
     /// instances so the renderer batches them with zero overhead.
     ///
     /// # Errors
@@ -1237,14 +1884,20 @@ impl Stage {
             let transform = build_transform(entity, &path)?;
             let material = entity.material.resolve(&format!("{path}.material"))?;
 
-            let shape_key = entity.shape.key();
-            let geometry_idx = if let Some(&existing) = geom_map.get(&shape_key) {
-                existing
-            } else {
+            let geometry_idx = if let Some(override_mesh) = self.mesh_overrides.get(&entity.id) {
                 let next = scene.geometries.len();
-                scene.geometries.push(entity.shape.build_geometry());
-                geom_map.insert(shape_key, next);
+                scene.geometries.push(override_mesh.clone());
                 next
+            } else {
+                let shape_key = entity.shape.key();
+                if let Some(&existing) = geom_map.get(&shape_key) {
+                    existing
+                } else {
+                    let next = scene.geometries.len();
+                    scene.geometries.push(entity.shape.build_geometry());
+                    geom_map.insert(shape_key, next);
+                    next
+                }
             };
 
             let m_key = material_key(&material);
@@ -1275,6 +1928,14 @@ impl Stage {
         Ok(scene)
     }
 
+    /// Snapshot alias for [`Stage::to_scene`], returning a validated compiled [`Scene`].
+    ///
+    /// # Errors
+    /// Propagates any error from [`Stage::to_scene`].
+    pub fn scene_snapshot(&self) -> Result<Scene, StageError> {
+        self.to_scene()
+    }
+
     /// Compile this stage into a [`World`] with one root actor containing the stage scene.
     ///
     /// # Errors
@@ -1292,6 +1953,175 @@ impl Stage {
         })?;
         Ok(world)
     }
+
+    /// Convenience alias for [`Stage::to_world`].
+    ///
+    /// # Errors
+    /// Propagates any error from [`Stage::to_world`].
+    pub fn world(&self) -> Result<World, StageError> {
+        self.to_world()
+    }
+}
+
+fn validate_geometry(mesh: &Geometry, path: &str) -> Result<(), StageError> {
+    if mesh.vertices.is_empty() || mesh.vertices.len() > 2_000_000 {
+        return Err(StageError::new(
+            "INVALID_MESH",
+            path,
+            format!("invalid vertex count: {}", mesh.vertices.len()),
+            "provide a mesh with 1..=2_000_000 vertices",
+        ));
+    }
+    if mesh.indices.is_empty()
+        || mesh.indices.len() > 9_000_000
+        || !mesh.indices.len().is_multiple_of(3)
+    {
+        return Err(StageError::new(
+            "INVALID_MESH",
+            path,
+            format!("invalid triangle index count: {}", mesh.indices.len()),
+            "provide a non-empty multiple-of-3 index buffer",
+        ));
+    }
+    if !mesh
+        .indices
+        .iter()
+        .all(|&idx| (idx as usize) < mesh.vertices.len())
+    {
+        return Err(StageError::new(
+            "INVALID_MESH",
+            path,
+            "mesh index out of bounds",
+            "ensure all triangle indices are strictly less than vertices.len()",
+        ));
+    }
+    if !bytemuck::cast_slice::<Vertex, f32>(&mesh.vertices)
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return Err(StageError::new(
+            "INVALID_MESH",
+            path,
+            "mesh contains non-finite vertex attribute",
+            "ensure all vertex positions, normals, UVs, and colors are finite",
+        ));
+    }
+    Ok(())
+}
+
+fn hash_stage_state(
+    spec: &SceneSpec,
+    meshes: &HashMap<String, Geometry>,
+    parent: Option<&str>,
+) -> String {
+    let mut payload = serde_json::to_vec(spec).unwrap_or_default();
+    if let Some(p) = parent {
+        payload.extend_from_slice(b"|parent:");
+        payload.extend_from_slice(p.as_bytes());
+    }
+    let mut keys: Vec<&String> = meshes.keys().collect();
+    keys.sort();
+    for key in keys {
+        if let Some(mesh) = meshes.get(key) {
+            payload.extend_from_slice(b"|mesh:");
+            payload.extend_from_slice(key.as_bytes());
+            payload.extend_from_slice(&(mesh.vertices.len() as u64).to_le_bytes());
+            payload.extend_from_slice(bytemuck::cast_slice::<Vertex, u8>(&mesh.vertices));
+            payload.extend_from_slice(&(mesh.indices.len() as u64).to_le_bytes());
+            payload.extend_from_slice(bytemuck::cast_slice::<u32, u8>(&mesh.indices));
+        }
+    }
+    sha256_short_hex(&payload)
+}
+
+#[allow(clippy::unreadable_literal)]
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn sha256_short_hex(data: &[u8]) -> String {
+    let mut state: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in padded.chunks_exact(64) {
+        let mut words = [0_u32; 64];
+        for (idx, chunk) in block.chunks_exact(4).enumerate() {
+            words[idx] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for idx in 16..64 {
+            let s0 = words[idx - 15].rotate_right(7)
+                ^ words[idx - 15].rotate_right(18)
+                ^ (words[idx - 15] >> 3);
+            let s1 = words[idx - 2].rotate_right(17)
+                ^ words[idx - 2].rotate_right(19)
+                ^ (words[idx - 2] >> 10);
+            words[idx] = words[idx - 16]
+                .wrapping_add(s0)
+                .wrapping_add(words[idx - 7])
+                .wrapping_add(s1);
+        }
+
+        let [
+            mut r0,
+            mut r1,
+            mut r2,
+            mut r3,
+            mut r4,
+            mut r5,
+            mut r6,
+            mut r7,
+        ] = state;
+        for idx in 0..64 {
+            let sig1 = r4.rotate_right(6) ^ r4.rotate_right(11) ^ r4.rotate_right(25);
+            let ch = (r4 & r5) ^ ((!r4) & r6);
+            let temp1 = r7
+                .wrapping_add(sig1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[idx])
+                .wrapping_add(words[idx]);
+            let sig0 = r0.rotate_right(2) ^ r0.rotate_right(13) ^ r0.rotate_right(22);
+            let maj = (r0 & r1) ^ (r0 & r2) ^ (r1 & r2);
+            let temp2 = sig0.wrapping_add(maj);
+
+            r7 = r6;
+            r6 = r5;
+            r5 = r4;
+            r4 = r3.wrapping_add(temp1);
+            r3 = r2;
+            r2 = r1;
+            r1 = r0;
+            r0 = temp1.wrapping_add(temp2);
+        }
+        let delta = [r0, r1, r2, r3, r4, r5, r6, r7];
+        for (slot, add) in state.iter_mut().zip(delta) {
+            *slot = slot.wrapping_add(add);
+        }
+    }
+
+    format!("{:08x}{:08x}", state[0], state[1])
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1329,7 +2159,10 @@ struct EvaluatedEntity {
     material: Material,
 }
 
-fn evaluate_entities(entities: &[EntitySpec]) -> Result<Vec<EvaluatedEntity>, StageError> {
+fn evaluate_entities(
+    entities: &[EntitySpec],
+    mesh_overrides: &HashMap<String, Geometry>,
+) -> Result<Vec<EvaluatedEntity>, StageError> {
     let mut cache: HashMap<ShapeKey, Geometry> = HashMap::new();
     let mut out = Vec::with_capacity(entities.len());
 
@@ -1337,10 +2170,14 @@ fn evaluate_entities(entities: &[EntitySpec]) -> Result<Vec<EvaluatedEntity>, St
         let path = format!("entities[{idx}]");
         let transform = build_transform(entity, &path)?;
         let material = entity.material.resolve(&format!("{path}.material"))?;
-        let key = entity.shape.key();
-        let geom = cache
-            .entry(key)
-            .or_insert_with(|| entity.shape.build_geometry());
+        let geom: &Geometry = if let Some(custom) = mesh_overrides.get(&entity.id) {
+            custom
+        } else {
+            let key = entity.shape.key();
+            cache
+                .entry(key)
+                .or_insert_with(|| entity.shape.build_geometry())
+        };
 
         let (world_min, world_max) = transformed_vertex_aabb(geom, transform);
         out.push(EvaluatedEntity {
@@ -1608,7 +2445,12 @@ fn find_entity_mut<'a>(
         })
 }
 
-fn apply_single_op(spec: &mut SceneSpec, op: &StageOp, path: &str) -> Result<(), StageError> {
+fn apply_single_op(
+    spec: &mut SceneSpec,
+    meshes: &mut HashMap<String, Geometry>,
+    op: &StageOp,
+    path: &str,
+) -> Result<(), StageError> {
     match op {
         StageOp::Spawn(entity) => {
             validate_entity(entity, path)?;
@@ -1661,41 +2503,7 @@ fn apply_single_op(spec: &mut SceneSpec, op: &StageOp, path: &str) -> Result<(),
             fill,
             yaw_deg,
             pitch_deg,
-        } => {
-            validate_camera(
-                CameraSpec::AutoFrame {
-                    yaw_deg: *yaw_deg,
-                    pitch_deg: *pitch_deg,
-                    fill: *fill,
-                },
-                path,
-            )?;
-            let Some(entity) = spec.entities.iter().find(|e| e.id == *id) else {
-                return Err(StageError::new(
-                    "UNKNOWN_ENTITY",
-                    format!("{path}.id"),
-                    format!("cannot focus unknown entity '{id}'"),
-                    available_ids_hint(spec, id),
-                ));
-            };
-            let transform = build_transform(entity, path)?;
-            let geom = entity.shape.build_geometry();
-            let (world_min, world_max) = transformed_vertex_aabb(&geom, transform);
-            let (eye, target) = frame_aabb_eye_target(
-                world_min,
-                world_max,
-                *yaw_deg,
-                *pitch_deg,
-                *fill,
-                DEFAULT_FOV_DEG,
-                1.0,
-            );
-            spec.camera = CameraSpec::LookAt {
-                eye: eye.to_array(),
-                target: target.to_array(),
-                fov_deg: DEFAULT_FOV_DEG,
-            };
-        }
+        } => apply_focus_op(spec, meshes, id, *fill, *yaw_deg, *pitch_deg, path)?,
         StageOp::Remove { id } => {
             let Some(pos) = spec.entities.iter().position(|e| e.id == *id) else {
                 return Err(StageError::new(
@@ -1706,8 +2514,60 @@ fn apply_single_op(spec: &mut SceneSpec, op: &StageOp, path: &str) -> Result<(),
                 ));
             };
             spec.entities.remove(pos);
+            meshes.remove(id);
         }
     }
+    Ok(())
+}
+
+fn apply_focus_op(
+    spec: &mut SceneSpec,
+    meshes: &HashMap<String, Geometry>,
+    id: &str,
+    fill: f32,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    path: &str,
+) -> Result<(), StageError> {
+    validate_camera(
+        CameraSpec::AutoFrame {
+            yaw_deg,
+            pitch_deg,
+            fill,
+        },
+        path,
+    )?;
+    let Some(entity) = spec.entities.iter().find(|e| e.id == id) else {
+        return Err(StageError::new(
+            "UNKNOWN_ENTITY",
+            format!("{path}.id"),
+            format!("cannot focus unknown entity '{id}'"),
+            available_ids_hint(spec, id),
+        ));
+    };
+    let transform = build_transform(entity, path)?;
+    let owned_geom;
+    let geom = if let Some(custom) = meshes.get(id) {
+        custom
+    } else {
+        owned_geom = entity.shape.build_geometry();
+        &owned_geom
+    };
+    let (world_min, world_max) = transformed_vertex_aabb(geom, transform);
+    let (eye, target) = frame_aabb_eye_target(
+        world_min,
+        world_max,
+        yaw_deg,
+        pitch_deg,
+        fill,
+        DEFAULT_FOV_DEG,
+        1.0,
+    );
+    spec.camera = CameraSpec::LookAt {
+        eye: eye.to_array(),
+        target: target.to_array(),
+        fov_deg: DEFAULT_FOV_DEG,
+    };
     Ok(())
 }
 
@@ -2237,11 +3097,11 @@ mod tests {
         let reparsed = Stage::from_json(&serialized).expect("reparse");
         assert_eq!(stage, reparsed);
 
-        let scene = stage.to_scene().expect("to_scene");
+        let scene = stage.scene_snapshot().expect("scene_snapshot");
         scene.validate().expect("scene validates");
         assert_eq!(scene.instances.len(), 4);
 
-        let world = stage.to_world().expect("to_world");
+        let world = stage.world().expect("world");
         assert_eq!(world.scene().instances.len(), 4);
 
         let report = stage.inspect([1280, 720]).expect("inspect");
@@ -2442,6 +3302,46 @@ mod tests {
         let report = stage.inspect([1280, 720]).expect("inspect");
         assert_eq!(report.materials, 1);
         assert_eq!(report.triangles, 12 * 5);
+    }
+
+    #[test]
+    fn align_y0_snap_to_mesh_override_and_revisions_work() {
+        let mut stage = Stage::new();
+        stage
+            .spawn(
+                EntitySpec::new("ped", ShapeSpec::box_xyz(2.0, 0.6, 2.0))
+                    .at([1.0, 3.0, -2.0])
+                    .material(MaterialSpec::named("brushed_titanium")),
+            )
+            .expect("ped");
+        stage.align_y0("ped").expect("align_y0");
+        let (ped_min, ped_max) = stage.entity_world_bounds("ped").expect("ped bounds");
+        assert!(ped_min[1].abs() < 1e-5, "min_y={}", ped_min[1]);
+        assert!((ped_max[1] - 0.6).abs() < 1e-5);
+
+        stage
+            .spawn(EntitySpec::new("gem", ShapeSpec::octahedron(0.4)))
+            .expect("gem");
+        stage.snap_to("gem", "ped", "top").expect("snap top");
+        let (gem_min, _) = stage.entity_world_bounds("gem").expect("gem bounds");
+        assert!((gem_min[1] - ped_max[1]).abs() < 1e-5);
+
+        let r1 = stage.commit_rev("initial");
+        assert_eq!(stage.rev_log().len(), 1);
+        assert_eq!(stage.lighting_name(), "studio");
+        stage.set_lighting_by_name("ink").expect("ink lighting");
+        assert_eq!(stage.lighting_name(), "ink");
+
+        // Replace mesh override with icosahedron and verify it compiles and reverts cleanly.
+        let ico = icosahedron_mesh(0.5);
+        stage.replace_entity_mesh("gem", ico).expect("replace mesh");
+        assert_eq!(stage.entity_mesh("gem").expect("mesh").vertices.len(), 60);
+        let _r2 = stage.commit_rev("ico_override");
+        assert_eq!(stage.rev_log().len(), 2);
+
+        stage.revert_rev(&r1.rev).expect("revert");
+        assert_eq!(stage.lighting_name(), "studio");
+        assert_eq!(stage.entity_mesh("gem").expect("mesh").vertices.len(), 24);
     }
 
     #[test]

@@ -1,11 +1,90 @@
 use std::io::Cursor;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use std::arch::wasm32::{
+    i8x16_add, i8x16_swizzle, i16x8, i16x8_add, i16x8_extract_lane, i16x8_le, i16x8_max, i16x8_min,
+    i16x8_shl, i16x8_sub, u8x16, u8x16_narrow_i16x8, u16x8_extend_high_u8x16,
+    u16x8_extend_low_u8x16, u16x8_shr, u32x4, u64x2, u64x2_extract_lane, v128, v128_and,
+    v128_bitselect, v128_or,
+};
+
 use anyhow::{Context, Result, bail, ensure};
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use serde::Deserialize;
 
 use super::Importer;
 use crate::{Material, Texture, TextureRef};
+
+const LIT_BITS: usize = 11;
+const LIT_SIZE: usize = 1 << LIT_BITS;
+const LIT_MASK: usize = LIT_SIZE - 1;
+const DIST_BITS: usize = 9;
+const DIST_SIZE: usize = 1 << DIST_BITS;
+const DIST_MASK: usize = DIST_SIZE - 1;
+const RAW_SLOP: usize = 512;
+
+const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+const CL_ORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
+
+// Packed 32-bit Huffman table entry:
+// - Fast literal (FLAG_SUB == 0, kind == KIND_LIT):
+//   bits 0..4 = bit len, bit 10 = FLAG_DBL (2 bytes), bits 16..24 = byte0, bits 24..32 = byte1.
+// - Subtable (FLAG_SUB != 0):
+//   bits 0..4 = root_bits, bits 4..8 = sub_bits, bits 16..32 = sub_offset.
+// - EOB: kind == KIND_EOB.
+// - Length / Distance: bits 0..4 = bit len, bits 4..8 = extra bits, bits 16..32 = base value.
+const FLAG_SUB: u32 = 1 << 15;
+const FLAG_DBL: u32 = 1 << 10;
+const KIND_LIT: u32 = 0;
+const KIND_EOB: u32 = 1 << 8;
+const KIND_LEN: u32 = 2 << 8;
+const FAST_LIT_MASK: u32 = FLAG_SUB | (3 << 8);
+
+#[derive(Default)]
+struct HuffBuildScratch {
+    sub_max: Vec<u8>,
+    short_lits: Vec<(u8, u8, usize)>,
+    sym_codes: Vec<(usize, u8, usize)>,
+}
+
+#[derive(Clone, Copy)]
+struct HuffSpec {
+    root_bits: usize,
+    is_lit: bool,
+    allow_dbl: bool,
+}
+
+/// Reusable scratch buffers shared across all PNG decodes in one GLB import.
+#[derive(Default)]
+pub(super) struct PngScratch {
+    raw_buf: Vec<u8>,
+    lit_table: Vec<u32>,
+    dist_table: Vec<u32>,
+    cl_table: Vec<u32>,
+    huff_build: HuffBuildScratch,
+    lengths: Vec<u8>,
+    zero_rgba: Vec<u8>,
+    row_a: Vec<u8>,
+    row_b: Vec<u8>,
+    prev_small: Vec<u8>,
+    cur_small: Vec<u8>,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -152,6 +231,7 @@ impl Importer<'_> {
             double_sided: desc.double_sided,
             unlit: desc.extensions.unlit.is_some(),
         };
+        material.validate(self.scene.textures.len())?;
         let id = self.scene.materials.len();
         self.scene.materials.push(material);
         self.materials.insert(index, id);
@@ -214,6 +294,44 @@ impl Importer<'_> {
             .encoded_bytes_left
             .checked_sub(data.len())
             .context("encoded image budget exceeded")?;
+
+        if format == ImageFormat::Png
+            && let Some(parsed) = parse_fast_png(data)
+        {
+            let decoded_bytes =
+                u64::from(parsed.width) * u64::from(parsed.height) * u64::from(parsed.bpp);
+            ensure!(decoded_bytes <= 128 << 20, "decoded image exceeds 128 MiB");
+            let px_count = u64::from(parsed.width) * u64::from(parsed.height);
+            let next_budget = self
+                .pixel_budget
+                .checked_sub(px_count)
+                .context("decoded image budget exceeded")?;
+            if let Some((mut raw, mut width, mut height)) =
+                decode_fast_png(&parsed, self.edge, &mut self.png_scratch)
+            {
+                self.pixel_budget = next_budget;
+                if parsed.width.max(parsed.height) > self.edge {
+                    self.warn("Large textures were downsampled to the configured size limit");
+                    if width.max(height) > self.edge {
+                        (raw, width, height) = downsample_rgba(raw, width, height, self.edge);
+                    }
+                }
+                self.held_bytes = self
+                    .held_bytes
+                    .checked_sub(raw.len())
+                    .context("texture memory budget exceeded")?;
+                return Ok(Texture {
+                    width,
+                    height,
+                    rgba: raw,
+                });
+            }
+        }
+
+        self.decode_via_image_crate(data, format)
+    }
+
+    fn decode_via_image_crate(&mut self, data: &[u8], format: ImageFormat) -> Result<Texture> {
         let mut reader = ImageReader::with_format(Cursor::new(data), format);
         let mut limits = Limits::default();
         limits.max_image_width = Some(4096);
@@ -225,29 +343,1573 @@ impl Importer<'_> {
             decoder.total_bytes() <= 128 << 20,
             "decoded image exceeds 128 MiB"
         );
-        let (w, h) = decoder.dimensions();
-        ensure!(w > 0 && h > 0, "empty image");
+        let (width, height) = decoder.dimensions();
+        ensure!(width > 0 && height > 0, "empty image");
         self.pixel_budget = self
             .pixel_budget
-            .checked_sub(u64::from(w) * u64::from(h))
+            .checked_sub(u64::from(width) * u64::from(height))
             .context("decoded image budget exceeded")?;
-        let rgba = DynamicImage::from_decoder(decoder)?.into_rgba8();
-        let (mut width, mut height) = (rgba.width(), rgba.height());
-        let mut raw = rgba.into_raw();
-        if width.max(height) > self.edge {
+
+        let (mut raw, mut out_w, mut out_h) = decode_decoder_to_rgba(decoder, width, height)?;
+        if out_w.max(out_h) > self.edge {
             self.warn("Large textures were downsampled to the configured size limit");
-            (raw, width, height) = downsample_rgba(raw, width, height, self.edge);
+            (raw, out_w, out_h) = downsample_rgba(raw, out_w, out_h, self.edge);
         }
         self.held_bytes = self
             .held_bytes
             .checked_sub(raw.len())
             .context("texture memory budget exceeded")?;
         Ok(Texture {
-            width,
-            height,
+            width: out_w,
+            height: out_h,
             rgba: raw,
         })
     }
+}
+
+fn decode_decoder_to_rgba<D: ImageDecoder>(
+    decoder: D,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u8>, u32, u32)> {
+    let color = decoder.color_type();
+    let total = usize::try_from(decoder.total_bytes()).context("decoded image too large")?;
+    let pixels = (width as usize) * (height as usize);
+    match color {
+        ColorType::Rgba8 => {
+            let mut raw = vec![0u8; total];
+            decoder.read_image(&mut raw)?;
+            Ok((raw, width, height))
+        }
+        ColorType::Rgb8 => {
+            let mut raw = Vec::with_capacity(pixels * 4);
+            raw.resize(total, 0);
+            decoder.read_image(&mut raw)?;
+            raw.resize(pixels * 4, 255);
+            let mut src_off = pixels * 3;
+            let mut dst_off = pixels * 4;
+            while src_off > 0 {
+                src_off -= 3;
+                dst_off -= 4;
+                let r = raw[src_off];
+                let g = raw[src_off + 1];
+                let b = raw[src_off + 2];
+                raw[dst_off] = r;
+                raw[dst_off + 1] = g;
+                raw[dst_off + 2] = b;
+                raw[dst_off + 3] = 255;
+            }
+            Ok((raw, width, height))
+        }
+        _ => {
+            let rgba = DynamicImage::from_decoder(decoder)?.into_rgba8();
+            let (out_w, out_h) = (rgba.width(), rgba.height());
+            Ok((rgba.into_raw(), out_w, out_h))
+        }
+    }
+}
+
+// === Fast Safe-Rust Streaming Fused PNG Decoder (8-bit non-interlaced) ===
+
+struct FastPngHeader<'a> {
+    width: u32,
+    height: u32,
+    color_type: u8,
+    bpp: u8,
+    single_idat: Option<&'a [u8]>,
+    multi_idat: Vec<u8>,
+    palette: [[u8; 4]; 256],
+}
+
+fn parse_fast_png(png: &[u8]) -> Option<FastPngHeader<'_>> {
+    if png.len() < 33 || &png[..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let ihdr_len = u32::from_be_bytes(png[8..12].try_into().ok()?);
+    if ihdr_len != 13 || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(png[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(png[20..24].try_into().ok()?);
+    let bit_depth = png[24];
+    let color_type = png[25];
+    if bit_depth != 8
+        || png[26] != 0
+        || png[27] != 0
+        || png[28] != 0
+        || width == 0
+        || height == 0
+        || width > 4096
+        || height > 4096
+    {
+        return None;
+    }
+    let bpp = match color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return None,
+    };
+
+    let mut pos = 33usize;
+    let mut single_idat: Option<&[u8]> = None;
+    let mut multi_idat: Vec<u8> = Vec::new();
+    let mut plte: Option<&[u8]> = None;
+    let mut trns: Option<&[u8]> = None;
+    let mut saw_iend = false;
+
+    while pos + 12 <= png.len() {
+        let clen = u32::from_be_bytes(png[pos..pos + 4].try_into().ok()?) as usize;
+        let ctype = &png[pos + 4..pos + 8];
+        let cstart = pos + 8;
+        let cend = cstart.checked_add(clen)?;
+        if cend + 4 > png.len() {
+            return None;
+        }
+        let chunk = &png[cstart..cend];
+        match ctype {
+            b"PLTE" => plte = Some(chunk),
+            b"tRNS" => trns = Some(chunk),
+            b"IDAT" => {
+                if multi_idat.is_empty() {
+                    if let Some(first) = single_idat {
+                        multi_idat.reserve(first.len() + chunk.len());
+                        multi_idat.extend_from_slice(first);
+                        multi_idat.extend_from_slice(chunk);
+                        single_idat = None;
+                    } else {
+                        single_idat = Some(chunk);
+                    }
+                } else {
+                    multi_idat.extend_from_slice(chunk);
+                }
+            }
+            b"IEND" => {
+                saw_iend = true;
+                break;
+            }
+            _ => {}
+        }
+        pos = cend + 4;
+    }
+    if !saw_iend || (color_type != 3 && trns.is_some()) {
+        return None;
+    }
+    if multi_idat.is_empty() && single_idat.is_none() {
+        return None;
+    }
+    let mut palette = [[0u8; 4]; 256];
+    if color_type == 3 {
+        let pal = plte?;
+        if pal.is_empty() || !pal.len().is_multiple_of(3) || pal.len() > 768 {
+            return None;
+        }
+        for (idx, rgb) in pal.chunks_exact(3).enumerate() {
+            let alpha = trns.and_then(|t| t.get(idx).copied()).unwrap_or(255);
+            palette[idx] = [rgb[0], rgb[1], rgb[2], alpha];
+        }
+    }
+    Some(FastPngHeader {
+        width,
+        height,
+        color_type,
+        bpp,
+        single_idat,
+        multi_idat,
+        palette,
+    })
+}
+
+#[inline]
+fn reverse_bits(val: u32, count: u32) -> usize {
+    (val.reverse_bits() >> (32 - count)) as usize
+}
+
+#[inline]
+fn encode_huff_symbol(sym: usize, len: u32, is_lit: bool) -> Option<u32> {
+    if is_lit {
+        if sym < 256 {
+            let sym_u32 = u32::try_from(sym).ok()?;
+            Some(len | KIND_LIT | (sym_u32 << 16))
+        } else if sym == 256 {
+            Some(len | KIND_EOB)
+        } else if sym <= 285 {
+            let idx = sym - 257;
+            Some(
+                len | KIND_LEN
+                    | (u32::from(LEN_EXTRA[idx]) << 4)
+                    | (u32::from(LEN_BASE[idx]) << 16),
+            )
+        } else {
+            None
+        }
+    } else if sym < 30 {
+        Some(len | (u32::from(DIST_EXTRA[sym]) << 4) | (u32::from(DIST_BASE[sym]) << 16))
+    } else {
+        None
+    }
+}
+
+fn fill_double_literals(
+    root_bits: usize,
+    short_lits: &[(u8, u8, usize)],
+    table: &mut [u32],
+) -> Option<()> {
+    let root_size = 1usize << root_bits;
+    for &(s1, l1, r1) in short_lits {
+        for &(s2, l2, r2) in short_lits {
+            let tot = usize::from(l1) + usize::from(l2);
+            if tot <= root_bits {
+                let tot_u32 = u32::try_from(tot).ok()?;
+                let entry =
+                    tot_u32 | KIND_LIT | FLAG_DBL | (u32::from(s1) << 16) | (u32::from(s2) << 24);
+                let step = 1usize << tot;
+                let mut idx = r1 | (r2 << l1);
+                while idx < root_size {
+                    table[idx] = entry;
+                    idx += step;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+fn fill_huff_subtables(
+    spec: HuffSpec,
+    build: &HuffBuildScratch,
+    table: &mut Vec<u32>,
+) -> Option<()> {
+    let root_size = 1usize << spec.root_bits;
+    let root_bits_u32 = u32::try_from(spec.root_bits).ok()?;
+    for (prefix, &sub_b) in build.sub_max.iter().enumerate() {
+        if sub_b > 0 {
+            let sub_off = table.len();
+            let sub_off_u32 = u32::try_from(sub_off).ok()?;
+            table[prefix] =
+                FLAG_SUB | root_bits_u32 | (u32::from(sub_b) << 4) | (sub_off_u32 << 16);
+            table.resize(sub_off + (1usize << sub_b), 0);
+        }
+    }
+    for &(sym, len, rev) in &build.sym_codes {
+        let prefix = rev & (root_size - 1);
+        let root_entry = table[prefix];
+        let sub_bits = ((root_entry >> 4) & 15) as usize;
+        let sub_off = (root_entry >> 16) as usize;
+        let sub_len = usize::from(len) - spec.root_bits;
+        let sub_len_u32 = u32::try_from(sub_len).ok()?;
+        let entry = encode_huff_symbol(sym, sub_len_u32, spec.is_lit)?;
+        let step = 1usize << sub_len;
+        let sub_size = 1usize << sub_bits;
+        let mut idx = rev >> spec.root_bits;
+        while idx < sub_size {
+            table[sub_off + idx] = entry;
+            idx += step;
+        }
+    }
+    Some(())
+}
+
+fn build_huff_into(
+    lengths: &[u8],
+    spec: HuffSpec,
+    table: &mut Vec<u32>,
+    build: &mut HuffBuildScratch,
+) -> Option<()> {
+    let mut count = [0u32; 16];
+    let mut max_len = 0usize;
+    for &len in lengths {
+        if len > 15 {
+            return None;
+        }
+        if len > 0 {
+            count[usize::from(len)] += 1;
+            max_len = max_len.max(usize::from(len));
+        }
+    }
+    let root_size = 1usize << spec.root_bits;
+    table.clear();
+    table.resize(root_size, 0);
+    if max_len == 0 {
+        return Some(());
+    }
+    let mut next_code = [0u32; 16];
+    let mut code = 0u32;
+    for bits in 1..=15 {
+        code = (code + count[bits - 1]) << 1;
+        next_code[bits] = code;
+    }
+    if code + count[15] > (1 << 15) {
+        return None;
+    }
+
+    build.sub_max.clear();
+    build.sub_max.resize(root_size, 0);
+    build.short_lits.clear();
+    build.sym_codes.clear();
+
+    let root_bits_u8 = u8::try_from(spec.root_bits).ok()?;
+    for (sym, &len) in lengths.iter().enumerate() {
+        if len == 0 {
+            continue;
+        }
+        let assigned = next_code[usize::from(len)];
+        next_code[usize::from(len)] += 1;
+        let rev = reverse_bits(assigned, u32::from(len));
+        if usize::from(len) <= spec.root_bits {
+            let entry = encode_huff_symbol(sym, u32::from(len), spec.is_lit)?;
+            if spec.allow_dbl && sym < 256 && usize::from(len) < spec.root_bits {
+                let sym_u8 = u8::try_from(sym).ok()?;
+                build.short_lits.push((sym_u8, len, rev));
+            }
+            let step = 1usize << len;
+            let mut idx = rev;
+            while idx < root_size {
+                table[idx] = entry;
+                idx += step;
+            }
+        } else {
+            let prefix = rev & (root_size - 1);
+            let sub_b = len - root_bits_u8;
+            if sub_b > build.sub_max[prefix] {
+                build.sub_max[prefix] = sub_b;
+            }
+            build.sym_codes.push((sym, len, rev));
+        }
+    }
+
+    if spec.allow_dbl && !build.short_lits.is_empty() {
+        fill_double_literals(spec.root_bits, &build.short_lits, table)?;
+    }
+    fill_huff_subtables(spec, build, table)
+}
+
+struct BitReader<'a> {
+    src: &'a [u8],
+    pos: usize,
+    buf: u64,
+    bits: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(src: &'a [u8]) -> Self {
+        Self {
+            src,
+            pos: 0,
+            buf: 0,
+            bits: 0,
+        }
+    }
+
+    #[inline]
+    fn refill_fast(&mut self) {
+        let word = u64::from_le_bytes(self.src[self.pos..self.pos + 8].try_into().unwrap());
+        self.buf |= word << self.bits;
+        let bytes = (63 - self.bits) >> 3;
+        self.pos += bytes as usize;
+        self.bits |= 0x38;
+    }
+
+    #[inline]
+    fn refill(&mut self) {
+        if self.pos + 8 <= self.src.len() {
+            self.refill_fast();
+        } else {
+            while self.bits < 56 && self.pos < self.src.len() {
+                self.buf |= u64::from(self.src[self.pos]) << self.bits;
+                self.pos += 1;
+                self.bits += 8;
+            }
+        }
+    }
+
+    #[inline]
+    fn read_bits(&mut self, count: u32) -> Option<u32> {
+        if self.bits < count {
+            self.refill();
+        }
+        if self.bits < count {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let val = (self.buf & ((1u64 << count) - 1)) as u32;
+        self.buf >>= count;
+        self.bits -= count;
+        Some(val)
+    }
+
+    #[inline]
+    fn decode_table(&mut self, table: &[u32], mask: usize) -> Option<u32> {
+        #[allow(clippy::cast_possible_truncation)]
+        let mut entry = table[(self.buf as usize) & mask];
+        if (entry & FLAG_SUB) != 0 {
+            let root_b = entry & 15;
+            self.buf >>= root_b;
+            self.bits = self.bits.checked_sub(root_b)?;
+            let sub_b = (entry >> 4) & 15;
+            let off = (entry >> 16) as usize;
+            #[allow(clippy::cast_possible_truncation)]
+            let sub_idx = (self.buf as usize) & ((1usize << sub_b) - 1);
+            entry = table[off + sub_idx];
+        }
+        let len = entry & 15;
+        if len == 0 || self.bits < len {
+            return None;
+        }
+        self.buf >>= len;
+        self.bits -= len;
+        Some(entry)
+    }
+}
+
+fn read_dynamic_tables(br: &mut BitReader<'_>, scratch: &mut PngScratch) -> Option<()> {
+    let hlit = br.read_bits(5)? as usize + 257;
+    let hdist = br.read_bits(5)? as usize + 1;
+    let hclen = br.read_bits(4)? as usize + 4;
+    if hlit > 286 || hdist > 30 {
+        return None;
+    }
+    let mut cl = [0u8; 19];
+    for &slot in &CL_ORDER[..hclen] {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            cl[slot] = br.read_bits(3)? as u8;
+        }
+    }
+    build_huff_into(
+        &cl,
+        HuffSpec {
+            root_bits: 7,
+            is_lit: true,
+            allow_dbl: false,
+        },
+        &mut scratch.cl_table,
+        &mut scratch.huff_build,
+    )?;
+
+    let total_syms = hlit + hdist;
+    scratch.lengths.clear();
+    scratch.lengths.resize(total_syms, 0);
+    let mut idx = 0usize;
+    while idx < total_syms {
+        br.refill();
+        let entry = br.decode_table(&scratch.cl_table, 127)?;
+        #[allow(clippy::cast_possible_truncation)]
+        let sym = (entry >> 16) as u8;
+        match sym {
+            0..=15 => {
+                scratch.lengths[idx] = sym;
+                idx += 1;
+            }
+            16 => {
+                if idx == 0 {
+                    return None;
+                }
+                let prev = scratch.lengths[idx - 1];
+                let rep = br.read_bits(2)? as usize + 3;
+                if idx + rep > total_syms {
+                    return None;
+                }
+                scratch.lengths[idx..idx + rep].fill(prev);
+                idx += rep;
+            }
+            17 => {
+                let rep = br.read_bits(3)? as usize + 3;
+                if idx + rep > total_syms {
+                    return None;
+                }
+                idx += rep;
+            }
+            18 => {
+                let rep = br.read_bits(7)? as usize + 11;
+                if idx + rep > total_syms {
+                    return None;
+                }
+                idx += rep;
+            }
+            _ => return None,
+        }
+    }
+    build_huff_into(
+        &scratch.lengths[..hlit],
+        HuffSpec {
+            root_bits: LIT_BITS,
+            is_lit: true,
+            allow_dbl: true,
+        },
+        &mut scratch.lit_table,
+        &mut scratch.huff_build,
+    )?;
+    build_huff_into(
+        &scratch.lengths[hlit..total_syms],
+        HuffSpec {
+            root_bits: DIST_BITS,
+            is_lit: false,
+            allow_dbl: false,
+        },
+        &mut scratch.dist_table,
+        &mut scratch.huff_build,
+    )
+}
+
+#[inline]
+fn copy_lz77_arr16(out: &mut [u8], wp: usize, dist: usize, len: usize) {
+    let start = wp - dist;
+    if dist == 1 {
+        let byte = out[start];
+        if len <= 16 {
+            out[wp..wp + 16].copy_from_slice(&[byte; 16]);
+        } else {
+            out[wp..wp + len].fill(byte);
+        }
+    } else if dist >= 16 {
+        let c0: [u8; 16] = out[start..start + 16].try_into().unwrap();
+        out[wp..wp + 16].copy_from_slice(&c0);
+        if len > 16 {
+            let mut off = 16;
+            while off < len {
+                let chunk: [u8; 16] = out[start + off..start + off + 16].try_into().unwrap();
+                out[wp + off..wp + off + 16].copy_from_slice(&chunk);
+                off += 16;
+            }
+        }
+    } else {
+        let c0: [u8; 16] = out[start..start + 16].try_into().unwrap();
+        out[wp..wp + 16].copy_from_slice(&c0);
+        let mut off = dist;
+        while off < len {
+            let chunk: [u8; 16] = out[start + off..start + off + 16].try_into().unwrap();
+            out[wp + off..wp + off + 16].copy_from_slice(&chunk);
+            off += dist;
+        }
+    }
+}
+
+#[inline]
+fn copy_lz77_exact(out: &mut [u8], wp: usize, dist: usize, len: usize) {
+    let src = wp - dist;
+    if dist == 1 {
+        let byte = out[src];
+        out[wp..wp + len].fill(byte);
+    } else if dist >= len {
+        out.copy_within(src..src + len, wp);
+    } else {
+        let mut copied = dist;
+        out.copy_within(src..src + dist, wp);
+        while copied < len {
+            let step = copied.min(len - copied);
+            out.copy_within(wp..wp + step, wp + copied);
+            copied += step;
+        }
+    }
+}
+
+#[inline]
+fn refill_inline(src: &[u8], pos: &mut usize, buf: &mut u64, nbits: &mut u32) {
+    let word = u64::from_le_bytes(src[*pos..*pos + 8].try_into().unwrap());
+    *buf |= word << *nbits;
+    let adv = (63 - *nbits) >> 3;
+    *pos += adv as usize;
+    *nbits += adv * 8;
+}
+
+#[inline]
+fn decode_sub_fast(table: &[u32], entry: u32, cur_bits: &mut u64, used: &mut u32) -> u32 {
+    let root_b = entry & 15;
+    *cur_bits >>= root_b;
+    *used += root_b;
+    let sub_b = (entry >> 4) & 15;
+    let off = (entry >> 16) as usize;
+    #[allow(clippy::cast_possible_truncation)]
+    let sub_idx = (*cur_bits as usize) & ((1usize << sub_b) - 1);
+    table[off + sub_idx]
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn emit_lit_pair(entry: u32, out: &mut [u8], wp: &mut usize) {
+    out[*wp] = (entry >> 16) as u8;
+    out[*wp + 1] = (entry >> 24) as u8;
+    *wp += 1 + usize::from((entry & FLAG_DBL) != 0);
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn decode_dist_fast(
+    dt: &[u32],
+    dt_root: &[u32; DIST_SIZE],
+    cur_bits: &mut u64,
+    used: &mut u32,
+) -> Option<usize> {
+    let mut dist_e = dt_root[(*cur_bits as usize) & DIST_MASK];
+    if (dist_e & FLAG_SUB) != 0 {
+        dist_e = decode_sub_fast(dt, dist_e, cur_bits, used);
+    }
+    let dist_bits = dist_e & 15;
+    if dist_bits == 0 {
+        return None;
+    }
+    *cur_bits >>= dist_bits;
+    *used += dist_bits;
+    let extra_d = (dist_e >> 4) & 15;
+    let dist = (dist_e >> 16) as usize + ((*cur_bits & ((1u64 << extra_d) - 1)) as usize);
+    *used += extra_d;
+    Some(dist)
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn inflate_block_fast_flat(
+    br: &mut BitReader<'_>,
+    lt: &[u32],
+    dt: &[u32],
+    out: &mut [u8],
+    wpos: &mut usize,
+    expected_len: usize,
+) -> Option<bool> {
+    let lt_root: &[u32; LIT_SIZE] = lt.get(..LIT_SIZE)?.try_into().ok()?;
+    let dt_root: &[u32; DIST_SIZE] = dt.get(..DIST_SIZE)?.try_into().ok()?;
+    let src = br.src;
+    let src_safe = src.len().saturating_sub(16);
+    if br.pos >= src_safe || *wpos >= expected_len {
+        return Some(false);
+    }
+    br.refill_fast();
+    let mut pos = br.pos;
+    let mut buf = br.buf;
+    let mut nbits = br.bits;
+    let mut wp = *wpos;
+    let mut entry = lt_root[(buf as usize) & LIT_MASK];
+    let mut hit_eob = false;
+
+    while pos < src_safe && wp < expected_len {
+        let mut cur_bits;
+        if (entry & FAST_LIT_MASK) == 0 {
+            let b1 = entry & 15;
+            let e2 = lt_root[((buf >> b1) as usize) & LIT_MASK];
+            let b2 = e2 & 15;
+            let e3 = lt_root[((buf >> (b1 + b2)) as usize) & LIT_MASK];
+            let b3 = e3 & 15;
+            let e4 = lt_root[((buf >> (b1 + b2 + b3)) as usize) & LIT_MASK];
+            emit_lit_pair(entry, out, &mut wp);
+            if (e2 & FAST_LIT_MASK) == 0 {
+                emit_lit_pair(e2, out, &mut wp);
+                if (e3 & FAST_LIT_MASK) == 0 {
+                    emit_lit_pair(e3, out, &mut wp);
+                    let tot = b1 + b2 + b3;
+                    buf >>= tot;
+                    nbits -= tot;
+                    refill_inline(src, &mut pos, &mut buf, &mut nbits);
+                    entry = e4;
+                    continue;
+                }
+                let tot = b1 + b2;
+                buf >>= tot;
+                nbits -= tot;
+                refill_inline(src, &mut pos, &mut buf, &mut nbits);
+                entry = e3;
+                cur_bits = buf;
+            } else {
+                buf >>= b1;
+                nbits -= b1;
+                if nbits < 48 {
+                    refill_inline(src, &mut pos, &mut buf, &mut nbits);
+                }
+                entry = e2;
+                cur_bits = buf;
+            }
+        } else {
+            cur_bits = buf;
+        }
+
+        let mut used = 0u32;
+        if (entry & FLAG_SUB) != 0 {
+            entry = decode_sub_fast(lt, entry, &mut cur_bits, &mut used);
+        }
+        let lit_bits = entry & 15;
+        if lit_bits == 0 {
+            return None;
+        }
+        cur_bits >>= lit_bits;
+        used += lit_bits;
+        let kind = entry & (3 << 8);
+        if kind == KIND_LIT {
+            let lit_byte = (entry >> 16) as u8;
+            buf >>= used;
+            nbits -= used;
+            refill_inline(src, &mut pos, &mut buf, &mut nbits);
+            entry = lt_root[(buf as usize) & LIT_MASK];
+            out[wp] = lit_byte;
+            wp += 1;
+            continue;
+        }
+        if kind == KIND_EOB {
+            buf >>= used;
+            nbits -= used;
+            hit_eob = true;
+            break;
+        }
+
+        let extra_l = (entry >> 4) & 15;
+        let len = (entry >> 16) as usize + ((cur_bits & ((1u64 << extra_l) - 1)) as usize);
+        cur_bits >>= extra_l;
+        used += extra_l;
+        let dist = decode_dist_fast(dt, dt_root, &mut cur_bits, &mut used)?;
+        if dist == 0 || dist > wp || wp + len > expected_len {
+            return None;
+        }
+        buf >>= used;
+        nbits -= used;
+        refill_inline(src, &mut pos, &mut buf, &mut nbits);
+        entry = lt_root[(buf as usize) & LIT_MASK];
+
+        copy_lz77_arr16(out, wp, dist, len);
+        wp += len;
+    }
+
+    br.pos = pos;
+    br.buf = buf;
+    br.bits = nbits;
+    *wpos = wp;
+    (wp <= expected_len).then_some(hit_eob)
+}
+
+fn inflate_block_tail_flat(
+    br: &mut BitReader<'_>,
+    lt: &[u32],
+    dt: &[u32],
+    out: &mut [u8],
+    wpos: &mut usize,
+    expected_len: usize,
+) -> Option<()> {
+    loop {
+        br.refill();
+        let entry = br.decode_table(lt, LIT_MASK)?;
+        let kind = entry & (3 << 8);
+        if kind == KIND_LIT {
+            let count = 1 + usize::from((entry & FLAG_DBL) != 0);
+            if *wpos + count > expected_len {
+                return None;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                out[*wpos] = (entry >> 16) as u8;
+                *wpos += 1;
+                if count == 2 {
+                    out[*wpos] = (entry >> 24) as u8;
+                    *wpos += 1;
+                }
+            }
+            continue;
+        }
+        if kind == KIND_EOB {
+            return Some(());
+        }
+        let extra_l = (entry >> 4) & 15;
+        let len = (entry >> 16) as usize + br.read_bits(extra_l)? as usize;
+        br.refill();
+        let dist_e = br.decode_table(dt, DIST_MASK)?;
+        let extra_d = (dist_e >> 4) & 15;
+        let dist = (dist_e >> 16) as usize + br.read_bits(extra_d)? as usize;
+        if dist == 0 || dist > *wpos || *wpos + len > expected_len {
+            return None;
+        }
+        copy_lz77_exact(out, *wpos, dist, len);
+        *wpos += len;
+    }
+}
+
+fn build_fixed_tables(scratch: &mut PngScratch) -> Option<()> {
+    let mut ll = [0u8; 288];
+    ll[0..144].fill(8);
+    ll[144..256].fill(9);
+    ll[256..280].fill(7);
+    ll[280..288].fill(8);
+    let dl = [5u8; 30];
+    build_huff_into(
+        &ll,
+        HuffSpec {
+            root_bits: LIT_BITS,
+            is_lit: true,
+            allow_dbl: true,
+        },
+        &mut scratch.lit_table,
+        &mut scratch.huff_build,
+    )?;
+    build_huff_into(
+        &dl,
+        HuffSpec {
+            root_bits: DIST_BITS,
+            is_lit: false,
+            allow_dbl: false,
+        },
+        &mut scratch.dist_table,
+        &mut scratch.huff_build,
+    )
+}
+
+fn inflate_stored_block_flat(
+    br: &mut BitReader<'_>,
+    out: &mut [u8],
+    wpos: &mut usize,
+    expected_len: usize,
+) -> Option<()> {
+    let drop = br.bits & 7;
+    br.buf >>= drop;
+    br.bits -= drop;
+    let len = br.read_bits(16)? as usize;
+    let nlen = br.read_bits(16)? as usize;
+    if (len ^ 0xffff) != nlen {
+        return None;
+    }
+    let unread = (br.bits / 8) as usize;
+    br.pos -= unread;
+    br.buf = 0;
+    br.bits = 0;
+    if br.pos + len > br.src.len() || *wpos + len > expected_len {
+        return None;
+    }
+    out[*wpos..*wpos + len].copy_from_slice(&br.src[br.pos..br.pos + len]);
+    br.pos += len;
+    *wpos += len;
+    Some(())
+}
+
+fn inflate_zlib_flat(zlib: &[u8], expected_len: usize, scratch: &mut PngScratch) -> Option<()> {
+    if zlib.len() < 6 {
+        return None;
+    }
+    let cmf = zlib[0];
+    let flg = zlib[1];
+    if (cmf & 0x0f) != 8
+        || (cmf >> 4) > 7
+        || !((u16::from(cmf) << 8) | u16::from(flg)).is_multiple_of(31)
+        || (flg & 0x20) != 0
+    {
+        return None;
+    }
+
+    let needed = expected_len.checked_add(RAW_SLOP)?;
+    if scratch.raw_buf.len() < needed {
+        scratch.raw_buf.resize(needed, 0);
+    }
+    let mut br = BitReader::new(&zlib[2..]);
+    let mut wpos = 0usize;
+
+    loop {
+        let bfinal = br.read_bits(1)?;
+        let btype = br.read_bits(2)?;
+        if btype == 0 {
+            inflate_stored_block_flat(&mut br, &mut scratch.raw_buf, &mut wpos, expected_len)?;
+        } else if btype == 1 || btype == 2 {
+            if btype == 1 {
+                build_fixed_tables(scratch)?;
+            } else {
+                read_dynamic_tables(&mut br, scratch)?;
+            }
+            let hit_eob = inflate_block_fast_flat(
+                &mut br,
+                &scratch.lit_table,
+                &scratch.dist_table,
+                &mut scratch.raw_buf,
+                &mut wpos,
+                expected_len,
+            )?;
+            if !hit_eob {
+                inflate_block_tail_flat(
+                    &mut br,
+                    &scratch.lit_table,
+                    &scratch.dist_table,
+                    &mut scratch.raw_buf,
+                    &mut wpos,
+                    expected_len,
+                )?;
+            }
+        } else {
+            return None;
+        }
+        if bfinal != 0 {
+            break;
+        }
+    }
+    (wpos == expected_len).then_some(())
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn paeth_i16(left: i16, up: i16, up_left: i16) -> u8 {
+    // Public-domain branch-free Paeth formulation (identical to PNG spec for all u8 triples).
+    let thresh = up_left * 3 - (left + up);
+    let lo = left.min(up);
+    let hi = left.max(up);
+    let t0 = if hi <= thresh { lo } else { up_left };
+    let t1 = if thresh <= lo { hi } else { t0 };
+    t1 as u8
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline]
+const fn swar_add_u8x8(a: u64, b: u64) -> u64 {
+    const LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    const HI1: u64 = 0x8080_8080_8080_8080;
+    ((a & LO7) + (b & LO7)) ^ ((a ^ b) & HI1)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn load_v128(bytes: &[u8; 16]) -> v128 {
+    u64x2(
+        u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]),
+        u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]),
+    )
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn store_v128(vec: v128, dst: &mut [u8; 16]) {
+    dst[..8].copy_from_slice(&u64x2_extract_lane::<0>(vec).to_le_bytes());
+    dst[8..].copy_from_slice(&u64x2_extract_lane::<1>(vec).to_le_bytes());
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn paeth_step_simd(a: v128, b: v128, c: v128, sv: v128, mask_ff: v128) -> v128 {
+    let c3_minus_b = i16x8_sub(i16x8_add(i16x8_shl(c, 1), c), b);
+    let thresh = i16x8_sub(c3_minus_b, a);
+    let lo = i16x8_min(a, b);
+    let hi = i16x8_max(a, b);
+    let t0 = v128_bitselect(lo, c, i16x8_le(hi, thresh));
+    let pred = v128_bitselect(hi, t0, i16x8_le(thresh, lo));
+    v128_and(i16x8_add(sv, pred), mask_ff)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn rgb12_to_v128(src12: &[u8; 12], swiz: v128) -> v128 {
+    let packed = u32x4(
+        u32::from_le_bytes([src12[0], src12[1], src12[2], src12[3]]),
+        u32::from_le_bytes([src12[4], src12[5], src12[6], src12[7]]),
+        u32::from_le_bytes([src12[8], src12[9], src12[10], src12[11]]),
+        0,
+    );
+    i8x16_swizzle(packed, swiz)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn unfilter_rgb_paeth_simd(src: &[u8], prev_rgba: &[u8], dst_rgba: &mut [u8]) {
+    let (dc, dr) = dst_rgba.as_chunks_mut::<16>();
+    let (sc, sr) = src.as_chunks::<12>();
+    let (pc, pr) = prev_rgba.as_chunks::<16>();
+    let swiz = u8x16(0, 1, 2, 15, 3, 4, 5, 15, 6, 7, 8, 15, 9, 10, 11, 15);
+    let mask_ff = i16x8(0xff, 0xff, 0xff, 0, 0, 0, 0, 0);
+    let hi_to_lo = u8x16(8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15);
+    let pack4 = u8x16(0, 1, 2, 3, 8, 9, 10, 11, 0, 1, 2, 3, 8, 9, 10, 11);
+    let alpha2 = u64x2(0xff00_0000_ff00_0000, 0xff00_0000_ff00_0000);
+    let mut left_v = i16x8(0, 0, 0, 0, 0, 0, 0, 0);
+    let mut up_left_v = i16x8(0, 0, 0, 0, 0, 0, 0, 0);
+    for ((dst_blk, src_blk), prev_blk) in dc.iter_mut().zip(sc).zip(pc) {
+        let sv4 = rgb12_to_v128(src_blk, swiz);
+        let pv4 = load_v128(prev_blk);
+        let b0 = u16x8_extend_low_u8x16(pv4);
+        let b2 = u16x8_extend_high_u8x16(pv4);
+        let b1 = i8x16_swizzle(b0, hi_to_lo);
+        let b3 = i8x16_swizzle(b2, hi_to_lo);
+        let s0 = u16x8_extend_low_u8x16(sv4);
+        let s2 = u16x8_extend_high_u8x16(sv4);
+        let s1 = i8x16_swizzle(s0, hi_to_lo);
+        let s3 = i8x16_swizzle(s2, hi_to_lo);
+        let a0 = paeth_step_simd(left_v, b0, up_left_v, s0, mask_ff);
+        let a1 = paeth_step_simd(a0, b1, b0, s1, mask_ff);
+        let a2 = paeth_step_simd(a1, b2, b1, s2, mask_ff);
+        let a3 = paeth_step_simd(a2, b3, b2, s3, mask_ff);
+        left_v = a3;
+        up_left_v = b3;
+        let p01 = v128_or(i8x16_swizzle(u8x16_narrow_i16x8(a0, a1), pack4), alpha2);
+        let p23 = v128_or(i8x16_swizzle(u8x16_narrow_i16x8(a2, a3), pack4), alpha2);
+        dst_blk[..8].copy_from_slice(&u64x2_extract_lane::<0>(p01).to_le_bytes());
+        dst_blk[8..].copy_from_slice(&u64x2_extract_lane::<0>(p23).to_le_bytes());
+    }
+    if !dr.is_empty() {
+        let mut left = [
+            i16x8_extract_lane::<0>(left_v),
+            i16x8_extract_lane::<1>(left_v),
+            i16x8_extract_lane::<2>(left_v),
+        ];
+        let mut up_left = [
+            i16x8_extract_lane::<0>(up_left_v),
+            i16x8_extract_lane::<1>(up_left_v),
+            i16x8_extract_lane::<2>(up_left_v),
+        ];
+        let (dp, _) = dr.as_chunks_mut::<4>();
+        let (sp, _) = sr.as_chunks::<3>();
+        let (pp, _) = pr.as_chunks::<4>();
+        for ((dst, raw), prev) in dp.iter_mut().zip(sp).zip(pp) {
+            let up = [i16::from(prev[0]), i16::from(prev[1]), i16::from(prev[2])];
+            let red = raw[0].wrapping_add(paeth_i16(left[0], up[0], up_left[0]));
+            let grn = raw[1].wrapping_add(paeth_i16(left[1], up[1], up_left[1]));
+            let blu = raw[2].wrapping_add(paeth_i16(left[2], up[2], up_left[2]));
+            *dst = [red, grn, blu, 255];
+            left = [i16::from(red), i16::from(grn), i16::from(blu)];
+            up_left = up;
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn unfilter_rgba_paeth_simd(src: &[u8], prev: &[u8], dst: &mut [u8]) {
+    let (dc, dr) = dst.as_chunks_mut::<16>();
+    let (sc, sr) = src.as_chunks::<16>();
+    let (pc, pr) = prev.as_chunks::<16>();
+    let mask_ff = i16x8(0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0);
+    let hi_to_lo = u8x16(8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15);
+    let pack4 = u8x16(0, 1, 2, 3, 8, 9, 10, 11, 0, 1, 2, 3, 8, 9, 10, 11);
+    let mut left_v = i16x8(0, 0, 0, 0, 0, 0, 0, 0);
+    let mut up_left_v = i16x8(0, 0, 0, 0, 0, 0, 0, 0);
+    for ((dst_blk, src_blk), prev_blk) in dc.iter_mut().zip(sc).zip(pc) {
+        let sv4 = load_v128(src_blk);
+        let pv4 = load_v128(prev_blk);
+        let b0 = u16x8_extend_low_u8x16(pv4);
+        let b2 = u16x8_extend_high_u8x16(pv4);
+        let b1 = i8x16_swizzle(b0, hi_to_lo);
+        let b3 = i8x16_swizzle(b2, hi_to_lo);
+        let s0 = u16x8_extend_low_u8x16(sv4);
+        let s2 = u16x8_extend_high_u8x16(sv4);
+        let s1 = i8x16_swizzle(s0, hi_to_lo);
+        let s3 = i8x16_swizzle(s2, hi_to_lo);
+        let a0 = paeth_step_simd(left_v, b0, up_left_v, s0, mask_ff);
+        let a1 = paeth_step_simd(a0, b1, b0, s1, mask_ff);
+        let a2 = paeth_step_simd(a1, b2, b1, s2, mask_ff);
+        let a3 = paeth_step_simd(a2, b3, b2, s3, mask_ff);
+        left_v = a3;
+        up_left_v = b3;
+        let p01 = i8x16_swizzle(u8x16_narrow_i16x8(a0, a1), pack4);
+        let p23 = i8x16_swizzle(u8x16_narrow_i16x8(a2, a3), pack4);
+        dst_blk[..8].copy_from_slice(&u64x2_extract_lane::<0>(p01).to_le_bytes());
+        dst_blk[8..].copy_from_slice(&u64x2_extract_lane::<0>(p23).to_le_bytes());
+    }
+    if !dr.is_empty() {
+        let mut left = [
+            i16x8_extract_lane::<0>(left_v),
+            i16x8_extract_lane::<1>(left_v),
+            i16x8_extract_lane::<2>(left_v),
+            i16x8_extract_lane::<3>(left_v),
+        ];
+        let mut up_left = [
+            i16x8_extract_lane::<0>(up_left_v),
+            i16x8_extract_lane::<1>(up_left_v),
+            i16x8_extract_lane::<2>(up_left_v),
+            i16x8_extract_lane::<3>(up_left_v),
+        ];
+        let (dp, _) = dr.as_chunks_mut::<4>();
+        let (sp, _) = sr.as_chunks::<4>();
+        let (pp, _) = pr.as_chunks::<4>();
+        for ((out, raw), above) in dp.iter_mut().zip(sp).zip(pp) {
+            let up = [
+                i16::from(above[0]),
+                i16::from(above[1]),
+                i16::from(above[2]),
+                i16::from(above[3]),
+            ];
+            let o0 = raw[0].wrapping_add(paeth_i16(left[0], up[0], up_left[0]));
+            let o1 = raw[1].wrapping_add(paeth_i16(left[1], up[1], up_left[1]));
+            let o2 = raw[2].wrapping_add(paeth_i16(left[2], up[2], up_left[2]));
+            let o3 = raw[3].wrapping_add(paeth_i16(left[3], up[3], up_left[3]));
+            *out = [o0, o1, o2, o3];
+            left = [i16::from(o0), i16::from(o1), i16::from(o2), i16::from(o3)];
+            up_left = up;
+        }
+    }
+}
+
+#[inline]
+fn unfilter_rgb_none(src: &[u8], dst_rgba: &mut [u8]) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let (dc, dr) = dst_rgba.as_chunks_mut::<16>();
+        let (sc, sr) = src.as_chunks::<12>();
+        let swiz = u8x16(0, 1, 2, 15, 3, 4, 5, 15, 6, 7, 8, 15, 9, 10, 11, 15);
+        let alpha = u32x4(0xff00_0000, 0xff00_0000, 0xff00_0000, 0xff00_0000);
+        for (dst_blk, src_blk) in dc.iter_mut().zip(sc) {
+            store_v128(v128_or(rgb12_to_v128(src_blk, swiz), alpha), dst_blk);
+        }
+        let (dp, _) = dr.as_chunks_mut::<4>();
+        let (sp, _) = sr.as_chunks::<3>();
+        for (dst, raw) in dp.iter_mut().zip(sp) {
+            *dst = [raw[0], raw[1], raw[2], 255];
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let (dst_px, _) = dst_rgba.as_chunks_mut::<4>();
+        let (src_px, _) = src.as_chunks::<3>();
+        for (dst, raw) in dst_px.iter_mut().zip(src_px) {
+            *dst = [raw[0], raw[1], raw[2], 255];
+        }
+    }
+}
+
+#[inline]
+fn unfilter_rgb_up(src: &[u8], prev_rgba: &[u8], dst_rgba: &mut [u8]) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let (dc, dr) = dst_rgba.as_chunks_mut::<16>();
+        let (sc, sr) = src.as_chunks::<12>();
+        let (pc, pr) = prev_rgba.as_chunks::<16>();
+        let swiz = u8x16(0, 1, 2, 15, 3, 4, 5, 15, 6, 7, 8, 15, 9, 10, 11, 15);
+        let alpha = u32x4(0xff00_0000, 0xff00_0000, 0xff00_0000, 0xff00_0000);
+        for ((dst_blk, src_blk), prev_blk) in dc.iter_mut().zip(sc).zip(pc) {
+            let sv = rgb12_to_v128(src_blk, swiz);
+            store_v128(v128_or(i8x16_add(sv, load_v128(prev_blk)), alpha), dst_blk);
+        }
+        let (dp, _) = dr.as_chunks_mut::<4>();
+        let (sp, _) = sr.as_chunks::<3>();
+        let (pp, _) = pr.as_chunks::<4>();
+        for ((dst, raw), prev) in dp.iter_mut().zip(sp).zip(pp) {
+            *dst = [
+                raw[0].wrapping_add(prev[0]),
+                raw[1].wrapping_add(prev[1]),
+                raw[2].wrapping_add(prev[2]),
+                255,
+            ];
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let (dst_px, _) = dst_rgba.as_chunks_mut::<4>();
+        let (src_px, _) = src.as_chunks::<3>();
+        let (prev_px, _) = prev_rgba.as_chunks::<4>();
+        for ((dst, raw), prev) in dst_px.iter_mut().zip(src_px).zip(prev_px) {
+            *dst = [
+                raw[0].wrapping_add(prev[0]),
+                raw[1].wrapping_add(prev[1]),
+                raw[2].wrapping_add(prev[2]),
+                255,
+            ];
+        }
+    }
+}
+
+fn unfilter_rgb_to_rgba(
+    filter: u8,
+    src: &[u8],
+    prev_rgba: &[u8],
+    dst_rgba: &mut [u8],
+) -> Option<()> {
+    match filter {
+        0 => unfilter_rgb_none(src, dst_rgba),
+        1 => {
+            let (dst_px, _) = dst_rgba.as_chunks_mut::<4>();
+            let (src_px, _) = src.as_chunks::<3>();
+            let (mut a0, mut a1, mut a2) = (0u8, 0u8, 0u8);
+            for (dst, raw) in dst_px.iter_mut().zip(src_px) {
+                a0 = raw[0].wrapping_add(a0);
+                a1 = raw[1].wrapping_add(a1);
+                a2 = raw[2].wrapping_add(a2);
+                *dst = [a0, a1, a2, 255];
+            }
+        }
+        2 => unfilter_rgb_up(src, prev_rgba, dst_rgba),
+        3 => {
+            let (dst_px, _) = dst_rgba.as_chunks_mut::<4>();
+            let (src_px, _) = src.as_chunks::<3>();
+            let (prev_px, _) = prev_rgba.as_chunks::<4>();
+            let (mut a0, mut a1, mut a2) = (0u8, 0u8, 0u8);
+            for ((dst, raw), prev) in dst_px.iter_mut().zip(src_px).zip(prev_px) {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    a0 = raw[0].wrapping_add(((u16::from(a0) + u16::from(prev[0])) >> 1) as u8);
+                    a1 = raw[1].wrapping_add(((u16::from(a1) + u16::from(prev[1])) >> 1) as u8);
+                    a2 = raw[2].wrapping_add(((u16::from(a2) + u16::from(prev[2])) >> 1) as u8);
+                }
+                *dst = [a0, a1, a2, 255];
+            }
+        }
+        4 => {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                unfilter_rgb_paeth_simd(src, prev_rgba, dst_rgba);
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                let (dst_px, _) = dst_rgba.as_chunks_mut::<4>();
+                let (src_px, _) = src.as_chunks::<3>();
+                let (prev_px, _) = prev_rgba.as_chunks::<4>();
+                let mut left = [0i16; 3];
+                let mut up_left = [0i16; 3];
+                for ((dst, raw), prev) in dst_px.iter_mut().zip(src_px).zip(prev_px) {
+                    let up = [i16::from(prev[0]), i16::from(prev[1]), i16::from(prev[2])];
+                    let r = raw[0].wrapping_add(paeth_i16(left[0], up[0], up_left[0]));
+                    let g = raw[1].wrapping_add(paeth_i16(left[1], up[1], up_left[1]));
+                    let b = raw[2].wrapping_add(paeth_i16(left[2], up[2], up_left[2]));
+                    *dst = [r, g, b, 255];
+                    left = [i16::from(r), i16::from(g), i16::from(b)];
+                    up_left = up;
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn unfilter_rgba_direct(filter: u8, src: &[u8], prev: &[u8], dst: &mut [u8]) -> Option<()> {
+    match filter {
+        0 => dst.copy_from_slice(src),
+        1 => {
+            let (dst_px, _) = dst.as_chunks_mut::<4>();
+            let (src_px, _) = src.as_chunks::<4>();
+            let (mut a0, mut a1, mut a2, mut a3) = (0u8, 0u8, 0u8, 0u8);
+            for (out, raw) in dst_px.iter_mut().zip(src_px) {
+                a0 = raw[0].wrapping_add(a0);
+                a1 = raw[1].wrapping_add(a1);
+                a2 = raw[2].wrapping_add(a2);
+                a3 = raw[3].wrapping_add(a3);
+                *out = [a0, a1, a2, a3];
+            }
+        }
+        2 => {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                let (dc, dr) = dst.as_chunks_mut::<16>();
+                let (sc, sr) = src.as_chunks::<16>();
+                let (pc, pr) = prev.as_chunks::<16>();
+                for ((d, s), p) in dc.iter_mut().zip(sc).zip(pc) {
+                    store_v128(i8x16_add(load_v128(s), load_v128(p)), d);
+                }
+                for ((out, &raw), &above) in dr.iter_mut().zip(sr).zip(pr) {
+                    *out = raw.wrapping_add(above);
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                let (dc, dr) = dst.as_chunks_mut::<8>();
+                let (sc, sr) = src.as_chunks::<8>();
+                let (pc, pr) = prev.as_chunks::<8>();
+                for ((d, s), p) in dc.iter_mut().zip(sc).zip(pc) {
+                    *d =
+                        swar_add_u8x8(u64::from_ne_bytes(*s), u64::from_ne_bytes(*p)).to_ne_bytes();
+                }
+                for ((out, &raw), &above) in dr.iter_mut().zip(sr).zip(pr) {
+                    *out = raw.wrapping_add(above);
+                }
+            }
+        }
+        3 => {
+            let (dst_px, _) = dst.as_chunks_mut::<4>();
+            let (src_px, _) = src.as_chunks::<4>();
+            let (prev_px, _) = prev.as_chunks::<4>();
+            let (mut a0, mut a1, mut a2, mut a3) = (0u8, 0u8, 0u8, 0u8);
+            for ((out, raw), above) in dst_px.iter_mut().zip(src_px).zip(prev_px) {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    a0 = raw[0].wrapping_add(((u16::from(a0) + u16::from(above[0])) >> 1) as u8);
+                    a1 = raw[1].wrapping_add(((u16::from(a1) + u16::from(above[1])) >> 1) as u8);
+                    a2 = raw[2].wrapping_add(((u16::from(a2) + u16::from(above[2])) >> 1) as u8);
+                    a3 = raw[3].wrapping_add(((u16::from(a3) + u16::from(above[3])) >> 1) as u8);
+                }
+                *out = [a0, a1, a2, a3];
+            }
+        }
+        4 => {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                unfilter_rgba_paeth_simd(src, prev, dst);
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                let (dst_px, _) = dst.as_chunks_mut::<4>();
+                let (src_px, _) = src.as_chunks::<4>();
+                let (prev_px, _) = prev.as_chunks::<4>();
+                let mut left = [0i16; 4];
+                let mut up_left = [0i16; 4];
+                for ((out, raw), above) in dst_px.iter_mut().zip(src_px).zip(prev_px) {
+                    let up = [
+                        i16::from(above[0]),
+                        i16::from(above[1]),
+                        i16::from(above[2]),
+                        i16::from(above[3]),
+                    ];
+                    let o0 = raw[0].wrapping_add(paeth_i16(left[0], up[0], up_left[0]));
+                    let o1 = raw[1].wrapping_add(paeth_i16(left[1], up[1], up_left[1]));
+                    let o2 = raw[2].wrapping_add(paeth_i16(left[2], up[2], up_left[2]));
+                    let o3 = raw[3].wrapping_add(paeth_i16(left[3], up[3], up_left[3]));
+                    *out = [o0, o1, o2, o3];
+                    left = [i16::from(o0), i16::from(o1), i16::from(o2), i16::from(o3)];
+                    up_left = up;
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn unfilter_scanline(
+    filter: u8,
+    bpp: usize,
+    raw_row: &[u8],
+    prev_small: &[u8],
+    cur_small: &mut [u8],
+) -> Option<()> {
+    cur_small.copy_from_slice(raw_row);
+    match filter {
+        0 => {}
+        1 => {
+            for i in bpp..cur_small.len() {
+                cur_small[i] = cur_small[i].wrapping_add(cur_small[i - bpp]);
+            }
+        }
+        2 => {
+            for (cur, &prev) in cur_small.iter_mut().zip(prev_small.iter()) {
+                *cur = cur.wrapping_add(prev);
+            }
+        }
+        3 => {
+            for i in 0..bpp.min(cur_small.len()) {
+                cur_small[i] = cur_small[i].wrapping_add(prev_small[i] >> 1);
+            }
+            for i in bpp..cur_small.len() {
+                #[allow(clippy::cast_possible_truncation)]
+                let avg = ((u16::from(cur_small[i - bpp]) + u16::from(prev_small[i])) >> 1) as u8;
+                cur_small[i] = cur_small[i].wrapping_add(avg);
+            }
+        }
+        4 => {
+            for i in 0..bpp.min(cur_small.len()) {
+                cur_small[i] = cur_small[i].wrapping_add(paeth_i16(0, i16::from(prev_small[i]), 0));
+            }
+            for i in bpp..cur_small.len() {
+                let pred = paeth_i16(
+                    i16::from(cur_small[i - bpp]),
+                    i16::from(prev_small[i]),
+                    i16::from(prev_small[i - bpp]),
+                );
+                cur_small[i] = cur_small[i].wrapping_add(pred);
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn expand_small_to_rgba(
+    color_type: u8,
+    cur_small: &[u8],
+    palette: &[[u8; 4]; 256],
+    dst_rgba: &mut [u8],
+) -> Option<()> {
+    let (dst_px, _) = dst_rgba.as_chunks_mut::<4>();
+    match color_type {
+        3 => {
+            for (out, &idx) in dst_px.iter_mut().zip(cur_small.iter()) {
+                *out = palette[usize::from(idx)];
+            }
+        }
+        0 => {
+            for (out, &gray) in dst_px.iter_mut().zip(cur_small.iter()) {
+                *out = [gray, gray, gray, 255];
+            }
+        }
+        4 => {
+            let (src_ga, _) = cur_small.as_chunks::<2>();
+            for (out, ga) in dst_px.iter_mut().zip(src_ga) {
+                *out = [ga[0], ga[0], ga[0], ga[1]];
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn average_row_pair_2x2(row_a: &[u8], row_b: &[u8], dst_row: &mut [u8]) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let (dc, dr) = dst_row.as_chunks_mut::<8>();
+        let (ac, ar) = row_a.as_chunks::<16>();
+        let (bc, br) = row_b.as_chunks::<16>();
+        let two = i16x8(2, 2, 2, 2, 2, 2, 2, 2);
+        let hi_to_lo = u8x16(8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15);
+        let pack = u8x16(0, 1, 2, 3, 8, 9, 10, 11, 0, 1, 2, 3, 8, 9, 10, 11);
+        for ((out, a), b) in dc.iter_mut().zip(ac).zip(bc) {
+            let va = load_v128(a);
+            let vb = load_v128(b);
+            let s01 = i16x8_add(u16x8_extend_low_u8x16(va), u16x8_extend_low_u8x16(vb));
+            let p0 = u16x8_shr(
+                i16x8_add(i16x8_add(s01, i8x16_swizzle(s01, hi_to_lo)), two),
+                2,
+            );
+            let s23 = i16x8_add(u16x8_extend_high_u8x16(va), u16x8_extend_high_u8x16(vb));
+            let p1 = u16x8_shr(
+                i16x8_add(i16x8_add(s23, i8x16_swizzle(s23, hi_to_lo)), two),
+                2,
+            );
+            let packed = i8x16_swizzle(u8x16_narrow_i16x8(p0, p1), pack);
+            out.copy_from_slice(&u64x2_extract_lane::<0>(packed).to_le_bytes());
+        }
+        let (dst_px, _) = dr.as_chunks_mut::<4>();
+        let (top_pairs, _) = ar.as_chunks::<8>();
+        let (bot_pairs, _) = br.as_chunks::<8>();
+        for ((out, p0), p1) in dst_px.iter_mut().zip(top_pairs).zip(bot_pairs) {
+            for chan in 0..4 {
+                let sum = u16::from(p0[chan])
+                    + u16::from(p0[chan + 4])
+                    + u16::from(p1[chan])
+                    + u16::from(p1[chan + 4])
+                    + 2;
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    out[chan] = (sum >> 2) as u8;
+                }
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let (dst_px, _) = dst_row.as_chunks_mut::<4>();
+        let (top_pairs, _) = row_a.as_chunks::<8>();
+        let (bot_pairs, _) = row_b.as_chunks::<8>();
+        for ((out, p0), p1) in dst_px.iter_mut().zip(top_pairs).zip(bot_pairs) {
+            for chan in 0..4 {
+                let sum = u16::from(p0[chan])
+                    + u16::from(p0[chan + 4])
+                    + u16::from(p1[chan])
+                    + u16::from(p1[chan + 4])
+                    + 2;
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    out[chan] = (sum >> 2) as u8;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn unfilter_row_to_rgba(
+    hdr: &FastPngHeader<'_>,
+    scanline: &[u8],
+    prev_rgba: &[u8],
+    dst_rgba: &mut [u8],
+    prev_small: &mut [u8],
+    cur_small: &mut [u8],
+) -> Option<()> {
+    let filter = scanline[0];
+    let raw_row = &scanline[1..];
+    match hdr.color_type {
+        6 => unfilter_rgba_direct(filter, raw_row, prev_rgba, dst_rgba),
+        2 => unfilter_rgb_to_rgba(filter, raw_row, prev_rgba, dst_rgba),
+        _ => {
+            unfilter_scanline(filter, usize::from(hdr.bpp), raw_row, prev_small, cur_small)?;
+            expand_small_to_rgba(hdr.color_type, cur_small, &hdr.palette, dst_rgba)?;
+            prev_small.copy_from_slice(cur_small);
+            Some(())
+        }
+    }
+}
+
+fn decode_fast_png(
+    hdr: &FastPngHeader<'_>,
+    max_edge: u32,
+    scratch: &mut PngScratch,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let row_bytes = (hdr.width as usize) * usize::from(hdr.bpp);
+    let stride = row_bytes + 1;
+    let expected = stride * (hdr.height as usize);
+    let idat = if hdr.multi_idat.is_empty() {
+        hdr.single_idat?
+    } else {
+        hdr.multi_idat.as_slice()
+    };
+    inflate_zlib_flat(idat, expected, scratch)?;
+
+    let (target_w, target_h) = if hdr.width.max(hdr.height) > max_edge {
+        fit_dimensions(hdr.width, hdr.height, max_edge)
+    } else {
+        (hdr.width, hdr.height)
+    };
+    let fused_2x2 = hdr.width >= target_w * 2
+        && hdr.height >= target_h * 2
+        && hdr.width.is_multiple_of(2)
+        && hdr.height.is_multiple_of(2);
+    let (out_w, out_h) = if fused_2x2 {
+        (hdr.width / 2, hdr.height / 2)
+    } else {
+        (hdr.width, hdr.height)
+    };
+    let rgba_row_bytes = (hdr.width as usize) * 4;
+    let dst_stride = (out_w as usize) * 4;
+
+    if scratch.zero_rgba.len() < rgba_row_bytes {
+        scratch.zero_rgba.resize(rgba_row_bytes, 0);
+    }
+    let zero_rgba = &scratch.zero_rgba[..rgba_row_bytes];
+    if fused_2x2 {
+        if scratch.row_a.len() < rgba_row_bytes {
+            scratch.row_a.resize(rgba_row_bytes, 0);
+        }
+        if scratch.row_b.len() < rgba_row_bytes {
+            scratch.row_b.resize(rgba_row_bytes, 0);
+        }
+    }
+    let small_len = if hdr.color_type == 2 || hdr.color_type == 6 {
+        0
+    } else {
+        scratch.prev_small.clear();
+        scratch.prev_small.resize(row_bytes, 0);
+        if scratch.cur_small.len() < row_bytes {
+            scratch.cur_small.resize(row_bytes, 0);
+        }
+        row_bytes
+    };
+
+    let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    let raw = &scratch.raw_buf[..expected];
+    let row_a = &mut scratch.row_a[..if fused_2x2 { rgba_row_bytes } else { 0 }];
+    let row_b = &mut scratch.row_b[..if fused_2x2 { rgba_row_bytes } else { 0 }];
+    let prev_small = &mut scratch.prev_small[..small_len];
+    let cur_small = &mut scratch.cur_small[..small_len];
+
+    for (row_y, scanline) in raw.chunks_exact(stride).enumerate() {
+        if fused_2x2 {
+            let (prev_r, dst_r): (&[u8], &mut [u8]) = if row_y == 0 {
+                (zero_rgba, row_a)
+            } else if row_y.is_multiple_of(2) {
+                (&*row_b, row_a)
+            } else {
+                (&*row_a, row_b)
+            };
+            unfilter_row_to_rgba(hdr, scanline, prev_r, dst_r, prev_small, cur_small)?;
+            if !row_y.is_multiple_of(2) {
+                let dy = row_y / 2;
+                average_row_pair_2x2(
+                    row_a,
+                    row_b,
+                    &mut out[dy * dst_stride..(dy + 1) * dst_stride],
+                );
+            }
+        } else {
+            let (head, tail) = out.split_at_mut(row_y * dst_stride);
+            let prev_rgba = if row_y == 0 {
+                zero_rgba
+            } else {
+                &head[(row_y - 1) * dst_stride..row_y * dst_stride]
+            };
+            unfilter_row_to_rgba(
+                hdr,
+                scanline,
+                prev_rgba,
+                &mut tail[..dst_stride],
+                prev_small,
+                cur_small,
+            )?;
+        }
+    }
+
+    Some((out, out_w, out_h))
 }
 
 fn fit_dimensions(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
@@ -269,23 +1931,7 @@ fn downsample_2x2_rgba(src: &[u8], src_w: u32, src_h: u32) -> Vec<u8> {
     for (row_idx, dst_row) in dst.chunks_exact_mut(dst_w * 4).enumerate() {
         let r0 = &src[(2 * row_idx) * row_bytes..(2 * row_idx + 1) * row_bytes];
         let r1 = &src[(2 * row_idx + 1) * row_bytes..(2 * row_idx + 2) * row_bytes];
-        for ((out, p0), p1) in dst_row
-            .chunks_exact_mut(4)
-            .zip(r0.chunks_exact(8))
-            .zip(r1.chunks_exact(8))
-        {
-            for chan in 0..4 {
-                let sum = u16::from(p0[chan])
-                    + u16::from(p0[chan + 4])
-                    + u16::from(p1[chan])
-                    + u16::from(p1[chan + 4])
-                    + 2;
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    out[chan] = (sum >> 2) as u8;
-                }
-            }
-        }
+        average_row_pair_2x2(r0, r1, dst_row);
     }
     dst
 }
@@ -365,7 +2011,6 @@ mod tests {
 
     #[test]
     fn downsample_2x2_and_bilinear_are_exact_and_bounded() {
-        // 4x4 checkerboard of 0 and 200 -> 2x2 averages to exact 100 in every channel.
         let mut src = vec![0u8; 4 * 4 * 4];
         for y in 0..4 {
             for x in 0..4 {
@@ -374,18 +2019,60 @@ mod tests {
                 src[off..off + 4].copy_from_slice(&[val, val, val, 255]);
             }
         }
-        let (out2, w2, h2) = downsample_rgba(src.clone(), 4, 4, 2);
+        let (out2, w2, h2) = downsample_rgba(src, 4, 4, 2);
         assert_eq!((w2, h2, out2.len()), (2, 2, 16));
         for px in out2.chunks_exact(4) {
             assert_eq!(px, [100, 100, 100, 255]);
         }
 
-        // Non-power-of-two bilinear downscale 6x4 -> 3x2 (exact 2x2) and 5x4 -> 3x2 (bilinear).
         let flat = [42u8, 128, 255, 200].repeat(5 * 4);
         let (out3, w3, h3) = downsample_rgba(flat, 5, 4, 3);
         assert_eq!((w3, h3, out3.len()), (3, 2, 24));
         for px in out3.chunks_exact(4) {
             assert_eq!(px, [42, 128, 255, 200]);
+        }
+    }
+
+    #[test]
+    fn fast_png_decoder_matches_image_crate_across_color_types_and_filters() {
+        let mut scratch = PngScratch::default();
+        // Test RGB8 and RGBA8 synthetic patterns with gradients and edges to exercise Paeth/Sub/Up.
+        let mut rgb = image::RgbImage::new(32, 24);
+        let mut rgba = image::RgbaImage::new(32, 24);
+        for y in 0..24u32 {
+            for x in 0..32u32 {
+                #[allow(clippy::cast_possible_truncation)]
+                let r = ((x * 9 + y * 5) & 255) as u8;
+                #[allow(clippy::cast_possible_truncation)]
+                let g = (((x * 3) ^ (y * 11)) & 255) as u8;
+                #[allow(clippy::cast_possible_truncation)]
+                let b = ((x.wrapping_mul(y) + 17) & 255) as u8;
+                #[allow(clippy::cast_possible_truncation)]
+                let a = (255 - ((x + y) * 4).min(255)) as u8;
+                rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+                rgba.put_pixel(x, y, image::Rgba([r, g, b, a]));
+            }
+        }
+        for (dyn_img, edge) in [
+            (DynamicImage::ImageRgb8(rgb), 64u32),
+            (DynamicImage::ImageRgba8(rgba.clone()), 64u32),
+            (DynamicImage::ImageRgba8(rgba), 16u32),
+        ] {
+            let mut png_bytes = Cursor::new(Vec::new());
+            dyn_img.write_to(&mut png_bytes, ImageFormat::Png).unwrap();
+            let raw_png = png_bytes.into_inner();
+            let parsed = parse_fast_png(&raw_png).expect("parsed fast png");
+            let (fast_raw, fw, fh) = decode_fast_png(&parsed, edge, &mut scratch).expect("decoded");
+
+            let expected = dyn_img.into_rgba8();
+            let (ew0, eh0) = (expected.width(), expected.height());
+            let (exp_raw, ew, eh) = if ew0.max(eh0) > edge {
+                downsample_rgba(expected.into_raw(), ew0, eh0, edge)
+            } else {
+                (expected.into_raw(), ew0, eh0)
+            };
+            assert_eq!((fw, fh), (ew, eh));
+            assert_eq!(fast_raw, exp_raw);
         }
     }
 }
