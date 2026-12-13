@@ -65,6 +65,31 @@ pub(super) struct View {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct SparseIndices {
+    buffer_view: usize,
+    #[serde(default)]
+    byte_offset: usize,
+    component_type: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SparseValues {
+    buffer_view: usize,
+    #[serde(default)]
+    byte_offset: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Sparse {
+    count: usize,
+    indices: SparseIndices,
+    values: SparseValues,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Accessor {
     buffer_view: Option<usize>,
     #[serde(default)]
@@ -75,7 +100,7 @@ pub(super) struct Accessor {
     shape: String,
     #[serde(default)]
     normalized: bool,
-    sparse: Option<serde::de::IgnoredAny>,
+    sparse: Option<Sparse>,
 }
 
 pub(super) struct Data<'a> {
@@ -218,6 +243,155 @@ impl<'a> Data<'a> {
             dimensions,
         })
     }
+
+    /// Read a `VEC3` morph-target delta accessor, supporting glTF 2.0
+    /// zero-initialized accessors (no `bufferView`), sparse-only accessors,
+    /// and dense+sparse overlay accessors. Returns an empty `Vec` when the
+    /// accessor has neither a `bufferView` nor any sparse entries.
+    pub fn read_morph_vec3(
+        &self,
+        index: usize,
+        vertex_count: usize,
+        flat: bool,
+        source_indices: Option<&[u32]>,
+    ) -> Result<Vec<[f32; 3]>> {
+        let a = self
+            .accessors
+            .get(index)
+            .context("invalid accessor index")?;
+        ensure!(a.shape == "VEC3", "unexpected morph VEC3 accessor");
+        ensure!(a.count == vertex_count, "mismatched morph target count");
+        let width = match a.component_type {
+            5120 | 5121 => 1,
+            5122 | 5123 => 2,
+            5126 => 4,
+            _ => bail!("invalid morph component type"),
+        };
+        ensure!(
+            !(a.normalized && a.component_type == 5126),
+            "invalid morph accessor"
+        );
+        let sparse = a.sparse.as_ref().filter(|s| s.count > 0);
+        if a.buffer_view.is_none() && sparse.is_none() {
+            return Ok(Vec::new());
+        }
+
+        let mut base = if let Some(view_id) = a.buffer_view {
+            let (view, data) = self.view(view_id)?;
+            let bytes = width * 3;
+            let stride = view.byte_stride.unwrap_or(bytes);
+            if view.byte_stride.is_some() {
+                ensure!(
+                    (bytes..=252).contains(&stride) && stride.is_multiple_of(4),
+                    "invalid morph stride"
+                );
+            }
+            let src = data.get(a.byte_offset..).context("accessor outside view")?;
+            let end = vertex_count
+                .checked_sub(1)
+                .and_then(|n| n.checked_mul(stride))
+                .and_then(|n| n.checked_add(bytes));
+            ensure!(
+                vertex_count == 0 || end.is_some_and(|n| n <= src.len()),
+                "truncated morph accessor"
+            );
+            let mut out = Vec::with_capacity(vertex_count);
+            for i in 0..vertex_count {
+                let start = i * stride;
+                out.push(read_vec3_bytes(
+                    &src[start..start + bytes],
+                    a.component_type,
+                    width,
+                    a.normalized,
+                )?);
+            }
+            out
+        } else {
+            vec![[0.0; 3]; vertex_count]
+        };
+
+        if let Some(s) = sparse {
+            self.apply_sparse_vec3(a, width, s, &mut base)?;
+        }
+
+        if flat && let Some(indices) = source_indices {
+            let mut out = Vec::with_capacity(indices.len());
+            for &orig in indices {
+                out.push(base[orig as usize]);
+            }
+            Ok(out)
+        } else {
+            Ok(base)
+        }
+    }
+
+    fn apply_sparse_vec3(
+        &self,
+        a: &Accessor,
+        width: usize,
+        s: &Sparse,
+        out: &mut [[f32; 3]],
+    ) -> Result<()> {
+        ensure!(s.count <= out.len(), "sparse count exceeds accessor count");
+        let (idx_view, idx_bytes) = self.view(s.indices.buffer_view)?;
+        let idx_width = match s.indices.component_type {
+            5121 => 1,
+            5123 => 2,
+            5125 => 4,
+            _ => bail!("invalid sparse index component type"),
+        };
+        let idx_stride = idx_view.byte_stride.unwrap_or(idx_width);
+        ensure!(idx_stride >= idx_width, "invalid sparse index stride");
+        let idx_end = (s.count - 1)
+            .checked_mul(idx_stride)
+            .and_then(|n| n.checked_add(idx_width));
+        let idx_src = idx_bytes
+            .get(s.indices.byte_offset..)
+            .context("sparse indices outside view")?;
+        ensure!(
+            idx_end.is_some_and(|n| n <= idx_src.len()),
+            "truncated sparse indices"
+        );
+
+        let (val_view, val_bytes) = self.view(s.values.buffer_view)?;
+        let val_bytes_len = width * 3;
+        let val_stride = val_view.byte_stride.unwrap_or(val_bytes_len);
+        if val_view.byte_stride.is_some() {
+            ensure!(
+                (val_bytes_len..=252).contains(&val_stride) && val_stride.is_multiple_of(4),
+                "invalid sparse value stride"
+            );
+        }
+        let val_end = (s.count - 1)
+            .checked_mul(val_stride)
+            .and_then(|n| n.checked_add(val_bytes_len));
+        let val_src = val_bytes
+            .get(s.values.byte_offset..)
+            .context("sparse values outside view")?;
+        ensure!(
+            val_end.is_some_and(|n| n <= val_src.len()),
+            "truncated sparse values"
+        );
+
+        let mut prev: Option<usize> = None;
+        for i in 0..s.count {
+            let ib = &idx_src[i * idx_stride..i * idx_stride + idx_width];
+            let target_idx = match ib {
+                [b0] => usize::from(*b0),
+                [b0, b1] => usize::from(u16::from_le_bytes([*b0, *b1])),
+                [b0, b1, b2, b3] => u32::from_le_bytes([*b0, *b1, *b2, *b3]) as usize,
+                _ => bail!("invalid sparse index width"),
+            };
+            ensure!(target_idx < out.len(), "sparse index out of range");
+            if let Some(p) = prev {
+                ensure!(target_idx > p, "sparse indices must be strictly increasing");
+            }
+            prev = Some(target_idx);
+            let vb = &val_src[i * val_stride..i * val_stride + val_bytes_len];
+            out[target_idx] = read_vec3_bytes(vb, a.component_type, width, a.normalized)?;
+        }
+        Ok(())
+    }
 }
 
 impl Elements<'_> {
@@ -272,6 +446,33 @@ impl Elements<'_> {
         }
         Ok(out)
     }
+}
+
+fn read_vec3_bytes(
+    bytes: &[u8],
+    component_type: u32,
+    width: usize,
+    normalized: bool,
+) -> Result<[f32; 3]> {
+    let mut out = [0.0; 3];
+    for (v, b) in out.iter_mut().zip(bytes.chunks_exact(width)) {
+        *v = match component_type {
+            5120 => signed(f32::from(i8::from_le_bytes([b[0]])), 127., normalized),
+            5121 => f32::from(b[0]) / if normalized { 255. } else { 1. },
+            5122 => signed(
+                f32::from(i16::from_le_bytes(b.try_into()?)),
+                32767.,
+                normalized,
+            ),
+            5123 => {
+                f32::from(u16::from_le_bytes(b.try_into()?)) / if normalized { 65535. } else { 1. }
+            }
+            5126 => f32::from_le_bytes(b.try_into()?),
+            _ => bail!("invalid morph component"),
+        };
+        ensure!(v.is_finite(), "non-finite morph delta");
+    }
+    Ok(out)
 }
 
 fn signed(value: f32, divisor: f32, normalized: bool) -> f32 {

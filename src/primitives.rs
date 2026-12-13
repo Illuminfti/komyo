@@ -801,6 +801,75 @@ impl MaterialPreset {
         }
     }
 
+    /// Metallic flake automotive lacquer with glossy clearcoat.
+    #[must_use]
+    pub fn car_paint(color: [f32; 3]) -> Material {
+        let [r, g, b] = clean_rgb(color);
+        Material {
+            name: "car_paint".into(),
+            base_color: [r, g, b, 1.0],
+            metallic: 0.65,
+            roughness: 0.28,
+            clearcoat: 1.0,
+            clearcoat_roughness: 0.06,
+            ..Material::default()
+        }
+    }
+
+    /// Soft cloth finish with grazing-angle microfiber sheen.
+    #[must_use]
+    pub fn velvet(color: [f32; 3]) -> Material {
+        let [r, g, b] = clean_rgb(color);
+        let sheen = [
+            (r + 0.45).min(1.0),
+            (g + 0.45).min(1.0),
+            (b + 0.45).min(1.0),
+        ];
+        Material {
+            name: "velvet".into(),
+            base_color: [r, g, b, 1.0],
+            metallic: 0.0,
+            roughness: 0.88,
+            sheen_color: sheen,
+            sheen_roughness: 0.35,
+            ..Material::default()
+        }
+    }
+
+    /// High-clarity refractive optical crystal with thin clearcoat.
+    #[must_use]
+    pub fn crystal(color: [f32; 3]) -> Material {
+        let [r, g, b] = clean_rgb(color);
+        Material {
+            name: "crystal".into(),
+            base_color: [r, g, b, 1.0],
+            metallic: 0.0,
+            roughness: 0.05,
+            clearcoat: 0.6,
+            clearcoat_roughness: 0.05,
+            transmission: 0.92,
+            ior: 1.54,
+            double_sided: true,
+            ..Material::default()
+        }
+    }
+
+    /// Iridescent metallic foil with thin-film rainbow interference.
+    #[must_use]
+    pub fn holographic(color: [f32; 3]) -> Material {
+        let [r, g, b] = clean_rgb(color);
+        Material {
+            name: "holographic".into(),
+            base_color: [r, g, b, 1.0],
+            metallic: 0.85,
+            roughness: 0.16,
+            clearcoat: 0.75,
+            clearcoat_roughness: 0.08,
+            iridescence: 1.0,
+            ..Material::default()
+        }
+    }
+
     /// Resolve any built-in or Komyo-Pipe named PBR preset to a [`Material`].
     #[must_use]
     pub fn from_name(name: &str) -> Option<Material> {
@@ -861,6 +930,10 @@ impl MaterialPreset {
                 emissive: [2.8, 1.5, 0.22],
                 ..Material::default()
             },
+            "car_paint" | "car-paint" => Self::car_paint([0.72, 0.04, 0.06]),
+            "velvet" => Self::velvet([0.28, 0.04, 0.14]),
+            "crystal" => Self::crystal([0.90, 0.96, 1.0]),
+            "holographic" => Self::holographic([0.82, 0.86, 0.94]),
             _ => return None,
         };
         Some(mat)
@@ -1164,10 +1237,19 @@ mod tests {
             "ceramic",
             "neon_cyan",
             "neon_amber",
+            "car_paint",
+            "car-paint",
+            "velvet",
+            "crystal",
+            "holographic",
         ] {
             let mat = MaterialPreset::from_name(name).expect("named preset");
             mat.validate(0).expect("named preset validates");
         }
+        assert!(MaterialPreset::car_paint([0.7, 0.05, 0.05]).clearcoat > 0.9);
+        assert!(MaterialPreset::velvet([0.3, 0.05, 0.15]).sheen_color[0] > 0.5);
+        assert!(MaterialPreset::crystal([0.9, 0.96, 1.0]).transmission > 0.8);
+        assert!(MaterialPreset::holographic([0.8, 0.85, 0.95]).iridescence > 0.9);
         assert!(MaterialPreset::unlit([1.0, 1.0, 1.0]).unlit);
         assert!(MaterialPreset::glass([1.0, 1.0, 1.0], 0.4).blend);
         assert!(MaterialPreset::glass([1.0, 1.0, 1.0], 0.4).double_sided);

@@ -1,6 +1,11 @@
 //! Combine independently posed characters and scenery into a single render pass.
 //! The world owns the data. A mounted world moves its buffers into the renderer.
-use crate::{Instance, Rig, Scene, affine, from_glb, glb::Skinning, rigged_glb};
+use crate::{
+    EnvironmentConfig, Instance, MAX_SCENE_LIGHTS, Rig, Scene, SceneLight, Texture, affine,
+    from_glb,
+    glb::{Skinning, from_glb_with_images, rigged_glb_with_images},
+    rigged_glb,
+};
 use anyhow::{Context, Result, ensure};
 use glam::Mat4;
 use std::ops::Range;
@@ -11,6 +16,17 @@ use std::ops::Range;
 pub struct World {
     pub(crate) scene: Scene,
     pub(crate) actors: Vec<Actor>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) bitmaps: Vec<Option<web_sys::ImageBitmap>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for World {
+    fn drop(&mut self) {
+        for bmp in self.bitmaps.drain(..).flatten() {
+            bmp.close();
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -28,6 +44,7 @@ pub(crate) struct Actor {
     all_local_identity: bool,
     instances: Range<usize>,
     pub geometry: Range<usize>,
+    pub morphs: Range<usize>,
     pub rig: Option<Rig>,
     staged_rotations: Vec<f32>,
     pose_state: PoseState,
@@ -70,6 +87,33 @@ impl Actor {
         self.apply_pose(scene, rotations, Skinning::Cpu)?;
         self.pose_state = PoseState::Clean;
         Ok(())
+    }
+
+    /// Apply morph target weights to all morph target meshes belonging to this actor
+    /// and return the list of modified [`Scene::geometries`] indices.
+    pub(crate) fn set_morph_weights(
+        &mut self,
+        scene: &mut Scene,
+        weights: &[f32],
+    ) -> Result<Vec<usize>> {
+        ensure!(
+            weights.iter().all(|w| w.is_finite()),
+            "non-finite morph weights"
+        );
+        if self.morphs.is_empty() {
+            ensure!(weights.is_empty(), "actor has no morph targets");
+            return Ok(Vec::new());
+        }
+        ensure!(
+            self.morphs.end <= scene.morph_targets.len(),
+            "morph target range mismatch"
+        );
+        let mut touched = Vec::with_capacity(self.morphs.len());
+        for idx in self.morphs.clone() {
+            scene.apply_morph_weights(idx, weights)?;
+            touched.push(scene.morph_targets[idx].geometry);
+        }
+        Ok(touched)
     }
 
     #[cfg(test)]
@@ -193,12 +237,83 @@ impl World {
         }
     }
 
+    /// Append a GLB using externally decoded RGBA images indexed by glTF image slot.
+    /// Slots containing `None` fall back to the built-in decoder cleanly.
+    ///
+    /// # Errors
+    /// Invalid assets, pre-decoded texture sizes, transforms, and budget violations are rejected.
+    pub fn add_glb_with_images(
+        &mut self,
+        bytes: &[u8],
+        root: Mat4,
+        animated: bool,
+        predecoded: Vec<Option<Texture>>,
+    ) -> Result<usize> {
+        if animated {
+            let (scene, rig) = rigged_glb_with_images(bytes, predecoded)?;
+            self.append(scene, Some(rig), root)
+        } else {
+            self.add(from_glb_with_images(bytes, predecoded)?, root)
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn add_glb_with_bitmaps(
+        &mut self,
+        bytes: &[u8],
+        root: Mat4,
+        animated: bool,
+        mut bitmaps: Vec<Option<web_sys::ImageBitmap>>,
+    ) -> Result<usize> {
+        let placeholders: Vec<Option<Texture>> = bitmaps
+            .iter()
+            .map(|slot| {
+                slot.as_ref().map(|_| Texture {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![255, 255, 255, 255],
+                })
+            })
+            .collect();
+        let (scene, rig, sources) = if animated {
+            let (scene, rig, sources) =
+                crate::glb::rigged_glb_with_images_mapped(bytes, placeholders)?;
+            (scene, Some(rig), sources)
+        } else {
+            let (scene, sources) = crate::glb::from_glb_with_images_mapped(bytes, placeholders)?;
+            (scene, None, sources)
+        };
+        let tex_base = self.scene.textures.len();
+        let id = self.append(scene, rig, root)?;
+        for (local_tex, src_img) in sources.into_iter().enumerate() {
+            if let Some(img_idx) = src_img
+                && let Some(bmp) = bitmaps.get_mut(img_idx).and_then(Option::take)
+                && let Some(dst_slot) = self.bitmaps.get_mut(tex_base + local_tex)
+            {
+                *dst_slot = Some(bmp);
+            }
+        }
+        // Close any unused bitmaps (e.g., unreferenced VRM thumbnails).
+        for bmp in bitmaps.into_iter().flatten() {
+            bmp.close();
+        }
+        Ok(id)
+    }
+
     /// Append a procedural scene, keeping its internal mesh and material sharing.
     ///
     /// # Errors
     /// Rejects invalid scenes, singular transforms and excessive instance counts.
     pub fn add(&mut self, scene: Scene, root: Mat4) -> Result<usize> {
         self.append(scene, None, root)
+    }
+
+    /// Append a pre-parsed scene together with its live [`Rig`].
+    ///
+    /// # Errors
+    /// Rejects invalid scenes, singular transforms and excessive instance counts.
+    pub fn add_rigged(&mut self, scene: Scene, rig: Rig, root: Mat4) -> Result<usize> {
+        self.append(scene, Some(rig), root)
     }
 
     fn append(&mut self, mut src: Scene, rig: Option<Rig>, root: Mat4) -> Result<usize> {
@@ -218,6 +333,8 @@ impl World {
         let g = dst.geometries.len();
         let m = dst.materials.len();
         let t = dst.textures.len();
+        let morph_first = dst.morph_targets.len();
+        let morph_end = morph_first + src.morph_targets.len();
         let actor = Actor {
             root,
             facing,
@@ -225,6 +342,7 @@ impl World {
             all_local_identity,
             instances: first..end,
             geometry: g..g + src.geometries.len(),
+            morphs: morph_first..morph_end,
             rig,
             staged_rotations: Vec::new(),
             pose_state: PoseState::Clean,
@@ -235,12 +353,20 @@ impl World {
                 &mut material.normal_map,
                 &mut material.mr_map,
                 &mut material.emissive_map,
+                &mut material.occlusion,
             ]
             .into_iter()
             .flatten()
             {
                 map.texture += t;
             }
+        }
+        for mut morph in src.morph_targets {
+            morph.geometry += g;
+            dst.morph_targets.push(morph);
+        }
+        if dst.environment.is_legacy_default() && !src.environment.is_legacy_default() {
+            dst.environment = src.environment;
         }
         dst.instances
             .extend(actor.local.iter().map(|local| Instance {
@@ -251,6 +377,8 @@ impl World {
         dst.geometries.extend(src.geometries);
         dst.materials.extend(src.materials);
         dst.textures.extend(src.textures);
+        #[cfg(target_arch = "wasm32")]
+        self.bitmaps.resize_with(dst.textures.len(), || None);
         dst.warnings.extend(src.warnings);
         let id = self.actors.len();
         self.actors.push(actor);
@@ -261,9 +389,94 @@ impl World {
     pub fn scene(&self) -> &Scene {
         &self.scene
     }
+
+    pub(crate) fn into_parts(mut self) -> (Scene, Vec<Actor>) {
+        (
+            std::mem::take(&mut self.scene),
+            std::mem::take(&mut self.actors),
+        )
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn take_bitmaps(&mut self) -> Vec<Option<web_sys::ImageBitmap>> {
+        std::mem::take(&mut self.bitmaps)
+    }
+
+    #[must_use]
+    pub fn environment(&self) -> &EnvironmentConfig {
+        &self.scene.environment
+    }
+
+    pub fn environment_mut(&mut self) -> &mut EnvironmentConfig {
+        &mut self.scene.environment
+    }
+
+    /// Replace the world's lighting, IBL, fog, sky, bloom, and post-processing configuration.
+    ///
+    /// # Errors
+    /// Rejects invalid environment parameters or more than [`MAX_SCENE_LIGHTS`] lights.
+    pub fn set_environment(&mut self, env: EnvironmentConfig) -> Result<()> {
+        env.validate()?;
+        self.scene.environment = env;
+        Ok(())
+    }
+
+    /// Append a dynamic light to the world's environment and return its index.
+    ///
+    /// # Errors
+    /// Rejects invalid light parameters or exceeding [`MAX_SCENE_LIGHTS`].
+    pub fn add_light(&mut self, light: SceneLight) -> Result<usize> {
+        light.validate()?;
+        ensure!(
+            self.scene.environment.lights.len() < MAX_SCENE_LIGHTS,
+            "too many scene lights (max {MAX_SCENE_LIGHTS})"
+        );
+        let idx = self.scene.environment.lights.len();
+        self.scene.environment.lights.push(light);
+        Ok(idx)
+    }
+
+    /// Remove all dynamic scene lights, reverting to the legacy preset when other
+    /// environment extensions are off.
+    pub fn clear_lights(&mut self) {
+        self.scene.environment.lights.clear();
+    }
+
     #[must_use]
     pub fn rig(&self, id: usize) -> Option<&Rig> {
         self.actors.get(id)?.rig.as_ref()
+    }
+
+    #[must_use]
+    pub fn actor_geometries(&self, id: usize) -> Option<Range<usize>> {
+        Some(self.actors.get(id)?.geometry.clone())
+    }
+
+    #[must_use]
+    pub fn morph_target_count(&self, id: usize) -> usize {
+        let Some(actor) = self.actors.get(id) else {
+            return 0;
+        };
+        self.scene
+            .morph_targets
+            .get(actor.morphs.clone())
+            .into_iter()
+            .flatten()
+            .map(|m| m.targets.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Apply morph target weights to all morphable meshes of actor `id`.
+    ///
+    /// # Errors
+    /// Rejects unknown actors, non-finite weights, or actors without morph targets.
+    pub fn set_morph_weights(&mut self, id: usize, weights: &[f32]) -> Result<()> {
+        self.actors
+            .get_mut(id)
+            .context("unknown actor")?
+            .set_morph_weights(&mut self.scene, weights)?;
+        Ok(())
     }
 
     /// # Errors
@@ -286,15 +499,18 @@ impl World {
 
     /// Consume the world for a still render. Discards live rig bindings.
     #[must_use]
-    pub fn into_scene(self) -> Scene {
-        self.scene
+    pub fn into_scene(mut self) -> Scene {
+        std::mem::take(&mut self.scene)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Geometry, Material, Texture, TextureRef, Vertex};
+    use crate::{
+        FogMode, Geometry, Material, MorphTarget, MorphTargetMesh, SkyMode, Texture, TextureRef,
+        TonemapMode, Vertex,
+    };
     use glam::{Quat, Vec3};
     use serde_json::{Value, json};
 
@@ -368,6 +584,7 @@ mod tests {
             }],
             materials: vec![Material {
                 base_map: Some(TextureRef::default()),
+                occlusion: Some(TextureRef::default()),
                 ..Material::default()
             }],
             geometries: vec![Geometry {
@@ -395,8 +612,84 @@ mod tests {
             Mat4::from_translation(Vec3::Y)
         );
         assert_eq!(frame.materials[1].base_map.unwrap().texture, 1);
+        assert_eq!(frame.materials[1].occlusion.unwrap().texture, 1);
         assert_eq!(frame.instances[1].geometry, 1);
         assert_eq!(frame.instances[1].material, 1);
+    }
+
+    #[test]
+    fn world_environment_lights_and_morph_targets() {
+        let mut world = World::default();
+        assert!(world.environment().is_legacy_default());
+
+        let light_idx = world
+            .add_light(SceneLight::point(
+                [1.0, 2.0, 3.0],
+                [1.0, 0.8, 0.5],
+                4.0,
+                10.0,
+            ))
+            .unwrap();
+        assert_eq!(light_idx, 0);
+        assert!(!world.environment().is_legacy_default());
+
+        let env = EnvironmentConfig {
+            fog_mode: FogMode::Exp2,
+            sky_mode: SkyMode::Sunset,
+            tonemap: TonemapMode::AgX,
+            bloom_intensity: 0.4,
+            ..EnvironmentConfig::default()
+        };
+        world.set_environment(env.clone()).unwrap();
+        assert_eq!(world.environment(), &env);
+
+        let geom = Geometry {
+            vertices: vec![
+                Vertex {
+                    position: [0.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [0.0; 2],
+                    color: [1.0; 4],
+                },
+                Vertex {
+                    position: [1.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [0.0; 2],
+                    color: [1.0; 4],
+                },
+                Vertex {
+                    position: [0.0, 0.0, 1.0],
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [0.0; 2],
+                    color: [1.0; 4],
+                },
+            ],
+            indices: vec![0, 1, 2],
+        };
+        let scene = Scene {
+            geometries: vec![geom.clone()],
+            materials: vec![Material::default()],
+            instances: vec![Instance::default()],
+            morph_targets: vec![MorphTargetMesh {
+                geometry: 0,
+                base_positions: geom.vertices.iter().map(|v| v.position).collect(),
+                base_normals: geom.vertices.iter().map(|v| v.normal).collect(),
+                targets: vec![MorphTarget {
+                    positions: vec![[0.0, 3.0, 0.0]; 3],
+                    normals: Vec::new(),
+                }],
+                weights: vec![0.0],
+            }],
+            ..Scene::default()
+        };
+        let a0 = world.add(scene.clone(), Mat4::IDENTITY).unwrap();
+        let a1 = world.add(scene, Mat4::from_translation(Vec3::X)).unwrap();
+        assert_eq!(world.morph_target_count(a1), 1);
+        world.set_morph_weights(a1, &[0.5]).unwrap();
+        assert!(world.scene().geometries[0].vertices[0].position[1].abs() < 1e-6);
+        assert!((world.scene().geometries[1].vertices[0].position[1] - 1.5).abs() < 1e-6);
+        assert_eq!(world.actor_geometries(a0), Some(0..1));
+        assert_eq!(world.actor_geometries(a1), Some(1..2));
     }
 
     #[test]

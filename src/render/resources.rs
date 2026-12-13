@@ -1,5 +1,8 @@
-use crate::{Geometry, Material, Scene, Texture, TextureRef, Vertex};
+use crate::{
+    EnvironmentConfig, Geometry, MAX_SCENE_LIGHTS, Material, Scene, Texture, TextureRef, Vertex,
+};
 use bytemuck::{Pod, Zeroable};
+use glam::Mat4;
 use std::sync::OnceLock;
 use wgpu::{
     AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
@@ -102,10 +105,10 @@ pub(super) fn uniform(d: &Device, size: usize) -> Buffer {
     })
 }
 
-pub(super) fn uniform_entry() -> BindGroupLayoutEntry {
+pub(super) fn uniform_entry_at(binding: u32, visibility: ShaderStages) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
-        binding: 0,
-        visibility: ShaderStages::VERTEX_FRAGMENT,
+        binding,
+        visibility,
         ty: BindingType::Buffer {
             ty: BufferBindingType::Uniform,
             has_dynamic_offset: false,
@@ -113,6 +116,10 @@ pub(super) fn uniform_entry() -> BindGroupLayoutEntry {
         },
         count: None,
     }
+}
+
+pub(super) fn uniform_entry() -> BindGroupLayoutEntry {
+    uniform_entry_at(0, ShaderStages::VERTEX_FRAGMENT)
 }
 pub(super) fn texture_entry(binding: u32, shadow: bool) -> BindGroupLayoutEntry {
     let sample_type = if shadow {
@@ -225,6 +232,129 @@ fn upload_texture(d: &Device, q: &Queue, t: &Texture, format: TextureFormat) -> 
     );
     tex.create_view(&TextureViewDescriptor::default())
 }
+pub(super) fn black_view(d: &Device, q: &Queue) -> TextureView {
+    let black = Texture {
+        width: 1,
+        height: 1,
+        rgba: vec![0; 4],
+    };
+    upload_texture(d, q, &black, TextureFormat::Rgba8Unorm)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, PartialEq)]
+pub(super) struct GpuLight {
+    pub pos_kind: [f32; 4],
+    pub dir_range: [f32; 4],
+    pub color_intensity: [f32; 4],
+    pub cone: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, PartialEq)]
+pub(super) struct EnvBlock {
+    pub inv_vp: [[f32; 4]; 4],
+    pub lighting: [f32; 4],
+    pub ambient_sky: [f32; 4],
+    pub ambient_ground: [f32; 4],
+    pub fog_color_near: [f32; 4],
+    pub fog_sky: [f32; 4],
+    pub sky_color_exp: [f32; 4],
+    pub sun_tonemap: [f32; 4],
+    pub post_fx: [f32; 4],
+    pub post_extra: [f32; 4],
+    pub lights: [GpuLight; MAX_SCENE_LIGHTS],
+}
+
+impl EnvBlock {
+    pub fn from_env(env: &EnvironmentConfig, vp: Mat4, has_bloom_tex: bool) -> Self {
+        let inv = vp.inverse();
+        let inv_vp = if inv.is_finite() {
+            inv.to_cols_array_2d()
+        } else {
+            Mat4::IDENTITY.to_cols_array_2d()
+        };
+        let count = env.lights.len().min(MAX_SCENE_LIGHTS);
+        let count_u8 = u8::try_from(count).expect("max 16 lights");
+        let use_env_lighting =
+            !env.lights.is_empty() || env.ambient_intensity > 0.0 || env.ibl_intensity > 0.0;
+        let sun = env.normalized_sun_direction();
+        let mut lights = [GpuLight::zeroed(); MAX_SCENE_LIGHTS];
+        for (dst, src) in lights.iter_mut().zip(&env.lights) {
+            let dir = src.normalized_direction();
+            *dst = GpuLight {
+                pos_kind: [
+                    src.position[0],
+                    src.position[1],
+                    src.position[2],
+                    f32::from(src.kind as u8),
+                ],
+                dir_range: [dir[0], dir[1], dir[2], src.range],
+                color_intensity: [
+                    src.color[0] * src.intensity,
+                    src.color[1] * src.intensity,
+                    src.color[2] * src.intensity,
+                    src.intensity,
+                ],
+                cone: [src.inner_cone.cos(), src.outer_cone.cos(), 0.0, 0.0],
+            };
+        }
+        Self {
+            inv_vp,
+            lighting: [
+                f32::from(count_u8),
+                f32::from(use_env_lighting),
+                env.ibl_intensity,
+                f32::from(env.ibl_preset),
+            ],
+            ambient_sky: [
+                env.ambient_sky[0],
+                env.ambient_sky[1],
+                env.ambient_sky[2],
+                env.ambient_intensity,
+            ],
+            ambient_ground: [
+                env.ambient_ground[0],
+                env.ambient_ground[1],
+                env.ambient_ground[2],
+                f32::from(env.fog_mode as u8),
+            ],
+            fog_color_near: [
+                env.fog_color[0],
+                env.fog_color[1],
+                env.fog_color[2],
+                env.fog_near,
+            ],
+            fog_sky: [
+                env.fog_far,
+                env.fog_density,
+                env.fog_height_falloff,
+                f32::from(env.sky_mode as u8),
+            ],
+            sky_color_exp: [
+                env.sky_color[0],
+                env.sky_color[1],
+                env.sky_color[2],
+                env.exposure,
+            ],
+            sun_tonemap: [sun[0], sun[1], sun[2], f32::from(env.tonemap as u8)],
+            post_fx: [
+                env.bloom_intensity,
+                env.bloom_threshold,
+                env.bloom_radius,
+                env.vignette,
+            ],
+            post_extra: [
+                env.chromatic_aberration,
+                f32::from(env.is_legacy_default()),
+                f32::from(env.needs_finish_pro()),
+                f32::from(has_bloom_tex),
+            ],
+            lights,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct SurfaceParams {
@@ -232,12 +362,20 @@ struct SurfaceParams {
     emission: [f32; 4],
     options: [f32; 4],
     flags: [f32; 4],
-    uv: [[f32; 4]; 8],
+    physical: [f32; 4],
+    sheen: [f32; 4],
+    extra: [f32; 4],
+    uv: [[f32; 4]; 10],
 }
 impl From<&Material> for SurfaceParams {
     fn from(m: &Material) -> Self {
-        let mut uv = [[0.; 4]; 8];
-        for (i, t) in m.maps().into_iter().enumerate() {
+        let mut uv = [[0.; 4]; 10];
+        for (i, t) in m
+            .maps()
+            .into_iter()
+            .chain(std::iter::once(m.occlusion))
+            .enumerate()
+        {
             let t = t.unwrap_or_default();
             let (s, c) = t.rotation.sin_cos();
             uv[i * 2] = [t.scale[0] * c, -t.scale[1] * s, t.offset[0], 0.];
@@ -257,6 +395,19 @@ impl From<&Material> for SurfaceParams {
                 f32::from(m.blend),
                 f32::from(m.double_sided),
                 0.,
+            ],
+            physical: [m.clearcoat, m.clearcoat_roughness, m.transmission, m.ior],
+            sheen: [
+                m.sheen_color[0],
+                m.sheen_color[1],
+                m.sheen_color[2],
+                m.sheen_roughness,
+            ],
+            extra: [
+                m.iridescence,
+                m.occlusion_strength,
+                f32::from(m.occlusion.is_some()),
+                f32::from(m.has_physical()),
             ],
             uv,
         }
@@ -334,7 +485,12 @@ impl Surfaces {
             contents: bytemuck::bytes_of(&params),
             usage: BufferUsages::UNIFORM,
         });
-        for (idx, map) in material.maps().into_iter().enumerate() {
+        for (idx, map) in material
+            .maps()
+            .into_iter()
+            .chain(std::iter::once(material.occlusion))
+            .enumerate()
+        {
             if let Some(tex_ref) = map {
                 let srgb = matches!(idx, 0 | 3);
                 let slot = &mut self.slots[tex_ref.texture];
@@ -386,6 +542,7 @@ impl Surfaces {
             view(material.normal_map, false),
             view(material.mr_map, false),
             view(material.emissive_map, true),
+            view(material.occlusion, false),
         ];
         SurfaceGroups {
             full: bind(device, &layout.full, &entries),
@@ -409,6 +566,7 @@ pub(super) fn material_layout(d: &Device) -> MaterialLayout {
         texture_entry(3, false),
         texture_entry(4, false),
         texture_entry(5, false),
+        texture_entry(6, false),
     ];
     MaterialLayout {
         full: layout(d, &entries),
@@ -464,4 +622,17 @@ fn compact_indices(vertex_count: usize) -> bool {
 fn webgl_restart_index_uses_a_wider_buffer() {
     assert!(compact_indices(65_535));
     assert!(!compact_indices(65_536));
+}
+
+#[test]
+fn uniform_block_layouts_are_16_byte_aligned() {
+    assert_eq!(size_of::<GpuLight>(), 64);
+    assert_eq!(size_of::<EnvBlock>(), 1232);
+    assert_eq!(size_of::<SurfaceParams>(), 272);
+    let env = EnvironmentConfig::default();
+    let block = EnvBlock::from_env(&env, Mat4::IDENTITY, false);
+    assert_eq!(block.lighting[0].to_bits(), 0.0_f32.to_bits());
+    assert_eq!(block.lighting[1].to_bits(), 0.0_f32.to_bits());
+    assert_eq!(block.post_extra[1].to_bits(), 1.0_f32.to_bits());
+    assert_eq!(block.post_extra[2].to_bits(), 0.0_f32.to_bits());
 }

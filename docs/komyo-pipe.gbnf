@@ -17,6 +17,14 @@ stmt ::=
   | camera-pipe-stmt
   | frame-call
   | light-call
+  | dir-light-call
+  | point-light-call
+  | spot-light-call
+  | sky-call
+  | fog-call
+  | bloom-call
+  | tonemap-call
+  | ibl-call
   | assert-call
   | viewport-call
   | entity-pipe
@@ -34,7 +42,8 @@ entity-head ::=
   | ident
 
 primitive-call ::=
-    ("box" | "sphere" | "cylinder" | "capsule" | "cone" | "torus"
+    ("box" | "rounded_box" | "sphere" | "cylinder" | "capsule" | "cone" | "torus"
+   | "torus_knot" | "tube" | "lathe" | "extrude" | "terrain"
    | "plane" | "grid" | "ring" | "octahedron" | "icosahedron")
     hws "(" arg-list? ")"
 
@@ -85,10 +94,16 @@ mat-preset-name ::=
   | "clay"
   | "unlit"
   | "emissive"
+  | "car_paint"
+  | "car-paint"
+  | "velvet"
+  | "crystal"
+  | "holographic"
 
 mat-kwarg ::=
     ("color" | "emissive") hws "=" hws (hex-color | string | tuple | array-lit)
-  | ("metal" | "metallic" | "rough" | "roughness" | "alpha" | "opacity" | "strength" | "emissive_strength") hws "=" hws number
+  | ("sheen" | "sheen_color") hws "=" hws (number | hex-color | string | tuple | array-lit)
+  | ("metal" | "metallic" | "rough" | "roughness" | "alpha" | "opacity" | "strength" | "emissive_strength" | "clearcoat" | "clearcoat_roughness" | "clearcoat_rough" | "sheen_roughness" | "sheen_rough" | "transmission" | "ior" | "iridescence") hws "=" hws number
   | ("double_sided" | "unlit" | "blend") hws "=" hws bool
   | ("preset" | "name") hws "=" hws (string | ident)
 
@@ -120,6 +135,48 @@ viewport-call ::= "viewport" hws "(" arg-list ")"
 
 light-call ::= "light" hws "(" ws (("\"" light-preset "\"") | light-preset | ("preset" hws "=" hws (("\"" light-preset "\"") | light-preset))) ws ")"
 light-preset ::= "studio" | "sunset" | "moon" | "ink"
+
+dir-light-call ::= "dir_light" hws "(" arg-list? ")"
+point-light-call ::= "point_light" hws "(" arg-list? ")"
+spot-light-call ::= "spot_light" hws "(" arg-list? ")"
+
+sky-call ::= "sky" hws "(" ws sky-arg-list ws ")"
+sky-arg-list ::= sky-arg (ws "," ws sky-arg)* (ws ",")?
+sky-arg ::=
+    ("\"" sky-mode "\"")
+  | sky-mode
+  | "mode" hws "=" hws (("\"" sky-mode "\"") | sky-mode)
+  | arg
+sky-mode ::= "atmospheric" | "sunset" | "night" | "night_stars" | "solid" | "studio" | "backdrop"
+
+fog-call ::= "fog" hws "(" ws fog-arg-list ws ")"
+fog-arg-list ::= fog-arg (ws "," ws fog-arg)* (ws ",")?
+fog-arg ::=
+    ("\"" fog-mode "\"")
+  | fog-mode
+  | "mode" hws "=" hws (("\"" fog-mode "\"") | fog-mode)
+  | arg
+fog-mode ::= "linear" | "exp2" | "none"
+
+bloom-call ::= "bloom" hws "(" arg-list? ")"
+
+tonemap-call ::= "tonemap" hws "(" ws tonemap-arg-list? ws ")"
+tonemap-arg-list ::= tonemap-arg (ws "," ws tonemap-arg)* (ws ",")?
+tonemap-arg ::=
+    ("\"" tonemap-mode "\"")
+  | tonemap-mode
+  | "mode" hws "=" hws (("\"" tonemap-mode "\"") | tonemap-mode)
+  | arg
+tonemap-mode ::= "agx" | "aces" | "neutral" | "reinhard"
+
+ibl-call ::= "ibl" hws "(" ws ibl-arg-list ws ")"
+ibl-arg-list ::= ibl-arg (ws "," ws ibl-arg)* (ws ",")?
+ibl-arg ::=
+    ("\"" ibl-preset "\"")
+  | ibl-preset
+  | "preset" hws "=" hws (("\"" ibl-preset "\"") | ibl-preset)
+  | arg
+ibl-preset ::= "studio" | "sky" | "sunset" | "night"
 
 assert-call ::= "assert" hws "(" ws assert-expr (ws ("," | "&&") ws assert-expr)* (ws ",")? ws ")"
 
@@ -153,6 +210,7 @@ assert-pred ::=
   | "distance"
   | "volume"
   | "entities"
+  | "raycast_hits"
 
 comp-op ::= "==" | "!=" | ">=" | "<=" | ">" | "<"
 

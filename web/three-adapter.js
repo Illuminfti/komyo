@@ -95,7 +95,19 @@ function maps(description, warn) {
   };
 }
 
-function materials(description, map, warn) {
+function clamp(v, lo, hi) {
+  return Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : lo;
+}
+
+function unitDir(from, to) {
+  const dx = (to ? to[12] : 0) - from[12];
+  const dy = (to ? to[13] : 0) - from[13];
+  const dz = (to ? to[14] : 0) - from[14];
+  const len = Math.hypot(dx, dy, dz);
+  return len > 1e-6 ? [dx / len, dy / len, dz / len] : [0, -1, 0];
+}
+
+function materials(description, map, warn, canPhysical, physicalList) {
   // Material identity is intentional. Equal factors do not imply shared edits.
   const handles = new Map();
   return function material(source, tint, i) {
@@ -109,9 +121,14 @@ function materials(description, map, warn) {
     } else if (!source.isMeshStandardMaterial && !source.isMeshBasicMaterial) {
       warn('Non-standard materials are approximated with metallic/roughness shading.');
     }
-    if (source.clearcoat || source.transmission || source.sheen || source.iridescence || source.anisotropy ||
-        source.aoMap || source.envMap || source.displacementMap || source.alphaMap || source.bumpMap) {
-      warn('Extra physical layers, environment, occlusion, displacement, alpha and bump maps are ignored.');
+    if (!canPhysical) {
+      if (source.clearcoat || source.transmission || source.sheen || source.iridescence || source.anisotropy ||
+          source.aoMap || source.envMap || source.displacementMap || source.alphaMap || source.bumpMap) {
+        warn('Extra physical layers, environment, occlusion, displacement, alpha and bump maps are ignored.');
+      }
+    } else if (source.anisotropy || source.aoMap || source.envMap ||
+        source.displacementMap || source.alphaMap || source.bumpMap) {
+      warn('Anisotropy, environment, occlusion, displacement, alpha and bump maps are ignored.');
     }
     if (source.side === 1) warn('Back-side-only materials are rendered double sided.');
     if (source.normalScale && source.normalScale.x !== source.normalScale.y) {
@@ -135,6 +152,34 @@ function materials(description, map, warn) {
       double_sided: source.side === 2 || source.side === 1,
       unlit: Boolean(source.isMeshBasicMaterial),
     }) - 1;
+    if (canPhysical && (source.isMeshPhysicalMaterial || source.clearcoat || source.transmission ||
+        source.sheen || source.iridescence)) {
+      const clearcoat = clamp(source.clearcoat ?? 0, 0, 1);
+      const sc = source.sheenColor;
+      const sheenAmt = source.sheen !== undefined ? clamp(source.sheen, 0, 1) : (sc ? 1 : 0);
+      const sheenColor = sheenAmt > 0
+        ? [
+          Math.max(0, sc?.r ?? 1) * sheenAmt,
+          Math.max(0, sc?.g ?? 1) * sheenAmt,
+          Math.max(0, sc?.b ?? 1) * sheenAmt,
+        ]
+        : [0, 0, 0];
+      const transmission = clamp(source.transmission ?? 0, 0, 1);
+      const iridescence = clamp(source.iridescence ?? 0, 0, 1);
+      const ior = clamp(source.ior ?? 1.5, 1, 2.5);
+      if (clearcoat > 0 || sheenColor[0] > 0 || sheenColor[1] > 0 || sheenColor[2] > 0 ||
+          transmission > 0 || iridescence > 0 || Math.abs(ior - 1.5) > 1e-4) {
+        physicalList.push([id, {
+          clearcoat,
+          clearcoat_roughness: clamp(source.clearcoatRoughness ?? 0.1, 0.04, 1),
+          sheen_color: sheenColor,
+          sheen_roughness: clamp(source.sheenRoughness ?? 0.5, 0.04, 1),
+          transmission,
+          ior,
+          iridescence,
+        }]);
+      }
+    }
     variants.set(key, id);
     return id;
   };
@@ -291,20 +336,116 @@ function updateFlatFrom(start, scene, meshes, trs, matrices, count) {
 
 export function importThree(viewer, scene) {
   const warnings = new Set(), warn = message => warnings.add(message);
+  const canEnv = typeof viewer.setEnvironment === 'function';
+  const canPhysical = typeof viewer.setMaterialPhysical === 'function';
   const description = { geometries: [], materials: [], textures: [], instances: [] };
   const images = maps(description, warn);
-  const material = materials(description, images.reference, warn);
+  const physicalMaterials = [];
+  const material = materials(description, images.reference, warn, canPhysical, physicalMaterials);
   const geometry = new Map(), parts = [];
   const simpleMeshes = [], simpleOffsets = [];
   const instancedMeshes = [], instancedOffsets = [], instancedCounts = [];
   const poseMeshes = [], poseSources = [], poseStarts = [];
+  const extractedLights = [];
+  const ambientSky = [0, 0, 0], ambientGround = [0, 0, 0];
+  let hasAmbient = false;
+  let fogConfig = null;
   let numFloats = 0, numIndices = 0;
-  if (scene.fog || scene.background || scene.environment || scene.overrideMaterial) {
-    warn('Scene background, environment, fog and override material are ignored.');
+  if (!canEnv) {
+    if (scene.fog || scene.background || scene.environment || scene.overrideMaterial) {
+      warn('Scene background, environment, fog and override material are ignored.');
+    }
+  } else {
+    if (scene.fog) {
+      const fc = scene.fog.color;
+      const fogColor = [Math.max(0, fc?.r ?? 0.7), Math.max(0, fc?.g ?? 0.75), Math.max(0, fc?.b ?? 0.82)];
+      if (scene.fog.isFog) {
+        const near = Math.max(0, Number.isFinite(scene.fog.near) ? scene.fog.near : 1);
+        const far = Math.max(near + 1e-3, Number.isFinite(scene.fog.far) ? scene.fog.far : 1000);
+        fogConfig = { fog_mode: 'linear', fog_color: fogColor, fog_near: near, fog_far: far };
+      } else if (scene.fog.isFogExp2) {
+        const density = Math.max(0, Number.isFinite(scene.fog.density) ? scene.fog.density : 0.00025);
+        fogConfig = { fog_mode: 'exp2', fog_color: fogColor, fog_density: density };
+      } else {
+        warn('Unsupported scene fog type was ignored.');
+      }
+    }
+    if (scene.background || scene.environment || scene.overrideMaterial) {
+      warn('Scene background, environment and override material are ignored.');
+    }
   }
 
   scene.traverseVisible(mesh => {
-    if (mesh.isLight) warn('Scene lights are replaced by the viewer studio.');
+    if (mesh.isLight) {
+      if (!canEnv) {
+        warn('Scene lights are replaced by the viewer studio.');
+      } else {
+        const intensity = Math.max(0, Number.isFinite(mesh.intensity) ? mesh.intensity : 1);
+        const c = mesh.color;
+        const rgb = [Math.max(0, c?.r ?? 1), Math.max(0, c?.g ?? 1), Math.max(0, c?.b ?? 1)];
+        if (mesh.isAmbientLight) {
+          ambientSky[0] += rgb[0] * intensity;
+          ambientSky[1] += rgb[1] * intensity;
+          ambientSky[2] += rgb[2] * intensity;
+          ambientGround[0] += rgb[0] * intensity;
+          ambientGround[1] += rgb[1] * intensity;
+          ambientGround[2] += rgb[2] * intensity;
+          hasAmbient = true;
+        } else if (mesh.isHemisphereLight) {
+          const g = mesh.groundColor;
+          ambientSky[0] += rgb[0] * intensity;
+          ambientSky[1] += rgb[1] * intensity;
+          ambientSky[2] += rgb[2] * intensity;
+          ambientGround[0] += Math.max(0, g?.r ?? 1) * intensity;
+          ambientGround[1] += Math.max(0, g?.g ?? 1) * intensity;
+          ambientGround[2] += Math.max(0, g?.b ?? 1) * intensity;
+          hasAmbient = true;
+        } else if (mesh.isDirectionalLight || mesh.isPointLight || mesh.isSpotLight) {
+          if (extractedLights.length >= 16) {
+            warn('Scene has more than 16 lights; extra lights were ignored.');
+          } else {
+            mesh.updateWorldMatrix(true, false);
+            const pe = mesh.matrixWorld.elements;
+            if (mesh.isDirectionalLight) {
+              mesh.target?.updateWorldMatrix(true, false);
+              extractedLights.push({
+                kind: 'directional',
+                direction: unitDir(pe, mesh.target?.matrixWorld?.elements),
+                color: rgb,
+                intensity,
+              });
+            } else if (mesh.isPointLight) {
+              const range = mesh.distance > 0 && Number.isFinite(mesh.distance) ? mesh.distance : 100;
+              extractedLights.push({
+                kind: 'point',
+                position: [pe[12], pe[13], pe[14]],
+                color: rgb,
+                intensity,
+                range,
+              });
+            } else {
+              mesh.target?.updateWorldMatrix(true, false);
+              const range = mesh.distance > 0 && Number.isFinite(mesh.distance) ? mesh.distance : 100;
+              const outer = clamp(mesh.angle ?? (Math.PI / 3), 0.001, Math.PI * 0.5);
+              const penumbra = clamp(mesh.penumbra ?? 0, 0, 1);
+              extractedLights.push({
+                kind: 'spot',
+                position: [pe[12], pe[13], pe[14]],
+                direction: unitDir(pe, mesh.target?.matrixWorld?.elements),
+                color: rgb,
+                intensity,
+                range,
+                inner_cone: outer * (1 - penumbra),
+                outer_cone: outer,
+              });
+            }
+          }
+        } else {
+          warn('Unsupported light type was skipped.');
+        }
+      }
+      return;
+    }
     if (mesh.isLine || mesh.isSprite || mesh.isPoints || mesh.isBatchedMesh) {
       warn('Lines, sprites, points and BatchedMesh are skipped.');
       return;
@@ -664,6 +805,22 @@ export function importThree(viewer, scene) {
     }
   }
   viewer.upload(JSON.stringify(description), vertices, indices, images.pack(), matrices);
+  if (canPhysical && physicalMaterials.length > 0) {
+    for (let i = 0; i < physicalMaterials.length; i++) {
+      viewer.setMaterialPhysical(physicalMaterials[i][0], JSON.stringify(physicalMaterials[i][1]));
+    }
+  }
+  if (canEnv && (extractedLights.length > 0 || hasAmbient || fogConfig !== null)) {
+    const env = {};
+    if (extractedLights.length > 0) env.lights = extractedLights;
+    if (hasAmbient) {
+      env.ambient_sky = ambientSky;
+      env.ambient_ground = ambientGround;
+      env.ambient_intensity = 1;
+    }
+    if (fogConfig !== null) Object.assign(env, fogConfig);
+    viewer.setEnvironment(JSON.stringify(env));
+  }
   function syncGeneral() {
     update();
     viewer.setTransforms(matrices);

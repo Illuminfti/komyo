@@ -127,14 +127,23 @@ pub fn tools_list_value() -> Value {
             },
             {
                 "name": "inspect",
-                "description": "Inspect stage stats, AABBs, screen projections, WT/B/NM topology, CAS history, and/or strict oracle.",
+                "description": "Inspect stage stats, AABBs, screen projections, SAH-BVH raycast, WT/B/NM topology, CAS history, and/or strict oracle.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "entity": { "type": "string", "description": "Optional entity ID filter/focus." },
                         "strict": { "type": "boolean", "description": "Include 9-invariant oracle report." },
                         "topology": { "type": "boolean", "description": "Include WT/B/NM manifold report." },
-                        "history": { "type": "boolean", "description": "Include CAS revision log." }
+                        "history": { "type": "boolean", "description": "Include CAS revision log." },
+                        "raycast": {
+                            "type": "object",
+                            "description": "Optional SAH-BVH raycast query { origin: [x,y,z], dir: [dx,dy,dz] }.",
+                            "properties": {
+                                "origin": { "type": "array", "items": { "type": "number" } },
+                                "dir": { "type": "array", "items": { "type": "number" } }
+                            },
+                            "required": ["origin", "dir"]
+                        }
                     }
                 }
             },
@@ -422,17 +431,90 @@ fn collect_topology_json(stage: &Stage, entity_filter: Option<&str>) -> Value {
     Value::Array(entries)
 }
 
+#[allow(clippy::cast_possible_truncation)]
+fn parse_vec3_field(
+    obj: &serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Result<[f32; 3], String> {
+    let raw = keys
+        .iter()
+        .find_map(|k| obj.get(*k))
+        .ok_or_else(|| format!("raycast requires 3-number array '{}'", keys[0]))?;
+    let arr = raw
+        .as_array()
+        .filter(|a| a.len() == 3)
+        .ok_or_else(|| format!("raycast '{}' must be a 3-number array [x, y, z]", keys[0]))?;
+    let mut out = [0.0_f32; 3];
+    for (slot, item) in out.iter_mut().zip(arr) {
+        let Some(v) = item.as_f64() else {
+            return Err(format!(
+                "raycast '{}' elements must be finite numbers",
+                keys[0]
+            ));
+        };
+        let f = v as f32;
+        if !f.is_finite() {
+            return Err(format!(
+                "raycast '{}' elements must be finite numbers",
+                keys[0]
+            ));
+        }
+        *slot = f;
+    }
+    Ok(out)
+}
+
+fn eval_inspect_raycast(stage: &Stage, ray_val: &Value) -> Result<Value, Value> {
+    let Some(obj) = ray_val.as_object() else {
+        return Err(tool_error(
+            "inspect 'raycast' must be an object with 'origin' and 'dir'",
+            "pass {\"raycast\": {\"origin\": [0, 1, 5], \"dir\": [0, 0, -1]}}",
+        ));
+    };
+    let origin = parse_vec3_field(obj, &["origin"])
+        .map_err(|msg| tool_error(msg, "pass \"origin\": [x, y, z]"))?;
+    let dir = parse_vec3_field(obj, &["dir", "direction"])
+        .map_err(|msg| tool_error(msg, "pass \"dir\": [dx, dy, dz]"))?;
+
+    match stage.raycast(origin, dir) {
+        Ok(Some(hit)) => Ok(json!({
+            "hit": true,
+            "entity": hit.entity,
+            "instance": hit.instance,
+            "geometry": hit.geometry,
+            "triangle": hit.triangle,
+            "distance": hit.distance,
+            "point": hit.point,
+            "normal": hit.normal,
+            "barycentric": hit.barycentric,
+            "front_face": hit.front_face,
+        })),
+        Ok(None) => Ok(json!({
+            "hit": false,
+            "entity": Value::Null,
+        })),
+        Err(err) => Err(tool_result(
+            &json!({
+                "error": err.message,
+                "code": err.code,
+                "path": err.path,
+                "hint": err.hint,
+            }),
+            true,
+        )),
+    }
+}
+
 fn call_inspect(session: &McpSession, args: &Value) -> Value {
     let entity_filter = args.get("entity").and_then(Value::as_str);
-    let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(false);
-    let topology = args
-        .get("topology")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let history = args
-        .get("history")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let raycast_json = if let Some(ray_val) = args.get("raycast") {
+        match eval_inspect_raycast(&session.stage, ray_val) {
+            Ok(val) => Some(val),
+            Err(err_resp) => return err_resp,
+        }
+    } else {
+        None
+    };
 
     let report = match session.stage.inspect(DEFAULT_INSPECT_VIEWPORT) {
         Ok(r) => r,
@@ -480,33 +562,58 @@ fn call_inspect(session: &McpSession, args: &Value) -> Value {
     });
 
     if let Some(map) = out.as_object_mut() {
-        if topology {
-            map.insert(
-                "topology".to_owned(),
-                collect_topology_json(&session.stage, entity_filter),
-            );
-        }
-        if history {
-            map.insert(
-                "history".to_owned(),
-                json!({
-                    "active_tx": session.tx.is_some(),
-                    "head": session.cas.head(),
-                    "revisions": session.cas.log(),
-                }),
-            );
-        }
-        if strict {
-            let cfg = OracleConfig {
-                focus_entity: entity_filter.map(str::to_owned),
-                ..OracleConfig::default()
-            };
-            let oracle = evaluate_oracle(&session.stage, None, &cfg);
-            map.insert("oracle".to_owned(), json!(oracle));
-        }
+        attach_inspect_extras(map, session, entity_filter, raycast_json, args);
     }
 
     tool_result(&out, false)
+}
+
+fn attach_inspect_extras(
+    map: &mut serde_json::Map<String, Value>,
+    session: &McpSession,
+    entity_filter: Option<&str>,
+    raycast_json: Option<Value>,
+    args: &Value,
+) {
+    let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(false);
+    let topology = args
+        .get("topology")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let history = args
+        .get("history")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !session.stage.environment().is_legacy_default() {
+        map.insert("environment".to_owned(), json!(session.stage.environment()));
+    }
+    if let Some(ray_out) = raycast_json {
+        map.insert("raycast".to_owned(), ray_out);
+    }
+    if topology {
+        map.insert(
+            "topology".to_owned(),
+            collect_topology_json(&session.stage, entity_filter),
+        );
+    }
+    if history {
+        map.insert(
+            "history".to_owned(),
+            json!({
+                "active_tx": session.tx.is_some(),
+                "head": session.cas.head(),
+                "revisions": session.cas.log(),
+            }),
+        );
+    }
+    if strict {
+        let cfg = OracleConfig {
+            focus_entity: entity_filter.map(str::to_owned),
+            ..OracleConfig::default()
+        };
+        let oracle = evaluate_oracle(&session.stage, None, &cfg);
+        map.insert("oracle".to_owned(), json!(oracle));
+    }
 }
 
 fn call_tx(session: &mut McpSession, args: &Value) -> Value {
@@ -1320,5 +1427,48 @@ mod tests {
         assert_eq!(rb["result"]["isError"], json!(false));
         assert!(session.stage().has_entity("base"));
         assert!(!session.stage().has_entity("temp"));
+    }
+
+    #[test]
+    fn mcp_inspect_raycast_hits_misses_and_validates_ray() {
+        let mut session = McpSession::new();
+        let (re, _) = call_tool(
+            &mut session,
+            1,
+            "eval",
+            &json!({
+                "script": "hero = rounded_box(1, 2, 1, r=0.1) | mat(\"car_paint\") | align_y0() | place(0, 0, 0)\nsky(\"atmospheric\")\npoint_light(2, 3, 2, color=#ffaa44, intensity=4, range=10)"
+            }),
+        );
+        assert_eq!(re["result"]["isError"], json!(false));
+
+        let (r_hit, hit_payload) = call_tool(
+            &mut session,
+            2,
+            "inspect",
+            &json!({ "raycast": { "origin": [0.0, 1.0, 5.0], "dir": [0.0, 0.0, -1.0] } }),
+        );
+        assert_eq!(r_hit["result"]["isError"], json!(false));
+        assert_eq!(hit_payload["raycast"]["hit"], json!(true));
+        assert_eq!(hit_payload["raycast"]["entity"], json!("hero"));
+        assert!(hit_payload["environment"].is_object());
+
+        let (r_miss, miss_payload) = call_tool(
+            &mut session,
+            3,
+            "inspect",
+            &json!({ "raycast": { "origin": [0.0, 20.0, 5.0], "dir": [0.0, 0.0, -1.0] } }),
+        );
+        assert_eq!(r_miss["result"]["isError"], json!(false));
+        assert_eq!(miss_payload["raycast"]["hit"], json!(false));
+        assert!(miss_payload["raycast"]["entity"].is_null());
+
+        let (r_bad, _) = call_tool(
+            &mut session,
+            4,
+            "inspect",
+            &json!({ "raycast": { "origin": [0.0, 0.0, 0.0], "dir": [0.0, 0.0, 0.0] } }),
+        );
+        assert_eq!(r_bad["result"]["isError"], json!(true));
     }
 }

@@ -1,7 +1,16 @@
 use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+/// Maximum number of dynamic scene lights supported in [`EnvironmentConfig::lights`].
+pub const MAX_SCENE_LIGHTS: usize = 16;
+
+/// Built-in analytic IBL preset indices for [`EnvironmentConfig::ibl_preset`].
+pub const IBL_STUDIO: u8 = 0;
+pub const IBL_SKY: u8 = 1;
+pub const IBL_SUNSET: u8 = 2;
+pub const IBL_NIGHT: u8 = 3;
 
 /// Linear colors, right-handed coordinates, +Y up, counterclockwise front faces.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -26,7 +35,7 @@ pub struct Texture {
     pub rgba: Vec<u8>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TextureRef {
     pub texture: usize,
@@ -45,7 +54,7 @@ impl Default for TextureRef {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Material {
     pub name: String,
@@ -62,6 +71,15 @@ pub struct Material {
     pub blend: bool,
     pub double_sided: bool,
     pub unlit: bool,
+    pub clearcoat: f32,
+    pub clearcoat_roughness: f32,
+    pub sheen_color: [f32; 3],
+    pub sheen_roughness: f32,
+    pub transmission: f32,
+    pub ior: f32,
+    pub iridescence: f32,
+    pub occlusion: Option<TextureRef>,
+    pub occlusion_strength: f32,
 }
 impl Default for Material {
     fn default() -> Self {
@@ -80,6 +98,15 @@ impl Default for Material {
             blend: false,
             double_sided: false,
             unlit: false,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.1,
+            sheen_color: [0.0; 3],
+            sheen_roughness: 0.5,
+            transmission: 0.0,
+            ior: 1.5,
+            iridescence: 0.0,
+            occlusion: None,
+            occlusion_strength: 1.0,
         }
     }
 }
@@ -92,7 +119,24 @@ impl Material {
             self.emissive_map,
         ]
     }
-    pub(crate) fn validate(&self, textures: usize) -> Result<()> {
+
+    /// Returns `true` when any physical PBR extension or occlusion map is active.
+    #[must_use]
+    pub fn has_physical(&self) -> bool {
+        self.clearcoat > 0.0
+            || self.sheen_color[0] > 0.0
+            || self.sheen_color[1] > 0.0
+            || self.sheen_color[2] > 0.0
+            || self.transmission > 0.0
+            || self.iridescence > 0.0
+            || self.occlusion.is_some()
+    }
+
+    /// Validate all material parameters and texture indices.
+    ///
+    /// # Errors
+    /// Rejects non-finite values, out-of-range physical parameters, and invalid texture indices.
+    pub fn validate(&self, textures: usize) -> Result<()> {
         ensure!(
             self.base_color
                 .iter()
@@ -102,19 +146,547 @@ impl Material {
                     self.roughness,
                     self.metallic,
                     self.normal_scale,
-                    self.alpha_cutoff
+                    self.alpha_cutoff,
                 ]
                 .into_iter()
                 .all(f32::is_finite),
             "non-finite material"
         );
-        for t in self.maps().into_iter().flatten() {
+        ensure!(
+            self.clearcoat.is_finite() && (0.0..=1.0).contains(&self.clearcoat),
+            "clearcoat must be in 0.0..=1.0"
+        );
+        ensure!(
+            self.clearcoat_roughness.is_finite()
+                && (0.04..=1.0).contains(&self.clearcoat_roughness),
+            "clearcoat_roughness must be in 0.04..=1.0"
+        );
+        ensure!(
+            self.sheen_color.iter().all(|c| c.is_finite() && *c >= 0.0),
+            "sheen_color must be finite and non-negative"
+        );
+        ensure!(
+            self.sheen_roughness.is_finite() && (0.04..=1.0).contains(&self.sheen_roughness),
+            "sheen_roughness must be in 0.04..=1.0"
+        );
+        ensure!(
+            self.transmission.is_finite() && (0.0..=1.0).contains(&self.transmission),
+            "transmission must be in 0.0..=1.0"
+        );
+        ensure!(
+            self.ior.is_finite() && (1.0..=2.5).contains(&self.ior),
+            "ior must be in 1.0..=2.5"
+        );
+        ensure!(
+            self.iridescence.is_finite() && (0.0..=1.0).contains(&self.iridescence),
+            "iridescence must be in 0.0..=1.0"
+        );
+        ensure!(
+            self.occlusion_strength.is_finite() && (0.0..=1.0).contains(&self.occlusion_strength),
+            "occlusion_strength must be in 0.0..=1.0"
+        );
+        for t in self
+            .maps()
+            .into_iter()
+            .chain(std::iter::once(self.occlusion))
+            .flatten()
+        {
             ensure!(
                 t.texture < textures
                     && t.rotation.is_finite()
                     && t.offset.into_iter().chain(t.scale).all(f32::is_finite),
                 "invalid texture reference"
             );
+        }
+        Ok(())
+    }
+}
+
+/// Kind of analytical scene light in [`SceneLight`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum LightKind {
+    #[default]
+    #[serde(alias = "Directional", alias = "dir")]
+    Directional = 0,
+    #[serde(alias = "Point")]
+    Point = 1,
+    #[serde(alias = "Spot")]
+    Spot = 2,
+}
+
+/// Dynamic directional, point, or spot light stored in [`EnvironmentConfig::lights`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SceneLight {
+    pub kind: LightKind,
+    pub position: [f32; 3],
+    pub direction: [f32; 3],
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: f32,
+    pub inner_cone: f32,
+    pub outer_cone: f32,
+}
+
+impl Default for SceneLight {
+    fn default() -> Self {
+        Self {
+            kind: LightKind::Directional,
+            position: [0.0; 3],
+            direction: [0.0, -1.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            range: 10.0,
+            inner_cone: 0.35,
+            outer_cone: 0.55,
+        }
+    }
+}
+
+fn normalize_or_keep(v: [f32; 3]) -> [f32; 3] {
+    let vec = Vec3::from_array(v);
+    if vec.is_finite() && vec.length_squared() > 1e-12 {
+        vec.normalize().to_array()
+    } else {
+        v
+    }
+}
+
+impl SceneLight {
+    /// Construct a directional light shining along `direction` (normalized when non-zero).
+    #[must_use]
+    pub fn directional(direction: [f32; 3], color: [f32; 3], intensity: f32) -> Self {
+        Self {
+            kind: LightKind::Directional,
+            direction: normalize_or_keep(direction),
+            color,
+            intensity,
+            ..Self::default()
+        }
+    }
+
+    /// Construct a point light at `position` with radial attenuation over `range`.
+    #[must_use]
+    pub fn point(position: [f32; 3], color: [f32; 3], intensity: f32, range: f32) -> Self {
+        Self {
+            kind: LightKind::Point,
+            position,
+            color,
+            intensity,
+            range,
+            ..Self::default()
+        }
+    }
+
+    /// Construct a spot light with inner and outer half-cone angles in radians.
+    #[must_use]
+    pub fn spot(
+        position: [f32; 3],
+        direction: [f32; 3],
+        color: [f32; 3],
+        intensity: f32,
+        range: f32,
+        inner_cone: f32,
+        outer_cone: f32,
+    ) -> Self {
+        Self {
+            kind: LightKind::Spot,
+            position,
+            direction: normalize_or_keep(direction),
+            color,
+            intensity,
+            range,
+            inner_cone,
+            outer_cone,
+        }
+    }
+
+    /// Return a normalized direction vector (falls back to `-Y` if degenerate).
+    #[must_use]
+    pub fn normalized_direction(&self) -> [f32; 3] {
+        let vec = Vec3::from_array(self.direction);
+        if vec.is_finite() && vec.length_squared() > 1e-12 {
+            vec.normalize().to_array()
+        } else {
+            [0.0, -1.0, 0.0]
+        }
+    }
+
+    /// Validate all light fields and geometric constraints.
+    ///
+    /// # Errors
+    /// Rejects non-finite values, negative colors/intensities/ranges, zero directions,
+    /// and invalid spot cone angles.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.position
+                .iter()
+                .chain(&self.direction)
+                .chain(&self.color)
+                .all(|v| v.is_finite())
+                && [self.intensity, self.range, self.inner_cone, self.outer_cone]
+                    .into_iter()
+                    .all(f32::is_finite),
+            "non-finite light parameter"
+        );
+        ensure!(
+            self.color.iter().all(|c| *c >= 0.0) && self.intensity >= 0.0,
+            "negative light color or intensity"
+        );
+        ensure!(self.range >= 0.0, "negative light range");
+        if matches!(self.kind, LightKind::Directional | LightKind::Spot) {
+            ensure!(
+                Vec3::from_array(self.direction).length_squared() > 1e-12,
+                "light direction must be non-zero"
+            );
+        }
+        if matches!(self.kind, LightKind::Point | LightKind::Spot) {
+            ensure!(self.range > 0.0, "point/spot light range must be positive");
+        }
+        ensure!(
+            self.inner_cone >= 0.0
+                && self.outer_cone >= self.inner_cone
+                && self.outer_cone <= std::f32::consts::FRAC_PI_2,
+            "invalid light cone angles"
+        );
+        if self.kind == LightKind::Spot {
+            ensure!(
+                self.outer_cone > 0.0,
+                "spot light outer_cone must be positive"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Atmospheric distance and height fog mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum FogMode {
+    #[default]
+    #[serde(alias = "None")]
+    None = 0,
+    #[serde(alias = "Linear")]
+    Linear = 1,
+    #[serde(alias = "Exp2")]
+    Exp2 = 2,
+}
+
+/// Background sky rendering mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum SkyMode {
+    #[default]
+    #[serde(alias = "Backdrop", alias = "studio")]
+    Backdrop = 0,
+    #[serde(alias = "Atmospheric")]
+    Atmospheric = 1,
+    #[serde(alias = "Sunset")]
+    Sunset = 2,
+    #[serde(alias = "NightStars", alias = "night")]
+    NightStars = 3,
+    #[serde(alias = "Solid")]
+    Solid = 4,
+}
+
+/// Final display tonemapping curve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum TonemapMode {
+    #[default]
+    #[serde(alias = "Aces", alias = "ACES")]
+    Aces = 0,
+    #[serde(rename = "agx", alias = "AgX", alias = "ag_x", alias = "AGX")]
+    AgX = 1,
+    #[serde(alias = "Neutral", alias = "pbr_neutral")]
+    Neutral = 2,
+    #[serde(alias = "Reinhard")]
+    Reinhard = 3,
+}
+
+/// Scene lighting, analytic IBL, fog, sky, bloom, and post-processing settings.
+///
+/// The default value leaves all Wave 6 extensions disabled so legacy scenes render
+/// bit-identically with zero extra shader work.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EnvironmentConfig {
+    pub lights: Vec<SceneLight>,
+    pub ambient_sky: [f32; 3],
+    pub ambient_ground: [f32; 3],
+    pub ambient_intensity: f32,
+    pub ibl_intensity: f32,
+    pub ibl_preset: u8,
+    pub fog_mode: FogMode,
+    pub fog_color: [f32; 3],
+    pub fog_near: f32,
+    pub fog_far: f32,
+    pub fog_density: f32,
+    pub fog_height_falloff: f32,
+    pub sky_mode: SkyMode,
+    pub sky_color: [f32; 3],
+    pub sun_direction: [f32; 3],
+    pub bloom_intensity: f32,
+    pub bloom_threshold: f32,
+    pub bloom_radius: f32,
+    pub tonemap: TonemapMode,
+    pub exposure: f32,
+    pub vignette: f32,
+    pub chromatic_aberration: f32,
+}
+
+impl Default for EnvironmentConfig {
+    fn default() -> Self {
+        Self {
+            lights: Vec::new(),
+            ambient_sky: [0.0; 3],
+            ambient_ground: [0.0; 3],
+            ambient_intensity: 0.0,
+            ibl_intensity: 0.0,
+            ibl_preset: IBL_STUDIO,
+            fog_mode: FogMode::None,
+            fog_color: [0.7, 0.75, 0.82],
+            fog_near: 10.0,
+            fog_far: 100.0,
+            fog_density: 0.02,
+            fog_height_falloff: 0.0,
+            sky_mode: SkyMode::Backdrop,
+            sky_color: [0.08, 0.10, 0.14],
+            sun_direction: [0.452_267, 0.753_778_4, 0.482_418_2],
+            bloom_intensity: 0.0,
+            bloom_threshold: 1.0,
+            bloom_radius: 1.0,
+            tonemap: TonemapMode::Aces,
+            exposure: 1.0,
+            vignette: 0.0,
+            chromatic_aberration: 0.0,
+        }
+    }
+}
+
+impl EnvironmentConfig {
+    /// Returns `true` when all Wave 6 lighting, IBL, fog, sky, bloom, and post-FX
+    /// extensions are off and the legacy renderer path should be used untouched.
+    #[must_use]
+    pub fn is_legacy_default(&self) -> bool {
+        self.lights.is_empty()
+            && self.ambient_intensity <= 0.0
+            && self.ibl_intensity <= 0.0
+            && self.fog_mode == FogMode::None
+            && !self.needs_finish_pro()
+    }
+
+    /// Returns `true` when the extended finish pass (procedural sky, bloom, alternate
+    /// tonemapper, custom exposure, vignette, or chromatic aberration) is required.
+    #[must_use]
+    pub fn needs_finish_pro(&self) -> bool {
+        self.sky_mode != SkyMode::Backdrop
+            || self.bloom_intensity > 0.0
+            || self.tonemap != TonemapMode::Aces
+            || (self.exposure - 1.0).abs() > f32::EPSILON
+            || self.vignette > 0.0
+            || self.chromatic_aberration > 0.0
+    }
+
+    /// Return a unit sun direction vector for procedural sky rendering.
+    #[must_use]
+    pub fn normalized_sun_direction(&self) -> [f32; 3] {
+        let vec = Vec3::from_array(self.sun_direction);
+        if vec.is_finite() && vec.length_squared() > 1e-12 {
+            vec.normalize().to_array()
+        } else {
+            [0.452_267, 0.753_778_4, 0.482_418_2]
+        }
+    }
+
+    /// Validate all environment, lighting, fog, sky, bloom, and tonemapping parameters.
+    ///
+    /// # Errors
+    /// Rejects more than [`MAX_SCENE_LIGHTS`] lights, non-finite values, negative
+    /// exposure/bloom/density/color channels, unknown IBL presets, and invalid fog or
+    /// light parameters.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.lights.len() <= MAX_SCENE_LIGHTS,
+            "too many scene lights (max {MAX_SCENE_LIGHTS})"
+        );
+        for light in &self.lights {
+            light.validate()?;
+        }
+        ensure!(
+            self.ambient_sky
+                .iter()
+                .chain(&self.ambient_ground)
+                .chain(&self.fog_color)
+                .chain(&self.sky_color)
+                .all(|c| c.is_finite() && *c >= 0.0),
+            "environment colors must be finite and non-negative"
+        );
+        ensure!(
+            self.sun_direction.iter().all(|v| v.is_finite())
+                && Vec3::from_array(self.sun_direction).length_squared() > 1e-12,
+            "sun_direction must be finite and non-zero"
+        );
+        ensure!(
+            [
+                self.ambient_intensity,
+                self.ibl_intensity,
+                self.fog_near,
+                self.fog_far,
+                self.fog_density,
+                self.fog_height_falloff,
+                self.bloom_intensity,
+                self.bloom_threshold,
+                self.bloom_radius,
+                self.exposure,
+                self.vignette,
+                self.chromatic_aberration,
+            ]
+            .into_iter()
+            .all(|v| v.is_finite() && v >= 0.0),
+            "environment scalar parameters must be finite and non-negative"
+        );
+        ensure!(self.ibl_preset <= IBL_NIGHT, "ibl_preset must be in 0..=3");
+        if self.fog_mode == FogMode::Linear {
+            ensure!(
+                self.fog_far > self.fog_near,
+                "linear fog requires fog_far > fog_near"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Delta buffers for one glTF 2.0 morph target on a [`Geometry`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MorphTarget {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+}
+
+/// Rest vertex data and morph targets bound to one [`Scene::geometries`] entry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MorphTargetMesh {
+    pub geometry: usize,
+    pub base_positions: Vec<[f32; 3]>,
+    pub base_normals: Vec<[f32; 3]>,
+    pub targets: Vec<MorphTarget>,
+    pub weights: Vec<f32>,
+}
+
+impl MorphTargetMesh {
+    /// Validate morph target buffer lengths, geometry reference, and finite floats.
+    ///
+    /// # Errors
+    /// Rejects out-of-range geometry indices, mismatched buffer lengths, and non-finite data.
+    pub fn validate(&self, geometries: &[Geometry]) -> Result<()> {
+        let geom = geometries
+            .get(self.geometry)
+            .ok_or_else(|| anyhow::anyhow!("invalid morph target geometry index"))?;
+        let vcount = geom.vertices.len();
+        ensure!(
+            self.base_positions.len() == vcount,
+            "morph base_positions length mismatch"
+        );
+        ensure!(
+            self.base_normals.is_empty() || self.base_normals.len() == vcount,
+            "morph base_normals length mismatch"
+        );
+        ensure!(
+            self.base_positions
+                .iter()
+                .chain(&self.base_normals)
+                .flatten()
+                .all(|v| v.is_finite()),
+            "non-finite morph base data"
+        );
+        ensure!(
+            self.weights.iter().all(|w| w.is_finite()),
+            "non-finite morph weights"
+        );
+        for target in &self.targets {
+            ensure!(
+                target.positions.is_empty() || target.positions.len() == vcount,
+                "morph target positions length mismatch"
+            );
+            ensure!(
+                target.normals.is_empty() || target.normals.len() == vcount,
+                "morph target normals length mismatch"
+            );
+            ensure!(
+                target
+                    .positions
+                    .iter()
+                    .chain(&target.normals)
+                    .flatten()
+                    .all(|v| v.is_finite()),
+                "non-finite morph target delta"
+            );
+        }
+        Ok(())
+    }
+
+    /// Evaluate morph target weights directly into `geom.vertices`.
+    ///
+    /// # Errors
+    /// Rejects non-finite weights or mismatched vertex counts.
+    pub fn apply_weights(&mut self, geom: &mut Geometry, weights: &[f32]) -> Result<()> {
+        ensure!(
+            weights.iter().all(|w| w.is_finite()),
+            "non-finite morph weights"
+        );
+        let vcount = geom.vertices.len();
+        ensure!(
+            self.base_positions.len() == vcount,
+            "morph base_positions length mismatch"
+        );
+        self.weights.clear();
+        self.weights.resize(self.targets.len(), 0.0);
+        let copy_len = weights.len().min(self.targets.len());
+        self.weights[..copy_len].copy_from_slice(&weights[..copy_len]);
+
+        let update_normals = self.base_normals.len() == vcount
+            && self.targets.iter().any(|t| t.normals.len() == vcount);
+
+        for (i, v) in geom.vertices.iter_mut().enumerate() {
+            v.position = self.base_positions[i];
+            if update_normals {
+                v.normal = self.base_normals[i];
+            }
+        }
+        for (target, &w) in self.targets.iter().zip(&self.weights) {
+            if w.abs() <= f32::EPSILON {
+                continue;
+            }
+            if target.positions.len() == vcount {
+                for (v, dp) in geom.vertices.iter_mut().zip(&target.positions) {
+                    v.position[0] += dp[0] * w;
+                    v.position[1] += dp[1] * w;
+                    v.position[2] += dp[2] * w;
+                }
+            }
+            if update_normals && target.normals.len() == vcount {
+                for (v, dn) in geom.vertices.iter_mut().zip(&target.normals) {
+                    v.normal[0] += dn[0] * w;
+                    v.normal[1] += dn[1] * w;
+                    v.normal[2] += dn[2] * w;
+                }
+            }
+        }
+        if update_normals {
+            for (i, v) in geom.vertices.iter_mut().enumerate() {
+                let n = Vec3::from_array(v.normal);
+                v.normal = if n.length_squared() > 1e-12 {
+                    n.normalize().to_array()
+                } else {
+                    self.base_normals[i]
+                };
+            }
         }
         Ok(())
     }
@@ -136,6 +708,8 @@ pub struct Scene {
     pub materials: Vec<Material>,
     pub instances: Vec<Instance>,
     pub warnings: Vec<String>,
+    pub environment: EnvironmentConfig,
+    pub morph_targets: Vec<MorphTargetMesh>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -192,7 +766,9 @@ impl Scene {
                 "invalid vertex count"
             );
             ensure!(
-                !g.indices.is_empty() && g.indices.len() <= 9_000_000 && g.indices.len() % 3 == 0,
+                !g.indices.is_empty()
+                    && g.indices.len() <= 9_000_000
+                    && g.indices.len().is_multiple_of(3),
                 "invalid triangle count"
             );
             ensure!(
@@ -224,7 +800,27 @@ impl Scene {
             );
             ensure!(affine(i.transform), "singular or invalid transform");
         }
+        self.environment.validate()?;
+        for morph in &self.morph_targets {
+            morph.validate(&self.geometries)?;
+        }
         Ok(())
+    }
+
+    /// Apply morph target weights to one [`Scene::morph_targets`] entry.
+    ///
+    /// # Errors
+    /// Rejects unknown morph entries, non-finite weights, or invalid geometry indices.
+    pub fn apply_morph_weights(&mut self, morph_index: usize, weights: &[f32]) -> Result<()> {
+        let morph = self
+            .morph_targets
+            .get_mut(morph_index)
+            .ok_or_else(|| anyhow::anyhow!("unknown morph target mesh"))?;
+        let geom = self
+            .geometries
+            .get_mut(morph.geometry)
+            .ok_or_else(|| anyhow::anyhow!("invalid morph target geometry index"))?;
+        morph.apply_weights(geom, weights)
     }
 
     /// The local AABBs are transformed using the absolute linear transform,
@@ -323,5 +919,218 @@ mod tests {
         for m in cases {
             assert_eq!(affine(m), reference(m), "mismatch on {m:?}");
         }
+    }
+
+    #[test]
+    fn material_physical_defaults_and_validation() {
+        let def = Material::default();
+        assert!(!def.has_physical());
+        def.validate(0).unwrap();
+
+        let partial: Material = serde_json::from_str(r#"{"clearcoat": 0.75}"#).unwrap();
+        assert!(partial.has_physical());
+        assert!((partial.clearcoat - 0.75).abs() < 1e-6);
+        assert!((partial.clearcoat_roughness - 0.1).abs() < 1e-6);
+        assert!((partial.ior - 1.5).abs() < 1e-6);
+        assert!((partial.occlusion_strength - 1.0).abs() < 1e-6);
+        partial.validate(0).unwrap();
+
+        assert!(
+            Material {
+                clearcoat: 1.2,
+                ..Material::default()
+            }
+            .validate(0)
+            .is_err()
+        );
+        assert!(
+            Material {
+                clearcoat_roughness: 0.01,
+                ..Material::default()
+            }
+            .validate(0)
+            .is_err()
+        );
+        assert!(
+            Material {
+                sheen_color: [-0.1, 0.0, 0.0],
+                ..Material::default()
+            }
+            .validate(0)
+            .is_err()
+        );
+        assert!(
+            Material {
+                sheen_roughness: f32::NAN,
+                ..Material::default()
+            }
+            .validate(0)
+            .is_err()
+        );
+        assert!(
+            Material {
+                transmission: -0.01,
+                ..Material::default()
+            }
+            .validate(0)
+            .is_err()
+        );
+        assert!(
+            Material {
+                ior: 0.9,
+                ..Material::default()
+            }
+            .validate(0)
+            .is_err()
+        );
+        assert!(
+            Material {
+                iridescence: 2.0,
+                ..Material::default()
+            }
+            .validate(0)
+            .is_err()
+        );
+
+        let occluded = Material {
+            occlusion: Some(TextureRef {
+                texture: 0,
+                ..TextureRef::default()
+            }),
+            ..Material::default()
+        };
+        assert!(occluded.has_physical());
+        assert!(occluded.validate(0).is_err());
+        occluded.validate(1).unwrap();
+    }
+
+    #[test]
+    fn environment_and_lights_validate_and_roundtrip_json() {
+        let env = EnvironmentConfig::default();
+        assert!(env.is_legacy_default());
+        assert!(!env.needs_finish_pro());
+        env.validate().unwrap();
+
+        let dir = SceneLight::directional([-1.0, -2.0, -1.0], [1.0, 0.95, 0.9], 2.5);
+        assert!((Vec3::from_array(dir.direction).length() - 1.0).abs() < 1e-5);
+        dir.validate().unwrap();
+
+        let pt = SceneLight::point([1.0, 2.0, 3.0], [0.2, 0.8, 1.0], 5.0, 12.0);
+        pt.validate().unwrap();
+
+        let spot = SceneLight::spot(
+            [0.0, 5.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [1.0, 0.6, 0.2],
+            8.0,
+            20.0,
+            0.25,
+            0.5,
+        );
+        spot.validate().unwrap();
+
+        let custom = EnvironmentConfig {
+            lights: vec![dir, pt, spot],
+            ambient_sky: [0.2, 0.3, 0.5],
+            ambient_ground: [0.1, 0.08, 0.06],
+            ambient_intensity: 0.4,
+            ibl_intensity: 1.0,
+            ibl_preset: IBL_SKY,
+            fog_mode: FogMode::Exp2,
+            fog_density: 0.03,
+            sky_mode: SkyMode::Atmospheric,
+            bloom_intensity: 0.5,
+            tonemap: TonemapMode::AgX,
+            exposure: 1.15,
+            vignette: 0.2,
+            chromatic_aberration: 0.002,
+            ..EnvironmentConfig::default()
+        };
+        assert!(!custom.is_legacy_default());
+        assert!(custom.needs_finish_pro());
+        custom.validate().unwrap();
+
+        let json = serde_json::to_string(&custom).unwrap();
+        let decoded: EnvironmentConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, custom);
+
+        // Verify alias acceptance for JS / Pipe callers.
+        let alias_json = r#"{"fog_mode":"Linear","sky_mode":"night","tonemap":"AgX","lights":[{"kind":"Spot","position":[0,3,0],"direction":[0,-1,0],"range":10,"inner_cone":0.2,"outer_cone":0.4}]}"#;
+        let parsed: EnvironmentConfig = serde_json::from_str(alias_json).unwrap();
+        assert_eq!(parsed.fog_mode, FogMode::Linear);
+        assert_eq!(parsed.sky_mode, SkyMode::NightStars);
+        assert_eq!(parsed.tonemap, TonemapMode::AgX);
+        assert_eq!(parsed.lights[0].kind, LightKind::Spot);
+        parsed.validate().unwrap();
+
+        // Reject > 16 lights, negative exposure, inverted cone angles.
+        assert!(
+            EnvironmentConfig {
+                lights: vec![pt; MAX_SCENE_LIGHTS + 1],
+                ..EnvironmentConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            EnvironmentConfig {
+                exposure: -0.5,
+                ..EnvironmentConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+
+        let bad_spot = SceneLight::spot(
+            [0.0, 2.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [1.0; 3],
+            1.0,
+            10.0,
+            0.6,
+            0.4,
+        );
+        assert!(bad_spot.validate().is_err());
+    }
+
+    #[test]
+    fn morph_targets_apply_and_return_to_rest() {
+        let mut geom = Geometry {
+            vertices: vec![
+                Vertex {
+                    position: [0.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [0.0; 2],
+                    color: [1.0; 4],
+                },
+                Vertex {
+                    position: [1.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [0.0; 2],
+                    color: [1.0; 4],
+                },
+                Vertex {
+                    position: [0.0, 0.0, 1.0],
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [0.0; 2],
+                    color: [1.0; 4],
+                },
+            ],
+            indices: vec![0, 1, 2],
+        };
+        let mut morph = MorphTargetMesh {
+            geometry: 0,
+            base_positions: geom.vertices.iter().map(|v| v.position).collect(),
+            base_normals: geom.vertices.iter().map(|v| v.normal).collect(),
+            targets: vec![MorphTarget {
+                positions: vec![[0.0, 2.0, 0.0]; 3],
+                normals: Vec::new(),
+            }],
+            weights: vec![0.0],
+        };
+        morph.apply_weights(&mut geom, &[0.5]).unwrap();
+        assert!((geom.vertices[0].position[1] - 1.0).abs() < 1e-6);
+        morph.apply_weights(&mut geom, &[0.0]).unwrap();
+        assert!(geom.vertices[0].position[1].abs() < 1e-6);
     }
 }

@@ -10,16 +10,17 @@ pub(crate) mod plan;
 pub(crate) mod webgl;
 #[cfg(all(target_arch = "wasm32", feature = "webgl"))]
 mod webgl_shaders;
-use pipelines::{Kind, Pipelines};
+use pipelines::{Kind, Pipelines, PostPipelines};
 mod resources;
 mod skin;
-use crate::{Armillary, Bounds, Material, Scene, Vertex};
+use crate::{Armillary, Bounds, EnvironmentConfig, FogMode, LightKind, Material, Scene, Vertex};
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use plan::{Plan, Pose};
 use resources::{
-    Mesh, Surfaces, bind, image_view, layout, sampler_entry, texture_entry, uniform, uniform_entry,
+    EnvBlock, Mesh, Surfaces, bind, black_view, image_view, layout, sampler_entry, texture_entry,
+    uniform, uniform_entry, uniform_entry_at,
 };
 use wgpu::{self as gpu, BindingResource as Binding, TextureFormat as Format};
 
@@ -137,15 +138,84 @@ impl Frame {
     }
 }
 
+struct BloomTargets {
+    extract_view: gpu::TextureView,
+    extract_group: gpu::BindGroup,
+    quarter_view: gpu::TextureView,
+    quarter_group: gpu::BindGroup,
+    upsample_view: gpu::TextureView,
+    post_with_bloom: gpu::BindGroup,
+}
+impl BloomTargets {
+    fn new(
+        d: &gpu::Device,
+        size: [u32; 2],
+        color: Format,
+        post_layout: &gpu::BindGroupLayout,
+        resolved: &gpu::TextureView,
+        sampler: &gpu::Sampler,
+        black: &gpu::TextureView,
+    ) -> Self {
+        let half = [(size[0] / 2).max(1), (size[1] / 2).max(1)];
+        let quarter = [(size[0] / 4).max(1), (size[1] / 4).max(1)];
+        let extract_view = image_view(d, half, color, 1, true);
+        let quarter_view = image_view(d, quarter, color, 1, true);
+        let upsample_view = image_view(d, half, color, 1, true);
+        let extract_group = bind(
+            d,
+            post_layout,
+            &[
+                Binding::TextureView(&extract_view),
+                Binding::Sampler(sampler),
+                Binding::TextureView(black),
+            ],
+        );
+        let quarter_group = bind(
+            d,
+            post_layout,
+            &[
+                Binding::TextureView(&quarter_view),
+                Binding::Sampler(sampler),
+                Binding::TextureView(black),
+            ],
+        );
+        let post_with_bloom = bind(
+            d,
+            post_layout,
+            &[
+                Binding::TextureView(resolved),
+                Binding::Sampler(sampler),
+                Binding::TextureView(&upsample_view),
+            ],
+        );
+        Self {
+            extract_view,
+            extract_group,
+            quarter_view,
+            quarter_group,
+            upsample_view,
+            post_with_bloom,
+        }
+    }
+}
+
 struct Targets {
     size: [u32; 2],
     depth: gpu::TextureView,
     msaa: gpu::TextureView,
     resolved: gpu::TextureView,
+    sampler: gpu::Sampler,
     post: gpu::BindGroup,
+    bloom: Option<BloomTargets>,
 }
 impl Targets {
-    fn new(d: &gpu::Device, size: [u32; 2], color: Format, layout: &gpu::BindGroupLayout) -> Self {
+    fn new(
+        d: &gpu::Device,
+        size: [u32; 2],
+        color: Format,
+        post_layout: &gpu::BindGroupLayout,
+        black: &gpu::TextureView,
+    ) -> Self {
         let resolved = image_view(d, size, color, 1, true);
         let sampler = d.create_sampler(&gpu::SamplerDescriptor {
             mag_filter: gpu::FilterMode::Linear,
@@ -154,15 +224,41 @@ impl Targets {
         });
         let post = bind(
             d,
-            layout,
-            &[Binding::TextureView(&resolved), Binding::Sampler(&sampler)],
+            post_layout,
+            &[
+                Binding::TextureView(&resolved),
+                Binding::Sampler(&sampler),
+                Binding::TextureView(black),
+            ],
         );
         Self {
             size,
             depth: image_view(d, size, DEPTH, 4, false),
             msaa: image_view(d, size, color, 4, false),
             resolved,
+            sampler,
             post,
+            bloom: None,
+        }
+    }
+
+    fn ensure_bloom(
+        &mut self,
+        d: &gpu::Device,
+        color: Format,
+        post_layout: &gpu::BindGroupLayout,
+        black: &gpu::TextureView,
+    ) {
+        if self.bloom.is_none() {
+            self.bloom = Some(BloomTargets::new(
+                d,
+                self.size,
+                color,
+                post_layout,
+                &self.resolved,
+                &self.sampler,
+                black,
+            ));
         }
     }
 }
@@ -238,7 +334,10 @@ pub struct Renderer {
     device: gpu::Device,
     queue: gpu::Queue,
     frame: gpu::Buffer,
+    env_buf: gpu::Buffer,
     camera: gpu::BindGroup,
+    env_group: gpu::BindGroup,
+    black_tex: gpu::TextureView,
     mat_layout: resources::MaterialLayout,
     post_layout: gpu::BindGroupLayout,
     shadow_map: gpu::TextureView,
@@ -246,7 +345,7 @@ pub struct Renderer {
     skinned_globals: gpu::BindGroupLayout,
     regular: Pipelines,
     skinned: Pipelines,
-    post: gpu::RenderPipeline,
+    post: PostPipelines,
     color: Format,
     srgb: bool,
     targets: Targets,
@@ -266,11 +365,22 @@ impl Renderer {
         let d = &device;
         check_size(d.limits().max_texture_dimension_2d, size)?;
         let frame = uniform(d, size_of::<Frame>());
+        let env_buf = uniform(d, size_of::<EnvBlock>());
         let globals = layout(d, &[uniform_entry()]);
         let camera = bind(d, &globals, &[frame.as_entire_binding()]);
+        let env_layout = layout(d, &[uniform_entry()]);
+        let env_group = bind(d, &env_layout, &[env_buf.as_entire_binding()]);
+        let black_tex = black_view(d, &queue);
         let mat_layout = resources::material_layout(d);
         let content = Resident::new(d, &queue, &mat_layout, scene)?;
-        let shadow_layout = layout(d, &[texture_entry(0, true), sampler_entry(1, true)]);
+        let shadow_layout = layout(
+            d,
+            &[
+                texture_entry(0, true),
+                sampler_entry(1, true),
+                uniform_entry_at(2, gpu::ShaderStages::VERTEX_FRAGMENT),
+            ],
+        );
         let shadow_map = image_view(d, [SHADOW; 2], DEPTH, 1, true);
         let sampler = d.create_sampler(&gpu::SamplerDescriptor {
             compare: Some(gpu::CompareFunction::LessEqual),
@@ -284,9 +394,17 @@ impl Renderer {
             &[
                 Binding::TextureView(&shadow_map),
                 Binding::Sampler(&sampler),
+                env_buf.as_entire_binding(),
             ],
         );
-        let post_layout = layout(d, &[texture_entry(0, false), sampler_entry(1, false)]);
+        let post_layout = layout(
+            d,
+            &[
+                texture_entry(0, false),
+                sampler_entry(1, false),
+                texture_entry(2, false),
+            ],
+        );
         let skinned_globals = resources::skin_layout(d);
         let shader = d.create_shader_module(gpu::include_wgsl!("scene.wgsl"));
         // Float render targets require an optional extension on WebGL 2.
@@ -313,13 +431,16 @@ impl Renderer {
             color,
             true,
         );
-        let post = pipelines::post(d, &globals, &post_layout, format, color);
-        let targets = Targets::new(d, size, color, &post_layout);
+        let post = PostPipelines::new(d, &globals, &post_layout, &env_layout, format, color);
+        let targets = Targets::new(d, size, color, &post_layout, &black_tex);
         Ok(Self {
             device,
             queue,
             frame,
+            env_buf,
             camera,
+            env_group,
+            black_tex,
             mat_layout,
             post_layout,
             shadow_map,
@@ -353,8 +474,25 @@ impl Renderer {
     pub fn scene(&self) -> &Scene {
         &self.content.scene
     }
+    /// Flush any deferred single-model transforms into `scene.instances` and return `&Scene`.
+    pub fn synced_scene(&mut self) -> &Scene {
+        let c = &mut self.content;
+        c.plan.sync_single_models_to_scene(&mut c.scene);
+        &c.scene
+    }
     pub fn animation(&mut self, anim: Armillary) {
         self.content.animation = Some(anim);
+    }
+    /// Replace lighting, analytic IBL, fog, sky, bloom, and tonemapping settings
+    /// without recompiling shaders or rebuilding scene resources.
+    ///
+    /// # Errors
+    /// Rejects invalid environment parameters or more than 16 dynamic lights.
+    pub fn set_environment(&mut self, env: EnvironmentConfig) -> Result<()> {
+        env.validate()?;
+        self.content.scene.environment = env;
+        self.content.previous = None;
+        Ok(())
     }
     /// # Errors
     /// Validation failure leaves the resident scene intact.
@@ -367,10 +505,10 @@ impl Renderer {
     /// # Errors
     /// Invalid or empty scenes leave the current world mounted.
     pub fn mount(&mut self, world: crate::World) -> Result<()> {
-        self.content =
-            Resident::new_validated(&self.device, &self.queue, &self.mat_layout, world.scene)?;
+        let (scene, actors) = world.into_parts();
+        self.content = Resident::new_validated(&self.device, &self.queue, &self.mat_layout, scene)?;
         let c = &mut self.content;
-        c.actors = world.actors;
+        c.actors = actors;
         c.skins = skin::Skins::new(
             &self.device,
             &self.queue,
@@ -394,6 +532,7 @@ impl Renderer {
     /// Rejects unknown actor indices and invalid transforms.
     pub fn move_actor(&mut self, id: usize, root: Mat4) -> Result<()> {
         let c = &mut self.content;
+        c.plan.sync_single_models_to_scene(&mut c.scene);
         c.actors
             .get_mut(id)
             .context("unknown actor")?
@@ -407,6 +546,7 @@ impl Renderer {
     /// Requires a mounted character and valid local rotations.
     pub fn pose_actor(&mut self, id: usize, rotations: &[f32]) -> Result<()> {
         let c = &mut self.content;
+        c.plan.sync_single_models_to_scene(&mut c.scene);
         let actor = c.actors.get_mut(id).context("unknown actor")?;
         if c.skins.active(id) {
             actor.stage_pose_gpu(&mut c.scene, rotations)?;
@@ -434,12 +574,41 @@ impl Renderer {
         }
         Ok(())
     }
+    /// Evaluate glTF 2.0 morph target weights on actor `id` and upload modified vertex buffers.
+    ///
+    /// # Errors
+    /// Rejects unknown actors, non-finite weights, or actors without morph targets.
+    pub fn set_morph_weights(&mut self, id: usize, weights: &[f32]) -> Result<()> {
+        let c = &mut self.content;
+        let touched = c
+            .actors
+            .get_mut(id)
+            .context("unknown actor")?
+            .set_morph_weights(&mut c.scene, weights)?;
+        for geom in touched {
+            let target = &c.scene.geometries[geom];
+            let mesh = &mut c.meshes[geom];
+            mesh.restore_indices(&self.device, target);
+            self.queue
+                .write_buffer(&mesh.vertices, 0, bytemuck::cast_slice(&target.vertices));
+            c.plan.update_bound(geom, target.bounds());
+        }
+        c.previous = None;
+        Ok(())
+    }
     /// # Errors
     /// Rejects empty or oversized targets.
     pub fn resize(&mut self, size: [u32; 2]) -> Result<()> {
         check_size(self.device.limits().max_texture_dimension_2d, size)?;
         if size != self.targets.size {
-            self.targets = Targets::new(&self.device, size, self.color, &self.post_layout);
+            self.targets = Targets::new(
+                &self.device,
+                size,
+                self.color,
+                &self.post_layout,
+                &self.black_tex,
+            );
+            self.content.previous = None;
         }
         Ok(())
     }
@@ -457,7 +626,11 @@ impl Renderer {
         let c = &mut self.content;
         ensure!(index < c.scene.materials.len(), "material out of range");
         material.validate(c.scene.textures.len())?;
-        let changed = material.blend != c.scene.materials[index].blend;
+        let old = &c.scene.materials[index];
+        let changed = material.blend != old.blend
+            || material.unlit != old.unlit
+            || material.double_sided != old.double_sided
+            || (material.alpha_cutoff > 0.) != (old.alpha_cutoff > 0.);
         let group = c.surfaces.make(
             &self.device,
             &self.queue,
@@ -469,6 +642,7 @@ impl Renderer {
         c.scene.materials[index] = material;
         c.previous = None;
         if changed {
+            c.plan.sync_single_models_to_scene(&mut c.scene);
             c.plan = Plan::new(
                 &c.scene,
                 c.scene
@@ -483,6 +657,99 @@ impl Renderer {
         }
         Ok(())
     }
+    /// Patch physical PBR parameters on an existing material and re-upload its uniform buffer.
+    ///
+    /// # Errors
+    /// Rejects out-of-range material handles or invalid physical parameter values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_material_physical(
+        &mut self,
+        index: usize,
+        clearcoat: f32,
+        clearcoat_roughness: f32,
+        sheen_color: [f32; 3],
+        sheen_roughness: f32,
+        transmission: f32,
+        ior: f32,
+        iridescence: f32,
+    ) -> Result<()> {
+        let mut material = self
+            .content
+            .scene
+            .materials
+            .get(index)
+            .context("material out of range")?
+            .clone();
+        material.clearcoat = clearcoat;
+        material.clearcoat_roughness = clearcoat_roughness;
+        material.sheen_color = sheen_color;
+        material.sheen_roughness = sheen_roughness;
+        material.transmission = transmission;
+        material.ior = ior;
+        material.iridescence = iridescence;
+        self.set_material(index, material)
+    }
+    /// Update a single geometry's vertex buffer and bounds in place without
+    /// rebuilding unrelated meshes or skins.
+    ///
+    /// # Errors
+    /// Rejects out-of-range geometry handles, mismatched vertex counts, or non-finite values.
+    pub fn update_geometry_vertices(&mut self, geom: usize, vertices: &[Vertex]) -> Result<()> {
+        let c = &mut self.content;
+        let target = c
+            .scene
+            .geometries
+            .get_mut(geom)
+            .context("geometry out of range")?;
+        ensure!(
+            vertices.len() == target.vertices.len()
+                && bytemuck::cast_slice::<Vertex, f32>(vertices)
+                    .iter()
+                    .all(|v| v.is_finite()),
+            "invalid vertex stream"
+        );
+        let mesh = &mut c.meshes[geom];
+        mesh.restore_indices(&self.device, target);
+        mesh.white = vertices
+            .iter()
+            .all(|v| v.color.map(f32::to_bits) == [1f32.to_bits(); 4]);
+        target.vertices.copy_from_slice(vertices);
+        self.queue
+            .write_buffer(&mesh.vertices, 0, bytemuck::cast_slice(vertices));
+        c.plan.update_bound(geom, target.bounds());
+        c.previous = None;
+        Ok(())
+    }
+    #[allow(dead_code)]
+    pub(crate) fn single_models_staging_mut(&mut self, count: usize) -> Option<&mut [f32]> {
+        self.content.plan.single_models_staging_mut(count)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn commit_single_models_in_place(&mut self, count: usize) -> Result<()> {
+        let c = &mut self.content;
+        let changed = c.plan.update_single_models_in_place(count)?;
+        c.animation = None;
+        if changed {
+            c.previous = None;
+            c.skins.independent = true;
+        }
+        Ok(())
+    }
+    #[allow(dead_code)]
+    pub(crate) fn single_trs_staging_mut(&mut self, count: usize) -> Option<&mut [f32]> {
+        self.content.plan.single_trs_staging_mut(count)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn commit_single_trs_in_place(&mut self, count: usize) -> Result<()> {
+        let c = &mut self.content;
+        let changed = c.plan.update_single_models_from_trs(count)?;
+        c.animation = None;
+        if changed {
+            c.previous = None;
+            c.skins.independent = true;
+        }
+        Ok(())
+    }
     /// Bulk transform updates do not rebuild geometry or material resources.
     /// # Errors
     /// Requires one finite, invertible affine matrix per instance.
@@ -493,6 +760,15 @@ impl Renderer {
             "invalid matrix count"
         );
         let raw_mats: &[[f32; 16]] = bytemuck::cast_slice(matrices);
+        if c.plan.single_opaque_info().is_some() {
+            let changed = c.plan.update_single_models_validated(raw_mats)?;
+            c.animation = None;
+            if changed {
+                c.previous = None;
+                c.skins.independent = true;
+            }
+            return Ok(());
+        }
         let mut first_diff = None;
         let mut all_changed_front = true;
         for (idx, (instance, raw)) in c.scene.instances.iter().zip(raw_mats).enumerate() {
@@ -553,6 +829,7 @@ impl Renderer {
             self.queue
                 .write_buffer(&m.vertices, 0, bytemuck::cast_slice(new));
         }
+        c.plan.sync_single_models_to_scene(&mut c.scene);
         c.plan.refresh_bounds(&c.scene);
         c.previous = None;
         Ok(())
@@ -564,6 +841,7 @@ impl Renderer {
     pub fn pose(&mut self, rig: &mut crate::Rig, rotations: &[f32]) -> Result<()> {
         let c = &mut self.content;
         ensure!(c.skins.bytes == 0, "use pose_actor for a mounted GPU rig");
+        c.plan.sync_single_models_to_scene(&mut c.scene);
         rig.pose(&mut c.scene, rotations)?;
         for id in rig.skinned_geometries() {
             self.queue.write_buffer(
@@ -590,9 +868,16 @@ impl Renderer {
         seconds: f32,
         view: Option<View>,
     ) {
+        let has_bloom = self.content.scene.environment.bloom_intensity > 0.0;
+        if has_bloom {
+            self.targets
+                .ensure_bloom(&self.device, self.color, &self.post_layout, &self.black_tex);
+        }
         let t = &self.targets;
         let c = &mut self.content;
+        let has_fog = c.scene.environment.fog_mode != FogMode::None;
         if let Some(motion) = &c.animation {
+            c.plan.sync_single_models_to_scene(&mut c.scene);
             motion.pose(&mut c.scene, seconds);
             c.plan.invalidate_scene_bounds();
             c.previous = None;
@@ -610,36 +895,80 @@ impl Renderer {
             frame.view_proj = view.view_projection().to_cols_array_2d();
             frame.eye[..3].copy_from_slice(&view.eye().to_array());
         }
+        if let Some(dir_light) = c
+            .scene
+            .environment
+            .lights
+            .iter()
+            .find(|l| l.kind == LightKind::Directional)
+        {
+            let sun = -Vec3::from_array(dir_light.normalized_direction());
+            let up = if sun.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+            let radius = c.extent.half.length().max(0.0001);
+            let light_proj =
+                Mat4::orthographic_rh(
+                    -radius,
+                    radius,
+                    -radius,
+                    radius,
+                    0.01 * radius,
+                    4.0 * radius,
+                ) * Mat4::look_at_rh(c.extent.center + sun * radius * 2., c.extent.center, up);
+            frame.light_proj = light_proj.to_cols_array_2d();
+            frame.sun = sun.extend(f32::from(camera.wireframe)).to_array();
+        }
         // A static view can reuse the previous draw list, uniforms and shadow map.
         // The color pass still runs for every new surface texture.
         let changed = c.previous != Some(frame);
         let mut need_shadow = false;
         if changed {
+            c.plan.sync_single_models_to_scene(&mut c.scene);
             c.skins
                 .flush_poses(&mut c.actors, &mut c.scene, &mut c.plan);
             let vp = Mat4::from_cols_array_2d(&frame.view_proj);
             let eye = Vec3::new(frame.eye[0], frame.eye[1], frame.eye[2]);
-            let skip_poses = if !camera.wireframe && camera.light != 3 && !c.skins.independent {
-                c.projected_geoms.as_slice()
-            } else {
-                &[]
-            };
-            c.plan
-                .collect_with_options(&c.scene, vp, eye, skip_poses, camera.light == 3);
-            need_shadow = !camera.wireframe && (camera.light == 3 || c.plan.has_lit);
+            let skip_poses =
+                if !camera.wireframe && camera.light != 3 && !c.skins.independent && !has_fog {
+                    c.projected_geoms.as_slice()
+                } else {
+                    &[]
+                };
+            c.plan.collect_with_options(
+                &c.scene,
+                vp,
+                eye,
+                skip_poses,
+                camera.light == 3 || has_fog,
+            );
+            let has_dir_shadow = c.scene.environment.lights.is_empty()
+                || c.scene
+                    .environment
+                    .lights
+                    .iter()
+                    .any(|l| l.kind == LightKind::Directional);
+            need_shadow =
+                !camera.wireframe && (camera.light == 3 || (has_dir_shadow && c.plan.has_lit));
+            let env_block = EnvBlock::from_env(&c.scene.environment, vp, has_bloom);
             self.queue
                 .write_buffer(&self.frame, 0, bytemuck::bytes_of(&frame));
+            self.queue
+                .write_buffer(&self.env_buf, 0, bytemuck::bytes_of(&env_block));
             if c.plan.need_poses {
                 self.queue
                     .write_buffer(&c.poses, 0, bytemuck::cast_slice(&c.plan.poses));
             }
+            let skin_cam = if has_fog {
+                Camera { light: 3, ..camera }
+            } else {
+                camera
+            };
             c.skins.upload_visible(
                 &self.queue,
                 &c.actors,
                 &c.scene,
                 &c.meshes,
                 &c.plan,
-                camera,
+                skin_cam,
                 vp,
                 need_shadow,
             );
@@ -698,13 +1027,14 @@ impl Renderer {
                 } else {
                     &self.regular
                 };
-                let kind = Kind::choose(
+                let kind = Kind::choose_with_fog(
                     m,
                     camera,
                     shadow,
                     mesh,
                     batch.front,
                     is_skinned && !c.skins.independent,
+                    has_fog,
                 );
                 let project = kind.projected();
                 if bound_pipeline != Some((is_skinned, kind)) {
@@ -764,6 +1094,20 @@ impl Renderer {
                 pass.draw_indexed(0..count, 0, 0..batch.range.end - batch.range.start);
             }
         }
+        let finish_group = if has_bloom && let Some(bloom) = &t.bloom {
+            encode_bloom_passes(
+                &self.device,
+                &mut encoder,
+                &self.post,
+                &self.camera,
+                &self.env_group,
+                &t.post,
+                bloom,
+            );
+            &bloom.post_with_bloom
+        } else {
+            &t.post
+        };
         {
             let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("studio finish"),
@@ -778,13 +1122,81 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.post);
+            pass.set_pipeline(self.post.finish());
             pass.set_bind_group(0, &self.camera, &[]);
-            pass.set_bind_group(1, &t.post, &[]);
+            pass.set_bind_group(1, finish_group, &[]);
+            pass.set_bind_group(2, &self.env_group, &[]);
             pass.draw(0..3, 0..1);
         }
         self.queue.submit([encoder.finish()]);
     }
+}
+
+fn run_fullscreen(
+    encoder: &mut gpu::CommandEncoder,
+    label: &str,
+    target: &gpu::TextureView,
+    pipeline: &gpu::RenderPipeline,
+    camera: &gpu::BindGroup,
+    image: &gpu::BindGroup,
+    env_group: &gpu::BindGroup,
+) {
+    let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(gpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: gpu::Operations {
+                load: gpu::LoadOp::Clear(gpu::Color::TRANSPARENT),
+                store: gpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, camera, &[]);
+    pass.set_bind_group(1, image, &[]);
+    pass.set_bind_group(2, env_group, &[]);
+    pass.draw(0..3, 0..1);
+}
+
+fn encode_bloom_passes(
+    d: &gpu::Device,
+    encoder: &mut gpu::CommandEncoder,
+    post: &PostPipelines,
+    camera: &gpu::BindGroup,
+    env_group: &gpu::BindGroup,
+    scene_group: &gpu::BindGroup,
+    bloom: &BloomTargets,
+) {
+    run_fullscreen(
+        encoder,
+        "bloom extract",
+        &bloom.extract_view,
+        post.bloom_extract(d),
+        camera,
+        scene_group,
+        env_group,
+    );
+    run_fullscreen(
+        encoder,
+        "bloom down",
+        &bloom.quarter_view,
+        post.bloom_down(d),
+        camera,
+        &bloom.extract_group,
+        env_group,
+    );
+    run_fullscreen(
+        encoder,
+        "bloom up",
+        &bloom.upsample_view,
+        post.bloom_up(d),
+        camera,
+        &bloom.quarter_group,
+        env_group,
+    );
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Group0 {

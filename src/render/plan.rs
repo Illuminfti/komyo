@@ -2,7 +2,14 @@
 use crate::{Bounds, Scene};
 use anyhow::{bail, ensure};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3, Vec4};
+use glam::{EulerRot, Mat4, Vec3, Vec4};
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use std::arch::wasm32::{
+    f32x4, f32x4_abs, f32x4_add, f32x4_extract_lane, f32x4_mul, f32x4_nearest, f32x4_neg,
+    f32x4_pmax, f32x4_pmin, f32x4_splat, f32x4_sub, i32x4_add, i32x4_eq, i32x4_shl, i32x4_splat,
+    i32x4_trunc_sat_f32x4, u32x4_extract_lane, u32x4_max, u32x4_shuffle, u32x4_splat, v128,
+    v128_and, v128_bitselect, v128_or, v128_xor,
+};
 use std::ops::Range;
 
 /// Fast bitwise affine validation returning `(is_valid, has_positive_det)`.
@@ -98,6 +105,7 @@ pub(crate) struct Plan {
     single_scene_bounds: Option<Bounds>,
     single_all_front: Option<bool>,
     single_models_back: Vec<Mat4>,
+    single_trs: Vec<f32>,
     all_white: Option<bool>,
     pub single_models: Vec<Mat4>,
     pub single_models_dirty_scene: bool,
@@ -147,6 +155,7 @@ impl Plan {
             single_scene_bounds: None,
             single_all_front: None,
             single_models_back: Vec::new(),
+            single_trs: Vec::new(),
             all_white: None,
             single_models,
             single_models_dirty_scene: false,
@@ -226,6 +235,112 @@ impl Plan {
         self.single_all_front = Some(all_front);
         self.single_models_dirty_scene = true;
     }
+    /// Return a mutable `f32` staging slice of length `count * 16` backed by
+    /// `single_models_back` when this plan is a `single_opaque_pair` with
+    /// `count == single_models.len()`. Callers can copy a JS `Float32Array`
+    /// straight into this slice and validate/commit in-place via
+    /// [`Self::update_single_models_in_place`] with zero extra buffer copy.
+    #[allow(dead_code)]
+    pub fn single_models_staging_mut(&mut self, count: usize) -> Option<&mut [f32]> {
+        self.single_opaque_pair?;
+        if count != self.single_models.len() {
+            return None;
+        }
+        if self.single_models_back.len() != count {
+            self.single_models_back.resize(count, Mat4::IDENTITY);
+        }
+        Some(bytemuck::cast_slice_mut::<Mat4, f32>(
+            &mut self.single_models_back,
+        ))
+    }
+    /// In-place atomic validate + world AABB computation over `single_models_back`
+    /// (populated via [`Self::single_models_staging_mut`]), swapping into
+    /// `single_models` in O(1) on change. Returns `Ok(false)` when unchanged,
+    /// `Ok(true)` when updated (`single_models_dirty_scene = true`), or `Err`
+    /// without mutating `single_models`.
+    ///
+    /// # Errors
+    /// Rejects non-finite, non-affine, or singular transforms atomically.
+    #[allow(dead_code)]
+    pub fn update_single_models_in_place(&mut self, count: usize) -> anyhow::Result<bool> {
+        let Some((geom, _)) = self.single_opaque_pair else {
+            bail!("not a single-opaque-pair plan");
+        };
+        ensure!(
+            count == self.single_models.len() && self.single_models_back.len() == count,
+            "invalid matrix count"
+        );
+        if count == 0 {
+            return Ok(false);
+        }
+        if bytemuck::cast_slice::<Mat4, u32>(&self.single_models)
+            == bytemuck::cast_slice::<Mat4, u32>(&self.single_models_back)
+        {
+            return Ok(false);
+        }
+        let raw_mats: &[[f32; 16]] = bytemuck::cast_slice(&self.single_models_back);
+        let (bounds, all_front) = validate_and_bounds_raw(raw_mats, self.bounds[geom])?;
+        std::mem::swap(&mut self.single_models, &mut self.single_models_back);
+        self.single_scene_bounds = Some(bounds);
+        self.single_all_front = Some(all_front);
+        self.single_models_dirty_scene = true;
+        Ok(true)
+    }
+    /// Return a mutable `f32` TRS staging slice of length `count * 9`
+    /// (`[tx, ty, tz, rx, ry, rz, sx, sy, sz]` per instance, XYZ Euler radians)
+    /// when this plan is a `single_opaque_pair` with `count == single_models.len()`.
+    /// Lazily initialized from `single_models` on first access so initial placements
+    /// and scales are preserved automatically.
+    #[allow(dead_code)]
+    pub fn single_trs_staging_mut(&mut self, count: usize) -> Option<&mut [f32]> {
+        self.single_opaque_pair?;
+        if count != self.single_models.len() {
+            return None;
+        }
+        let target_len = count.checked_mul(9)?;
+        if self.single_trs.len() != target_len {
+            self.single_trs.clear();
+            self.single_trs.reserve(target_len);
+            for &m in &self.single_models {
+                let (s, q, t) = m.to_scale_rotation_translation();
+                let (rx, ry, rz) = q.to_euler(EulerRot::XYZ);
+                self.single_trs
+                    .extend_from_slice(&[t.x, t.y, t.z, rx, ry, rz, s.x, s.y, s.z]);
+            }
+        }
+        Some(&mut self.single_trs)
+    }
+    /// Atomically validate and compose `single_trs` (`[tx, ty, tz, rx, ry, rz, sx, sy, sz]`
+    /// per instance, XYZ Euler radians) into `single_models` with fused world AABB
+    /// computation using 4-wide WASM SIMD128 trig and matrix composition.
+    ///
+    /// # Errors
+    /// Rejects non-finite, out-of-range, or zero/singular scale transforms atomically
+    /// without mutating `single_models`.
+    #[allow(dead_code)]
+    pub fn update_single_models_from_trs(&mut self, count: usize) -> anyhow::Result<bool> {
+        let Some((geom, _)) = self.single_opaque_pair else {
+            bail!("not a single-opaque-pair plan");
+        };
+        ensure!(
+            count == self.single_models.len() && self.single_trs.len() == count * 9,
+            "invalid TRS buffer count"
+        );
+        if count == 0 {
+            return Ok(false);
+        }
+        if self.single_models_back.len() != count {
+            self.single_models_back.resize(count, Mat4::IDENTITY);
+        }
+        let trs: &[[f32; 9]] = bytemuck::cast_slice(&self.single_trs);
+        let (bounds, all_front) =
+            compose_trs_to_models(trs, &mut self.single_models_back, self.bounds[geom])?;
+        std::mem::swap(&mut self.single_models, &mut self.single_models_back);
+        self.single_scene_bounds = Some(bounds);
+        self.single_all_front = Some(all_front);
+        self.single_models_dirty_scene = true;
+        Ok(true)
+    }
     /// Single-pass atomic validate + contiguous copy + world AABB computation for
     /// `single_opaque_pair` scenes. Returns `Ok(false)` via contiguous `memcmp` when
     /// unchanged, `Ok(true)` when updated (`single_models_dirty_scene = true`), or
@@ -245,71 +360,18 @@ impl Plan {
             raw_mats.len() == self.single_models.len(),
             "invalid matrix count"
         );
+        if raw_mats.is_empty() {
+            return Ok(false);
+        }
         if bytemuck::cast_slice::<Mat4, u32>(&self.single_models)
             == bytemuck::cast_slice::<[f32; 16], u32>(raw_mats)
         {
             return Ok(false);
         }
-        let geom_bounds = self.bounds[geom];
-        let zero_center = geom_bounds.center.to_array().iter().all(|&val| val == 0.);
-        let uniform_half = geom_bounds.half.x.to_bits() == geom_bounds.half.y.to_bits()
-            && geom_bounds.half.y.to_bits() == geom_bounds.half.z.to_bits();
-        let hx = Vec4::splat(geom_bounds.half.x);
-        let hy = Vec4::splat(geom_bounds.half.y);
-        let hz = Vec4::splat(geom_bounds.half.z);
-        self.single_models_back.clear();
-        if self.single_models_back.capacity() < raw_mats.len() {
-            self.single_models_back
-                .reserve(raw_mats.len() - self.single_models_back.capacity());
-        }
-        let mut min_v = Vec4::splat(f32::INFINITY);
-        let mut max_v = Vec4::splat(f32::NEG_INFINITY);
-        let mut all_front = true;
-        if zero_center && uniform_half {
-            for raw in raw_mats {
-                let (valid, front) = fast_affine_raw(raw);
-                ensure!(valid, "invalid matrix stream");
-                all_front &= front;
-                let model = Mat4::from_cols_array(raw);
-                let ext = (model.x_axis.abs() + model.y_axis.abs() + model.z_axis.abs()) * hx;
-                min_v = min_v.min(model.w_axis - ext);
-                max_v = max_v.max(model.w_axis + ext);
-                self.single_models_back.push(model);
-            }
-        } else if zero_center {
-            for raw in raw_mats {
-                let (valid, front) = fast_affine_raw(raw);
-                ensure!(valid, "invalid matrix stream");
-                all_front &= front;
-                let model = Mat4::from_cols_array(raw);
-                let ext =
-                    model.x_axis.abs() * hx + model.y_axis.abs() * hy + model.z_axis.abs() * hz;
-                min_v = min_v.min(model.w_axis - ext);
-                max_v = max_v.max(model.w_axis + ext);
-                self.single_models_back.push(model);
-            }
-        } else {
-            let local_center = geom_bounds.center;
-            for raw in raw_mats {
-                let (valid, front) = fast_affine_raw(raw);
-                ensure!(valid, "invalid matrix stream");
-                all_front &= front;
-                let model = Mat4::from_cols_array(raw);
-                let center = model.transform_point3(local_center).extend(1.);
-                let ext =
-                    model.x_axis.abs() * hx + model.y_axis.abs() * hy + model.z_axis.abs() * hz;
-                min_v = min_v.min(center - ext);
-                max_v = max_v.max(center + ext);
-                self.single_models_back.push(model);
-            }
-        }
-        std::mem::swap(&mut self.single_models, &mut self.single_models_back);
-        let world_min = min_v.truncate();
-        let world_max = max_v.truncate();
-        self.single_scene_bounds = Some(Bounds {
-            center: (world_min + world_max) * 0.5,
-            half: (world_max - world_min) * 0.5,
-        });
+        let (bounds, all_front) = validate_and_bounds_raw(raw_mats, self.bounds[geom])?;
+        bytemuck::cast_slice_mut::<Mat4, [f32; 16]>(&mut self.single_models)
+            .copy_from_slice(raw_mats);
+        self.single_scene_bounds = Some(bounds);
         self.single_all_front = Some(all_front);
         self.single_models_dirty_scene = true;
         Ok(true)
@@ -812,6 +874,613 @@ enum CompactMode {
     Mvp(Mat4),
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const MODE_ZERO_UNIFORM: u8 = 0;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const MODE_ZERO_NONUNIFORM: u8 = 1;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const MODE_GENERAL: u8 = 2;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const EXP_LIMIT_BITS: u32 = 1.0e7_f32.to_bits();
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const ONE_BITS: u32 = 1.0_f32.to_bits();
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+struct SimdBoundsAcc {
+    min_v: v128,
+    max_v: v128,
+    max_col012: v128,
+    max_col3: v128,
+    row3_w_diff: v128,
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn simd_step_matrix<const MODE: u8>(
+    raw: &[f32; 16],
+    half: [v128; 3],
+    center: [v128; 3],
+    one_w: v128,
+    acc: &mut SimdBoundsAcc,
+) -> v128 {
+    let col_x = f32x4(raw[0], raw[1], raw[2], raw[3]);
+    let col_y = f32x4(raw[4], raw[5], raw[6], raw[7]);
+    let col_z = f32x4(raw[8], raw[9], raw[10], raw[11]);
+    let col_w = f32x4(raw[12], raw[13], raw[14], raw[15]);
+    let abs_x = f32x4_abs(col_x);
+    let abs_y = f32x4_abs(col_y);
+    let abs_z = f32x4_abs(col_z);
+    let abs_w = f32x4_abs(col_w);
+    acc.max_col012 = u32x4_max(acc.max_col012, u32x4_max(u32x4_max(abs_x, abs_y), abs_z));
+    acc.max_col3 = u32x4_max(acc.max_col3, abs_w);
+    acc.row3_w_diff = v128_or(acc.row3_w_diff, v128_xor(col_w, one_w));
+    let ext = if MODE == MODE_ZERO_UNIFORM {
+        f32x4_mul(f32x4_add(f32x4_add(abs_x, abs_y), abs_z), half[0])
+    } else {
+        f32x4_add(
+            f32x4_add(f32x4_mul(abs_x, half[0]), f32x4_mul(abs_y, half[1])),
+            f32x4_mul(abs_z, half[2]),
+        )
+    };
+    let pos = if MODE == MODE_GENERAL {
+        f32x4_add(
+            f32x4_add(f32x4_mul(col_x, center[0]), f32x4_mul(col_y, center[1])),
+            f32x4_add(f32x4_mul(col_z, center[2]), col_w),
+        )
+    } else {
+        col_w
+    };
+    acc.min_v = f32x4_pmin(acc.min_v, f32x4_sub(pos, ext));
+    acc.max_v = f32x4_pmax(acc.max_v, f32x4_add(pos, ext));
+    // cross(col_y, col_z) in (z, x, y) lane order: col_y * col_z.yzx - col_y.yzx * col_z.
+    let rot_y = u32x4_shuffle::<1, 2, 0, 3>(col_y, col_y);
+    let rot_z = u32x4_shuffle::<1, 2, 0, 3>(col_z, col_z);
+    let cross_zxy = f32x4_sub(f32x4_mul(col_y, rot_z), f32x4_mul(rot_y, col_z));
+    let rot_x = u32x4_shuffle::<2, 0, 1, 3>(col_x, col_x);
+    f32x4_mul(rot_x, cross_zxy)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn simd_det4_from_prods(p0: v128, p1: v128, p2: v128, p3: v128) -> v128 {
+    let t0 = u32x4_shuffle::<0, 4, 1, 5>(p0, p1);
+    let t1 = u32x4_shuffle::<0, 4, 1, 5>(p2, p3);
+    let px = u32x4_shuffle::<0, 1, 4, 5>(t0, t1);
+    let py = u32x4_shuffle::<2, 3, 6, 7>(t0, t1);
+    let z0 = u32x4_shuffle::<2, 6, 2, 6>(p0, p1);
+    let z1 = u32x4_shuffle::<2, 6, 2, 6>(p2, p3);
+    let pz = u32x4_shuffle::<0, 1, 4, 5>(z0, z1);
+    f32x4_add(f32x4_add(px, py), pz)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn validate_and_bounds_simd_mode<const MODE: u8>(
+    raw_mats: &[[f32; 16]],
+    geom_bounds: Bounds,
+) -> Option<(Bounds, bool)> {
+    let half = [
+        f32x4_splat(geom_bounds.half.x),
+        f32x4_splat(geom_bounds.half.y),
+        f32x4_splat(geom_bounds.half.z),
+    ];
+    let center = [
+        f32x4_splat(geom_bounds.center.x),
+        f32x4_splat(geom_bounds.center.y),
+        f32x4_splat(geom_bounds.center.z),
+    ];
+    let one_w = u32x4_splat(ONE_BITS);
+    let mut acc = SimdBoundsAcc {
+        min_v: f32x4_splat(f32::INFINITY),
+        max_v: f32x4_splat(f32::NEG_INFINITY),
+        max_col012: u32x4_splat(0),
+        max_col3: u32x4_splat(0),
+        row3_w_diff: u32x4_splat(0),
+    };
+    let mut det_min = f32x4_splat(f32::INFINITY);
+    let mut det_abs_min = f32x4_splat(f32::INFINITY);
+    let mut det_abs_max = f32x4_splat(0.0);
+    let chunks = raw_mats.chunks_exact(4);
+    let rem = chunks.remainder();
+    for group in chunks {
+        let p0 = simd_step_matrix::<MODE>(&group[0], half, center, one_w, &mut acc);
+        let p1 = simd_step_matrix::<MODE>(&group[1], half, center, one_w, &mut acc);
+        let p2 = simd_step_matrix::<MODE>(&group[2], half, center, one_w, &mut acc);
+        let p3 = simd_step_matrix::<MODE>(&group[3], half, center, one_w, &mut acc);
+        let det4 = simd_det4_from_prods(p0, p1, p2, p3);
+        det_min = f32x4_pmin(det_min, det4);
+        let det4_abs = f32x4_abs(det4);
+        det_abs_min = f32x4_pmin(det_abs_min, det4_abs);
+        det_abs_max = f32x4_pmax(det_abs_max, det4_abs);
+    }
+    for raw in rem {
+        let prod = simd_step_matrix::<MODE>(raw, half, center, one_w, &mut acc);
+        let det = f32x4_extract_lane::<0>(prod)
+            + f32x4_extract_lane::<1>(prod)
+            + f32x4_extract_lane::<2>(prod);
+        let det_v = f32x4_splat(det);
+        det_min = f32x4_pmin(det_min, det_v);
+        let det_abs = f32x4_abs(det_v);
+        det_abs_min = f32x4_pmin(det_abs_min, det_abs);
+        det_abs_max = f32x4_pmax(det_abs_max, det_abs);
+    }
+    let w3_ok = u32x4_extract_lane::<3>(acc.row3_w_diff) == 0;
+    let row3_zero_ok = u32x4_extract_lane::<3>(acc.max_col012) == 0;
+    let max_xyz = u32x4_max(acc.max_col012, acc.max_col3);
+    let max_entry_bits = u32x4_extract_lane::<0>(max_xyz)
+        .max(u32x4_extract_lane::<1>(max_xyz))
+        .max(u32x4_extract_lane::<2>(max_xyz));
+    let min_abs = f32x4_extract_lane::<0>(det_abs_min)
+        .min(f32x4_extract_lane::<1>(det_abs_min))
+        .min(f32x4_extract_lane::<2>(det_abs_min))
+        .min(f32x4_extract_lane::<3>(det_abs_min));
+    let max_abs = f32x4_extract_lane::<0>(det_abs_max)
+        .max(f32x4_extract_lane::<1>(det_abs_max))
+        .max(f32x4_extract_lane::<2>(det_abs_max))
+        .max(f32x4_extract_lane::<3>(det_abs_max));
+    if !w3_ok
+        || !row3_zero_ok
+        || max_entry_bits >= EXP_LIMIT_BITS
+        || min_abs <= 1.0e-12
+        || max_abs >= 1.0e12
+    {
+        return None;
+    }
+    let min_signed = f32x4_extract_lane::<0>(det_min)
+        .min(f32x4_extract_lane::<1>(det_min))
+        .min(f32x4_extract_lane::<2>(det_min))
+        .min(f32x4_extract_lane::<3>(det_min));
+    let world_min = Vec3::new(
+        f32x4_extract_lane::<0>(acc.min_v),
+        f32x4_extract_lane::<1>(acc.min_v),
+        f32x4_extract_lane::<2>(acc.min_v),
+    );
+    let world_max = Vec3::new(
+        f32x4_extract_lane::<0>(acc.max_v),
+        f32x4_extract_lane::<1>(acc.max_v),
+        f32x4_extract_lane::<2>(acc.max_v),
+    );
+    if !world_min.is_finite() || !world_max.is_finite() {
+        return None;
+    }
+    Some((
+        Bounds {
+            center: (world_min + world_max) * 0.5,
+            half: (world_max - world_min) * 0.5,
+        },
+        min_signed > 0.0,
+    ))
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn validate_and_bounds_simd_fast(
+    raw_mats: &[[f32; 16]],
+    geom_bounds: Bounds,
+) -> Option<(Bounds, bool)> {
+    let zero_center = geom_bounds.center.to_array().iter().all(|&val| val == 0.);
+    let uniform_half = geom_bounds.half.x.to_bits() == geom_bounds.half.y.to_bits()
+        && geom_bounds.half.y.to_bits() == geom_bounds.half.z.to_bits();
+    if zero_center && uniform_half {
+        validate_and_bounds_simd_mode::<MODE_ZERO_UNIFORM>(raw_mats, geom_bounds)
+    } else if zero_center {
+        validate_and_bounds_simd_mode::<MODE_ZERO_NONUNIFORM>(raw_mats, geom_bounds)
+    } else {
+        validate_and_bounds_simd_mode::<MODE_GENERAL>(raw_mats, geom_bounds)
+    }
+}
+
+fn validate_and_bounds_scalar(
+    raw_mats: &[[f32; 16]],
+    geom_bounds: Bounds,
+) -> anyhow::Result<(Bounds, bool)> {
+    let zero_center = geom_bounds.center.to_array().iter().all(|&val| val == 0.);
+    let uniform_half = geom_bounds.half.x.to_bits() == geom_bounds.half.y.to_bits()
+        && geom_bounds.half.y.to_bits() == geom_bounds.half.z.to_bits();
+    let hx = Vec4::splat(geom_bounds.half.x);
+    let hy = Vec4::splat(geom_bounds.half.y);
+    let hz = Vec4::splat(geom_bounds.half.z);
+    let mut min_v = Vec4::splat(f32::INFINITY);
+    let mut max_v = Vec4::splat(f32::NEG_INFINITY);
+    let mut all_front = true;
+    if zero_center && uniform_half {
+        for raw in raw_mats {
+            let (valid, front) = fast_affine_raw(raw);
+            ensure!(valid, "invalid matrix stream");
+            all_front &= front;
+            let model = Mat4::from_cols_array(raw);
+            let ext = (model.x_axis.abs() + model.y_axis.abs() + model.z_axis.abs()) * hx;
+            min_v = min_v.min(model.w_axis - ext);
+            max_v = max_v.max(model.w_axis + ext);
+        }
+    } else if zero_center {
+        for raw in raw_mats {
+            let (valid, front) = fast_affine_raw(raw);
+            ensure!(valid, "invalid matrix stream");
+            all_front &= front;
+            let model = Mat4::from_cols_array(raw);
+            let ext = model.x_axis.abs() * hx + model.y_axis.abs() * hy + model.z_axis.abs() * hz;
+            min_v = min_v.min(model.w_axis - ext);
+            max_v = max_v.max(model.w_axis + ext);
+        }
+    } else {
+        let local_center = geom_bounds.center;
+        for raw in raw_mats {
+            let (valid, front) = fast_affine_raw(raw);
+            ensure!(valid, "invalid matrix stream");
+            all_front &= front;
+            let model = Mat4::from_cols_array(raw);
+            let center = model.transform_point3(local_center).extend(1.);
+            let ext = model.x_axis.abs() * hx + model.y_axis.abs() * hy + model.z_axis.abs() * hz;
+            min_v = min_v.min(center - ext);
+            max_v = max_v.max(center + ext);
+        }
+    }
+    let world_min = min_v.truncate();
+    let world_max = max_v.truncate();
+    Ok((
+        Bounds {
+            center: (world_min + world_max) * 0.5,
+            half: (world_max - world_min) * 0.5,
+        },
+        all_front,
+    ))
+}
+
+fn validate_and_bounds_raw(
+    raw_mats: &[[f32; 16]],
+    geom_bounds: Bounds,
+) -> anyhow::Result<(Bounds, bool)> {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if let Some(result) = validate_and_bounds_simd_fast(raw_mats, geom_bounds) {
+        return Ok(result);
+    }
+    validate_and_bounds_scalar(raw_mats, geom_bounds)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn sin_cos_f32x4(x: v128) -> (v128, v128) {
+    // 3-part Cody-Waite split of PI/2 exact to f64 precision.
+    const FRAC_2_PI: f32 = std::f32::consts::FRAC_2_PI;
+    const PIO2_HI: f32 = 1.570_312_5;
+    const PIO2_MID: f32 = 4.837_513e-4;
+    const PIO2_LO: f32 = 7.549_79e-8;
+    let k = f32x4_nearest(f32x4_mul(x, f32x4_splat(FRAC_2_PI)));
+    let r = f32x4_sub(
+        f32x4_sub(
+            f32x4_sub(x, f32x4_mul(k, f32x4_splat(PIO2_HI))),
+            f32x4_mul(k, f32x4_splat(PIO2_MID)),
+        ),
+        f32x4_mul(k, f32x4_splat(PIO2_LO)),
+    );
+    let r2 = f32x4_mul(r, r);
+    // Degree-9 sin(r) and degree-8 cos(r) accurate to < 1e-6 on [-PI/4, PI/4].
+    let s_poly = f32x4_add(
+        f32x4_splat(-1.0 / 6.0),
+        f32x4_mul(
+            r2,
+            f32x4_add(
+                f32x4_splat(1.0 / 120.0),
+                f32x4_mul(
+                    r2,
+                    f32x4_add(
+                        f32x4_splat(-1.0 / 5040.0),
+                        f32x4_mul(r2, f32x4_splat(1.0 / 362_880.0)),
+                    ),
+                ),
+            ),
+        ),
+    );
+    let s = f32x4_add(r, f32x4_mul(f32x4_mul(r, r2), s_poly));
+    let c_poly = f32x4_add(
+        f32x4_splat(-0.5),
+        f32x4_mul(
+            r2,
+            f32x4_add(
+                f32x4_splat(1.0 / 24.0),
+                f32x4_mul(
+                    r2,
+                    f32x4_add(
+                        f32x4_splat(-1.0 / 720.0),
+                        f32x4_mul(r2, f32x4_splat(1.0 / 40_320.0)),
+                    ),
+                ),
+            ),
+        ),
+    );
+    let c = f32x4_add(f32x4_splat(1.0), f32x4_mul(r2, c_poly));
+
+    let q = i32x4_trunc_sat_f32x4(k);
+    let swap_mask = i32x4_eq(v128_and(q, i32x4_splat(1)), i32x4_splat(1));
+    let sin_base = v128_bitselect(c, s, swap_mask);
+    let cos_base = v128_bitselect(s, c, swap_mask);
+    let sin_sign = i32x4_shl(v128_and(q, i32x4_splat(2)), 30);
+    let cos_sign = i32x4_shl(v128_and(i32x4_add(q, i32x4_splat(1)), i32x4_splat(2)), 30);
+    (v128_xor(sin_base, sin_sign), v128_xor(cos_base, cos_sign))
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(clippy::too_many_lines)]
+fn compose_trs_simd(
+    trs: &[[f32; 9]],
+    out: &mut [Mat4],
+    geom_bounds: Bounds,
+) -> Option<(Bounds, bool)> {
+    const TRS_LIMIT_BITS: u32 = 1.0e6_f32.to_bits();
+    let zero_center = geom_bounds.center.to_array().iter().all(|&v| v == 0.0);
+    if !zero_center {
+        return None;
+    }
+    let hx = f32x4_splat(geom_bounds.half.x);
+    let hy = f32x4_splat(geom_bounds.half.y);
+    let hz = f32x4_splat(geom_bounds.half.z);
+    let mut min_x = f32x4_splat(f32::INFINITY);
+    let mut min_y = f32x4_splat(f32::INFINITY);
+    let mut min_z = f32x4_splat(f32::INFINITY);
+    let mut max_x = f32x4_splat(f32::NEG_INFINITY);
+    let mut max_y = f32x4_splat(f32::NEG_INFINITY);
+    let mut max_z = f32x4_splat(f32::NEG_INFINITY);
+    let mut max_abs_bits = u32x4_splat(0);
+    let mut det_min = f32x4_splat(f32::INFINITY);
+    let mut det_abs_min = f32x4_splat(f32::INFINITY);
+    let mut det_abs_max = f32x4_splat(0.0);
+    let out_raw: &mut [[f32; 16]] = bytemuck::cast_slice_mut(out);
+
+    let chunks = trs.chunks_exact(4);
+    let rem_start = trs.len() - chunks.remainder().len();
+    for (ci, g) in chunks.enumerate() {
+        let tx = f32x4(g[0][0], g[1][0], g[2][0], g[3][0]);
+        let ty = f32x4(g[0][1], g[1][1], g[2][1], g[3][1]);
+        let tz = f32x4(g[0][2], g[1][2], g[2][2], g[3][2]);
+        let rx = f32x4(g[0][3], g[1][3], g[2][3], g[3][3]);
+        let ry = f32x4(g[0][4], g[1][4], g[2][4], g[3][4]);
+        let rz = f32x4(g[0][5], g[1][5], g[2][5], g[3][5]);
+        let sx = f32x4(g[0][6], g[1][6], g[2][6], g[3][6]);
+        let sy = f32x4(g[0][7], g[1][7], g[2][7], g[3][7]);
+        let sz = f32x4(g[0][8], g[1][8], g[2][8], g[3][8]);
+
+        let m0 = u32x4_max(f32x4_abs(tx), f32x4_abs(ty));
+        let m1 = u32x4_max(f32x4_abs(tz), f32x4_abs(rx));
+        let m2 = u32x4_max(f32x4_abs(ry), f32x4_abs(rz));
+        let m3 = u32x4_max(f32x4_abs(sx), u32x4_max(f32x4_abs(sy), f32x4_abs(sz)));
+        max_abs_bits = u32x4_max(
+            max_abs_bits,
+            u32x4_max(u32x4_max(m0, m1), u32x4_max(m2, m3)),
+        );
+
+        let det = f32x4_mul(f32x4_mul(sx, sy), sz);
+        det_min = f32x4_pmin(det_min, det);
+        let det_abs = f32x4_abs(det);
+        det_abs_min = f32x4_pmin(det_abs_min, det_abs);
+        det_abs_max = f32x4_pmax(det_abs_max, det_abs);
+
+        let (sin_x, cos_x) = sin_cos_f32x4(rx);
+        let (sin_y, cos_y) = sin_cos_f32x4(ry);
+        let (sin_z, cos_z) = sin_cos_f32x4(rz);
+
+        let sx_sy = f32x4_mul(sin_x, sin_y);
+        let cx_sy = f32x4_mul(cos_x, sin_y);
+        // R = Rx * Ry * Rz, scaled by diag(sx, sy, sz) per column.
+        let c0x = f32x4_mul(f32x4_mul(cos_y, cos_z), sx);
+        let c0y = f32x4_mul(
+            f32x4_add(f32x4_mul(sx_sy, cos_z), f32x4_mul(cos_x, sin_z)),
+            sx,
+        );
+        let c0z = f32x4_mul(
+            f32x4_sub(f32x4_mul(sin_x, sin_z), f32x4_mul(cx_sy, cos_z)),
+            sx,
+        );
+
+        let c1x = f32x4_mul(f32x4_neg(f32x4_mul(cos_y, sin_z)), sy);
+        let c1y = f32x4_mul(
+            f32x4_sub(f32x4_mul(cos_x, cos_z), f32x4_mul(sx_sy, sin_z)),
+            sy,
+        );
+        let c1z = f32x4_mul(
+            f32x4_add(f32x4_mul(cx_sy, sin_z), f32x4_mul(sin_x, cos_z)),
+            sy,
+        );
+
+        let c2x = f32x4_mul(sin_y, sz);
+        let c2y = f32x4_mul(f32x4_neg(f32x4_mul(sin_x, cos_y)), sz);
+        let c2z = f32x4_mul(f32x4_mul(cos_x, cos_y), sz);
+
+        let ex = f32x4_add(
+            f32x4_add(f32x4_mul(f32x4_abs(c0x), hx), f32x4_mul(f32x4_abs(c1x), hy)),
+            f32x4_mul(f32x4_abs(c2x), hz),
+        );
+        let ey = f32x4_add(
+            f32x4_add(f32x4_mul(f32x4_abs(c0y), hx), f32x4_mul(f32x4_abs(c1y), hy)),
+            f32x4_mul(f32x4_abs(c2y), hz),
+        );
+        let ez = f32x4_add(
+            f32x4_add(f32x4_mul(f32x4_abs(c0z), hx), f32x4_mul(f32x4_abs(c1z), hy)),
+            f32x4_mul(f32x4_abs(c2z), hz),
+        );
+        min_x = f32x4_pmin(min_x, f32x4_sub(tx, ex));
+        max_x = f32x4_pmax(max_x, f32x4_add(tx, ex));
+        min_y = f32x4_pmin(min_y, f32x4_sub(ty, ey));
+        max_y = f32x4_pmax(max_y, f32x4_add(ty, ey));
+        min_z = f32x4_pmin(min_z, f32x4_sub(tz, ez));
+        max_z = f32x4_pmax(max_z, f32x4_add(tz, ez));
+
+        let base = ci * 4;
+        macro_rules! write_lane {
+            ($lane:literal, $idx:expr) => {
+                out_raw[$idx] = [
+                    f32x4_extract_lane::<$lane>(c0x),
+                    f32x4_extract_lane::<$lane>(c0y),
+                    f32x4_extract_lane::<$lane>(c0z),
+                    0.0,
+                    f32x4_extract_lane::<$lane>(c1x),
+                    f32x4_extract_lane::<$lane>(c1y),
+                    f32x4_extract_lane::<$lane>(c1z),
+                    0.0,
+                    f32x4_extract_lane::<$lane>(c2x),
+                    f32x4_extract_lane::<$lane>(c2y),
+                    f32x4_extract_lane::<$lane>(c2z),
+                    0.0,
+                    f32x4_extract_lane::<$lane>(tx),
+                    f32x4_extract_lane::<$lane>(ty),
+                    f32x4_extract_lane::<$lane>(tz),
+                    1.0,
+                ];
+            };
+        }
+        write_lane!(0, base);
+        write_lane!(1, base + 1);
+        write_lane!(2, base + 2);
+        write_lane!(3, base + 3);
+    }
+
+    let max_entry = u32x4_extract_lane::<0>(max_abs_bits)
+        .max(u32x4_extract_lane::<1>(max_abs_bits))
+        .max(u32x4_extract_lane::<2>(max_abs_bits))
+        .max(u32x4_extract_lane::<3>(max_abs_bits));
+    let min_abs = f32x4_extract_lane::<0>(det_abs_min)
+        .min(f32x4_extract_lane::<1>(det_abs_min))
+        .min(f32x4_extract_lane::<2>(det_abs_min))
+        .min(f32x4_extract_lane::<3>(det_abs_min));
+    let max_abs = f32x4_extract_lane::<0>(det_abs_max)
+        .max(f32x4_extract_lane::<1>(det_abs_max))
+        .max(f32x4_extract_lane::<2>(det_abs_max))
+        .max(f32x4_extract_lane::<3>(det_abs_max));
+    if max_entry >= TRS_LIMIT_BITS || min_abs <= 1.0e-12 || max_abs >= 1.0e12 {
+        return None;
+    }
+
+    let mut wmin = Vec3::new(
+        f32x4_extract_lane::<0>(min_x)
+            .min(f32x4_extract_lane::<1>(min_x))
+            .min(f32x4_extract_lane::<2>(min_x))
+            .min(f32x4_extract_lane::<3>(min_x)),
+        f32x4_extract_lane::<0>(min_y)
+            .min(f32x4_extract_lane::<1>(min_y))
+            .min(f32x4_extract_lane::<2>(min_y))
+            .min(f32x4_extract_lane::<3>(min_y)),
+        f32x4_extract_lane::<0>(min_z)
+            .min(f32x4_extract_lane::<1>(min_z))
+            .min(f32x4_extract_lane::<2>(min_z))
+            .min(f32x4_extract_lane::<3>(min_z)),
+    );
+    let mut wmax = Vec3::new(
+        f32x4_extract_lane::<0>(max_x)
+            .max(f32x4_extract_lane::<1>(max_x))
+            .max(f32x4_extract_lane::<2>(max_x))
+            .max(f32x4_extract_lane::<3>(max_x)),
+        f32x4_extract_lane::<0>(max_y)
+            .max(f32x4_extract_lane::<1>(max_y))
+            .max(f32x4_extract_lane::<2>(max_y))
+            .max(f32x4_extract_lane::<3>(max_y)),
+        f32x4_extract_lane::<0>(max_z)
+            .max(f32x4_extract_lane::<1>(max_z))
+            .max(f32x4_extract_lane::<2>(max_z))
+            .max(f32x4_extract_lane::<3>(max_z)),
+    );
+    let mut all_front = f32x4_extract_lane::<0>(det_min)
+        .min(f32x4_extract_lane::<1>(det_min))
+        .min(f32x4_extract_lane::<2>(det_min))
+        .min(f32x4_extract_lane::<3>(det_min))
+        > 0.0;
+
+    if rem_start < trs.len() {
+        let (rem_bounds, rem_front) =
+            compose_trs_scalar(&trs[rem_start..], &mut out[rem_start..], geom_bounds).ok()?;
+        wmin = wmin.min(rem_bounds.center - rem_bounds.half);
+        wmax = wmax.max(rem_bounds.center + rem_bounds.half);
+        all_front &= rem_front;
+    }
+    if !wmin.is_finite() || !wmax.is_finite() {
+        return None;
+    }
+    Some((
+        Bounds {
+            center: (wmin + wmax) * 0.5,
+            half: (wmax - wmin) * 0.5,
+        },
+        all_front,
+    ))
+}
+
+fn compose_trs_scalar(
+    trs: &[[f32; 9]],
+    out: &mut [Mat4],
+    geom_bounds: Bounds,
+) -> anyhow::Result<(Bounds, bool)> {
+    let mut min_v = Vec3::splat(f32::INFINITY);
+    let mut max_v = Vec3::splat(f32::NEG_INFINITY);
+    let mut all_front = true;
+    let half = geom_bounds.half;
+    let center = geom_bounds.center;
+    let zero_center = center.to_array().iter().all(|&v| v == 0.0);
+
+    for (entry, dst) in trs.iter().zip(out.iter_mut()) {
+        ensure!(
+            entry.iter().all(|v| v.is_finite()),
+            "non-finite TRS transform value"
+        );
+        let [tx, ty, tz, rx, ry, rz, sx, sy, sz] = *entry;
+        let det = sx * sy * sz;
+        ensure!(
+            det.is_finite() && det.abs() > 1.0e-12 && det.abs() < 1.0e12,
+            "singular or extreme TRS scale"
+        );
+        all_front &= det > 0.0;
+        let (sin_x, cos_x) = rx.sin_cos();
+        let (sin_y, cos_y) = ry.sin_cos();
+        let (sin_z, cos_z) = rz.sin_cos();
+        let sx_sy = sin_x * sin_y;
+        let cx_sy = cos_x * sin_y;
+        let c0 = Vec3::new(
+            cos_y * cos_z * sx,
+            (sx_sy * cos_z + cos_x * sin_z) * sx,
+            (sin_x * sin_z - cx_sy * cos_z) * sx,
+        );
+        let c1 = Vec3::new(
+            -cos_y * sin_z * sy,
+            (cos_x * cos_z - sx_sy * sin_z) * sy,
+            (cx_sy * sin_z + sin_x * cos_z) * sy,
+        );
+        let c2 = Vec3::new(sin_y * sz, -sin_x * cos_y * sz, cos_x * cos_y * sz);
+        let t = Vec3::new(tx, ty, tz);
+        let mat = Mat4::from_cols(
+            c0.extend(0.0),
+            c1.extend(0.0),
+            c2.extend(0.0),
+            t.extend(1.0),
+        );
+        ensure!(crate::affine(mat), "invalid TRS transform");
+        *dst = mat;
+        let pos = if zero_center {
+            t
+        } else {
+            mat.transform_point3(center)
+        };
+        let ext = c0.abs() * half.x + c1.abs() * half.y + c2.abs() * half.z;
+        min_v = min_v.min(pos - ext);
+        max_v = max_v.max(pos + ext);
+    }
+    ensure!(min_v.is_finite() && max_v.is_finite(), "invalid TRS bounds");
+    Ok((
+        Bounds {
+            center: (min_v + max_v) * 0.5,
+            half: (max_v - min_v) * 0.5,
+        },
+        all_front,
+    ))
+}
+
+fn compose_trs_to_models(
+    trs: &[[f32; 9]],
+    out: &mut [Mat4],
+    geom_bounds: Bounds,
+) -> anyhow::Result<(Bounds, bool)> {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if let Some(res) = compose_trs_simd(trs, out, geom_bounds) {
+        return Ok(res);
+    }
+    compose_trs_scalar(trs, out, geom_bounds)
+}
+
 fn accumulate_models_from_raw(
     raw_mats: &[[f32; 16]],
     out: &mut Vec<Mat4>,
@@ -819,45 +1488,17 @@ fn accumulate_models_from_raw(
     single_half: Vec3,
     origin_centered: bool,
 ) -> Bounds {
-    let uniform_half = single_half.x.to_bits() == single_half.y.to_bits()
-        && single_half.y.to_bits() == single_half.z.to_bits();
-    let hx = Vec4::splat(single_half.x);
-    let hy = Vec4::splat(single_half.y);
-    let hz = Vec4::splat(single_half.z);
-    let mut min_v = Vec4::splat(f32::INFINITY);
-    let mut max_v = Vec4::splat(f32::NEG_INFINITY);
-    if origin_centered && uniform_half {
-        for raw in raw_mats {
-            let model = Mat4::from_cols_array(raw);
-            let ext = (model.x_axis.abs() + model.y_axis.abs() + model.z_axis.abs()) * hx;
-            min_v = min_v.min(model.w_axis - ext);
-            max_v = max_v.max(model.w_axis + ext);
-            out.push(model);
-        }
-    } else if origin_centered {
-        for raw in raw_mats {
-            let model = Mat4::from_cols_array(raw);
-            let ext = model.x_axis.abs() * hx + model.y_axis.abs() * hy + model.z_axis.abs() * hz;
-            min_v = min_v.min(model.w_axis - ext);
-            max_v = max_v.max(model.w_axis + ext);
-            out.push(model);
-        }
-    } else {
-        for raw in raw_mats {
-            let model = Mat4::from_cols_array(raw);
-            let center = model.transform_point3(local_center).extend(1.);
-            let ext = model.x_axis.abs() * hx + model.y_axis.abs() * hy + model.z_axis.abs() * hz;
-            min_v = min_v.min(center - ext);
-            max_v = max_v.max(center + ext);
-            out.push(model);
-        }
-    }
-    let world_min = min_v.truncate();
-    let world_max = max_v.truncate();
-    Bounds {
-        center: (world_min + world_max) * 0.5,
-        half: (world_max - world_min) * 0.5,
-    }
+    out.resize(raw_mats.len(), Mat4::IDENTITY);
+    bytemuck::cast_slice_mut::<Mat4, [f32; 16]>(out).copy_from_slice(raw_mats);
+    let geom_bounds = Bounds {
+        center: if origin_centered {
+            Vec3::ZERO
+        } else {
+            local_center
+        },
+        half: single_half,
+    };
+    compute_models_bounds(out, geom_bounds, false).0
 }
 
 fn compute_models_bounds(models: &[Mat4], geom_bounds: Bounds, check_front: bool) -> (Bounds, f32) {
@@ -1339,5 +1980,154 @@ mod tests {
         assert!(!plan.single_models_dirty_scene);
         assert!(scene.instances[0].transform.abs_diff_eq(m2, 1e-6));
         assert!(scene.instances[1].transform.abs_diff_eq(m1, 1e-6));
+    }
+
+    #[test]
+    fn trs_batch_composition_matches_glam_euler_xyz_and_rejects_bad_scales() {
+        let white_geo = Geometry {
+            vertices: vec![
+                crate::Vertex {
+                    color: [1.; 4],
+                    ..Default::default()
+                };
+                3
+            ],
+            indices: vec![0, 1, 2],
+        };
+        let scene = Scene {
+            materials: vec![Material {
+                unlit: true,
+                ..Default::default()
+            }],
+            geometries: vec![white_geo],
+            instances: vec![
+                Instance {
+                    geometry: 0,
+                    material: 0,
+                    transform: Mat4::IDENTITY,
+                };
+                5
+            ],
+            ..Default::default()
+        };
+        let bounds = vec![Bounds {
+            center: Vec3::ZERO,
+            half: Vec3::splat(0.5),
+        }];
+        let mut plan = Plan::new(&scene, bounds);
+        let samples: [[f32; 9]; 5] = [
+            [1.5, -2.0, 3.25, 0.7, -0.5, 0.3, 1.0, 1.0, 1.0],
+            [-4.0, 0.5, -1.2, 12.34, -27.8, 0.0, 2.0, 0.5, 1.5],
+            [
+                0.0,
+                0.0,
+                0.0,
+                -std::f32::consts::PI,
+                std::f32::consts::FRAC_PI_2,
+                -std::f32::consts::FRAC_PI_4,
+                1.0,
+                1.0,
+                1.0,
+            ],
+            [2.0, 3.0, -5.0, 0.0, 0.0, 0.0, -1.0, 1.0, 1.0],
+            [0.25, -0.5, 0.75, 0.42, 0.88, -1.11, 0.8, 1.2, 0.9],
+        ];
+        {
+            let trs = plan.single_trs_staging_mut(5).expect("trs staging");
+            for (i, s) in samples.iter().enumerate() {
+                trs[i * 9..(i + 1) * 9].copy_from_slice(s);
+            }
+        }
+        assert!(plan.update_single_models_from_trs(5).unwrap());
+        assert_eq!(plan.single_all_front, Some(false));
+        for (i, s) in samples.iter().enumerate() {
+            let expected = Mat4::from_translation(Vec3::new(s[0], s[1], s[2]))
+                * Mat4::from_euler(EulerRot::XYZ, s[3], s[4], s[5])
+                * Mat4::from_scale(Vec3::new(s[6], s[7], s[8]));
+            assert!(
+                plan.single_models[i].abs_diff_eq(expected, 1e-5),
+                "instance {i} mismatch:\n  got: {:?}\n  exp: {:?}",
+                plan.single_models[i],
+                expected
+            );
+        }
+
+        // Atomic rejection of singular scale leaves single_models untouched.
+        let snapshot = plan.single_models.clone();
+        plan.single_trs_staging_mut(5).unwrap()[6] = 0.0;
+        assert!(plan.update_single_models_from_trs(5).is_err());
+        assert_eq!(plan.single_models, snapshot);
+    }
+
+    #[test]
+    fn single_models_in_place_staging_validates_atomically() {
+        let white_geo = Geometry {
+            vertices: vec![
+                crate::Vertex {
+                    color: [1.; 4],
+                    ..Default::default()
+                };
+                3
+            ],
+            indices: vec![0, 1, 2],
+        };
+        let scene = Scene {
+            materials: vec![Material {
+                unlit: true,
+                ..Default::default()
+            }],
+            geometries: vec![white_geo],
+            instances: (0_u8..5)
+                .map(|i| Instance {
+                    geometry: 0,
+                    material: 0,
+                    transform: Mat4::from_translation(Vec3::new(f32::from(i) * 0.1, 0.0, 0.5)),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let bounds = vec![Bounds {
+            center: Vec3::ZERO,
+            half: Vec3::splat(0.1),
+        }];
+        let mut plan = Plan::new(&scene, bounds);
+        assert!(plan.single_models_staging_mut(4).is_none());
+
+        let mats: Vec<Mat4> = (0_u8..5)
+            .map(|i| {
+                let step = f32::from(i);
+                Mat4::from_scale_rotation_translation(
+                    Vec3::splat(1.0 + step * 0.1),
+                    glam::Quat::from_rotation_y(step * 0.3),
+                    Vec3::new(step * 0.2 - 0.4, 0.1, 0.5),
+                )
+            })
+            .collect();
+        let flat: &[f32] = bytemuck::cast_slice(&mats);
+        let dst = plan.single_models_staging_mut(5).expect("staging slice");
+        dst.copy_from_slice(flat);
+        assert!(plan.update_single_models_in_place(5).unwrap());
+        assert_eq!(plan.single_all_front, Some(true));
+        // Second identical staging commit is a no-op.
+        let dst = plan.single_models_staging_mut(5).expect("staging slice");
+        dst.copy_from_slice(flat);
+        assert!(!plan.update_single_models_in_place(5).unwrap());
+
+        // Singular matrix in staging fails atomically without altering single_models.
+        let dst = plan.single_models_staging_mut(5).expect("staging slice");
+        dst.copy_from_slice(flat);
+        dst[0] = 0.0;
+        dst[1] = 0.0;
+        dst[2] = 0.0;
+        assert!(plan.update_single_models_in_place(5).is_err());
+        assert!(plan.single_models[0].abs_diff_eq(mats[0], 1e-6));
+
+        // Mirrored matrix is valid and marks single_all_front = Some(false).
+        let mut mirrored = mats;
+        mirrored[3] *= Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        let dst = plan.single_models_staging_mut(5).expect("staging slice");
+        dst.copy_from_slice(bytemuck::cast_slice(&mirrored));
+        assert!(plan.update_single_models_in_place(5).unwrap());
+        assert_eq!(plan.single_all_front, Some(false));
     }
 }

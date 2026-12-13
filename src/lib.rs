@@ -6,11 +6,16 @@ pub use world::World;
 mod scene;
 pub use scene::*;
 mod glb;
-pub use glb::{Rig, from_glb, from_glb_with_pose, from_glb_with_texture_limit, rigged_glb};
+pub use glb::{
+    Rig, extract_glb_image_slices, from_glb, from_glb_with_images, from_glb_with_pose,
+    from_glb_with_texture_limit, rigged_glb, rigged_glb_with_images,
+};
 mod showcase;
 pub use showcase::{Armillary, showcase, showcase_with_motion};
+pub mod bvh;
 pub mod cas;
 pub mod clip;
+pub mod curves;
 pub mod effects;
 pub mod export_glb;
 pub mod hoshi;
@@ -18,6 +23,7 @@ pub mod mcp;
 pub mod mesh_ops;
 pub mod motion;
 pub mod oracle;
+pub mod particles;
 pub mod pipe;
 pub mod primitives;
 pub mod render;

@@ -10,11 +10,12 @@ Download either HTML file and open it locally in a graphics-enabled browser. Eac
 
 ## What runs today
 
-- **Rendering.** Repeated opaque parts sharing geometry and material are instanced automatically. The renderer culls bounds against the camera frustum, sorts blended instances back to front and reuses GPU buffers. It supports textured metallic/roughness materials, cutouts, directional shadows, 4× MSAA, tone mapping and an Ink preset. WebGPU uses a floating-point intermediate for highlights. WebGL 2 uses an 8-bit intermediate.
-- **Animation.** Load a skeleton once and stream local quaternions. A world can hold several independently posed characters and static scenery. Eligible mounted rigs stream joint matrices to the GPU. Flat geometry, zero-weight vertices or a skin larger than 256 joints select the CPU path for that actor. Both paths support four influences per vertex. Use rotation clips for looping and crossfades. A separate Rust deformation API combines explicit morph deltas with skinning.
+- **Rendering.** Repeated opaque parts sharing geometry and material are instanced automatically. The renderer culls bounds against the camera frustum, sorts blended instances back to front and reuses GPU buffers. Both WebGPU and direct WebGL 2 support textured metallic/roughness materials, physical PBR extensions (`clearcoat`, `sheen`, `iridescence`, `transmission`, `ior`, `occlusion`), up to 16 dynamic directional/point/spot lights with zero shader recompilation, analytic split-sum GGX + SH IBL (`studio`/`sky`/`sunset`/`night`), Linear/Exp2 height fog, procedural atmospheric/sunset/night-star sky domes, lazy Dual-Kawase HDR bloom, four tonemappers (`ACES`, `AgX`, Khronos `Neutral`, `Reinhard`), directional shadows, 4× MSAA and an Ink preset. Legacy default scenes stay on the zero-overhead fast path.
+- **Animation & particles.** Load a skeleton once and stream local quaternions (or load GLBs in parallel across CPU cores via `addGlbAsync`). A world can hold several independently posed characters, glTF 2.0 morph target meshes (`setMorphWeights`), and static scenery. Eligible mounted rigs stream joint matrices to the GPU (up to 256 joints, four influences per vertex). Use `RotationClip` for compact looping/crossfades or `FullClip` for full glTF 2.0 TRS + morph weight + `STEP`/`LINEAR`/`CUBICSPLINE` animation. Drive 10,000+ turbulent billboard particles in pure-Rust SoA (`komyo::particles::ParticleSystem` / `stage.addParticles` + `stage.step`).
+- **Procedural geometry, SAH-BVH picking & camera controls.** Author strictly watertight procedural meshes (`roundedBox`, `torusKnot`, `tube` with Bishop parallel-transport frames, `lathe`, concave-safe beveled `extrude`, and seeded fBM biome `terrain` in [curves.rs](src/curves.rs)), query sub-10-us world raycasts and screen-space picks via flat 8-bin SAH-BVH ([bvh.rs](src/bvh.rs), `stage.raycast` / `stage.pick`), and attach zero-dependency frame-rate-independent damped Orbit/Pan/Zoom/WASD-Fly + centripetal Catmull-Rom cinematic camera rails via [web/controls.js](web/controls.js) (`stage.attachControls`).
 - **Game loop.** Use fixed simulation steps, joint interpolation, short feedback envelopes and a bounded pool of seeded sparks. [Hoshi](src/hoshi.rs) uses one simulation for keyboard, touch and terminal play. Its [browser host](web/hoshi.js) owns audio, input and the HUD.
-- **Agent-first staging, Pipe DSL, MCP and strict oracle.** Build and verify 3D scenes declaratively with [Komyo-Pipe](src/pipe.rs) ([formal GBNF](docs/komyo-pipe.gbnf)), [Stage](src/stage.rs) ([browser SDK](web/stage.js), [JSON Schema](docs/stage-schema.json), [llms.txt](llms.txt)), a 4-tool stdio MCP server (`komyo mcp`: `eval`, `inspect`, `tx`, `export`), SHA-256 content-addressed `<1 ms` revisions ([cas.rs](src/cas.rs)), pure-Rust mesh conditioning and topology checks (`WT=OK`, `B=0`, `NM=0` in [mesh_ops.rs](src/mesh_ops.rs)), binary glTF 2.0 export ([export_glb.rs](src/export_glb.rs)), 4-view contact sheets, and a 9-invariant `--strict` visual/geometric oracle ([oracle.rs](src/oracle.rs)). Interoperates directly over `.glb` with Sculta, Hullyeah, BoneDry, Jolteon, Rootcause and Clipen.
-- **Migration.** Import supported Three.js meshes and camera transforms with an optional [adapter](web/three-adapter.js). The core, offline viewer and game have no Three.js runtime dependency.
+- **Agent-first staging, Pipe DSL, MCP and strict oracle.** Build and verify 3D scenes declaratively with [Komyo-Pipe](src/pipe.rs) ([formal GBNF](docs/komyo-pipe.gbnf)), [Stage](src/stage.rs) ([browser SDK](web/stage.js), [JSON Schema](docs/stage-schema.json), [llms.txt](llms.txt)), a 4-tool stdio MCP server (`komyo mcp`: `eval`, `inspect` with SAH-BVH raycast, `tx`, `export`), SHA-256 content-addressed `<1 ms` revisions ([cas.rs](src/cas.rs)), pure-Rust mesh conditioning and topology checks (`WT=OK`, `B=0`, `NM=0` in [mesh_ops.rs](src/mesh_ops.rs)), binary glTF 2.0 export ([export_glb.rs](src/export_glb.rs)), 4-view contact sheets, and a 9-invariant `--strict` visual/geometric oracle ([oracle.rs](src/oracle.rs)). Interoperates directly over `.glb` with Sculta, Hullyeah, BoneDry, Jolteon, Rootcause and Clipen.
+- **Migration.** Import supported Three.js meshes, lights (`DirectionalLight`, `PointLight`, `SpotLight`, `HemisphereLight`, `AmbientLight`), fog (`Fog`, `FogExp2`), `MeshPhysicalMaterial`, and camera transforms with an optional [adapter](web/three-adapter.js). The core, offline viewer and game have no Three.js runtime dependency.
 
 The showcase uses 489 instances, 18 geometries and five materials. Its opening view submits 83,952 triangles in 25 color draws. Shadow and post-processing work is additional.
 
@@ -93,15 +94,19 @@ komyo mcp
 
 ```js
 import { Stage } from './stage.js';
-const stage = await Stage.boot(document.querySelector('canvas'), { lighting: 'studio' });
+const stage = await Stage.boot(document.querySelector('canvas'), { light: 'studio' });
 stage.eval(`
-  ped  = cylinder(1.2, 0.3) | mat("anodized_dark") | align_y0()
-  hero = torus(0.7, 0.2) | mat("brushed_titanium") | snap_to(ped, side="top")
+  ped  = rounded_box(2.0, 0.28, 2.0, r=0.05) | mat("anodized_dark") | align_y0()
+  hero = torus_knot(2, 3, r=0.65, tube=0.16) | mat("holographic") | snap_to(ped, side="top")
+  dir_light(dir=(0.4, -1, 0.3), color=#fff4e0, intensity=1.8)
+  sky("atmospheric"); ibl("studio", intensity=1.0); bloom(intensity=0.5); tonemap("agx")
   camera(fov=38) | frame(hero, fill=0.62, az=32, el=20)
 `);
+const ctrl = stage.attachControls({ damping: 10, fly: true });
+const hit = stage.pick(160, 120);
 const rev = stage.commit('initial');
 const verdict = stage.oracle({ focusEntity: 'hero', groundedEntities: ['ped'] });
-const sheetBlob = await stage.contactSheet({ width: 320, height: 240 });
+const sheetBlob = await stage.contactSheet({ cellWidth: 320, cellHeight: 240 });
 const glbBytes = stage.exportGlb();
 ```
 
@@ -155,11 +160,11 @@ The adapter reads live Three.js objects. Keep Three.js installed while those obj
 | Input | Current support |
 | --- | --- |
 | Meshes and cameras | Triangle BufferGeometry, indexed or non-indexed, groups, parent transforms, InstancedMesh, perspective and orthographic cameras |
-| Materials | Shared handles, independent clones, basic and standard fields, UV0, base color, normal, packed roughness/metallic and emissive maps. Lighting uses Kōmyō presets |
-| Animation | Live Three.js skin and morph positions through CPU baking with flat normals. Rust GLB rigs accept local rotations. Embedded LINEAR rotation clips, looping, shortest-arc interpolation and crossfades are available. GLB morph import is pending |
-| Binary glTF | Embedded PNG, JPEG and WebP, mesh quantization, selected texture transforms, unlit and emissive strength. No external files, Draco or sparse accessors |
+| Materials | Shared handles, independent clones, basic, standard and physical fields (`clearcoat`, `sheen`, `iridescence`, `transmission`, `ior`), UV0, base color, normal, packed roughness/metallic, occlusion and emissive maps. Auto-extracts Three.js directional/point/spot/hemisphere/ambient lights and `Fog`/`FogExp2` |
+| Animation | Live Three.js skin and morph positions through CPU baking with flat normals. Rust GLB rigs support GPU/CPU skinning, morph target import (`setMorphWeights`), `RotationClip`, and full glTF 2.0 `FullClip` (`STEP`/`LINEAR`/`CUBICSPLINE` TRS + morph weights) |
+| Binary glTF | Embedded PNG, JPEG and WebP (sync SIMD128 or parallel multi-threaded `addGlbAsync`), mesh quantization, morph targets, selected texture transforms, unlit and emissive strength. No external files, Draco or sparse accessors |
 | VRM 0.x and 1.0 | Humanoid bone tables, orientation and compatible glTF skins. MToon, expression bindings, spring bones and VRMA playback need separate work |
-| Custom rendering | Existing GLSL, TSL, node materials, post stacks, fog, scene lights, environments and arbitrary plugins require ports. No automatic React Three Fiber integration |
+| Custom rendering | Multi-light UBO (16 lights), analytic IBL, fog, procedural sky, Dual-Kawase HDR bloom and AgX/ACES/Neutral/Reinhard tonemapping are built in. Custom GLSL, TSL, node materials and arbitrary third-party post plugins require ports. No automatic React Three Fiber integration |
 
 This preview covers a subset of Three.js. It has no general physics engine, editor, navigation system or networking layer. Check warnings and compare real animation, material and camera behavior before switching a production game. [The Kōmyō skill](skills/komyo/SKILL.md) describes the art, animation, audio and verification workflow.
 
@@ -194,6 +199,8 @@ for backend in webgpu webgl2; do
   node tests/bridge.mjs "$backend"
   node tests/hoshi.mjs "$backend"
   node tests/skin.mjs "$backend"
+  node tests/stage.mjs "$backend"
+  node tests/features.mjs "$backend"
 done
 bash scripts/package.sh
 ```

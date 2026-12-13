@@ -13,11 +13,19 @@ use std::fmt;
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
+use crate::bvh::{RayHit, SceneBvh};
+use crate::curves::{
+    CatmullRom3, extrude_polygon_mesh, lathe_mesh, rounded_box_mesh, terrain_heightfield_mesh,
+    torus_knot_mesh, tube_mesh,
+};
 use crate::primitives::{
     MaterialPreset, box_mesh, capsule_mesh, cone_mesh, cylinder_mesh, grid_mesh, icosahedron_mesh,
     octahedron_mesh, plane_mesh, ring_mesh, sphere_mesh, torus_mesh,
 };
-use crate::{Bounds, Geometry, Instance, Material, Scene, Vertex, World, affine};
+use crate::{
+    Bounds, EnvironmentConfig, FogMode, Geometry, IBL_NIGHT, Instance, MAX_SCENE_LIGHTS, Material,
+    Scene, SceneLight, SkyMode, TonemapMode, Vertex, World, affine,
+};
 
 const DEFAULT_FOV_DEG: f32 = 38.0;
 const ORBIT_FOV_RAD: f32 = 0.66;
@@ -74,6 +82,58 @@ const fn default_major_segments() -> u32 {
 const fn default_minor_segments() -> u32 {
     18
 }
+const fn default_bevel_radius() -> f32 {
+    0.1
+}
+const fn default_rounded_segments() -> u32 {
+    4
+}
+const fn default_knot_p() -> u32 {
+    2
+}
+const fn default_knot_q() -> u32 {
+    3
+}
+const fn default_knot_radius() -> f32 {
+    0.8
+}
+const fn default_tube_radius() -> f32 {
+    0.1
+}
+const fn default_tube_segments() -> u32 {
+    64
+}
+const fn default_tubular_segments() -> u32 {
+    128
+}
+const fn default_radial_segments() -> u32 {
+    16
+}
+const fn default_extrude_depth() -> f32 {
+    0.4
+}
+const fn default_bevel_size() -> f32 {
+    0.05
+}
+const fn default_bevel_segments() -> u32 {
+    2
+}
+const fn default_terrain_size() -> f32 {
+    20.0
+}
+const fn default_terrain_divisions() -> u32 {
+    64
+}
+const fn default_terrain_height() -> f32 {
+    3.0
+}
+const fn default_terrain_seed() -> u64 {
+    1
+}
+const fn default_terrain_octaves() -> u32 {
+    5
+}
+const DEFAULT_PICK_ASPECT: f32 = 16.0 / 9.0;
 const fn default_auto_yaw() -> f32 {
     22.0
 }
@@ -264,6 +324,65 @@ pub enum ShapeSpec {
         #[serde(default = "default_radius")]
         radius: f32,
     },
+    RoundedBox {
+        #[serde(default = "default_box_size")]
+        size: [f32; 3],
+        #[serde(default = "default_bevel_radius")]
+        radius: f32,
+        #[serde(default = "default_rounded_segments")]
+        segments: u32,
+    },
+    TorusKnot {
+        #[serde(default = "default_knot_p")]
+        p: u32,
+        #[serde(default = "default_knot_q")]
+        q: u32,
+        #[serde(default = "default_knot_radius")]
+        radius: f32,
+        #[serde(default = "default_minor_radius")]
+        tube: f32,
+        #[serde(default = "default_tubular_segments")]
+        tubular_segments: u32,
+        #[serde(default = "default_radial_segments")]
+        radial_segments: u32,
+    },
+    Tube {
+        points: Vec<[f32; 3]>,
+        #[serde(default = "default_tube_radius")]
+        radius: f32,
+        #[serde(default = "default_tube_segments")]
+        tubular_segments: u32,
+        #[serde(default = "default_radial_segments")]
+        radial_segments: u32,
+        #[serde(default)]
+        closed: bool,
+    },
+    Lathe {
+        points: Vec<[f32; 2]>,
+        #[serde(default = "default_segments")]
+        segments: u32,
+    },
+    Extrude {
+        points: Vec<[f32; 2]>,
+        #[serde(default = "default_extrude_depth")]
+        depth: f32,
+        #[serde(default = "default_bevel_size")]
+        bevel: f32,
+        #[serde(default = "default_bevel_segments")]
+        bevel_segments: u32,
+    },
+    Terrain {
+        #[serde(default = "default_terrain_size")]
+        size: f32,
+        #[serde(default = "default_terrain_divisions")]
+        divisions: u32,
+        #[serde(default = "default_terrain_height")]
+        height: f32,
+        #[serde(default = "default_terrain_seed")]
+        seed: u64,
+        #[serde(default = "default_terrain_octaves")]
+        octaves: u32,
+    },
 }
 
 impl Default for ShapeSpec {
@@ -377,25 +496,94 @@ impl ShapeSpec {
         Self::Icosahedron { radius }
     }
 
+    /// Shorthand for a beveled rounded box with default corner tessellation.
+    #[must_use]
+    pub const fn rounded_box(size: [f32; 3], radius: f32) -> Self {
+        Self::RoundedBox {
+            size,
+            radius,
+            segments: default_rounded_segments(),
+        }
+    }
+
+    /// Shorthand for a `(p, q)` torus knot with default tessellation.
+    #[must_use]
+    pub const fn torus_knot(p: u32, q: u32, radius: f32, tube: f32) -> Self {
+        Self::TorusKnot {
+            p,
+            q,
+            radius,
+            tube,
+            tubular_segments: default_tubular_segments(),
+            radial_segments: default_radial_segments(),
+        }
+    }
+
+    /// Shorthand for a Bishop-frame Catmull-Rom tube along 3D control `points`.
+    #[must_use]
+    pub const fn tube(points: Vec<[f32; 3]>, radius: f32, closed: bool) -> Self {
+        Self::Tube {
+            points,
+            radius,
+            tubular_segments: default_tube_segments(),
+            radial_segments: default_radial_segments(),
+            closed,
+        }
+    }
+
+    /// Shorthand for a revolved 2D `(radius, y)` lathe mesh.
+    #[must_use]
+    pub const fn lathe(points: Vec<[f32; 2]>, segments: u32) -> Self {
+        Self::Lathe { points, segments }
+    }
+
+    /// Shorthand for a beveled extruded 2D polygon mesh.
+    #[must_use]
+    pub const fn extrude(points: Vec<[f32; 2]>, depth: f32, bevel: f32) -> Self {
+        Self::Extrude {
+            points,
+            depth,
+            bevel,
+            bevel_segments: default_bevel_segments(),
+        }
+    }
+
+    /// Shorthand for a seeded multi-octave fBM terrain heightfield.
+    #[must_use]
+    pub const fn terrain(size: f32, divisions: u32, height: f32, seed: u64) -> Self {
+        Self::Terrain {
+            size,
+            divisions,
+            height,
+            seed,
+            octaves: default_terrain_octaves(),
+        }
+    }
+
     fn validate(&self, path: &str) -> Result<(), StageError> {
-        match *self {
-            Self::Box { size } => validate_box_size(size, path),
+        match self {
+            Self::Box { size } => validate_box_size(*size, path),
             Self::Plane { width, depth } => {
-                require_positive(width, &format!("{path}.width"), "plane width", "10.0")?;
-                require_positive(depth, &format!("{path}.depth"), "plane depth", "10.0")
+                require_positive(*width, &format!("{path}.width"), "plane width", "10.0")?;
+                require_positive(*depth, &format!("{path}.depth"), "plane depth", "10.0")
             }
             Self::Grid { size, divisions } => {
-                require_positive(size, &format!("{path}.size"), "grid size", "10.0")?;
-                require_min_div(divisions, 1, &format!("{path}.divisions"), "grid divisions")
+                require_positive(*size, &format!("{path}.size"), "grid size", "10.0")?;
+                require_min_div(
+                    *divisions,
+                    1,
+                    &format!("{path}.divisions"),
+                    "grid divisions",
+                )
             }
             Self::Ring {
                 inner_radius,
                 outer_radius,
                 segments,
             } => validate_ordered_radii(
-                inner_radius,
-                outer_radius,
-                segments,
+                *inner_radius,
+                *outer_radius,
+                *segments,
                 path,
                 "ring",
                 "inner_radius",
@@ -406,167 +594,355 @@ impl ShapeSpec {
                 segments,
                 rings,
             } => {
-                require_positive(radius, &format!("{path}.radius"), "sphere radius", "0.5")?;
-                require_min_div(segments, 3, &format!("{path}.segments"), "sphere segments")?;
-                require_min_div(rings, 2, &format!("{path}.rings"), "sphere rings")
+                require_positive(*radius, &format!("{path}.radius"), "sphere radius", "0.5")?;
+                require_min_div(*segments, 3, &format!("{path}.segments"), "sphere segments")?;
+                require_min_div(*rings, 2, &format!("{path}.rings"), "sphere rings")
             }
             Self::Cylinder {
                 radius_top,
                 radius_bottom,
                 height,
                 segments,
-            } => validate_cylinder(radius_top, radius_bottom, height, segments, path),
+            } => validate_cylinder(*radius_top, *radius_bottom, *height, *segments, path),
             Self::Cone {
                 radius,
                 height,
                 segments,
             } => {
-                require_positive(radius, &format!("{path}.radius"), "cone radius", "0.5")?;
-                require_positive(height, &format!("{path}.height"), "cone height", "1.0")?;
-                require_min_div(segments, 3, &format!("{path}.segments"), "cone segments")
+                require_positive(*radius, &format!("{path}.radius"), "cone radius", "0.5")?;
+                require_positive(*height, &format!("{path}.height"), "cone height", "1.0")?;
+                require_min_div(*segments, 3, &format!("{path}.segments"), "cone segments")
             }
             Self::Capsule {
                 radius,
                 height,
                 segments,
             } => {
-                require_positive(radius, &format!("{path}.radius"), "capsule radius", "0.35")?;
-                require_positive(height, &format!("{path}.height"), "capsule height", "1.6")?;
-                require_min_div(segments, 3, &format!("{path}.segments"), "capsule segments")
+                require_positive(*radius, &format!("{path}.radius"), "capsule radius", "0.35")?;
+                require_positive(*height, &format!("{path}.height"), "capsule height", "1.6")?;
+                require_min_div(
+                    *segments,
+                    3,
+                    &format!("{path}.segments"),
+                    "capsule segments",
+                )
             }
             Self::Torus {
                 major_radius,
                 minor_radius,
                 major_segments,
                 minor_segments,
-            } => {
-                validate_ordered_radii(
-                    minor_radius,
-                    major_radius,
-                    major_segments,
-                    path,
-                    "torus",
-                    "minor_radius",
-                    "major_radius",
-                )?;
-                require_min_div(
-                    minor_segments,
-                    3,
-                    &format!("{path}.minor_segments"),
-                    "torus minor_segments",
-                )
-            }
+            } => validate_torus(
+                *major_radius,
+                *minor_radius,
+                *major_segments,
+                *minor_segments,
+                path,
+            ),
             Self::Octahedron { radius } => require_positive(
-                radius,
+                *radius,
                 &format!("{path}.radius"),
                 "octahedron radius",
                 "0.5",
             ),
             Self::Icosahedron { radius } => require_positive(
-                radius,
+                *radius,
                 &format!("{path}.radius"),
                 "icosahedron radius",
                 "0.5",
             ),
+            Self::RoundedBox { .. }
+            | Self::TorusKnot { .. }
+            | Self::Tube { .. }
+            | Self::Lathe { .. }
+            | Self::Extrude { .. }
+            | Self::Terrain { .. } => self.validate_procedural(path),
+        }
+    }
+
+    fn validate_procedural(&self, path: &str) -> Result<(), StageError> {
+        match self {
+            Self::RoundedBox {
+                size,
+                radius,
+                segments,
+            } => {
+                validate_box_size(*size, path)?;
+                require_non_negative(
+                    *radius,
+                    &format!("{path}.radius"),
+                    "rounded_box radius",
+                    "0.1",
+                )?;
+                require_min_div(
+                    *segments,
+                    1,
+                    &format!("{path}.segments"),
+                    "rounded_box segments",
+                )
+            }
+            Self::TorusKnot {
+                p,
+                q,
+                radius,
+                tube,
+                tubular_segments,
+                radial_segments,
+            } => validate_torus_knot(
+                *p,
+                *q,
+                *radius,
+                *tube,
+                *tubular_segments,
+                *radial_segments,
+                path,
+            ),
+            Self::Tube {
+                points,
+                radius,
+                tubular_segments,
+                radial_segments,
+                closed,
+            } => validate_tube(
+                points,
+                *radius,
+                *tubular_segments,
+                *radial_segments,
+                *closed,
+                path,
+            ),
+            Self::Lathe { points, segments } => validate_lathe(points, *segments, path),
+            Self::Extrude {
+                points,
+                depth,
+                bevel,
+                ..
+            } => validate_extrude(points, *depth, *bevel, path),
+            Self::Terrain {
+                size,
+                divisions,
+                height,
+                octaves,
+                ..
+            } => validate_terrain(*size, *divisions, *height, *octaves, path),
+            _ => unreachable!(),
         }
     }
 
     fn build_geometry(&self) -> Geometry {
-        match *self {
-            Self::Box { size } => box_mesh(size),
-            Self::Plane { width, depth } => plane_mesh(width, depth),
-            Self::Grid { size, divisions } => grid_mesh(size, divisions),
+        match self {
+            Self::Box { size } => box_mesh(*size),
+            Self::Plane { width, depth } => plane_mesh(*width, *depth),
+            Self::Grid { size, divisions } => grid_mesh(*size, *divisions),
             Self::Ring {
                 inner_radius,
                 outer_radius,
                 segments,
-            } => ring_mesh(inner_radius, outer_radius, segments),
+            } => ring_mesh(*inner_radius, *outer_radius, *segments),
             Self::Sphere {
                 radius,
                 segments,
                 rings,
-            } => sphere_mesh(radius, segments, rings),
+            } => sphere_mesh(*radius, *segments, *rings),
             Self::Cylinder {
                 radius_top,
                 radius_bottom,
                 height,
                 segments,
-            } => cylinder_mesh(radius_top, radius_bottom, height, segments),
+            } => cylinder_mesh(*radius_top, *radius_bottom, *height, *segments),
             Self::Cone {
                 radius,
                 height,
                 segments,
-            } => cone_mesh(radius, height, segments),
+            } => cone_mesh(*radius, *height, *segments),
             Self::Capsule {
                 radius,
                 height,
                 segments,
-            } => capsule_mesh(radius, height, segments),
+            } => capsule_mesh(*radius, *height, *segments),
             Self::Torus {
                 major_radius,
                 minor_radius,
                 major_segments,
                 minor_segments,
-            } => torus_mesh(major_radius, minor_radius, major_segments, minor_segments),
-            Self::Octahedron { radius } => octahedron_mesh(radius),
-            Self::Icosahedron { radius } => icosahedron_mesh(radius),
+            } => torus_mesh(
+                *major_radius,
+                *minor_radius,
+                *major_segments,
+                *minor_segments,
+            ),
+            Self::Octahedron { radius } => octahedron_mesh(*radius),
+            Self::Icosahedron { radius } => icosahedron_mesh(*radius),
+            Self::RoundedBox {
+                size,
+                radius,
+                segments,
+            } => rounded_box_mesh(*size, *radius, *segments),
+            Self::TorusKnot {
+                p,
+                q,
+                radius,
+                tube,
+                tubular_segments,
+                radial_segments,
+            } => torus_knot_mesh(*p, *q, *radius, *tube, *tubular_segments, *radial_segments),
+            Self::Tube {
+                points,
+                radius,
+                tubular_segments,
+                radial_segments,
+                closed,
+            } => {
+                let pts: Vec<Vec3> = points.iter().copied().map(Vec3::from_array).collect();
+                tube_mesh(&pts, *radius, *tubular_segments, *radial_segments, *closed)
+                    .unwrap_or_else(|_| box_mesh([1.0, 1.0, 1.0]))
+            }
+            Self::Lathe { points, segments } => {
+                lathe_mesh(points, *segments).unwrap_or_else(|_| box_mesh([1.0, 1.0, 1.0]))
+            }
+            Self::Extrude {
+                points,
+                depth,
+                bevel,
+                bevel_segments,
+            } => extrude_polygon_mesh(points, *depth, *bevel, *bevel_segments)
+                .unwrap_or_else(|_| box_mesh([1.0, 1.0, 1.0])),
+            Self::Terrain {
+                size,
+                divisions,
+                height,
+                seed,
+                octaves,
+            } => terrain_heightfield_mesh(*size, *divisions, *height, *seed, *octaves),
         }
     }
 
     fn key(&self) -> ShapeKey {
-        match *self {
+        match self {
             Self::Box { size } => ShapeKey::Box(size.map(f32_bits)),
-            Self::Plane { width, depth } => ShapeKey::Plane(f32_bits(width), f32_bits(depth)),
-            Self::Grid { size, divisions } => ShapeKey::Grid(f32_bits(size), divisions),
+            Self::Plane { width, depth } => ShapeKey::Plane(f32_bits(*width), f32_bits(*depth)),
+            Self::Grid { size, divisions } => ShapeKey::Grid(f32_bits(*size), *divisions),
             Self::Ring {
                 inner_radius,
                 outer_radius,
                 segments,
-            } => ShapeKey::Ring(f32_bits(inner_radius), f32_bits(outer_radius), segments),
+            } => ShapeKey::Ring(f32_bits(*inner_radius), f32_bits(*outer_radius), *segments),
             Self::Sphere {
                 radius,
                 segments,
                 rings,
-            } => ShapeKey::Sphere(f32_bits(radius), segments, rings),
+            } => ShapeKey::Sphere(f32_bits(*radius), *segments, *rings),
             Self::Cylinder {
                 radius_top,
                 radius_bottom,
                 height,
                 segments,
             } => ShapeKey::Cylinder(
-                f32_bits(radius_top),
-                f32_bits(radius_bottom),
-                f32_bits(height),
-                segments,
+                f32_bits(*radius_top),
+                f32_bits(*radius_bottom),
+                f32_bits(*height),
+                *segments,
             ),
             Self::Cone {
                 radius,
                 height,
                 segments,
-            } => ShapeKey::Cone(f32_bits(radius), f32_bits(height), segments),
+            } => ShapeKey::Cone(f32_bits(*radius), f32_bits(*height), *segments),
             Self::Capsule {
                 radius,
                 height,
                 segments,
-            } => ShapeKey::Capsule(f32_bits(radius), f32_bits(height), segments),
+            } => ShapeKey::Capsule(f32_bits(*radius), f32_bits(*height), *segments),
             Self::Torus {
                 major_radius,
                 minor_radius,
                 major_segments,
                 minor_segments,
             } => ShapeKey::Torus(
-                f32_bits(major_radius),
-                f32_bits(minor_radius),
-                major_segments,
-                minor_segments,
+                f32_bits(*major_radius),
+                f32_bits(*minor_radius),
+                *major_segments,
+                *minor_segments,
             ),
-            Self::Octahedron { radius } => ShapeKey::Octahedron(f32_bits(radius)),
-            Self::Icosahedron { radius } => ShapeKey::Icosahedron(f32_bits(radius)),
+            Self::Octahedron { radius } => ShapeKey::Octahedron(f32_bits(*radius)),
+            Self::Icosahedron { radius } => ShapeKey::Icosahedron(f32_bits(*radius)),
+            Self::RoundedBox { .. }
+            | Self::TorusKnot { .. }
+            | Self::Tube { .. }
+            | Self::Lathe { .. }
+            | Self::Extrude { .. }
+            | Self::Terrain { .. } => self.procedural_key(),
+        }
+    }
+
+    fn procedural_key(&self) -> ShapeKey {
+        match self {
+            Self::RoundedBox {
+                size,
+                radius,
+                segments,
+            } => ShapeKey::RoundedBox(size.map(f32_bits), f32_bits(*radius), *segments),
+            Self::TorusKnot {
+                p,
+                q,
+                radius,
+                tube,
+                tubular_segments,
+                radial_segments,
+            } => ShapeKey::TorusKnot(
+                *p,
+                *q,
+                f32_bits(*radius),
+                f32_bits(*tube),
+                *tubular_segments,
+                *radial_segments,
+            ),
+            Self::Tube {
+                points,
+                radius,
+                tubular_segments,
+                radial_segments,
+                closed,
+            } => ShapeKey::Tube(
+                points.iter().map(|p| p.map(f32_bits)).collect(),
+                f32_bits(*radius),
+                *tubular_segments,
+                *radial_segments,
+                *closed,
+            ),
+            Self::Lathe { points, segments } => {
+                ShapeKey::Lathe(points.iter().map(|p| p.map(f32_bits)).collect(), *segments)
+            }
+            Self::Extrude {
+                points,
+                depth,
+                bevel,
+                bevel_segments,
+            } => ShapeKey::Extrude(
+                points.iter().map(|p| p.map(f32_bits)).collect(),
+                f32_bits(*depth),
+                f32_bits(*bevel),
+                *bevel_segments,
+            ),
+            Self::Terrain {
+                size,
+                divisions,
+                height,
+                seed,
+                octaves,
+            } => ShapeKey::Terrain(
+                f32_bits(*size),
+                *divisions,
+                f32_bits(*height),
+                *seed,
+                *octaves,
+            ),
+            _ => unreachable!(),
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum ShapeKey {
     Box([u32; 3]),
     Plane(u32, u32),
@@ -579,10 +955,155 @@ enum ShapeKey {
     Torus(u32, u32, u32, u32),
     Octahedron(u32),
     Icosahedron(u32),
+    RoundedBox([u32; 3], u32, u32),
+    TorusKnot(u32, u32, u32, u32, u32, u32),
+    Tube(Vec<[u32; 3]>, u32, u32, u32, bool),
+    Lathe(Vec<[u32; 2]>, u32),
+    Extrude(Vec<[u32; 2]>, u32, u32, u32),
+    Terrain(u32, u32, u32, u64, u32),
 }
 
 fn f32_bits(v: f32) -> u32 {
     (v + 0.0).to_bits()
+}
+
+fn validate_torus(
+    major_radius: f32,
+    minor_radius: f32,
+    major_segments: u32,
+    minor_segments: u32,
+    path: &str,
+) -> Result<(), StageError> {
+    validate_ordered_radii(
+        minor_radius,
+        major_radius,
+        major_segments,
+        path,
+        "torus",
+        "minor_radius",
+        "major_radius",
+    )?;
+    require_min_div(
+        minor_segments,
+        3,
+        &format!("{path}.minor_segments"),
+        "torus minor_segments",
+    )
+}
+
+fn validate_lathe(points: &[[f32; 2]], segments: u32, path: &str) -> Result<(), StageError> {
+    require_min_div(segments, 3, &format!("{path}.segments"), "lathe segments")?;
+    lathe_mesh(points, 3).map_err(|msg| {
+        StageError::new(
+            "INVALID_DIMENSION",
+            format!("{path}.points"),
+            msg,
+            "provide >= 2 finite [radius, y] points with radius >= 0 and at least one radius > 0",
+        )
+    })?;
+    Ok(())
+}
+
+fn validate_extrude(
+    points: &[[f32; 2]],
+    depth: f32,
+    bevel: f32,
+    path: &str,
+) -> Result<(), StageError> {
+    require_positive(depth, &format!("{path}.depth"), "extrude depth", "0.4")?;
+    require_non_negative(bevel, &format!("{path}.bevel"), "extrude bevel", "0.05")?;
+    extrude_polygon_mesh(points, depth, 0.0, 0).map_err(|msg| {
+        StageError::new(
+            "INVALID_DIMENSION",
+            format!("{path}.points"),
+            msg,
+            "provide >= 3 finite 2D [x, y] vertices forming a simple non-self-intersecting polygon",
+        )
+    })?;
+    Ok(())
+}
+
+fn validate_terrain(
+    size: f32,
+    divisions: u32,
+    height: f32,
+    octaves: u32,
+    path: &str,
+) -> Result<(), StageError> {
+    require_positive(size, &format!("{path}.size"), "terrain size", "20.0")?;
+    require_min_div(
+        divisions,
+        1,
+        &format!("{path}.divisions"),
+        "terrain divisions",
+    )?;
+    require_non_negative(height, &format!("{path}.height"), "terrain height", "3.0")?;
+    require_min_div(octaves, 1, &format!("{path}.octaves"), "terrain octaves")
+}
+
+fn validate_torus_knot(
+    p: u32,
+    q: u32,
+    radius: f32,
+    tube: f32,
+    tubular_segments: u32,
+    radial_segments: u32,
+    path: &str,
+) -> Result<(), StageError> {
+    require_min_div(p, 1, &format!("{path}.p"), "torus_knot p")?;
+    require_min_div(q, 1, &format!("{path}.q"), "torus_knot q")?;
+    require_positive(
+        radius,
+        &format!("{path}.radius"),
+        "torus_knot radius",
+        "0.8",
+    )?;
+    require_positive(tube, &format!("{path}.tube"), "torus_knot tube", "0.2")?;
+    require_min_div(
+        tubular_segments,
+        8,
+        &format!("{path}.tubular_segments"),
+        "torus_knot tubular_segments",
+    )?;
+    require_min_div(
+        radial_segments,
+        3,
+        &format!("{path}.radial_segments"),
+        "torus_knot radial_segments",
+    )
+}
+
+fn validate_tube(
+    points: &[[f32; 3]],
+    radius: f32,
+    tubular_segments: u32,
+    radial_segments: u32,
+    closed: bool,
+    path: &str,
+) -> Result<(), StageError> {
+    require_positive(radius, &format!("{path}.radius"), "tube radius", "0.1")?;
+    require_min_div(
+        tubular_segments,
+        if closed { 3 } else { 2 },
+        &format!("{path}.tubular_segments"),
+        "tube tubular_segments",
+    )?;
+    require_min_div(
+        radial_segments,
+        3,
+        &format!("{path}.radial_segments"),
+        "tube radial_segments",
+    )?;
+    let pts: Vec<Vec3> = points.iter().copied().map(Vec3::from_array).collect();
+    CatmullRom3::new(pts, closed).map_err(|msg| {
+        StageError::new(
+            "INVALID_DIMENSION",
+            format!("{path}.points"),
+            msg,
+            "provide at least 2 distinct finite 3D points (3 for closed=true)",
+        )
+    })?;
+    Ok(())
 }
 
 fn validate_box_size(size: [f32; 3], path: &str) -> Result<(), StageError> {
@@ -663,6 +1184,24 @@ fn require_positive(value: f32, path: &str, label: &str, example: &str) -> Resul
             path,
             format!("{label} must be finite and positive, got {value}"),
             format!("set {label} > 0.0, e.g. {example}"),
+        ))
+    }
+}
+
+fn require_non_negative(
+    value: f32,
+    path: &str,
+    label: &str,
+    example: &str,
+) -> Result<(), StageError> {
+    if value.is_finite() && value >= 0.0 {
+        Ok(())
+    } else {
+        Err(StageError::new(
+            "INVALID_DIMENSION",
+            path,
+            format!("{label} must be finite and non-negative, got {value}"),
+            format!("set {label} >= 0.0, e.g. {example}"),
         ))
     }
 }
@@ -838,6 +1377,61 @@ fn parse_hex_color(raw: &str, path: &str) -> Result<[f32; 4], StageError> {
     ])
 }
 
+/// Sheen intensity scalar (`0.0..=1.0`, expanded to `[s, s, s]`) or linear/hex RGB color.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SheenSpec {
+    Scalar(f32),
+    Color(ColorSpec),
+}
+
+impl SheenSpec {
+    fn to_linear_rgb(&self, path: &str) -> Result<[f32; 3], StageError> {
+        match self {
+            Self::Scalar(value) => {
+                if value.is_finite() && (0.0..=1.0).contains(value) {
+                    Ok([*value, *value, *value])
+                } else {
+                    Err(StageError::new(
+                        "INVALID_MATERIAL",
+                        path,
+                        format!("sheen intensity must be in [0.0, 1.0], got {value}"),
+                        "set sheen to a scalar in 0.0..=1.0 or a color such as \"#ff88aa\"",
+                    ))
+                }
+            }
+            Self::Color(color) => {
+                let rgba = color.to_linear_rgba(path)?;
+                Ok([rgba[0], rgba[1], rgba[2]])
+            }
+        }
+    }
+}
+
+impl From<f32> for SheenSpec {
+    fn from(value: f32) -> Self {
+        Self::Scalar(value)
+    }
+}
+
+impl From<[f32; 3]> for SheenSpec {
+    fn from(rgb: [f32; 3]) -> Self {
+        Self::Color(ColorSpec::Rgb(rgb))
+    }
+}
+
+impl From<&str> for SheenSpec {
+    fn from(hex: &str) -> Self {
+        Self::Color(ColorSpec::Hex(hex.to_owned()))
+    }
+}
+
+impl From<ColorSpec> for SheenSpec {
+    fn from(color: ColorSpec) -> Self {
+        Self::Color(color)
+    }
+}
+
 /// Custom PBR material overrides, optionally layered over a named preset.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -851,6 +1445,14 @@ pub struct CustomMaterialSpec {
     pub unlit: Option<bool>,
     pub blend: Option<bool>,
     pub double_sided: Option<bool>,
+    pub clearcoat: Option<f32>,
+    pub clearcoat_roughness: Option<f32>,
+    #[serde(alias = "sheen_color")]
+    pub sheen: Option<SheenSpec>,
+    pub sheen_roughness: Option<f32>,
+    pub transmission: Option<f32>,
+    pub ior: Option<f32>,
+    pub iridescence: Option<f32>,
 }
 
 /// Either a named preset string or a [`CustomMaterialSpec`] object.
@@ -896,67 +1498,165 @@ impl MaterialSpec {
                     "INVALID_MATERIAL",
                     path,
                     format!("unknown material preset '{name}'"),
-                    "use matte, metal, gold, chrome, unlit, glass, emissive, clay, brushed_titanium, matte_clay, anodized_dark, obsidian, ceramic, neon_cyan, or neon_amber",
+                    "use matte, metal, gold, chrome, unlit, glass, emissive, clay, brushed_titanium, matte_clay, anodized_dark, obsidian, ceramic, neon_cyan, neon_amber, car_paint, velvet, crystal, or holographic",
                 )
             }),
-            Self::Custom(spec) => {
-                let mut mat = spec
-                    .preset
-                    .map_or_else(Material::default, MaterialPreset::to_material);
-                if let Some(name) = &spec.name {
-                    mat.name.clone_from(name);
-                }
-                if let Some(color) = &spec.color {
-                    mat.base_color = color.to_linear_rgba(&format!("{path}.color"))?;
-                }
-                if let Some(metallic) = spec.metallic {
-                    if !(metallic.is_finite() && (0.0..=1.0).contains(&metallic)) {
-                        return Err(StageError::new(
-                            "INVALID_MATERIAL",
-                            format!("{path}.metallic"),
-                            format!("metallic must be in [0.0, 1.0], got {metallic}"),
-                            "set metallic between 0.0 (dielectric) and 1.0 (metal)",
-                        ));
-                    }
-                    mat.metallic = metallic;
-                }
-                if let Some(roughness) = spec.roughness {
-                    if !(roughness.is_finite() && (0.0..=1.0).contains(&roughness)) {
-                        return Err(StageError::new(
-                            "INVALID_MATERIAL",
-                            format!("{path}.roughness"),
-                            format!("roughness must be in [0.0, 1.0], got {roughness}"),
-                            "set roughness between 0.0 (mirror) and 1.0 (diffuse)",
-                        ));
-                    }
-                    mat.roughness = roughness;
-                }
-                if let Some(emissive) = spec.emissive {
-                    if !emissive.into_iter().all(|c| c.is_finite() && c >= 0.0) {
-                        return Err(StageError::new(
-                            "INVALID_MATERIAL",
-                            format!("{path}.emissive"),
-                            format!(
-                                "emissive RGB must contain finite non-negative values, got {emissive:?}"
-                            ),
-                            "provide three non-negative linear floats, e.g. [1.0, 0.5, 0.1]",
-                        ));
-                    }
-                    mat.emissive = emissive;
-                }
-                if let Some(unlit) = spec.unlit {
-                    mat.unlit = unlit;
-                }
-                if let Some(blend) = spec.blend {
-                    mat.blend = blend;
-                }
-                if let Some(double_sided) = spec.double_sided {
-                    mat.double_sided = double_sided;
-                }
-                Ok(mat)
-            }
+            Self::Custom(spec) => resolve_custom_material(spec, path),
         }
     }
+}
+
+fn require_material_range(
+    value: f32,
+    min: f32,
+    max: f32,
+    path: &str,
+    field: &str,
+    hint: &str,
+) -> Result<(), StageError> {
+    if value.is_finite() && (min..=max).contains(&value) {
+        Ok(())
+    } else {
+        Err(StageError::new(
+            "INVALID_MATERIAL",
+            path,
+            format!("{field} must be in [{min}, {max}], got {value}"),
+            hint,
+        ))
+    }
+}
+
+fn resolve_custom_material(spec: &CustomMaterialSpec, path: &str) -> Result<Material, StageError> {
+    let mut mat = spec
+        .preset
+        .map_or_else(Material::default, MaterialPreset::to_material);
+    if let Some(name) = &spec.name {
+        mat.name.clone_from(name);
+    }
+    if let Some(color) = &spec.color {
+        mat.base_color = color.to_linear_rgba(&format!("{path}.color"))?;
+    }
+    if let Some(metallic) = spec.metallic {
+        require_material_range(
+            metallic,
+            0.0,
+            1.0,
+            &format!("{path}.metallic"),
+            "metallic",
+            "set metallic between 0.0 (dielectric) and 1.0 (metal)",
+        )?;
+        mat.metallic = metallic;
+    }
+    if let Some(roughness) = spec.roughness {
+        require_material_range(
+            roughness,
+            0.0,
+            1.0,
+            &format!("{path}.roughness"),
+            "roughness",
+            "set roughness between 0.0 (mirror) and 1.0 (diffuse)",
+        )?;
+        mat.roughness = roughness;
+    }
+    if let Some(emissive) = spec.emissive {
+        if !emissive.into_iter().all(|c| c.is_finite() && c >= 0.0) {
+            return Err(StageError::new(
+                "INVALID_MATERIAL",
+                format!("{path}.emissive"),
+                format!("emissive RGB must contain finite non-negative values, got {emissive:?}"),
+                "provide three non-negative linear floats, e.g. [1.0, 0.5, 0.1]",
+            ));
+        }
+        mat.emissive = emissive;
+    }
+    if let Some(unlit) = spec.unlit {
+        mat.unlit = unlit;
+    }
+    if let Some(blend) = spec.blend {
+        mat.blend = blend;
+    }
+    if let Some(double_sided) = spec.double_sided {
+        mat.double_sided = double_sided;
+    }
+    apply_physical_material_spec(&mut mat, spec, path)?;
+    Ok(mat)
+}
+
+fn apply_physical_material_spec(
+    mat: &mut Material,
+    spec: &CustomMaterialSpec,
+    path: &str,
+) -> Result<(), StageError> {
+    if let Some(clearcoat) = spec.clearcoat {
+        require_material_range(
+            clearcoat,
+            0.0,
+            1.0,
+            &format!("{path}.clearcoat"),
+            "clearcoat",
+            "set clearcoat between 0.0 and 1.0",
+        )?;
+        mat.clearcoat = clearcoat;
+    }
+    if let Some(clearcoat_roughness) = spec.clearcoat_roughness {
+        require_material_range(
+            clearcoat_roughness,
+            0.0,
+            1.0,
+            &format!("{path}.clearcoat_roughness"),
+            "clearcoat_roughness",
+            "set clearcoat_roughness between 0.04 and 1.0",
+        )?;
+        mat.clearcoat_roughness = clearcoat_roughness.max(0.04);
+    }
+    if let Some(sheen) = &spec.sheen {
+        mat.sheen_color = sheen.to_linear_rgb(&format!("{path}.sheen"))?;
+    }
+    if let Some(sheen_roughness) = spec.sheen_roughness {
+        require_material_range(
+            sheen_roughness,
+            0.0,
+            1.0,
+            &format!("{path}.sheen_roughness"),
+            "sheen_roughness",
+            "set sheen_roughness between 0.04 and 1.0",
+        )?;
+        mat.sheen_roughness = sheen_roughness.max(0.04);
+    }
+    if let Some(transmission) = spec.transmission {
+        require_material_range(
+            transmission,
+            0.0,
+            1.0,
+            &format!("{path}.transmission"),
+            "transmission",
+            "set transmission between 0.0 (opaque) and 1.0 (fully transmissive)",
+        )?;
+        mat.transmission = transmission;
+    }
+    if let Some(ior) = spec.ior {
+        require_material_range(
+            ior,
+            1.0,
+            2.5,
+            &format!("{path}.ior"),
+            "ior",
+            "set ior between 1.0 (air) and 2.5 (diamond), e.g. 1.5 for glass",
+        )?;
+        mat.ior = ior;
+    }
+    if let Some(iridescence) = spec.iridescence {
+        require_material_range(
+            iridescence,
+            0.0,
+            1.0,
+            &format!("{path}.iridescence"),
+            "iridescence",
+            "set iridescence between 0.0 and 1.0",
+        )?;
+        mat.iridescence = iridescence;
+    }
+    Ok(())
 }
 
 /// Declarative specification for a single stage entity.
@@ -1020,12 +1720,18 @@ impl EntitySpec {
     }
 }
 
+fn is_default_env(env: &EnvironmentConfig) -> bool {
+    *env == EnvironmentConfig::default()
+}
+
 /// Complete declarative stage specification.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SceneSpec {
     pub light: LightPreset,
     pub camera: CameraSpec,
+    #[serde(default, skip_serializing_if = "is_default_env")]
+    pub environment: EnvironmentConfig,
     pub entities: Vec<EntitySpec>,
 }
 
@@ -1057,6 +1763,13 @@ pub enum StageOp {
     SetLight {
         light: LightPreset,
     },
+    SetEnvironment {
+        environment: EnvironmentConfig,
+    },
+    AddLight {
+        light: SceneLight,
+    },
+    ClearLights,
     SetCamera {
         camera: CameraSpec,
     },
@@ -1072,6 +1785,37 @@ pub enum StageOp {
     Remove {
         id: String,
     },
+}
+
+/// World-space ray hit against a named entity in a [`Stage`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StageRayHit {
+    pub entity: String,
+    pub instance: usize,
+    pub geometry: usize,
+    pub triangle: usize,
+    pub distance: f32,
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    pub barycentric: [f32; 2],
+    pub front_face: bool,
+}
+
+impl StageRayHit {
+    fn from_ray_hit(hit: RayHit, entities: &[EntitySpec]) -> Option<Self> {
+        let entity = entities.get(hit.instance)?.id.clone();
+        Some(Self {
+            entity,
+            instance: hit.instance,
+            geometry: hit.geometry,
+            triangle: hit.triangle,
+            distance: hit.distance,
+            point: hit.point,
+            normal: hit.normal,
+            barycentric: hit.barycentric,
+            front_face: hit.front_face,
+        })
+    }
 }
 
 /// Machine-readable error with exact field path and actionable fix hint.
@@ -1257,7 +2001,7 @@ impl Stage {
                 "INVALID_JSON",
                 format!("line {}:{}", err.line(), err.column()),
                 err.to_string(),
-                "check JSON syntax and allowed SceneSpec fields (light, camera, entities)",
+                "check JSON syntax and allowed SceneSpec fields (light, camera, environment, entities)",
             )
         })?;
         Self::from_spec(spec)
@@ -1427,6 +2171,292 @@ impl Stage {
     pub fn set_light(&mut self, light: LightPreset) -> &mut Self {
         self.spec.light = light;
         self
+    }
+
+    /// Borrow the active [`EnvironmentConfig`] (multi-lights, IBL, sky, fog, bloom, tonemap).
+    #[must_use]
+    pub const fn environment(&self) -> &EnvironmentConfig {
+        &self.spec.environment
+    }
+
+    /// Validate and replace the stage's [`EnvironmentConfig`].
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if any light, fog, sky, bloom, IBL, or tonemap field is invalid.
+    pub fn set_environment(&mut self, env: EnvironmentConfig) -> Result<&mut Self, StageError> {
+        validate_environment(&env, "environment")?;
+        self.spec.environment = env;
+        Ok(self)
+    }
+
+    /// Validate and append a dynamic [`SceneLight`] to the stage environment, returning its index.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if the light is invalid or [`MAX_SCENE_LIGHTS`] is exceeded.
+    pub fn add_light(&mut self, light: SceneLight) -> Result<usize, StageError> {
+        light.validate().map_err(|err| {
+            StageError::new(
+                "INVALID_ENVIRONMENT",
+                "environment.lights",
+                err.to_string(),
+                "ensure direction is non-zero, colors/intensity are >= 0, point/spot range > 0, and 0 <= inner_cone <= outer_cone <= pi/2",
+            )
+        })?;
+        if self.spec.environment.lights.len() >= MAX_SCENE_LIGHTS {
+            return Err(StageError::new(
+                "INVALID_ENVIRONMENT",
+                "environment.lights",
+                format!("too many scene lights (max {MAX_SCENE_LIGHTS})"),
+                "remove or clear lights before adding more than 16 dynamic lights",
+            ));
+        }
+        let idx = self.spec.environment.lights.len();
+        self.spec.environment.lights.push(light);
+        Ok(idx)
+    }
+
+    /// Clear all dynamic lights from the stage environment.
+    pub fn clear_lights(&mut self) -> &mut Self {
+        self.spec.environment.lights.clear();
+        self
+    }
+
+    /// Configure the procedural sky mode and optional solid/tint color.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if `color` contains negative or non-finite values.
+    pub fn set_sky(
+        &mut self,
+        mode: SkyMode,
+        color: Option<[f32; 3]>,
+    ) -> Result<&mut Self, StageError> {
+        let mut env = self.spec.environment.clone();
+        env.sky_mode = mode;
+        if let Some(c) = color {
+            env.sky_color = c;
+        }
+        self.set_environment(env)
+    }
+
+    /// Configure atmospheric distance and height fog parameters.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if any fog parameter is negative, non-finite, or `far <= near` for linear fog.
+    pub fn set_fog(
+        &mut self,
+        mode: FogMode,
+        color: Option<[f32; 3]>,
+        near: Option<f32>,
+        far: Option<f32>,
+        density: Option<f32>,
+        height_falloff: Option<f32>,
+    ) -> Result<&mut Self, StageError> {
+        let mut env = self.spec.environment.clone();
+        env.fog_mode = mode;
+        if let Some(c) = color {
+            env.fog_color = c;
+        }
+        if let Some(n) = near {
+            env.fog_near = n;
+        }
+        if let Some(f) = far {
+            env.fog_far = f;
+        }
+        if let Some(d) = density {
+            env.fog_density = d;
+        }
+        if let Some(hf) = height_falloff {
+            env.fog_height_falloff = hf;
+        }
+        self.set_environment(env)
+    }
+
+    /// Configure Dual-Kawase HDR bloom intensity, threshold, and spread radius.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if any bloom parameter is negative or non-finite.
+    pub fn set_bloom(
+        &mut self,
+        intensity: f32,
+        threshold: f32,
+        radius: f32,
+    ) -> Result<&mut Self, StageError> {
+        let mut env = self.spec.environment.clone();
+        env.bloom_intensity = intensity;
+        env.bloom_threshold = threshold;
+        env.bloom_radius = radius;
+        self.set_environment(env)
+    }
+
+    /// Configure display tonemapping curve, exposure, vignette, and chromatic aberration.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if any scalar parameter is negative or non-finite.
+    pub fn set_tonemap(
+        &mut self,
+        mode: TonemapMode,
+        exposure: f32,
+        vignette: f32,
+        chromatic_aberration: f32,
+    ) -> Result<&mut Self, StageError> {
+        let mut env = self.spec.environment.clone();
+        env.tonemap = mode;
+        env.exposure = exposure;
+        env.vignette = vignette;
+        env.chromatic_aberration = chromatic_aberration;
+        self.set_environment(env)
+    }
+
+    /// Configure analytic image-based lighting preset (`0..=3`) and intensity.
+    ///
+    /// # Errors
+    /// Returns `INVALID_ENVIRONMENT` if `preset > 3` or `intensity` is negative or non-finite.
+    pub fn set_ibl(&mut self, preset: u8, intensity: f32) -> Result<&mut Self, StageError> {
+        if preset > IBL_NIGHT {
+            return Err(StageError::new(
+                "INVALID_ENVIRONMENT",
+                "environment.ibl_preset",
+                format!("unknown IBL preset index {preset}"),
+                "use 0 (studio), 1 (sky), 2 (sunset), or 3 (night)",
+            ));
+        }
+        let mut env = self.spec.environment.clone();
+        env.ibl_preset = preset;
+        env.ibl_intensity = intensity;
+        self.set_environment(env)
+    }
+
+    /// Cast a world-space ray against the stage using [`SceneBvh`] and return the closest entity hit.
+    ///
+    /// # Errors
+    /// Returns `INVALID_RAY` if `origin` or `dir` is non-finite or `dir` has zero length.
+    pub fn raycast(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+    ) -> Result<Option<StageRayHit>, StageError> {
+        let (ray_origin, ray_dir) = validate_ray(origin, dir, "raycast")?;
+        if self.spec.entities.is_empty() {
+            return Ok(None);
+        }
+        let scene = self.to_scene()?;
+        let bvh = SceneBvh::build(&scene);
+        Ok(bvh
+            .raycast(&scene, ray_origin, ray_dir, f32::INFINITY)
+            .and_then(|hit| StageRayHit::from_ray_hit(hit, &self.spec.entities)))
+    }
+
+    /// Cast a world-space ray against the stage using [`SceneBvh`] and return all hits sorted nearest-first.
+    ///
+    /// # Errors
+    /// Returns `INVALID_RAY` if `origin` or `dir` is non-finite or `dir` has zero length.
+    pub fn raycast_all(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+    ) -> Result<Vec<StageRayHit>, StageError> {
+        let (ray_origin, ray_dir) = validate_ray(origin, dir, "raycast_all")?;
+        if self.spec.entities.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scene = self.to_scene()?;
+        let bvh = SceneBvh::build(&scene);
+        Ok(bvh
+            .raycast_all(&scene, ray_origin, ray_dir, f32::INFINITY)
+            .into_iter()
+            .filter_map(|hit| StageRayHit::from_ray_hit(hit, &self.spec.entities))
+            .collect())
+    }
+
+    /// Pick the closest entity under normalized device coordinates (`ndc_x`, `ndc_y`) in `[-1, 1]`
+    /// using the default `16:9` aspect ratio and [`SceneBvh::pick_screen`].
+    ///
+    /// # Errors
+    /// Returns `INVALID_RAY` if NDC coordinates are non-finite, or `CAMERA_DEGENERATE` if the camera is invalid.
+    pub fn pick(&self, ndc_x: f32, ndc_y: f32) -> Result<Option<StageRayHit>, StageError> {
+        self.pick_with_aspect(ndc_x, ndc_y, DEFAULT_PICK_ASPECT)
+    }
+
+    /// Pick the closest entity under normalized device coordinates (`ndc_x`, `ndc_y`) for a specific `aspect` ratio.
+    ///
+    /// # Errors
+    /// Returns `INVALID_RAY` for non-finite NDC values or `CAMERA_DEGENERATE` for invalid aspect/camera.
+    pub fn pick_with_aspect(
+        &self,
+        ndc_x: f32,
+        ndc_y: f32,
+        aspect: f32,
+    ) -> Result<Option<StageRayHit>, StageError> {
+        if !(ndc_x.is_finite() && ndc_y.is_finite()) {
+            return Err(StageError::new(
+                "INVALID_RAY",
+                "pick",
+                format!("NDC coordinates must be finite, got ({ndc_x}, {ndc_y})"),
+                "pass finite NDC coordinates in [-1.0, 1.0]",
+            ));
+        }
+        if self.spec.entities.is_empty() {
+            return Ok(None);
+        }
+        let (vp, _) = self.view_projection(aspect)?;
+        let scene = self.to_scene()?;
+        let bvh = SceneBvh::build(&scene);
+        Ok(bvh
+            .pick_screen(&scene, vp, ndc_x, ndc_y)
+            .and_then(|hit| StageRayHit::from_ray_hit(hit, &self.spec.entities)))
+    }
+
+    /// Return entity IDs whose world bounds overlap the query sphere `(center, radius)` via [`SceneBvh`].
+    ///
+    /// # Errors
+    /// Returns `INVALID_DIMENSION` if `center` is non-finite or `radius` is negative/non-finite.
+    pub fn sphere_overlap(&self, center: [f32; 3], radius: f32) -> Result<Vec<String>, StageError> {
+        let c = Vec3::from_array(center);
+        if !c.is_finite() || !radius.is_finite() || radius < 0.0 {
+            return Err(StageError::new(
+                "INVALID_DIMENSION",
+                "sphere_overlap",
+                format!("invalid sphere query center={center:?}, radius={radius}"),
+                "provide a finite center [x, y, z] and finite radius >= 0.0",
+            ));
+        }
+        if self.spec.entities.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scene = self.to_scene()?;
+        let bvh = SceneBvh::build(&scene);
+        Ok(bvh
+            .sphere_overlap(&scene, c, radius)
+            .into_iter()
+            .filter_map(|idx| self.spec.entities.get(idx).map(|e| e.id.clone()))
+            .collect())
+    }
+
+    /// Return entity IDs whose world bounds overlap the axis-aligned box `[min, max]` via [`SceneBvh`].
+    ///
+    /// # Errors
+    /// Returns `INVALID_DIMENSION` if `min` or `max` contains non-finite values.
+    pub fn aabb_overlap(&self, min: [f32; 3], max: [f32; 3]) -> Result<Vec<String>, StageError> {
+        let lo = Vec3::from_array(min);
+        let hi = Vec3::from_array(max);
+        if !(lo.is_finite() && hi.is_finite()) {
+            return Err(StageError::new(
+                "INVALID_DIMENSION",
+                "aabb_overlap",
+                format!("AABB bounds must be finite, got min={min:?}, max={max:?}"),
+                "provide finite [x, y, z] vectors for min and max",
+            ));
+        }
+        if self.spec.entities.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scene = self.to_scene()?;
+        let bvh = SceneBvh::build(&scene);
+        Ok(bvh
+            .aabb_overlap(&scene, lo.min(hi), lo.max(hi))
+            .into_iter()
+            .filter_map(|idx| self.spec.entities.get(idx).map(|e| e.id.clone()))
+            .collect())
     }
 
     /// Validate and replace the stage camera.
@@ -1917,6 +2947,8 @@ impl Stage {
             });
         }
 
+        scene.environment = self.spec.environment.clone();
+
         scene.validate().map_err(|err| {
             StageError::new(
                 "SCENE_INVALID",
@@ -2134,6 +3166,13 @@ struct MaterialKey {
     unlit: bool,
     blend: bool,
     double_sided: bool,
+    clearcoat: u32,
+    clearcoat_roughness: u32,
+    sheen_color: [u32; 3],
+    sheen_roughness: u32,
+    transmission: u32,
+    ior: u32,
+    iridescence: u32,
 }
 
 fn material_key(m: &Material) -> MaterialKey {
@@ -2146,6 +3185,13 @@ fn material_key(m: &Material) -> MaterialKey {
         unlit: m.unlit,
         blend: m.blend,
         double_sided: m.double_sided,
+        clearcoat: f32_bits(m.clearcoat),
+        clearcoat_roughness: f32_bits(m.clearcoat_roughness),
+        sheen_color: m.sheen_color.map(f32_bits),
+        sheen_roughness: f32_bits(m.sheen_roughness),
+        transmission: f32_bits(m.transmission),
+        ior: f32_bits(m.ior),
+        iridescence: f32_bits(m.iridescence),
     }
 }
 
@@ -2399,8 +3445,42 @@ fn validate_camera(camera: CameraSpec, path: &str) -> Result<(), StageError> {
     Ok(())
 }
 
+fn validate_ray(origin: [f32; 3], dir: [f32; 3], path: &str) -> Result<(Vec3, Vec3), StageError> {
+    let o = Vec3::from_array(origin);
+    let d = Vec3::from_array(dir);
+    if !(o.is_finite() && d.is_finite()) {
+        return Err(StageError::new(
+            "INVALID_RAY",
+            path,
+            format!("ray origin ({origin:?}) and direction ({dir:?}) must be finite"),
+            "provide finite 3D vectors for origin and direction",
+        ));
+    }
+    if d.length_squared() <= 1e-12 {
+        return Err(StageError::new(
+            "INVALID_RAY",
+            path,
+            format!("ray direction must be non-zero, got {dir:?}"),
+            "provide a non-zero direction vector such as [0.0, 0.0, -1.0]",
+        ));
+    }
+    Ok((o, d.normalize()))
+}
+
+fn validate_environment(env: &EnvironmentConfig, path: &str) -> Result<(), StageError> {
+    env.validate().map_err(|err| {
+        StageError::new(
+            "INVALID_ENVIRONMENT",
+            path,
+            err.to_string(),
+            "verify lights (<= 16), non-negative colors/exposure/bloom/fog, IBL preset in 0..=3, and linear fog far > near",
+        )
+    })
+}
+
 fn validate_spec(spec: &SceneSpec) -> Result<(), StageError> {
     validate_camera(spec.camera, "camera")?;
+    validate_environment(&spec.environment, "environment")?;
     let mut seen = HashSet::with_capacity(spec.entities.len());
     for (idx, entity) in spec.entities.iter().enumerate() {
         let path = format!("entities[{idx}]");
@@ -2494,6 +3574,14 @@ fn apply_single_op(
         StageOp::SetLight { light } => {
             spec.light = *light;
         }
+        StageOp::SetEnvironment { environment } => {
+            validate_environment(environment, path)?;
+            spec.environment = environment.clone();
+        }
+        StageOp::AddLight { light } => append_validated_light(spec, *light, path)?,
+        StageOp::ClearLights => {
+            spec.environment.lights.clear();
+        }
         StageOp::SetCamera { camera } => {
             validate_camera(*camera, path)?;
             spec.camera = *camera;
@@ -2517,6 +3605,31 @@ fn apply_single_op(
             meshes.remove(id);
         }
     }
+    Ok(())
+}
+
+fn append_validated_light(
+    spec: &mut SceneSpec,
+    light: SceneLight,
+    path: &str,
+) -> Result<(), StageError> {
+    light.validate().map_err(|err| {
+        StageError::new(
+            "INVALID_ENVIRONMENT",
+            format!("{path}.light"),
+            err.to_string(),
+            "provide valid finite light parameters with non-zero direction and positive range/cone",
+        )
+    })?;
+    if spec.environment.lights.len() >= MAX_SCENE_LIGHTS {
+        return Err(StageError::new(
+            "INVALID_ENVIRONMENT",
+            format!("{path}.light"),
+            format!("too many scene lights (max {MAX_SCENE_LIGHTS})"),
+            "limit dynamic lights to 16 or call ClearLights first",
+        ));
+    }
+    spec.environment.lights.push(light);
     Ok(())
 }
 
@@ -3396,5 +4509,154 @@ mod tests {
             stage.inspect([0, 720]).expect_err("zero width").code,
             "CAMERA_DEGENERATE"
         );
+    }
+
+    #[test]
+    fn procedural_shapes_and_physical_pbr_compile_and_roundtrip() {
+        let mut stage = Stage::new();
+        stage
+            .spawn(
+                EntitySpec::new("rbox", ShapeSpec::rounded_box([1.2, 1.0, 0.8], 0.12))
+                    .at([0.0, 0.5, 0.0])
+                    .material(MaterialSpec::named("car_paint")),
+            )
+            .expect("rounded_box")
+            .spawn(
+                EntitySpec::new("knot", ShapeSpec::torus_knot(2, 3, 0.6, 0.15))
+                    .at([3.0, 1.0, 0.0])
+                    .material(MaterialSpec::named("holographic")),
+            )
+            .expect("torus_knot")
+            .spawn(
+                EntitySpec::new(
+                    "pipe",
+                    ShapeSpec::tube(
+                        vec![[0.0, 0.0, -3.0], [1.0, 0.8, -3.0], [2.0, 0.0, -3.0]],
+                        0.12,
+                        false,
+                    ),
+                )
+                .material(MaterialSpec::named("velvet")),
+            )
+            .expect("tube")
+            .spawn(
+                EntitySpec::new(
+                    "vase",
+                    ShapeSpec::lathe(vec![[0.0, 0.0], [0.4, 0.0], [0.25, 0.8], [0.0, 0.8]], 24),
+                )
+                .at([-3.0, 0.0, 0.0])
+                .material(MaterialSpec::named("crystal")),
+            )
+            .expect("lathe")
+            .spawn(
+                EntitySpec::new(
+                    "plate",
+                    ShapeSpec::extrude(
+                        vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                        0.3,
+                        0.04,
+                    ),
+                )
+                .at([0.0, 2.5, -2.0])
+                .material(CustomMaterialSpec {
+                    color: Some(ColorSpec::from("#2266dd")),
+                    clearcoat: Some(0.9),
+                    clearcoat_roughness: Some(0.08),
+                    sheen: Some(SheenSpec::from("#aaddff")),
+                    sheen_roughness: Some(0.4),
+                    transmission: Some(0.5),
+                    ior: Some(1.45),
+                    iridescence: Some(0.6),
+                    ..CustomMaterialSpec::default()
+                }),
+            )
+            .expect("extrude")
+            .spawn(
+                EntitySpec::new("ground", ShapeSpec::terrain(16.0, 16, 1.5, 7))
+                    .at([0.0, -2.0, 0.0]),
+            )
+            .expect("terrain");
+
+        let json = stage.to_json().expect("json");
+        assert_eq!(stage, Stage::from_json(&json).expect("reparse"));
+        stage
+            .to_scene()
+            .expect("to_scene")
+            .validate()
+            .expect("scene validates");
+    }
+
+    #[test]
+    fn environment_and_bvh_raycast_queries_work() {
+        let mut stage = Stage::new();
+        stage
+            .spawn(
+                EntitySpec::new("rbox", ShapeSpec::rounded_box([1.2, 1.0, 0.8], 0.12))
+                    .at([0.0, 0.5, 0.0]),
+            )
+            .expect("rbox")
+            .spawn(
+                EntitySpec::new("knot", ShapeSpec::torus_knot(2, 3, 0.6, 0.15)).at([3.0, 1.0, 0.0]),
+            )
+            .expect("knot");
+
+        stage
+            .add_light(SceneLight::point(
+                [2.0, 4.0, 2.0],
+                [1.0, 0.8, 0.5],
+                4.0,
+                12.0,
+            ))
+            .expect("point light");
+        stage
+            .set_sky(SkyMode::Atmospheric, None)
+            .expect("sky")
+            .set_fog(
+                FogMode::Exp2,
+                Some([0.6, 0.7, 0.8]),
+                None,
+                None,
+                Some(0.02),
+                Some(0.1),
+            )
+            .expect("fog")
+            .set_bloom(0.5, 1.0, 1.0)
+            .expect("bloom")
+            .set_tonemap(TonemapMode::AgX, 1.1, 0.15, 0.002)
+            .expect("tonemap")
+            .set_ibl(1, 0.8)
+            .expect("ibl");
+        stage
+            .set_camera(CameraSpec::LookAt {
+                eye: [0.0, 0.5, 5.0],
+                target: [0.0, 0.5, 0.0],
+                fov_deg: 38.0,
+            })
+            .expect("camera");
+
+        let scene = stage.to_scene().expect("to_scene");
+        scene.validate().expect("scene validates");
+        assert_eq!(scene.environment.lights.len(), 1);
+        assert_eq!(scene.environment.sky_mode, SkyMode::Atmospheric);
+        assert_eq!(scene.environment.fog_mode, FogMode::Exp2);
+        assert_eq!(scene.environment.tonemap, TonemapMode::AgX);
+
+        let hit = stage
+            .raycast([0.0, 0.5, 5.0], [0.0, 0.0, -1.0])
+            .expect("raycast")
+            .expect("should hit rbox");
+        assert_eq!(hit.entity, "rbox");
+        assert!(
+            (hit.distance - 4.6).abs() < 0.05,
+            "distance={}",
+            hit.distance
+        );
+
+        let picked = stage.pick(0.0, 0.0).expect("pick").expect("center hit");
+        assert_eq!(picked.entity, "rbox");
+
+        let near_ids = stage.sphere_overlap([0.0, 0.5, 0.0], 1.0).expect("overlap");
+        assert!(near_ids.contains(&"rbox".to_owned()));
+        assert!(!near_ids.contains(&"knot".to_owned()));
     }
 }

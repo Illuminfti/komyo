@@ -20,13 +20,32 @@ pub(super) enum Kind {
     ProjectBlend,
     Post,
     Ldr,
+    BloomExtract,
+    BloomDown,
+    BloomUp,
 }
 use Kind::{
-    Blend, Color, Ldr, OpaqueBoth, OpaqueFront, Post, ProjectBlend, ProjectBoth, ProjectFront,
-    ProjectMask, Shadow, ShadowOpaque, Solid, Translucent, Wire,
+    Blend, BloomDown, BloomExtract, BloomUp, Color, Ldr, OpaqueBoth, OpaqueFront, Post,
+    ProjectBlend, ProjectBoth, ProjectFront, ProjectMask, Shadow, ShadowOpaque, Solid, Translucent,
+    Wire,
 };
 
 impl Kind {
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    pub fn choose_with_fog(
+        m: &Material,
+        camera: Camera,
+        shadow: bool,
+        mesh: &resources::Mesh,
+        front: bool,
+        shared_root: bool,
+        has_fog: bool,
+    ) -> Self {
+        if !shadow && !camera.wireframe && has_fog {
+            return if m.blend { Blend } else { Solid };
+        }
+        Self::choose(m, camera, shadow, mesh, front, shared_root)
+    }
     pub fn choose(
         m: &Material,
         camera: Camera,
@@ -80,7 +99,7 @@ impl Kind {
     }
     fn vertex(self, skinned: bool) -> &'static str {
         match (self, skinned) {
-            (Post | Ldr, _) => "vs_post",
+            (Post | Ldr | BloomExtract | BloomDown | BloomUp, _) => "vs_post",
             (ShadowOpaque, true) => "vs_skin_shadow_opaque",
             (ShadowOpaque, false) => "vs_shadow_opaque",
             (Shadow, true) => "vs_skin_shadow",
@@ -99,6 +118,9 @@ impl Kind {
             ShadowOpaque => None,
             Post => Some("fs_post"),
             Ldr => Some("fs_ldr"),
+            BloomExtract => Some("fs_bloom_extract"),
+            BloomDown => Some("fs_bloom_down"),
+            BloomUp => Some("fs_bloom_up"),
             Shadow => Some("fs_shadow"),
             Wire => Some("fs_wire"),
             ProjectMask | ProjectBlend => Some("fs_cutout"),
@@ -163,27 +185,70 @@ impl Pipelines {
         })
     }
 }
-pub(super) fn post(
-    d: &gpu::Device,
-    globals: &gpu::BindGroupLayout,
-    image: &gpu::BindGroupLayout,
-    format: Format,
+pub(super) struct PostPipelines {
+    shader: gpu::ShaderModule,
+    layout: gpu::PipelineLayout,
+    finish: gpu::RenderPipeline,
     color: Format,
-) -> gpu::RenderPipeline {
-    let shader = d.create_shader_module(gpu::include_wgsl!("post.wgsl"));
-    let kind = if color == Format::Rgba8Unorm {
-        Ldr
-    } else {
-        Post
-    };
-    pipeline(
-        d,
-        &layout(d, &[Some(globals), Some(image)]),
-        &shader,
-        kind,
-        format,
-        false,
-    )
+    bloom_extract: OnceLock<gpu::RenderPipeline>,
+    bloom_down: OnceLock<gpu::RenderPipeline>,
+    bloom_up: OnceLock<gpu::RenderPipeline>,
+}
+
+impl PostPipelines {
+    pub fn new(
+        d: &gpu::Device,
+        globals: &gpu::BindGroupLayout,
+        image: &gpu::BindGroupLayout,
+        env: &gpu::BindGroupLayout,
+        format: Format,
+        color: Format,
+    ) -> Self {
+        let shader = d.create_shader_module(gpu::include_wgsl!("post.wgsl"));
+        let post_layout = layout(d, &[Some(globals), Some(image), Some(env)]);
+        let kind = if color == Format::Rgba8Unorm {
+            Ldr
+        } else {
+            Post
+        };
+        let finish = pipeline(d, &post_layout, &shader, kind, format, false);
+        Self {
+            shader,
+            layout: post_layout,
+            finish,
+            color,
+            bloom_extract: OnceLock::new(),
+            bloom_down: OnceLock::new(),
+            bloom_up: OnceLock::new(),
+        }
+    }
+
+    pub fn finish(&self) -> &gpu::RenderPipeline {
+        &self.finish
+    }
+
+    pub fn bloom_extract(&self, d: &gpu::Device) -> &gpu::RenderPipeline {
+        self.bloom_extract.get_or_init(|| {
+            pipeline(
+                d,
+                &self.layout,
+                &self.shader,
+                BloomExtract,
+                self.color,
+                false,
+            )
+        })
+    }
+
+    pub fn bloom_down(&self, d: &gpu::Device) -> &gpu::RenderPipeline {
+        self.bloom_down
+            .get_or_init(|| pipeline(d, &self.layout, &self.shader, BloomDown, self.color, false))
+    }
+
+    pub fn bloom_up(&self, d: &gpu::Device) -> &gpu::RenderPipeline {
+        self.bloom_up
+            .get_or_init(|| pipeline(d, &self.layout, &self.shader, BloomUp, self.color, false))
+    }
 }
 
 fn depth_state(shadow: bool, blend: bool) -> gpu::DepthStencilState {
@@ -217,7 +282,7 @@ fn pipeline(
     let blend = matches!(kind, Blend | Translucent | ProjectBlend);
     let projected = kind.projected();
     let opaque = kind.textured();
-    let post = matches!(kind, Post | Ldr);
+    let post = matches!(kind, Post | Ldr | BloomExtract | BloomDown | BloomUp);
     let vertex = gpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4];
     let pos_only = [vertex[0]];
     let textured = [vertex[0], vertex[2]];

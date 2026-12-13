@@ -16,7 +16,10 @@ use crate::mesh_ops::{self, TopologyReport};
 use crate::primitives::MaterialPreset;
 use crate::stage::{
     CameraSpec, ColorSpec, CustomMaterialSpec, EntitySpec, MaterialSpec, ScaleSpec, ShapeSpec,
-    Stage, StageError, StageOp,
+    SheenSpec, Stage, StageError, StageOp,
+};
+use crate::{
+    FogMode, IBL_NIGHT, IBL_SKY, IBL_STUDIO, IBL_SUNSET, SceneLight, SkyMode, TonemapMode,
 };
 
 const DEFAULT_VIEWPORT: [u32; 2] = [1024, 768];
@@ -27,38 +30,33 @@ const DEFAULT_FRAME_EL: f32 = 20.0;
 const MAX_INSTANCING_COUNT: usize = 10_000;
 
 const COMPACT_SPEC: &str = r#"# Komyo-Pipe DSL (Declarative 3D Staging)
-Coords: right-handed, +Y up, +Z toward viewer, CCW front faces, YXZ Euler degrees (unit="rad" for radians).
-Syntax: newline or `;` separates statements. Comments `#` or `//`. Pipes allow newlines around `|`.
-Binding: `id = head | verb | ...`  Standalone: `light(...)`, `camera(...) | frame(...)`, `assert(...)`.
+Coords: right-handed, +Y up, +Z toward viewer, CCW front, YXZ Euler deg (unit="rad" for rad).
+Syntax: newline/`;` separates stmts; `#`/`//` comments; pipes wrap across newlines.
+Forms: `id = head | verb | ...` or standalone `light/dir_light/point_light/spot_light/sky/fog/bloom/tonemap/ibl/viewport/camera|frame/assert`.
 
 Heads (positional or named):
-- box(w=1,h=1,d=1) | box(s) | sphere(r=0.5,segments=32,rings=16)
-- cylinder(r=0.5,h=1) | cylinder(r_top,r_bottom,h) | capsule(r=0.35,h=1.6) | cone(r=0.5,h=1)
-- torus(major=0.6,minor=0.2) | plane(w=10,d=10) | grid(size=10,divs=10) | ring(inner=0.3,outer=0.6)
-- octahedron(r=0.5) | icosahedron(r=0.5) | load("path.glb") | clone(id) | id
+- box(w=1,h=1,d=1) | rounded_box(w,h,d,r=0.1) | sphere(r=0.5,segments=32,rings=16) | capsule(r=0.35,h=1.6)
+- cylinder(r=0.5,h=1) | cylinder(r_top,r_bottom,h) | cone(r=0.5,h=1) | octahedron(r=0.5) | icosahedron(r=0.5)
+- torus(major=0.6,minor=0.2) | torus_knot(p=2,q=3,r=0.8,tube=0.2) | plane(w=10,d=10) | grid(size=10,divs=10) | ring(inner=0.3,outer=0.6)
+- tube(pts,r=0.1,closed=false) | lathe(pts,segs=32) | extrude(pts,depth=0.4,bevel=0.05) | terrain(size=20,divs=64,height=3,seed=1)
+- load("path.glb") | clone(id) | id
 
 Placement & Instancing:
-- place(x,y,z) | rot(rx,ry,rz,unit="deg") | scale(s) | scale(sx,sy,sz) | look_at(x,y,z|target)
-- align_y0() grounds min_y at y=0 (shifts bottom pivot when unrotated so place(x,0,z) stays grounded)
-- snap_to(target,side="top"|"bottom"|"left"|"right"|"front"|"back",gap=0)
+- place(x,y,z) | rot(rx,ry,rz,unit="deg") | scale(s|sx,sy,sz) | look_at(x,y,z|target)
+- align_y0() | snap_to(target,side="top"|"bottom"|"left"|"right"|"front"|"back",gap=0)
 - array(nx,ny,nz,step=(dx,dy,dz)) | scatter(count=8,radius=3,seed=1)
 
-Materials & Mesh Conditioning:
-- mat("preset"): brushed_titanium, matte_clay, anodized_dark, gold, chrome, glass, obsidian, ceramic, neon_cyan, neon_amber
-- Overrides: mat(color=#rrggbb,metal=0..1,rough=0..1,emissive=#rrggbb,alpha=0..1,double_sided=bool,unlit=bool)
-- weld(eps=1e-5) | recompute_normals() | center() | normalize_scale(size=1.0) | check_manifold() | play(clip,speed=1.0)
+Materials & Mesh Ops:
+- mat("preset"): brushed_titanium, matte_clay, anodized_dark, gold, chrome, glass, obsidian, ceramic, neon_cyan, neon_amber, car_paint, velvet, crystal, holographic
+- mat(color,metal,rough,emissive,alpha,clearcoat,clearcoat_roughness,sheen,sheen_roughness,transmission,ior,iridescence,double_sided,unlit)
+- weld(eps=1e-5) | recompute_normals() | center() | normalize_scale(size=1) | check_manifold() | play(clip,speed=1)
 
-Camera, Light & Assertions:
-- light("studio"|"sunset"|"moon"|"ink") | viewport(w,h) (default 1024x768)
-- camera(fov=38,near=...,far=...,eye=(x,y,z),target=(x,y,z)) | frame(target,fill=0.62,az=32,el=20)
-- assert(...): in_view, clipped, grounded, watertight, manifold, healthy(), coverage (0..1), triangles, min_y, max_y, height. Ops: == != >= <= > < !
-
-Example:
-light("studio")
-ped = cylinder(1.2, 0.4) | mat("anodized_dark") | align_y0() | check_manifold()
-hero = box(1, 2, 1) | mat("brushed_titanium") | snap_to(ped, side="top")
-camera(fov=38) | frame(hero, fill=0.62, az=32, el=20)
-assert(in_view(hero), clipped(hero) == false, coverage(hero) >= 0.15, grounded(ped), watertight(ped))
+Lights, Env, Camera & Assertions:
+- light("studio"|"sunset"|"moon"|"ink") | dir_light(dir,color,intensity) | point_light(x,y,z,color,intensity,range) | spot_light(pos,dir,color,intensity,range,inner,outer)
+- sky("atmospheric"|"sunset"|"night"|"solid"|"studio",color) | fog("linear"|"exp2"|"none",color,near,far,density,height_falloff)
+- bloom(intensity=0.6,threshold=1,radius=1) | tonemap("agx"|"aces"|"neutral"|"reinhard",exposure=1,vignette=0,chromatic=0) | ibl("studio"|"sky"|"sunset"|"night",intensity=1)
+- viewport(w,h) | camera(fov=38,eye,target) | frame(target,fill=0.62,az=32,el=20)
+- assert(...): in_view, clipped, grounded, watertight, manifold, healthy(), coverage, triangles, min_y, max_y, height, raycast_hits(origin,dir,entity). Ops: == != >= <= > < !
 "#;
 
 /// Summary returned after evaluating a `Komyo-Pipe` script against a [`Stage`].
@@ -1215,6 +1213,68 @@ fn expr_as_f32(expr: &Expr, verb: &str) -> Result<f32, StageError> {
     }
 }
 
+fn expr_as_vec2(expr: &Expr, verb: &str) -> Result<[f32; 2], StageError> {
+    match expr {
+        Expr::Tuple(items, _) if items.len() == 2 => {
+            Ok([expr_as_f32(&items[0], verb)?, expr_as_f32(&items[1], verb)?])
+        }
+        _ => Err(pipe_err(
+            "INVALID_ARGUMENT",
+            expr.span(),
+            format!("expected 2-component tuple (x, y) in '{verb}()'"),
+            "pass a 2-number tuple such as (0.5, 1.0)",
+        )),
+    }
+}
+
+fn expr_as_vec2_list(expr: &Expr, verb: &str) -> Result<Vec<[f32; 2]>, StageError> {
+    match expr {
+        Expr::Tuple(items, _) => items.iter().map(|item| expr_as_vec2(item, verb)).collect(),
+        _ => Err(pipe_err(
+            "INVALID_ARGUMENT",
+            expr.span(),
+            format!("expected list of 2D points [(x, y), ...] in '{verb}()'"),
+            "pass a list of 2D tuples such as [(0, 0), (1, 0), (1, 1), (0, 1)]",
+        )),
+    }
+}
+
+fn expr_as_vec3_exact(expr: &Expr, verb: &str) -> Result<[f32; 3], StageError> {
+    match expr {
+        Expr::Tuple(items, _) if items.len() == 3 => Ok([
+            expr_as_f32(&items[0], verb)?,
+            expr_as_f32(&items[1], verb)?,
+            expr_as_f32(&items[2], verb)?,
+        ]),
+        _ => Err(pipe_err(
+            "INVALID_ARGUMENT",
+            expr.span(),
+            format!("expected 3-component tuple (x, y, z) in '{verb}()'"),
+            "pass a 3-number tuple such as (1, 0, 2)",
+        )),
+    }
+}
+
+fn expr_as_vec3_list(expr: &Expr, verb: &str) -> Result<Vec<[f32; 3]>, StageError> {
+    match expr {
+        Expr::Tuple(items, _) => items
+            .iter()
+            .map(|item| expr_as_vec3_exact(item, verb))
+            .collect(),
+        _ => Err(pipe_err(
+            "INVALID_ARGUMENT",
+            expr.span(),
+            format!("expected list of 3D points [(x, y, z), ...] in '{verb}()'"),
+            "pass a list of 3D tuples such as [(0, 0, 0), (1, 1, 0), (2, 0, 0)]",
+        )),
+    }
+}
+
+fn expr_as_linear_rgb(expr: &Expr, verb: &str) -> Result<[f32; 3], StageError> {
+    let rgba = expr_as_linear_rgba(expr, verb)?;
+    Ok([rgba[0], rgba[1], rgba[2]])
+}
+
 fn expr_as_vec3(expr: &Expr, verb: &str) -> Result<[f32; 3], StageError> {
     match expr {
         Expr::Number(n, _) => {
@@ -1619,7 +1679,8 @@ impl EvalContext {
     ) -> Result<PipeValue, StageError> {
         match call.name.as_str() {
             "box" | "sphere" | "cylinder" | "capsule" | "cone" | "torus" | "plane" | "grid"
-            | "ring" | "octahedron" | "icosahedron" => {
+            | "ring" | "octahedron" | "icosahedron" | "rounded_box" | "torus_knot" | "tube"
+            | "lathe" | "extrude" | "terrain" => {
                 let id = binding.map_or_else(|| self.next_anon_id(), ToOwned::to_owned);
                 let shape = parse_primitive_shape(call)?;
                 stage
@@ -1660,6 +1721,16 @@ impl EvalContext {
                 self.eval_light(stage, call)?;
                 Ok(PipeValue::Unit)
             }
+            "dir_light" | "point_light" | "spot_light" | "sky" | "fog" | "bloom" | "tonemap"
+            | "ibl" => {
+                require_unbound(
+                    binding,
+                    call,
+                    "call lighting and environment verbs as standalone statements",
+                )?;
+                eval_environment_call(stage, call)?;
+                Ok(PipeValue::Unit)
+            }
             "camera" => {
                 require_unbound(
                     binding,
@@ -1685,7 +1756,7 @@ impl EvalContext {
                 "UNKNOWN_VERB",
                 call.span,
                 format!("unknown head verb '{other}()'"),
-                "use a primitive (box, sphere, cylinder, capsule, cone, torus, plane, grid, ring, octahedron, icosahedron), load, clone, light, camera, frame, or assert",
+                "use a primitive (box, rounded_box, sphere, cylinder, capsule, cone, torus, torus_knot, tube, lathe, extrude, terrain, plane, grid, ring, octahedron, icosahedron), load, clone, light, dir_light, point_light, spot_light, sky, fog, bloom, tonemap, ibl, camera, frame, or assert",
             )),
         }
     }
@@ -2461,12 +2532,81 @@ impl EvalContext {
             }
             "watertight" | "manifold" | "triangles" | "vertices" | "boundary_edges"
             | "non_manifold_edges" | "volume" => self.eval_topology_predicate(stage, call),
+            "raycast_hits" => self.eval_raycast_predicate(stage, call),
             other => Err(pipe_err(
                 "UNKNOWN_PREDICATE",
                 call.span,
                 format!("unknown assertion predicate '{other}()'"),
-                "valid predicates: in_view, clipped, behind_camera, grounded, watertight, manifold, exists, healthy, coverage, coverage_pct, triangles, vertices, boundary_edges, non_manifold_edges, min_y, max_y, height, width, depth, distance, volume, entities",
+                "valid predicates: in_view, clipped, behind_camera, grounded, watertight, manifold, exists, healthy, coverage, coverage_pct, triangles, vertices, boundary_edges, non_manifold_edges, min_y, max_y, height, width, depth, distance, volume, entities, raycast_hits",
             )),
+        }
+    }
+
+    fn eval_raycast_predicate(
+        &self,
+        stage: &Stage,
+        call: &Call,
+    ) -> Result<(PredValue, String, String), StageError> {
+        let mut av = ArgView::new(call)?;
+        let origin_arg = av.take_arg(Some(0), &["origin", "from"]).ok_or_else(|| {
+            pipe_err(
+                "INVALID_ARGUMENT",
+                call.span,
+                "raycast_hits() requires ray origin (x, y, z)",
+                "call raycast_hits((0, 1, 5), (0, 0, -1), hero)",
+            )
+        })?;
+        let origin = expr_as_vec3_exact(&origin_arg.value, "raycast_hits")?;
+        let dir_arg = av.take_arg(Some(1), &["dir", "direction"]).ok_or_else(|| {
+            pipe_err(
+                "INVALID_ARGUMENT",
+                call.span,
+                "raycast_hits() requires ray direction (dx, dy, dz)",
+                "call raycast_hits((0, 1, 5), (0, 0, -1), hero)",
+            )
+        })?;
+        let dir = expr_as_vec3_exact(&dir_arg.value, "raycast_hits")?;
+        let entity = av.str_or_ident_opt(Some(2), &["entity", "target", "id"])?;
+        av.finish(&[
+            "origin",
+            "from",
+            "dir",
+            "direction",
+            "entity",
+            "target",
+            "id",
+        ])?;
+
+        let hit = stage
+            .raycast(origin, dir)
+            .map_err(|e| attach_span(e, call.span))?;
+
+        if let Some(target_name) = entity {
+            let ids = self.resolve_group_ids(stage, &target_name, call.span)?;
+            let matched = hit.as_ref().is_some_and(|h| ids.contains(&h.entity));
+            let actual = hit.as_ref().map_or_else(
+                || "none".to_owned(),
+                |h| format!("'{}' at d={:.4}", h.entity, h.distance),
+            );
+            Ok((
+                PredValue::Bool(matched),
+                format!("raycast_hits({target_name})={matched} (actual hit: {actual})"),
+                format!(
+                    "adjust ray origin/dir or placement of '{target_name}' so the ray intersects it first"
+                ),
+            ))
+        } else {
+            let matched = hit.is_some();
+            let actual = hit.as_ref().map_or_else(
+                || "none".to_owned(),
+                |h| format!("'{}' at d={:.4}", h.entity, h.distance),
+            );
+            Ok((
+                PredValue::Bool(matched),
+                format!("raycast_hits={matched} (actual hit: {actual})"),
+                "adjust ray origin/dir or entity placement so the ray intersects an entity"
+                    .to_owned(),
+            ))
         }
     }
 
@@ -2791,9 +2931,15 @@ fn parse_primitive_shape(call: &Call) -> Result<ShapeSpec, StageError> {
     let mut av = ArgView::new(call)?;
     match call.name.as_str() {
         "box" => parse_box_shape(&mut av),
+        "rounded_box" => parse_rounded_box_shape(&mut av),
         "plane" => parse_plane_shape(&mut av),
         "cylinder" => parse_cylinder_shape(&mut av),
         "torus" => parse_torus_shape(&mut av),
+        "torus_knot" => parse_torus_knot_shape(&mut av),
+        "tube" => parse_tube_shape(&mut av, call.span),
+        "lathe" => parse_lathe_shape(&mut av, call.span),
+        "extrude" => parse_extrude_shape(&mut av, call.span),
+        "terrain" => parse_terrain_shape(&mut av),
         "sphere" => {
             let radius = av.f32_opt(Some(0), &["r", "radius"])?.unwrap_or(0.5);
             let segments = av.u32_opt(Some(1), &["segments", "segs"])?.unwrap_or(32);
@@ -2914,6 +3060,204 @@ fn parse_cylinder_shape(av: &mut ArgView<'_>) -> Result<ShapeSpec, StageError> {
         radius_bottom,
         height,
         segments,
+    })
+}
+
+fn parse_rounded_box_shape(av: &mut ArgView<'_>) -> Result<ShapeSpec, StageError> {
+    let is_uniform = av.positional.len() == 1
+        && !av.named.contains_key("h")
+        && !av.named.contains_key("height")
+        && !av.named.contains_key("d")
+        && !av.named.contains_key("depth")
+        && !av.named.contains_key("size");
+    let (w, h, d, r_pos, seg_pos) = if let Some(size) = av.vec3_named(&["size"])? {
+        (size[0], size[1], size[2], Some(0), Some(1))
+    } else if is_uniform {
+        let s = av.f32_opt(Some(0), &["w", "width"])?.unwrap_or(1.0);
+        (s, s, s, None, None)
+    } else {
+        let w = av.f32_opt(Some(0), &["w", "width"])?.unwrap_or(1.0);
+        let h = av.f32_opt(Some(1), &["h", "height"])?.unwrap_or(1.0);
+        let d = av.f32_opt(Some(2), &["d", "depth"])?.unwrap_or(1.0);
+        (w, h, d, Some(3), Some(4))
+    };
+    let radius = av.f32_opt(r_pos, &["r", "radius", "bevel"])?.unwrap_or(0.1);
+    let segments = av.u32_opt(seg_pos, &["segments", "segs"])?.unwrap_or(4);
+    av.finish(&[
+        "w", "width", "h", "height", "d", "depth", "size", "r", "radius", "bevel", "segments",
+        "segs",
+    ])?;
+    Ok(ShapeSpec::RoundedBox {
+        size: [w, h, d],
+        radius,
+        segments,
+    })
+}
+
+fn parse_torus_knot_shape(av: &mut ArgView<'_>) -> Result<ShapeSpec, StageError> {
+    let p = av.u32_opt(Some(0), &["p"])?.unwrap_or(2);
+    let q = av.u32_opt(Some(1), &["q"])?.unwrap_or(3);
+    let radius = av.f32_opt(Some(2), &["r", "radius"])?.unwrap_or(0.8);
+    let tube = av
+        .f32_opt(Some(3), &["tube", "tube_radius"])?
+        .unwrap_or(0.2);
+    let tubular_segments = av
+        .u32_opt(Some(4), &["tubular_segments", "segments", "segs"])?
+        .unwrap_or(128);
+    let radial_segments = av
+        .u32_opt(Some(5), &["radial_segments", "radial"])?
+        .unwrap_or(16);
+    av.finish(&[
+        "p",
+        "q",
+        "r",
+        "radius",
+        "tube",
+        "tube_radius",
+        "tubular_segments",
+        "segments",
+        "segs",
+        "radial_segments",
+        "radial",
+    ])?;
+    Ok(ShapeSpec::TorusKnot {
+        p,
+        q,
+        radius,
+        tube,
+        tubular_segments,
+        radial_segments,
+    })
+}
+
+fn parse_tube_shape(av: &mut ArgView<'_>, span: Span) -> Result<ShapeSpec, StageError> {
+    let pts_arg = av
+        .take_arg(Some(0), &["pts", "points", "path"])
+        .ok_or_else(|| {
+            pipe_err(
+                "INVALID_ARGUMENT",
+                span,
+                "tube() requires a list of 3D points [(x, y, z), ...]",
+                "call tube([(0, 0, 0), (1, 1, 0), (2, 0, 0)], r=0.1)",
+            )
+        })?;
+    let points = expr_as_vec3_list(&pts_arg.value, "tube")?;
+    let radius = av.f32_opt(Some(1), &["r", "radius"])?.unwrap_or(0.1);
+    let closed = av.bool_opt(Some(2), &["closed"])?.unwrap_or(false);
+    let tubular_segments = av
+        .u32_opt(Some(3), &["tubular_segments", "segments", "segs"])?
+        .unwrap_or(64);
+    let radial_segments = av
+        .u32_opt(Some(4), &["radial_segments", "radial"])?
+        .unwrap_or(16);
+    av.finish(&[
+        "pts",
+        "points",
+        "path",
+        "r",
+        "radius",
+        "closed",
+        "tubular_segments",
+        "segments",
+        "segs",
+        "radial_segments",
+        "radial",
+    ])?;
+    Ok(ShapeSpec::Tube {
+        points,
+        radius,
+        tubular_segments,
+        radial_segments,
+        closed,
+    })
+}
+
+fn parse_lathe_shape(av: &mut ArgView<'_>, span: Span) -> Result<ShapeSpec, StageError> {
+    let pts_arg = av
+        .take_arg(Some(0), &["pts", "points", "profile"])
+        .ok_or_else(|| {
+            pipe_err(
+                "INVALID_ARGUMENT",
+                span,
+                "lathe() requires a list of 2D profile points [(r, y), ...]",
+                "call lathe([(0, 0), (0.5, 0), (0.3, 1), (0, 1)], segs=32)",
+            )
+        })?;
+    let points = expr_as_vec2_list(&pts_arg.value, "lathe")?;
+    let segments = av.u32_opt(Some(1), &["segs", "segments"])?.unwrap_or(32);
+    av.finish(&["pts", "points", "profile", "segs", "segments"])?;
+    Ok(ShapeSpec::Lathe { points, segments })
+}
+
+fn parse_extrude_shape(av: &mut ArgView<'_>, span: Span) -> Result<ShapeSpec, StageError> {
+    let pts_arg = av
+        .take_arg(Some(0), &["pts", "points", "polygon"])
+        .ok_or_else(|| {
+            pipe_err(
+                "INVALID_ARGUMENT",
+                span,
+                "extrude() requires a list of 2D polygon points [(x, y), ...]",
+                "call extrude([(0, 0), (1, 0), (1, 1), (0, 1)], depth=0.4, bevel=0.05)",
+            )
+        })?;
+    let points = expr_as_vec2_list(&pts_arg.value, "extrude")?;
+    let depth = av.f32_opt(Some(1), &["depth", "d"])?.unwrap_or(0.4);
+    let bevel = av
+        .f32_opt(Some(2), &["bevel", "bevel_size"])?
+        .unwrap_or(0.05);
+    let bevel_segments = av
+        .u32_opt(Some(3), &["bevel_segments", "bevel_segs"])?
+        .unwrap_or(2);
+    av.finish(&[
+        "pts",
+        "points",
+        "polygon",
+        "depth",
+        "d",
+        "bevel",
+        "bevel_size",
+        "bevel_segments",
+        "bevel_segs",
+    ])?;
+    Ok(ShapeSpec::Extrude {
+        points,
+        depth,
+        bevel,
+        bevel_segments,
+    })
+}
+
+fn parse_terrain_shape(av: &mut ArgView<'_>) -> Result<ShapeSpec, StageError> {
+    let size = av
+        .f32_opt(Some(0), &["size", "w", "width"])?
+        .unwrap_or(20.0);
+    let divisions = av
+        .u32_opt(Some(1), &["divs", "divisions", "segments"])?
+        .unwrap_or(64);
+    let height = av
+        .f32_opt(Some(2), &["height", "height_scale", "h"])?
+        .unwrap_or(3.0);
+    let seed = av.u64_opt(Some(3), &["seed"])?.unwrap_or(1);
+    let octaves = av.u32_opt(Some(4), &["octaves"])?.unwrap_or(5);
+    av.finish(&[
+        "size",
+        "w",
+        "width",
+        "divs",
+        "divisions",
+        "segments",
+        "height",
+        "height_scale",
+        "h",
+        "seed",
+        "octaves",
+    ])?;
+    Ok(ShapeSpec::Terrain {
+        size,
+        divisions,
+        height,
+        seed,
+        octaves,
     })
 }
 
@@ -3168,6 +3512,13 @@ struct MatOverrides<'a> {
     unlit: Option<bool>,
     blend: Option<bool>,
     name: Option<String>,
+    clearcoat: Option<f32>,
+    clearcoat_roughness: Option<f32>,
+    sheen: Option<&'a Arg>,
+    sheen_roughness: Option<f32>,
+    transmission: Option<f32>,
+    ior: Option<f32>,
+    iridescence: Option<f32>,
 }
 
 impl MatOverrides<'_> {
@@ -3181,16 +3532,77 @@ impl MatOverrides<'_> {
             && self.unlit.is_none()
             && self.blend.is_none()
             && self.name.is_none()
+            && self.clearcoat.is_none()
+            && self.clearcoat_roughness.is_none()
+            && self.sheen.is_none()
+            && self.sheen_roughness.is_none()
+            && self.transmission.is_none()
+            && self.ior.is_none()
+            && self.iridescence.is_none()
     }
+}
+
+fn apply_physical_overrides(
+    mat: &mut crate::Material,
+    ov: &MatOverrides<'_>,
+    span: Span,
+) -> Result<(), StageError> {
+    if let Some(cc) = ov.clearcoat {
+        require_unit_f32(cc, span, "clearcoat", "0.0 and 1.0")?;
+        mat.clearcoat = cc;
+    }
+    if let Some(ccr) = ov.clearcoat_roughness {
+        require_unit_f32(ccr, span, "clearcoat_roughness", "0.04 and 1.0")?;
+        mat.clearcoat_roughness = ccr.max(0.04);
+    }
+    if let Some(arg) = ov.sheen {
+        mat.sheen_color = match arg.value {
+            Expr::Number(n, s) => {
+                let v = f64_to_f32(n);
+                require_unit_f32(v, s, "sheen", "0.0 and 1.0 (or use a #rrggbb color)")?;
+                [v, v, v]
+            }
+            _ => expr_as_linear_rgb(&arg.value, "mat")?,
+        };
+    }
+    if let Some(sr) = ov.sheen_roughness {
+        require_unit_f32(sr, span, "sheen_roughness", "0.04 and 1.0")?;
+        mat.sheen_roughness = sr.max(0.04);
+    }
+    if let Some(tr) = ov.transmission {
+        require_unit_f32(
+            tr,
+            span,
+            "transmission",
+            "0.0 (opaque) and 1.0 (transmissive)",
+        )?;
+        mat.transmission = tr;
+    }
+    if let Some(ior) = ov.ior {
+        if !(ior.is_finite() && (1.0..=2.5).contains(&ior)) {
+            return Err(pipe_err(
+                "INVALID_MATERIAL",
+                span,
+                format!("mat ior must be in [1.0, 2.5], got {ior}"),
+                "set ior between 1.0 (air) and 2.5 (diamond), e.g. 1.5 for glass",
+            ));
+        }
+        mat.ior = ior;
+    }
+    if let Some(irid) = ov.iridescence {
+        require_unit_f32(irid, span, "iridescence", "0.0 and 1.0")?;
+        mat.iridescence = irid;
+    }
+    Ok(())
 }
 
 fn apply_material_overrides(
     mut mat: crate::Material,
-    ov: MatOverrides<'_>,
+    ov: &MatOverrides<'_>,
     span: Span,
 ) -> Result<MaterialSpec, StageError> {
-    if let Some(name) = ov.name {
-        mat.name = name;
+    if let Some(name) = &ov.name {
+        mat.name.clone_from(name);
     }
     if let Some(arg) = ov.color {
         let rgba = expr_as_linear_rgba(&arg.value, "mat")?;
@@ -3242,6 +3654,7 @@ fn apply_material_overrides(
     if let Some(b) = ov.blend {
         mat.blend = b;
     }
+    apply_physical_overrides(&mut mat, ov, span)?;
     Ok(MaterialSpec::Custom(CustomMaterialSpec {
         preset: None,
         name: (!mat.name.is_empty()).then_some(mat.name),
@@ -3252,6 +3665,13 @@ fn apply_material_overrides(
         unlit: Some(mat.unlit),
         blend: Some(mat.blend),
         double_sided: Some(mat.double_sided),
+        clearcoat: Some(mat.clearcoat),
+        clearcoat_roughness: Some(mat.clearcoat_roughness),
+        sheen: Some(SheenSpec::from(mat.sheen_color)),
+        sheen_roughness: Some(mat.sheen_roughness),
+        transmission: Some(mat.transmission),
+        ior: Some(mat.ior),
+        iridescence: Some(mat.iridescence),
     }))
 }
 
@@ -3271,6 +3691,13 @@ fn parse_material_call(call: &Call) -> Result<MaterialSpec, StageError> {
         unlit: av.bool_opt(None, &["unlit"])?,
         blend: av.bool_opt(None, &["blend"])?,
         name: av.str_or_ident_opt(None, &["name"])?,
+        clearcoat: av.f32_opt(None, &["clearcoat"])?,
+        clearcoat_roughness: av.f32_opt(None, &["clearcoat_roughness", "clearcoat_rough"])?,
+        sheen: av.take_named(&["sheen", "sheen_color"]),
+        sheen_roughness: av.f32_opt(None, &["sheen_roughness", "sheen_rough"])?,
+        transmission: av.f32_opt(None, &["transmission"])?,
+        ior: av.f32_opt(None, &["ior"])?,
+        iridescence: av.f32_opt(None, &["iridescence"])?,
     };
     av.finish(&[
         "preset",
@@ -3290,6 +3717,16 @@ fn parse_material_call(call: &Call) -> Result<MaterialSpec, StageError> {
         "unlit",
         "blend",
         "name",
+        "clearcoat",
+        "clearcoat_roughness",
+        "clearcoat_rough",
+        "sheen",
+        "sheen_color",
+        "sheen_roughness",
+        "sheen_rough",
+        "transmission",
+        "ior",
+        "iridescence",
     ])?;
 
     let base_mat = if let Some(ref p_name) = preset_name {
@@ -3298,7 +3735,7 @@ fn parse_material_call(call: &Call) -> Result<MaterialSpec, StageError> {
                 "INVALID_MATERIAL",
                 call.span,
                 format!("unknown material preset '{p_name}'"),
-                "use one of: brushed_titanium, matte_clay, anodized_dark, gold, chrome, glass, obsidian, ceramic, neon_cyan, neon_amber (or matte, metal, clay, unlit, emissive)",
+                "use one of: brushed_titanium, matte_clay, anodized_dark, gold, chrome, glass, obsidian, ceramic, neon_cyan, neon_amber, car_paint, velvet, crystal, holographic (or matte, metal, clay, unlit, emissive)",
             )
         })?;
         if ov.is_empty() {
@@ -3309,7 +3746,7 @@ fn parse_material_call(call: &Call) -> Result<MaterialSpec, StageError> {
         crate::Material::default()
     };
 
-    apply_material_overrides(base_mat, ov, call.span)
+    apply_material_overrides(base_mat, &ov, call.span)
 }
 
 fn require_unit_f32(val: f32, span: Span, field: &str, range_desc: &str) -> Result<(), StageError> {
@@ -3323,6 +3760,327 @@ fn require_unit_f32(val: f32, span: Span, field: &str, range_desc: &str) -> Resu
             format!("set {field} between {range_desc}"),
         ))
     }
+}
+
+fn eval_environment_call(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    match call.name.as_str() {
+        "dir_light" => eval_dir_light(stage, call),
+        "point_light" => eval_point_light(stage, call),
+        "spot_light" => eval_spot_light(stage, call),
+        "sky" => eval_sky(stage, call),
+        "fog" => eval_fog(stage, call),
+        "bloom" => eval_bloom(stage, call),
+        "tonemap" => eval_tonemap(stage, call),
+        "ibl" => eval_ibl(stage, call),
+        _ => unreachable!(),
+    }
+}
+
+fn eval_dir_light(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let dir = if let Some(arg) = av.take_arg(Some(0), &["dir", "direction"]) {
+        expr_as_vec3_exact(&arg.value, "dir_light")?
+    } else {
+        [0.0, -1.0, 0.0]
+    };
+    let color = if let Some(arg) = av.take_arg(Some(1), &["color"]) {
+        expr_as_linear_rgb(&arg.value, "dir_light")?
+    } else {
+        [1.0, 1.0, 1.0]
+    };
+    let intensity = av
+        .f32_opt(Some(2), &["intensity", "strength"])?
+        .unwrap_or(1.0);
+    av.finish(&["dir", "direction", "color", "intensity", "strength"])?;
+    stage
+        .add_light(SceneLight::directional(dir, color, intensity))
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_point_light(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let (pos, next_pos) = if let Some(v) = av.vec3_named(&["pos", "position", "at"])? {
+        (v, 0)
+    } else if av
+        .positional
+        .first()
+        .is_some_and(|a| matches!(a.value, Expr::Tuple(_, _)))
+    {
+        av.used_pos = av.used_pos.max(1);
+        (
+            expr_as_vec3_exact(&av.positional[0].value, "point_light")?,
+            1,
+        )
+    } else {
+        let x = av.f32_opt(Some(0), &["x"])?.unwrap_or(0.0);
+        let y = av.f32_opt(Some(1), &["y"])?.unwrap_or(0.0);
+        let z = av.f32_opt(Some(2), &["z"])?.unwrap_or(0.0);
+        ([x, y, z], 3)
+    };
+    let color = if let Some(arg) = av.take_arg(Some(next_pos), &["color"]) {
+        expr_as_linear_rgb(&arg.value, "point_light")?
+    } else {
+        [1.0, 1.0, 1.0]
+    };
+    let intensity = av
+        .f32_opt(Some(next_pos + 1), &["intensity", "strength"])?
+        .unwrap_or(1.0);
+    let range = av.f32_opt(Some(next_pos + 2), &["range"])?.unwrap_or(10.0);
+    av.finish(&[
+        "pos",
+        "position",
+        "at",
+        "x",
+        "y",
+        "z",
+        "color",
+        "intensity",
+        "strength",
+        "range",
+    ])?;
+    stage
+        .add_light(SceneLight::point(pos, color, intensity, range))
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_spot_light(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let pos = if let Some(arg) = av.take_arg(Some(0), &["pos", "position", "at"]) {
+        expr_as_vec3_exact(&arg.value, "spot_light")?
+    } else {
+        [0.0, 5.0, 0.0]
+    };
+    let dir = if let Some(arg) = av.take_arg(Some(1), &["dir", "direction"]) {
+        expr_as_vec3_exact(&arg.value, "spot_light")?
+    } else {
+        [0.0, -1.0, 0.0]
+    };
+    let color = if let Some(arg) = av.take_arg(Some(2), &["color"]) {
+        expr_as_linear_rgb(&arg.value, "spot_light")?
+    } else {
+        [1.0, 1.0, 1.0]
+    };
+    let intensity = av
+        .f32_opt(Some(3), &["intensity", "strength"])?
+        .unwrap_or(1.0);
+    let range = av.f32_opt(Some(4), &["range"])?.unwrap_or(15.0);
+    let inner = av
+        .f32_opt(Some(5), &["inner", "inner_cone"])?
+        .unwrap_or(0.35);
+    let outer = av
+        .f32_opt(Some(6), &["outer", "outer_cone"])?
+        .unwrap_or(0.55);
+    av.finish(&[
+        "pos",
+        "position",
+        "at",
+        "dir",
+        "direction",
+        "color",
+        "intensity",
+        "strength",
+        "range",
+        "inner",
+        "inner_cone",
+        "outer",
+        "outer_cone",
+    ])?;
+    stage
+        .add_light(SceneLight::spot(
+            pos, dir, color, intensity, range, inner, outer,
+        ))
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_sky(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let mode_raw = av
+        .str_or_ident_opt(Some(0), &["mode", "preset"])?
+        .ok_or_else(|| {
+            pipe_err(
+                "INVALID_ARGUMENT",
+                call.span,
+                "sky() requires a sky mode",
+                "use \"atmospheric\", \"sunset\", \"night\", \"solid\", or \"studio\"",
+            )
+        })?;
+    let mode = match mode_raw.trim().to_ascii_lowercase().as_str() {
+        "atmospheric" => SkyMode::Atmospheric,
+        "sunset" => SkyMode::Sunset,
+        "night" | "night_stars" => SkyMode::NightStars,
+        "solid" => SkyMode::Solid,
+        "studio" | "backdrop" => SkyMode::Backdrop,
+        _ => {
+            return Err(pipe_err(
+                "INVALID_ENVIRONMENT",
+                call.span,
+                format!("unknown sky mode '{mode_raw}'"),
+                "use one of: \"atmospheric\", \"sunset\", \"night\", \"solid\", \"studio\"",
+            ));
+        }
+    };
+    let color = if let Some(arg) = av.take_arg(Some(1), &["color"]) {
+        Some(expr_as_linear_rgb(&arg.value, "sky")?)
+    } else {
+        None
+    };
+    let sun = av.vec3_named(&["sun", "sun_dir", "sun_direction"])?;
+    av.finish(&["mode", "preset", "color", "sun", "sun_dir", "sun_direction"])?;
+    let mut env = stage.environment().clone();
+    env.sky_mode = mode;
+    if let Some(c) = color {
+        env.sky_color = c;
+    }
+    if let Some(s) = sun {
+        env.sun_direction = s;
+    }
+    stage
+        .set_environment(env)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_fog(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let mode_raw = av.str_or_ident_opt(Some(0), &["mode"])?.ok_or_else(|| {
+        pipe_err(
+            "INVALID_ARGUMENT",
+            call.span,
+            "fog() requires a fog mode",
+            "use \"linear\", \"exp2\", or \"none\"",
+        )
+    })?;
+    let mode = match mode_raw.trim().to_ascii_lowercase().as_str() {
+        "linear" => FogMode::Linear,
+        "exp2" => FogMode::Exp2,
+        "none" => FogMode::None,
+        _ => {
+            return Err(pipe_err(
+                "INVALID_ENVIRONMENT",
+                call.span,
+                format!("unknown fog mode '{mode_raw}'"),
+                "use one of: \"linear\", \"exp2\", \"none\"",
+            ));
+        }
+    };
+    let color = if let Some(arg) = av.take_named(&["color"]) {
+        Some(expr_as_linear_rgb(&arg.value, "fog")?)
+    } else {
+        None
+    };
+    let near = av.f32_opt(None, &["near", "fog_near"])?;
+    let far = av.f32_opt(None, &["far", "fog_far"])?;
+    let density = av.f32_opt(None, &["density", "fog_density"])?;
+    let height_falloff = av.f32_opt(None, &["height_falloff", "fog_height_falloff", "falloff"])?;
+    av.finish(&[
+        "mode",
+        "color",
+        "near",
+        "fog_near",
+        "far",
+        "fog_far",
+        "density",
+        "fog_density",
+        "height_falloff",
+        "fog_height_falloff",
+        "falloff",
+    ])?;
+    stage
+        .set_fog(mode, color, near, far, density, height_falloff)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_bloom(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let intensity = av
+        .f32_opt(Some(0), &["intensity", "strength"])?
+        .unwrap_or(0.6);
+    let threshold = av.f32_opt(Some(1), &["threshold"])?.unwrap_or(1.0);
+    let radius = av.f32_opt(Some(2), &["radius"])?.unwrap_or(1.0);
+    av.finish(&["intensity", "strength", "threshold", "radius"])?;
+    stage
+        .set_bloom(intensity, threshold, radius)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_tonemap(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let mode_raw = av.str_or_ident_opt(Some(0), &["mode", "curve"])?;
+    let mode = match mode_raw.as_deref() {
+        None => stage.environment().tonemap,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "agx" | "ag_x" => TonemapMode::AgX,
+            "aces" => TonemapMode::Aces,
+            "neutral" | "pbr_neutral" => TonemapMode::Neutral,
+            "reinhard" => TonemapMode::Reinhard,
+            _ => {
+                return Err(pipe_err(
+                    "INVALID_ENVIRONMENT",
+                    call.span,
+                    format!("unknown tonemap mode '{raw}'"),
+                    "use one of: \"agx\", \"aces\", \"neutral\", \"reinhard\"",
+                ));
+            }
+        },
+    };
+    let exposure = av.f32_opt(Some(1), &["exposure"])?.unwrap_or(1.0);
+    let vignette = av.f32_opt(Some(2), &["vignette"])?.unwrap_or(0.0);
+    let chromatic = av
+        .f32_opt(Some(3), &["chromatic", "chromatic_aberration"])?
+        .unwrap_or(0.0);
+    av.finish(&[
+        "mode",
+        "curve",
+        "exposure",
+        "vignette",
+        "chromatic",
+        "chromatic_aberration",
+    ])?;
+    stage
+        .set_tonemap(mode, exposure, vignette, chromatic)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
+}
+
+fn eval_ibl(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
+    let mut av = ArgView::new(call)?;
+    let preset_raw = av
+        .str_or_ident_opt(Some(0), &["preset", "mode"])?
+        .ok_or_else(|| {
+            pipe_err(
+                "INVALID_ARGUMENT",
+                call.span,
+                "ibl() requires a preset name",
+                "use \"studio\", \"sky\", \"sunset\", or \"night\"",
+            )
+        })?;
+    let preset = match preset_raw.trim().to_ascii_lowercase().as_str() {
+        "studio" => IBL_STUDIO,
+        "sky" => IBL_SKY,
+        "sunset" => IBL_SUNSET,
+        "night" => IBL_NIGHT,
+        _ => {
+            return Err(pipe_err(
+                "INVALID_ENVIRONMENT",
+                call.span,
+                format!("unknown IBL preset '{preset_raw}'"),
+                "use one of: \"studio\", \"sky\", \"sunset\", \"night\"",
+            ));
+        }
+    };
+    let intensity = av
+        .f32_opt(Some(1), &["intensity", "strength"])?
+        .unwrap_or(1.0);
+    av.finish(&["preset", "mode", "intensity", "strength"])?;
+    stage
+        .set_ibl(preset, intensity)
+        .map_err(|e| attach_span(e, call.span))?;
+    Ok(())
 }
 
 fn eval_camera(stage: &mut Stage, call: &Call) -> Result<PipeValue, StageError> {
@@ -3655,6 +4413,13 @@ fn merge_scene_to_geometry(
                 unlit: Some(m.unlit),
                 blend: Some(m.blend),
                 double_sided: Some(m.double_sided),
+                clearcoat: Some(m.clearcoat),
+                clearcoat_roughness: Some(m.clearcoat_roughness),
+                sheen: Some(SheenSpec::from(m.sheen_color)),
+                sheen_roughness: Some(m.sheen_roughness),
+                transmission: Some(m.transmission),
+                ior: Some(m.ior),
+                iridescence: Some(m.iridescence),
             }));
         }
 
@@ -3745,6 +4510,16 @@ mod tests {
             "align_y0",
             "snap_to",
             "check_manifold",
+            "rounded_box",
+            "torus_knot",
+            "terrain",
+            "car_paint",
+            "holographic",
+            "dir_light",
+            "point_light",
+            "spot_light",
+            "tonemap",
+            "raycast_hits",
             "assert(",
         ] {
             assert!(
@@ -4111,5 +4886,66 @@ mod tests {
         )
         .expect_err("missing file must fail");
         assert_eq!(err.code, "LOAD_FAILED");
+    }
+
+    #[test]
+    fn wave6_procedural_shapes_physical_pbr_env_and_raycast_assert_work() {
+        let mut stage = Stage::new();
+        let script = r#"
+            sky("atmospheric")
+            fog("exp2", color=#aabbcc, density=0.015, height_falloff=0.05)
+            bloom(intensity=0.6, threshold=1.0, radius=1.0)
+            tonemap("agx", exposure=1.15, vignette=0.1, chromatic=0.002)
+            ibl("sky", intensity=0.9)
+            dir_light(dir=(-0.5, -1.0, -0.4), color=#fff4e0, intensity=2.5)
+            point_light(2.0, 3.0, 2.0, color=#33ccff, intensity=6.0, range=12.0)
+            spot_light(pos=(0, 5, 3), dir=(0, -1, -0.5), color=#ff8833, intensity=8.0, range=15.0, inner=0.25, outer=0.5)
+
+            rb = rounded_box(1.2, 1.0, 1.2, r=0.12) | mat("car-paint") | align_y0() | place(0, 0, 0)
+            tk = torus_knot(p=2, q=3, r=0.6, tube=0.14) | mat("holographic") | align_y0() | place(3, 0, 0)
+            tb = tube([(0, 0.2, -3), (1, 1.0, -3), (2, 0.2, -3)], r=0.1, closed=false) | mat("velvet")
+            lt = lathe([(0, 0), (0.4, 0), (0.25, 0.9), (0, 0.9)], segs=24) | mat("crystal") | place(-3, 0, 0)
+            ex = extrude([(0, 0), (1, 0), (1, 0.4), (0.4, 0.4), (0.4, 1), (0, 1)], depth=0.4, bevel=0.04)
+                | mat(color=#2255dd, clearcoat=0.9, clearcoat_roughness=0.06, sheen=#88bbff, sheen_roughness=0.3, transmission=0.4, ior=1.48, iridescence=0.7)
+                | place(0, 2.2, -2)
+            tr = terrain(size=16, divs=16, height=2.0, seed=42) | place(0, -3, 0)
+
+            assert(
+                watertight(rb),
+                watertight(tk),
+                watertight(tb),
+                watertight(lt),
+                watertight(ex),
+                watertight(tr) == false,
+                raycast_hits((0, 0.5, 5), (0, 0, -1), rb),
+                !raycast_hits((0, 50, 5), (0, 0, -1), rb)
+            )
+        "#;
+        let rep = eval_pipe(&mut stage, script).expect("wave6 pipe script should pass");
+        assert_eq!(rep.entities_created.len(), 6);
+        assert_eq!(rep.assertions_passed, 8);
+        assert_eq!(stage.environment().lights.len(), 3);
+        assert_eq!(stage.environment().sky_mode, SkyMode::Atmospheric);
+        assert_eq!(stage.environment().fog_mode, FogMode::Exp2);
+        assert_eq!(stage.environment().tonemap, TonemapMode::AgX);
+        assert_eq!(stage.environment().ibl_preset, IBL_SKY);
+        assert!((stage.environment().bloom_intensity - 0.6).abs() < 1e-5);
+
+        let scene = stage.to_scene().expect("scene compiles");
+        scene.validate().expect("scene validates");
+        let ex_mat = &scene.materials[scene.instances[4].material];
+        assert!((ex_mat.clearcoat - 0.9).abs() < 1e-5);
+        assert!((ex_mat.transmission - 0.4).abs() < 1e-5);
+        assert!((ex_mat.ior - 1.48).abs() < 1e-5);
+        assert!((ex_mat.iridescence - 0.7).abs() < 1e-5);
+
+        let snapshot = stage.clone();
+        let err = eval_pipe(
+            &mut stage,
+            "assert(raycast_hits((0, 0.5, 5), (0, 0, -1), tk))",
+        )
+        .expect_err("wrong raycast entity must fail");
+        assert_eq!(err.code, "PIPE_ASSERT_FAILED");
+        assert_eq!(stage, snapshot);
     }
 }

@@ -9,6 +9,9 @@ mod humanoid;
 mod material;
 mod rig;
 
+pub use material::extract_glb_image_slices;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use material::peek_image_dimensions;
 pub(crate) use rig::Skinning;
 use rig::{Binding, Palette};
 pub use rig::{Rig, rigged_glb};
@@ -16,6 +19,7 @@ pub use rig::{Rig, rigged_glb};
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Context, Result, ensure};
@@ -25,7 +29,7 @@ use serde::{
     de::{self, SeqAccess, Visitor},
 };
 
-use crate::{Geometry, Instance, Scene, Vertex};
+use crate::{Geometry, Instance, MorphTarget, MorphTargetMesh, Scene, Texture, Vertex};
 use data::{Accessor, Buffer, Data, Elements, View};
 
 const SUPPORTED: &[&str] = &[
@@ -133,6 +137,8 @@ struct Node {
     scale: Option<[f32; 3]>,
     translation: Option<[f32; 3]>,
     skin: Option<usize>,
+    #[serde(deserialize_with = "bounded::<_, _, 256>")]
+    weights: Vec<f32>,
 }
 
 impl Node {
@@ -176,6 +182,8 @@ struct Skin {
 struct Mesh {
     #[serde(deserialize_with = "bounded::<_, _, 16384>")]
     primitives: Vec<Primitive>,
+    #[serde(default, deserialize_with = "bounded::<_, _, 256>")]
+    weights: Vec<f32>,
 }
 
 #[derive(Deserialize)]
@@ -184,7 +192,15 @@ struct Primitive {
     indices: Option<usize>,
     mode: Option<u32>,
     material: Option<usize>,
-    targets: Option<serde::de::IgnoredAny>,
+    #[serde(default, deserialize_with = "bounded::<_, _, 256>")]
+    targets: Vec<MorphAttributes>,
+}
+
+#[derive(Hash, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+struct MorphAttributes {
+    position: Option<usize>,
+    normal: Option<usize>,
 }
 
 #[derive(Hash, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -215,6 +231,8 @@ struct Importer<'a> {
     rig_vertices_left: usize,
     materials: HashMap<Option<usize>, usize>,
     images: HashMap<usize, usize>,
+    predecoded: Vec<Option<Texture>>,
+    predecoded_sources: Vec<Option<usize>>,
     png_scratch: material::PngScratch,
     edge: u32,
     pixel_budget: u64,
@@ -223,6 +241,69 @@ struct Importer<'a> {
     submitted_indices_left: usize,
     vertices_left: usize,
     indices_left: usize,
+    morph_deltas_left: usize,
+}
+
+thread_local! {
+    static PREDECODED_SLOT: RefCell<Vec<Option<Texture>>> = const { RefCell::new(Vec::new()) };
+    static PREDECODED_SOURCES: RefCell<Vec<Option<usize>>> = const { RefCell::new(Vec::new()) };
+}
+
+struct PredecodedGuard;
+
+impl Drop for PredecodedGuard {
+    fn drop(&mut self) {
+        PREDECODED_SLOT.with(|slot| slot.borrow_mut().clear());
+        PREDECODED_SOURCES.with(|slot| slot.borrow_mut().clear());
+    }
+}
+
+/// Load a self-contained binary `glTF` using externally decoded RGBA images
+/// indexed by `glTF` image slot (`None` slots fall back to built-in decoding).
+///
+/// # Errors
+/// Returns an error on malformed input, invalid pre-decoded textures,
+/// unsupported required features, or budget exhaustion.
+pub fn from_glb_with_images(bytes: &[u8], predecoded: Vec<Option<Texture>>) -> Result<Scene> {
+    Ok(import_with_images(bytes, 1024, &[], false, predecoded)?.0)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn from_glb_with_images_mapped(
+    bytes: &[u8],
+    predecoded: Vec<Option<Texture>>,
+) -> Result<(Scene, Vec<Option<usize>>)> {
+    let _guard = PredecodedGuard;
+    let scene = import_with_images(bytes, 1024, &[], false, predecoded)?.0;
+    let sources = PREDECODED_SOURCES.with(RefCell::take);
+    Ok((scene, sources))
+}
+
+/// Decode a rigged GLB using externally decoded RGBA images indexed by `glTF`
+/// image slot (`None` slots fall back to built-in decoding).
+///
+/// # Errors
+/// Returns an error if import, pre-decoded texture validation, or rig
+/// validation fails or budgets are exceeded.
+pub fn rigged_glb_with_images(
+    bytes: &[u8],
+    predecoded: Vec<Option<Texture>>,
+) -> Result<(Scene, Rig)> {
+    PREDECODED_SLOT.with(|slot| *slot.borrow_mut() = predecoded);
+    let _guard = PredecodedGuard;
+    rigged_glb(bytes)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn rigged_glb_with_images_mapped(
+    bytes: &[u8],
+    predecoded: Vec<Option<Texture>>,
+) -> Result<(Scene, Rig, Vec<Option<usize>>)> {
+    PREDECODED_SLOT.with(|slot| *slot.borrow_mut() = predecoded);
+    let _guard = PredecodedGuard;
+    let (scene, rig) = rigged_glb(bytes)?;
+    let sources = PREDECODED_SOURCES.with(RefCell::take);
+    Ok((scene, rig, sources))
 }
 
 /// Load a self-contained binary glTF file with a 1024-pixel texture edge limit.
@@ -269,6 +350,17 @@ fn import(
     max_edge: u32,
     rotations: &[(usize, Quat)],
     retain_rig: bool,
+) -> Result<(Scene, Rig)> {
+    let predecoded = PREDECODED_SLOT.with(RefCell::take);
+    import_with_images(bytes, max_edge, rotations, retain_rig, predecoded)
+}
+
+fn import_with_images(
+    bytes: &[u8],
+    max_edge: u32,
+    rotations: &[(usize, Quat)],
+    retain_rig: bool,
+    predecoded: Vec<Option<Texture>>,
 ) -> Result<(Scene, Rig)> {
     ensure!(
         (1..=4096).contains(&max_edge),
@@ -320,6 +412,8 @@ fn import(
         rig_vertices_left: 500_000,
         materials: HashMap::new(),
         images: HashMap::new(),
+        predecoded,
+        predecoded_sources: Vec::new(),
         png_scratch: material::PngScratch::default(),
         edge: max_edge,
         pixel_budget: 128 << 20,
@@ -328,6 +422,7 @@ fn import(
         submitted_indices_left: 96_000_000,
         vertices_left: 2_000_000,
         indices_left: 12_000_000,
+        morph_deltas_left: 4_000_000,
     };
     if doc.animations.is_some() {
         importer.warn("Animations are ignored. Using the default pose");
@@ -336,7 +431,13 @@ fn import(
         importer.warn("Texture samplers use renderer defaults");
     }
     importer.walk(rotations)?;
-    let Importer { scene, mut rig, .. } = importer;
+    let Importer {
+        scene,
+        mut rig,
+        predecoded_sources,
+        ..
+    } = importer;
+    PREDECODED_SOURCES.with(|slot| *slot.borrow_mut() = predecoded_sources);
     if retain_rig {
         rig.nodes = doc.nodes;
         rig.humanoid = humanoid;
@@ -542,8 +643,13 @@ impl Importer<'_> {
                 self.palette_normals.insert(index, normals);
             }
             let mesh = doc.meshes.get(mesh).context("invalid mesh index")?;
+            let initial_weights = if doc.nodes[id].weights.is_empty() {
+                mesh.weights.as_slice()
+            } else {
+                doc.nodes[id].weights.as_slice()
+            };
             for primitive in &mesh.primitives {
-                self.add(primitive, id, world, skin)
+                self.add(primitive, id, world, skin, initial_weights)
                     .with_context(|| format!("node {id}"))?;
             }
         }
@@ -554,7 +660,14 @@ impl Importer<'_> {
         Ok(())
     }
 
-    fn add(&mut self, p: &Primitive, node: usize, world: Mat4, skin: Option<usize>) -> Result<()> {
+    fn add(
+        &mut self,
+        p: &Primitive,
+        node: usize,
+        world: Mat4,
+        skin: Option<usize>,
+        initial_weights: &[f32],
+    ) -> Result<()> {
         ensure!(
             self.scene.instances.len() < 262_144,
             "instance budget exceeded"
@@ -563,18 +676,36 @@ impl Importer<'_> {
             p.mode.unwrap_or(4) == 4,
             "only triangle lists are supported"
         );
-        if p.targets.is_some() {
-            self.warn("Morph targets are ignored. Using the base geometry");
-        }
-        let key = (p.attributes, p.indices, skin);
-        let geometry = if let Some(&id) = self.geometries.get(&key) {
-            id
+        let geometry = if p.targets.is_empty() {
+            let key = (p.attributes, p.indices, skin);
+            if let Some(&id) = self.geometries.get(&key) {
+                id
+            } else {
+                ensure!(self.scene.geometries.len() < 16_384, "too many geometries");
+                let (geometry, _) = self.geometry(p, skin, &[])?;
+                let id = self.scene.geometries.len();
+                self.scene.geometries.push(geometry);
+                self.geometries.insert(key, id);
+                id
+            }
         } else {
             ensure!(self.scene.geometries.len() < 16_384, "too many geometries");
-            let geometry = self.geometry(p, skin)?;
+            let (mut geometry, morph) = self.geometry(p, skin, initial_weights)?;
             let id = self.scene.geometries.len();
+            if let Some(mut morph_mesh) = morph {
+                morph_mesh.geometry = id;
+                if morph_mesh.weights.iter().any(|&w| w.abs() > f32::EPSILON) {
+                    let init = morph_mesh.weights.clone();
+                    morph_mesh.apply_weights(&mut geometry, &init)?;
+                    if p.attributes.normal.is_none() && morph_mesh.base_normals.is_empty() {
+                        for triangle in geometry.vertices.chunks_exact_mut(3) {
+                            flat_normal(triangle);
+                        }
+                    }
+                }
+                self.scene.morph_targets.push(morph_mesh);
+            }
             self.scene.geometries.push(geometry);
-            self.geometries.insert(key, id);
             id
         };
         self.submitted_indices_left = self
@@ -663,32 +794,34 @@ impl Importer<'_> {
         )))
     }
 
-    fn geometry(&mut self, p: &Primitive, skin: Option<usize>) -> Result<Geometry> {
+    fn geometry(
+        &mut self,
+        p: &Primitive,
+        skin: Option<usize>,
+        initial_weights: &[f32],
+    ) -> Result<(Geometry, Option<MorphTargetMesh>)> {
         let attributes = p.attributes;
         let position = self.data.elements(attributes.position, "VEC3")?;
         let vertex_count = position.len();
-        let other = |idx: Option<usize>, ty| -> Result<Option<Elements<'_>>> {
-            let Some(id) = idx else { return Ok(None) };
-            let attr = self.data.elements(id, ty)?;
-            ensure!(attr.len() == vertex_count, "mismatched attribute counts");
-            Ok(Some(attr))
-        };
-        let normal = other(attributes.normal, "VEC3")?;
-        let uv = other(attributes.uv, "VEC2")?;
-        let color = other(attributes.color, "COLOR")?;
+        let normal = checked_attr(&self.data, attributes.normal, "VEC3", vertex_count)?;
+        let uv = checked_attr(&self.data, attributes.uv, "VEC2", vertex_count)?;
+        let color = checked_attr(&self.data, attributes.color, "COLOR", vertex_count)?;
         let skin_accessors = if let Some(id) = skin {
             ensure!(
                 attributes.more_joints.is_none(),
                 "at most four influences per vertex are supported"
             );
-            let joints = other(attributes.joints, "JOINTS")?.context("missing JOINTS_0")?;
-            let weights = other(attributes.weights, "VEC4")?.context("missing WEIGHTS_0")?;
+            let joints = checked_attr(&self.data, attributes.joints, "JOINTS", vertex_count)?
+                .context("missing JOINTS_0")?;
+            let weights = checked_attr(&self.data, attributes.weights, "VEC4", vertex_count)?
+                .context("missing WEIGHTS_0")?;
             Some((id, joints, weights))
         } else {
             None
         };
         let flat = normal.is_none();
         let mut indices = self.indices(p, vertex_count, flat)?;
+        let source_indices = (flat && !p.targets.is_empty()).then(|| indices.clone());
         let count = indices.len();
         let mut binding = self.binding(skin, flat, count, vertex_count)?;
         let skinning = skin_accessors.map(|(id, joints, weights)| {
@@ -735,31 +868,126 @@ impl Importer<'_> {
             }
             Ok(vertex)
         };
-        let vertices = if flat {
-            // glTF requires flat normals here. A shared point can belong to
-            // faces with different normals, so split it at each triangle.
-            let mut out = Vec::with_capacity(count);
-            for triangle in indices.chunks_exact_mut(3) {
-                let offset = out.len();
-                for index in triangle {
-                    let v = read(*index as usize)?;
-                    *index = u32::try_from(out.len())?;
-                    out.push(v);
-                }
-                flat_normal(&mut out[offset..]);
-            }
-            out
-        } else {
-            let mut out = Vec::with_capacity(vertex_count);
-            for i in 0..vertex_count {
-                out.push(read(i)?);
-            }
-            out
-        };
+        let vertices = collect_vertices(flat, count, vertex_count, &mut indices, &mut read)?;
         if let Some(binding) = binding {
             self.rig.bindings.push(binding);
         }
-        Ok(Geometry { vertices, indices })
+        let morph = (!p.targets.is_empty())
+            .then(|| {
+                self.build_morph_mesh(
+                    p,
+                    vertex_count,
+                    flat,
+                    source_indices.as_deref(),
+                    &vertices,
+                    initial_weights,
+                )
+            })
+            .transpose()?;
+        Ok((Geometry { vertices, indices }, morph))
+    }
+
+    fn build_morph_mesh(
+        &mut self,
+        p: &Primitive,
+        vertex_count: usize,
+        flat: bool,
+        source_indices: Option<&[u32]>,
+        vertices: &[Vertex],
+        initial_weights: &[f32],
+    ) -> Result<MorphTargetMesh> {
+        ensure!(
+            initial_weights.iter().all(|w| w.is_finite()),
+            "non-finite morph weight"
+        );
+
+        let mut targets = Vec::with_capacity(p.targets.len());
+        let mut has_normal_deltas = false;
+        for target in &p.targets {
+            let positions = if let Some(pos_id) = target.position {
+                self.data
+                    .read_morph_vec3(pos_id, vertex_count, flat, source_indices)?
+            } else {
+                Vec::new()
+            };
+            let normals = if let Some(norm_id) = target.normal {
+                let n = self
+                    .data
+                    .read_morph_vec3(norm_id, vertex_count, flat, source_indices)?;
+                if !n.is_empty() {
+                    has_normal_deltas = true;
+                }
+                n
+            } else {
+                Vec::new()
+            };
+            let used = positions.len().saturating_add(normals.len());
+            self.morph_deltas_left = self
+                .morph_deltas_left
+                .checked_sub(used)
+                .context("morph target budget exceeded")?;
+            targets.push(MorphTarget { positions, normals });
+        }
+
+        let base_positions = vertices.iter().map(|v| v.position).collect();
+        let base_normals = if has_normal_deltas {
+            vertices.iter().map(|v| v.normal).collect()
+        } else {
+            Vec::new()
+        };
+        let mut weights = vec![0.0_f32; targets.len()];
+        let copy_len = initial_weights.len().min(weights.len());
+        weights[..copy_len].copy_from_slice(&initial_weights[..copy_len]);
+
+        Ok(MorphTargetMesh {
+            geometry: 0,
+            base_positions,
+            base_normals,
+            targets,
+            weights,
+        })
+    }
+}
+
+fn checked_attr<'a>(
+    data: &Data<'a>,
+    idx: Option<usize>,
+    ty: &str,
+    vertex_count: usize,
+) -> Result<Option<Elements<'a>>> {
+    let Some(id) = idx else { return Ok(None) };
+    let attr = data.elements(id, ty)?;
+    ensure!(attr.len() == vertex_count, "mismatched attribute counts");
+    Ok(Some(attr))
+}
+
+fn collect_vertices(
+    flat: bool,
+    count: usize,
+    vertex_count: usize,
+    indices: &mut [u32],
+    read: &mut impl FnMut(usize) -> Result<Vertex>,
+) -> Result<Vec<Vertex>> {
+    if flat {
+        // glTF requires flat normals here. A shared point can belong to
+        // faces with different normals, so split it at each triangle.
+        let mut out = Vec::with_capacity(count);
+        for triangle in indices.chunks_exact_mut(3) {
+            let offset = out.len();
+            for index in triangle {
+                let v = read(*index as usize)?;
+                *index = u32::try_from(out.len())?;
+                out.push(v);
+            }
+            flat_normal(&mut out[offset..]);
+        }
+        Ok(out)
+    } else {
+        let mut out = Vec::with_capacity(vertex_count);
+        for i in 0..vertex_count {
+            out.push(read(i)?);
+        }
+        Ok(out)
     }
 }
 
@@ -768,5 +996,136 @@ fn flat_normal(triangle: &mut [Vertex]) {
     let normal = (b - a).cross(c - a).try_normalize().unwrap_or(Vec3::Y);
     for v in triangle {
         v.normal = normal.to_array();
+    }
+}
+
+#[cfg(test)]
+mod morph_tests {
+    use super::tests::{pack, triangle};
+    use super::{from_glb, from_glb_with_images, rigged_glb_with_images};
+    use glam::Vec3;
+    use serde_json::json;
+
+    #[test]
+    fn imports_smooth_position_and_normal_morph_targets_with_node_weight_override() {
+        let (mut doc, mut bin) = triangle();
+        // Add base smooth normals (3 VEC3 = 36 bytes) at offset 52.
+        let norm_off = bin.len();
+        for _ in 0..3 {
+            for val in [0.0_f32, 0.0, 1.0] {
+                bin.extend(val.to_le_bytes());
+            }
+        }
+        // Target 0 POSITION delta (+Z by 2.0) and NORMAL delta (+X by 1.0).
+        let pos_delta_off = bin.len();
+        for _ in 0..3 {
+            for val in [0.0_f32, 0.0, 2.0] {
+                bin.extend(val.to_le_bytes());
+            }
+        }
+        let norm_delta_off = bin.len();
+        for _ in 0..3 {
+            for val in [1.0_f32, 0.0, 0.0] {
+                bin.extend(val.to_le_bytes());
+            }
+        }
+        let views = doc["bufferViews"].as_array_mut().unwrap();
+        views.push(json!({"buffer": 0, "byteOffset": norm_off, "byteLength": 36}));
+        views.push(json!({"buffer": 0, "byteOffset": pos_delta_off, "byteLength": 36}));
+        views.push(json!({"buffer": 0, "byteOffset": norm_delta_off, "byteLength": 36}));
+        let accessors = doc["accessors"].as_array_mut().unwrap();
+        accessors.push(json!({"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3"}));
+        accessors.push(json!({"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC3"}));
+        accessors.push(json!({"bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC3"}));
+
+        doc["meshes"][0]["primitives"][0]["attributes"]["NORMAL"] = json!(3);
+        doc["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION": 4, "NORMAL": 5}]);
+        doc["meshes"][0]["weights"] = json!([0.25]);
+        doc["nodes"][0]["weights"] = json!([0.5]);
+
+        let bytes = pack(doc, bin);
+        let mut scene = from_glb(&bytes).unwrap();
+        scene.validate().unwrap();
+        assert_eq!(scene.morph_targets.len(), 1);
+        assert!(scene.warnings.is_empty());
+        // Node weight 0.5 overrides mesh weight 0.25 => vertex 0 starts at (0, 0, 1.0).
+        assert!(
+            Vec3::from_array(scene.geometries[0].vertices[0].position).abs_diff_eq(Vec3::Z, 1e-5)
+        );
+        // Normal (0, 0, 1) + 0.5 * (1, 0, 0) normalized.
+        let expected_n = Vec3::new(0.5, 0.0, 1.0).normalize();
+        assert!(
+            Vec3::from_array(scene.geometries[0].vertices[0].normal).abs_diff_eq(expected_n, 1e-5)
+        );
+        // Driving weight back to 0.0 restores exact rest base position and normal.
+        scene.apply_morph_weights(0, &[0.0]).unwrap();
+        assert_eq!(
+            Vec3::from_array(scene.geometries[0].vertices[0].position),
+            Vec3::ZERO
+        );
+        assert_eq!(
+            Vec3::from_array(scene.geometries[0].vertices[0].normal),
+            Vec3::Z
+        );
+    }
+
+    #[test]
+    fn imports_sparse_and_zero_initialized_morph_targets() {
+        let (mut doc, mut bin) = triangle();
+        // Sparse index [1] (u16 = 2 bytes, pad to 4) and sparse value [0, 3, 0] (12 bytes).
+        let idx_off = bin.len();
+        bin.extend(1u16.to_le_bytes());
+        bin.extend([0u8; 2]);
+        let val_off = bin.len();
+        for val in [0.0_f32, 3.0, 0.0] {
+            bin.extend(val.to_le_bytes());
+        }
+        let views = doc["bufferViews"].as_array_mut().unwrap();
+        views.push(json!({"buffer": 0, "byteOffset": idx_off, "byteLength": 2}));
+        views.push(json!({"buffer": 0, "byteOffset": val_off, "byteLength": 12}));
+        let accessors = doc["accessors"].as_array_mut().unwrap();
+        // Accessor 3: sparse-only VEC3 (no bufferView).
+        accessors.push(json!({
+            "componentType": 5126,
+            "count": 3,
+            "type": "VEC3",
+            "sparse": {
+                "count": 1,
+                "indices": {"bufferView": 2, "componentType": 5123},
+                "values": {"bufferView": 3}
+            }
+        }));
+        // Accessor 4: zero-initialized VEC3 (no bufferView, no sparse).
+        accessors.push(json!({"componentType": 5126, "count": 3, "type": "VEC3"}));
+
+        doc["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION": 3}, {"POSITION": 4}]);
+        let bytes = pack(doc, bin);
+        let mut scene = from_glb(&bytes).unwrap();
+        scene.validate().unwrap();
+        assert_eq!(scene.morph_targets.len(), 1);
+        assert!(scene.morph_targets[0].targets[1].positions.is_empty());
+        scene.apply_morph_weights(0, &[1.0, 1.0]).unwrap();
+        assert!(
+            Vec3::from_array(scene.geometries[0].vertices[0].position)
+                .abs_diff_eq(Vec3::ZERO, 1e-6)
+        );
+        assert!(
+            Vec3::from_array(scene.geometries[0].vertices[1].position)
+                .abs_diff_eq(Vec3::new(1.0, 3.0, 0.0), 1e-6)
+        );
+        assert!(
+            Vec3::from_array(scene.geometries[0].vertices[2].position).abs_diff_eq(Vec3::Y, 1e-6)
+        );
+    }
+
+    #[test]
+    fn with_images_hooks_work_for_static_and_rigged_glb() {
+        let (doc, bin) = triangle();
+        let bytes = pack(doc, bin);
+        let scene = from_glb_with_images(&bytes, Vec::new()).unwrap();
+        scene.validate().unwrap();
+        let (rig_scene, rig) = rigged_glb_with_images(&bytes, Vec::new()).unwrap();
+        rig_scene.validate().unwrap();
+        assert_eq!(rig.rotations().len(), 4);
     }
 }

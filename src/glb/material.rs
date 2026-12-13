@@ -230,6 +230,7 @@ impl Importer<'_> {
             blend,
             double_sided: desc.double_sided,
             unlit: desc.extensions.unlit.is_some(),
+            ..Material::default()
         };
         material.validate(self.scene.textures.len())?;
         let id = self.scene.materials.len();
@@ -260,11 +261,13 @@ impl Importer<'_> {
         let texture = if let Some(&id) = self.images.get(&image) {
             id
         } else {
-            let pixels = self
+            let (pixels, from_predecoded) = self
                 .decode(image)
                 .with_context(|| format!("image {image}"))?;
             let id = self.scene.textures.len();
             self.scene.textures.push(pixels);
+            self.predecoded_sources
+                .push(from_predecoded.then_some(image));
             self.images.insert(image, id);
             id
         };
@@ -276,7 +279,7 @@ impl Importer<'_> {
         }))
     }
 
-    fn decode(&mut self, index: usize) -> Result<Texture> {
+    fn decode(&mut self, index: usize) -> Result<(Texture, bool)> {
         let image = self.doc.images.get(index).context("invalid image index")?;
         let format = match image.mime_type.as_str() {
             "image/png" => ImageFormat::Png,
@@ -294,6 +297,10 @@ impl Importer<'_> {
             .encoded_bytes_left
             .checked_sub(data.len())
             .context("encoded image budget exceeded")?;
+
+        if let Some(pre) = self.predecoded.get_mut(index).and_then(Option::take) {
+            return Ok((self.accept_predecoded(pre)?, true));
+        }
 
         if format == ImageFormat::Png
             && let Some(parsed) = parse_fast_png(data)
@@ -320,15 +327,53 @@ impl Importer<'_> {
                     .held_bytes
                     .checked_sub(raw.len())
                     .context("texture memory budget exceeded")?;
-                return Ok(Texture {
-                    width,
-                    height,
-                    rgba: raw,
-                });
+                return Ok((
+                    Texture {
+                        width,
+                        height,
+                        rgba: raw,
+                    },
+                    false,
+                ));
             }
         }
 
-        self.decode_via_image_crate(data, format)
+        Ok((self.decode_via_image_crate(data, format)?, false))
+    }
+
+    fn accept_predecoded(&mut self, tex: Texture) -> Result<Texture> {
+        let Texture {
+            mut width,
+            mut height,
+            mut rgba,
+        } = tex;
+        ensure!(
+            (1..=4096).contains(&width) && (1..=4096).contains(&height),
+            "invalid predecoded image dimensions"
+        );
+        let px_count = u64::from(width) * u64::from(height);
+        let expected = usize::try_from(px_count * 4).context("decoded image too large")?;
+        ensure!(
+            rgba.len() == expected && expected <= (128 << 20),
+            "invalid predecoded RGBA buffer"
+        );
+        self.pixel_budget = self
+            .pixel_budget
+            .checked_sub(px_count)
+            .context("decoded image budget exceeded")?;
+        if width.max(height) > self.edge {
+            self.warn("Large textures were downsampled to the configured size limit");
+            (rgba, width, height) = downsample_rgba(rgba, width, height, self.edge);
+        }
+        self.held_bytes = self
+            .held_bytes
+            .checked_sub(rgba.len())
+            .context("texture memory budget exceeded")?;
+        Ok(Texture {
+            width,
+            height,
+            rgba,
+        })
     }
 
     fn decode_via_image_crate(&mut self, data: &[u8], format: ImageFormat) -> Result<Texture> {
@@ -2005,9 +2050,360 @@ fn downsample_rgba(
     (raw, width, height)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SliceAsset {
+    version: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SliceBuffer {
+    byte_length: usize,
+    uri: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SliceBufferView {
+    buffer: usize,
+    #[serde(default)]
+    byte_offset: usize,
+    byte_length: usize,
+    byte_stride: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct SliceScene {
+    #[serde(default)]
+    nodes: Vec<usize>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SliceNode {
+    mesh: Option<usize>,
+    children: Vec<usize>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SliceMesh {
+    primitives: Vec<SlicePrimitive>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SlicePrimitive {
+    mode: Option<u32>,
+    material: Option<usize>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct SliceImage {
+    buffer_view: Option<usize>,
+    mime_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SliceDoc {
+    asset: SliceAsset,
+    #[serde(default)]
+    buffers: Vec<SliceBuffer>,
+    #[serde(default)]
+    buffer_views: Vec<SliceBufferView>,
+    #[serde(default)]
+    scenes: Vec<SliceScene>,
+    #[serde(default)]
+    scene: usize,
+    #[serde(default)]
+    nodes: Vec<SliceNode>,
+    #[serde(default)]
+    meshes: Vec<SliceMesh>,
+    #[serde(default)]
+    materials: Vec<Description>,
+    #[serde(default)]
+    textures: Vec<Source>,
+    #[serde(default)]
+    images: Vec<SliceImage>,
+}
+
+fn collect_used_materials(doc: &SliceDoc, roots: &[usize]) -> Vec<bool> {
+    let mut visited = vec![false; doc.nodes.len()];
+    let mut stack: Vec<usize> = roots.iter().rev().copied().collect();
+    let mut used = vec![false; doc.materials.len()];
+    while let Some(node_id) = stack.pop() {
+        let Some(node) = doc.nodes.get(node_id) else {
+            continue;
+        };
+        if visited[node_id] {
+            continue;
+        }
+        visited[node_id] = true;
+        if let Some(mesh_idx) = node.mesh
+            && let Some(mesh) = doc.meshes.get(mesh_idx)
+        {
+            for prim in &mesh.primitives {
+                if prim.mode.unwrap_or(4) == 4
+                    && let Some(mat_idx) = prim.material
+                    && let Some(slot) = used.get_mut(mat_idx)
+                {
+                    *slot = true;
+                }
+            }
+        }
+        for &child in node.children.iter().rev() {
+            if child < visited.len() && !visited[child] {
+                stack.push(child);
+            }
+        }
+    }
+    used
+}
+
+fn collect_used_images(doc: &SliceDoc, used_materials: &[bool]) -> Vec<bool> {
+    let mut used = vec![false; doc.images.len()];
+    for (mat_idx, &active) in used_materials.iter().enumerate() {
+        if !active {
+            continue;
+        }
+        let desc = &doc.materials[mat_idx];
+        let pbr = &desc.pbr_metallic_roughness;
+        let maps = [
+            pbr.base_color_texture.as_ref(),
+            desc.normal_texture.as_ref(),
+            pbr.metallic_roughness_texture.as_ref(),
+            desc.emissive_texture.as_ref(),
+        ];
+        for map in maps.into_iter().flatten() {
+            let tr = map.extensions.transform.as_ref();
+            let uv = tr.and_then(|t| t.tex_coord).unwrap_or(map.tex_coord);
+            if uv != 0 {
+                continue;
+            }
+            if let Some(src) = doc.textures.get(map.index) {
+                let image_idx = src
+                    .extensions
+                    .webp
+                    .as_ref()
+                    .map(|webp| webp.source)
+                    .or(src.source);
+                if let Some(img_idx) = image_idx
+                    && let Some(slot) = used.get_mut(img_idx)
+                {
+                    *slot = true;
+                }
+            }
+        }
+    }
+    used
+}
+
+/// Extract `(glb_byte_offset, byte_len, mime_type)` slices for embedded images
+/// referenced by materials on reachable nodes in the active glTF scene.
+/// Unreferenced images (such as VRM thumbnails) map to `None`.
+///
+/// # Errors
+/// Returns an error if GLB framing, JSON, buffer layout, or collection limits are invalid.
+pub fn extract_glb_image_slices(bytes: &[u8]) -> Result<Vec<Option<(usize, usize, String)>>> {
+    let (json, bin) = super::data::split(bytes)?;
+    let bin_offset = 28usize
+        .checked_add(json.len())
+        .context("GLB offset overflow")?;
+    let doc: SliceDoc = serde_json::from_slice(json).context("invalid glTF JSON")?;
+    ensure!(doc.asset.version == "2.0", "expected glTF 2.0");
+    ensure!(
+        doc.buffer_views.len() <= 131_072
+            && doc.nodes.len() <= 65_536
+            && doc.meshes.len() <= 16_384
+            && doc.materials.len() <= 8_192
+            && doc.textures.len() <= 8_192
+            && doc.images.len() <= 4_096,
+        "GLB metadata exceeds limits"
+    );
+    let [buffer] = doc.buffers.as_slice() else {
+        bail!("expected a single embedded buffer");
+    };
+    ensure!(buffer.uri.is_none(), "external buffers are unsupported");
+    ensure!(
+        buffer.byte_length <= bin.len() && bin.len() - buffer.byte_length < 4,
+        "truncated binary buffer"
+    );
+    if doc.images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let roots = doc.scenes.get(doc.scene).context("invalid scene index")?;
+    let used_materials = collect_used_materials(&doc, &roots.nodes);
+    let used_images = collect_used_images(&doc, &used_materials);
+    let mut out = vec![None; doc.images.len()];
+    for (idx, img) in doc.images.iter().enumerate() {
+        if !used_images[idx] {
+            continue;
+        }
+        let Some(mime) = img.mime_type.as_deref() else {
+            continue;
+        };
+        if !matches!(mime, "image/png" | "image/jpeg" | "image/webp") {
+            continue;
+        }
+        let Some(bv_idx) = img.buffer_view else {
+            continue;
+        };
+        let Some(bv) = doc.buffer_views.get(bv_idx) else {
+            continue;
+        };
+        if bv.buffer != 0 || bv.byte_stride.is_some() || bv.byte_length > (64 << 20) {
+            continue;
+        }
+        let Some(bin_end) = bv.byte_offset.checked_add(bv.byte_length) else {
+            continue;
+        };
+        if bin_end > buffer.byte_length {
+            continue;
+        }
+        let Some(glb_offset) = bin_offset.checked_add(bv.byte_offset) else {
+            continue;
+        };
+        if glb_offset
+            .checked_add(bv.byte_length)
+            .is_none_or(|end| end > bytes.len())
+        {
+            continue;
+        }
+        out[idx] = Some((glb_offset, bv.byte_length, mime.to_owned()));
+    }
+    Ok(out)
+}
+
+/// Fast header-only dimension peek for PNG, JPEG, and WebP payloads.
+/// Returns `(0, 0)` when dimensions cannot be determined from headers.
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn peek_image_dimensions(bytes: &[u8], mime: &str) -> (u32, u32) {
+    match mime {
+        "image/png" => {
+            if bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR"
+            {
+                let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+                let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+                return (w, h);
+            }
+            (0, 0)
+        }
+        "image/jpeg" => peek_jpeg_dimensions(bytes).unwrap_or((0, 0)),
+        "image/webp" => peek_webp_dimensions(bytes).unwrap_or((0, 0)),
+        _ => (0, 0),
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn peek_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 3 < bytes.len() {
+        while i < bytes.len() && bytes[i] != 0xFF {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if matches!(marker, 0xD0..=0xD8 | 0x01) {
+            continue;
+        }
+        if i + 1 >= bytes.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        if matches!(
+            marker,
+            0xC0 | 0xC1
+                | 0xC2
+                | 0xC3
+                | 0xC5
+                | 0xC6
+                | 0xC7
+                | 0xC9
+                | 0xCA
+                | 0xCB
+                | 0xCD
+                | 0xCE
+                | 0xCF
+        ) && seg_len >= 7
+        {
+            let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+            let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+            return Some((w, h));
+        }
+        i += seg_len;
+    }
+    None
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn peek_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 30 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    match &bytes[12..16] {
+        b"VP8 " if bytes.len() >= 30 => {
+            let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+            let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+            Some((w, h))
+        }
+        b"VP8L" if bytes.len() >= 25 => {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+        }
+        b"VP8X" if bytes.len() >= 30 => {
+            let w =
+                (u32::from(bytes[24]) | (u32::from(bytes[25]) << 8) | (u32::from(bytes[26]) << 16))
+                    + 1;
+            let h =
+                (u32::from(bytes[27]) | (u32::from(bytes[28]) << 8) | (u32::from(bytes[29]) << 16))
+                    + 1;
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peek_dimensions_reads_png_jpeg_and_webp_headers() {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&2048u32.to_be_bytes());
+        png.extend_from_slice(&1024u32.to_be_bytes());
+        assert_eq!(peek_image_dimensions(&png, "image/png"), (2048, 1024));
+
+        // Minimal JPEG SOI + SOF0 (h=512, w=768).
+        let jpeg = [
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x02, 0x00, 0x03, 0x00, 0x01, 0x01, 0x11,
+            0x00,
+        ];
+        assert_eq!(peek_image_dimensions(&jpeg, "image/jpeg"), (768, 512));
+        assert_eq!(peek_image_dimensions(&[], "image/png"), (0, 0));
+    }
 
     #[test]
     fn downsample_2x2_and_bilinear_are_exact_and_bounded() {
@@ -2074,5 +2470,66 @@ mod tests {
             assert_eq!((fw, fh), (ew, eh));
             assert_eq!(fast_raw, exp_raw);
         }
+    }
+
+    #[test]
+    fn extract_glb_image_slices_skips_unused_images_and_matches_predecoded_import() {
+        let (mut doc, mut bin) = super::super::tests::triangle();
+        let mut png_used = Cursor::new(Vec::new());
+        let used_img = image::RgbaImage::from_pixel(2, 2, image::Rgba([12, 34, 56, 255]));
+        used_img.write_to(&mut png_used, ImageFormat::Png).unwrap();
+        let used_bytes = png_used.into_inner();
+        let mut png_unused = Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([99, 88, 77, 255]))
+            .write_to(&mut png_unused, ImageFormat::Png)
+            .unwrap();
+        let unused_bytes = png_unused.into_inner();
+
+        let used_off = bin.len();
+        bin.extend_from_slice(&used_bytes);
+        let unused_off = bin.len();
+        bin.extend_from_slice(&unused_bytes);
+
+        let views = doc["bufferViews"].as_array_mut().unwrap();
+        views.push(serde_json::json!({
+            "buffer": 0,
+            "byteOffset": used_off,
+            "byteLength": used_bytes.len()
+        }));
+        views.push(serde_json::json!({
+            "buffer": 0,
+            "byteOffset": unused_off,
+            "byteLength": unused_bytes.len()
+        }));
+        doc["images"] = serde_json::json!([
+            {"mimeType": "image/png", "bufferView": 2},
+            {"mimeType": "image/png", "bufferView": 3}
+        ]);
+        doc["textures"] = serde_json::json!([{"source": 0}]);
+        doc["materials"] = serde_json::json!([{
+            "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}
+        }]);
+        doc["meshes"][0]["primitives"][0]["material"] = serde_json::json!(0);
+
+        let glb = super::super::tests::pack(doc, bin);
+        let slices = extract_glb_image_slices(&glb).unwrap();
+        assert_eq!(slices.len(), 2);
+        let (off, len, mime) = slices[0].as_ref().expect("referenced image slice");
+        assert_eq!(mime, "image/png");
+        assert_eq!(&glb[*off..*off + *len], used_bytes.as_slice());
+        assert!(slices[1].is_none(), "unused image must be skipped");
+
+        let sync_scene = super::super::from_glb(&glb).unwrap();
+        let pre = vec![
+            Some(Texture {
+                width: 2,
+                height: 2,
+                rgba: used_img.into_raw(),
+            }),
+            None,
+        ];
+        let async_scene = super::super::from_glb_with_images(&glb, pre).unwrap();
+        assert_eq!(sync_scene.textures.len(), async_scene.textures.len());
+        assert_eq!(sync_scene.textures[0].rgba, async_scene.textures[0].rgba);
     }
 }

@@ -45,6 +45,101 @@
         { "type": "integer", "minimum": 0, "maximum": 3 }
       ]
     },
+    "IblPreset": {
+      "description": "Analytic IBL preset name or numeric index (0=studio, 1=sky, 2=sunset, 3=night).",
+      "oneOf": [
+        { "type": "string", "enum": ["studio", "sky", "sunset", "night"] },
+        { "type": "integer", "minimum": 0, "maximum": 3 }
+      ]
+    },
+    "LightKind": {
+      "type": "string",
+      "enum": ["directional", "dir", "point", "spot"]
+    },
+    "SkyMode": {
+      "type": "string",
+      "enum": ["backdrop", "studio", "atmospheric", "sunset", "night", "night_stars", "solid"]
+    },
+    "FogMode": {
+      "type": "string",
+      "enum": ["none", "linear", "exp2"]
+    },
+    "TonemapMode": {
+      "type": "string",
+      "enum": ["aces", "agx", "neutral", "pbr_neutral", "reinhard"]
+    },
+    "SceneLight": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "$ref": "#/$defs/LightKind" },
+        "type": { "$ref": "#/$defs/LightKind" },
+        "position": { "$ref": "#/$defs/Vec3" },
+        "pos": { "$ref": "#/$defs/Vec3" },
+        "direction": { "$ref": "#/$defs/Vec3" },
+        "dir": { "$ref": "#/$defs/Vec3" },
+        "color": { "$ref": "#/$defs/ColorInput" },
+        "intensity": { "type": "number", "minimum": 0 },
+        "range": { "type": "number", "exclusiveMinimum": 0 },
+        "innerCone": { "type": "number", "minimum": 0, "maximum": 1.5708 },
+        "inner_cone": { "type": "number", "minimum": 0, "maximum": 1.5708 },
+        "innerDeg": { "type": "number", "minimum": 0, "maximum": 90 },
+        "outerCone": { "type": "number", "minimum": 0, "maximum": 1.5708 },
+        "outer_cone": { "type": "number", "minimum": 0, "maximum": 1.5708 },
+        "outerDeg": { "type": "number", "minimum": 0, "maximum": 90 }
+      }
+    },
+    "EnvironmentConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lights": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/SceneLight" }
+        },
+        "ambientSky": { "$ref": "#/$defs/ColorInput" },
+        "ambient_sky": { "$ref": "#/$defs/ColorInput" },
+        "ambientGround": { "$ref": "#/$defs/ColorInput" },
+        "ambient_ground": { "$ref": "#/$defs/ColorInput" },
+        "ambientIntensity": { "type": "number", "minimum": 0 },
+        "ambient_intensity": { "type": "number", "minimum": 0 },
+        "iblIntensity": { "type": "number", "minimum": 0 },
+        "ibl_intensity": { "type": "number", "minimum": 0 },
+        "iblPreset": { "$ref": "#/$defs/IblPreset" },
+        "ibl_preset": { "$ref": "#/$defs/IblPreset" },
+        "fogMode": { "$ref": "#/$defs/FogMode" },
+        "fog_mode": { "$ref": "#/$defs/FogMode" },
+        "fogColor": { "$ref": "#/$defs/ColorInput" },
+        "fog_color": { "$ref": "#/$defs/ColorInput" },
+        "fogNear": { "type": "number", "minimum": 0 },
+        "fog_near": { "type": "number", "minimum": 0 },
+        "fogFar": { "type": "number", "minimum": 0 },
+        "fog_far": { "type": "number", "minimum": 0 },
+        "fogDensity": { "type": "number", "minimum": 0 },
+        "fog_density": { "type": "number", "minimum": 0 },
+        "fogHeightFalloff": { "type": "number", "minimum": 0 },
+        "fog_height_falloff": { "type": "number", "minimum": 0 },
+        "skyMode": { "$ref": "#/$defs/SkyMode" },
+        "sky_mode": { "$ref": "#/$defs/SkyMode" },
+        "skyColor": { "$ref": "#/$defs/ColorInput" },
+        "sky_color": { "$ref": "#/$defs/ColorInput" },
+        "sunDirection": { "$ref": "#/$defs/Vec3" },
+        "sun_direction": { "$ref": "#/$defs/Vec3" },
+        "bloomIntensity": { "type": "number", "minimum": 0 },
+        "bloom_intensity": { "type": "number", "minimum": 0 },
+        "bloomThreshold": { "type": "number", "minimum": 0 },
+        "bloom_threshold": { "type": "number", "minimum": 0 },
+        "bloomRadius": { "type": "number", "minimum": 0 },
+        "bloom_radius": { "type": "number", "minimum": 0 },
+        "tonemap": { "$ref": "#/$defs/TonemapMode" },
+        "exposure": { "type": "number", "minimum": 0 },
+        "vignette": { "type": "number", "minimum": 0 },
+        "chromaticAberration": { "type": "number", "minimum": 0 },
+        "chromatic_aberration": { "type": "number", "minimum": 0 },
+        "chromatic": { "type": "number", "minimum": 0 }
+      }
+    },
     "MaterialPreset": {
       "type": "string",
       "enum": [
@@ -62,7 +157,12 @@
         "obsidian",
         "ceramic",
         "neon_cyan",
-        "neon_amber"
+        "neon_amber",
+        "car_paint",
+        "car-paint",
+        "velvet",
+        "crystal",
+        "holographic"
       ]
     },
     "ColorInput": {
@@ -111,7 +211,25 @@
         "double_sided": { "type": "boolean" },
         "unlit": { "type": "boolean" },
         "normalScale": { "type": "number" },
-        "normal_scale": { "type": "number" }
+        "normal_scale": { "type": "number" },
+        "clearcoat": { "type": "number", "minimum": 0, "maximum": 1 },
+        "clearcoatRoughness": { "type": "number", "minimum": 0, "maximum": 1 },
+        "clearcoat_roughness": { "type": "number", "minimum": 0, "maximum": 1 },
+        "sheen": {
+          "oneOf": [
+            { "type": "number", "minimum": 0 },
+            { "$ref": "#/$defs/ColorInput" }
+          ]
+        },
+        "sheenColor": { "$ref": "#/$defs/ColorInput" },
+        "sheen_color": { "$ref": "#/$defs/ColorInput" },
+        "sheenRoughness": { "type": "number", "minimum": 0, "maximum": 1 },
+        "sheen_roughness": { "type": "number", "minimum": 0, "maximum": 1 },
+        "transmission": { "type": "number", "minimum": 0, "maximum": 1 },
+        "ior": { "type": "number", "minimum": 1, "maximum": 2.5 },
+        "iridescence": { "type": "number", "minimum": 0, "maximum": 1 },
+        "occlusionStrength": { "type": "number", "minimum": 0, "maximum": 1 },
+        "occlusion_strength": { "type": "number", "minimum": 0, "maximum": 1 }
       }
     },
     "MaterialSpec": {
@@ -136,7 +254,15 @@
             "grid",
             "ring",
             "octahedron",
-            "icosahedron"
+            "icosahedron",
+            "roundedBox",
+            "rounded_box",
+            "torusKnot",
+            "torus_knot",
+            "tube",
+            "lathe",
+            "extrude",
+            "terrain"
           ]
         },
         {
@@ -299,6 +425,107 @@
             "type": { "const": "icosahedron" },
             "radius": { "type": "number", "exclusiveMinimum": 0 }
           }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "enum": ["roundedBox", "rounded_box"] },
+            "size": {
+              "oneOf": [
+                { "type": "number", "exclusiveMinimum": 0 },
+                {
+                  "type": "array",
+                  "items": { "type": "number", "exclusiveMinimum": 0 },
+                  "minItems": 3,
+                  "maxItems": 3
+                }
+              ]
+            },
+            "width": { "type": "number", "exclusiveMinimum": 0 },
+            "height": { "type": "number", "exclusiveMinimum": 0 },
+            "depth": { "type": "number", "exclusiveMinimum": 0 },
+            "radius": { "type": "number", "minimum": 0 },
+            "segments": { "type": "integer", "minimum": 1, "maximum": 64 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "enum": ["torusKnot", "torus_knot"] },
+            "p": { "type": "integer", "minimum": 1, "maximum": 256 },
+            "q": { "type": "integer", "minimum": 1, "maximum": 256 },
+            "radius": { "type": "number", "exclusiveMinimum": 0 },
+            "tube": { "type": "number", "exclusiveMinimum": 0 },
+            "tubularSegments": { "type": "integer", "minimum": 8, "maximum": 256 },
+            "tubular_segments": { "type": "integer", "minimum": 8, "maximum": 256 },
+            "radialSegments": { "type": "integer", "minimum": 3, "maximum": 128 },
+            "radial_segments": { "type": "integer", "minimum": 3, "maximum": 128 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "tube" },
+            "points": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/Vec3" } },
+            "pts": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/Vec3" } },
+            "radius": { "type": "number", "exclusiveMinimum": 0 },
+            "tubularSegments": { "type": "integer", "minimum": 2, "maximum": 256 },
+            "tubular_segments": { "type": "integer", "minimum": 2, "maximum": 256 },
+            "radialSegments": { "type": "integer", "minimum": 3, "maximum": 128 },
+            "radial_segments": { "type": "integer", "minimum": 3, "maximum": 128 },
+            "closed": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "lathe" },
+            "points": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/Vec2" } },
+            "pts": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/Vec2" } },
+            "profile": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/Vec2" } },
+            "segments": { "type": "integer", "minimum": 3, "maximum": 256 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "extrude" },
+            "points": { "type": "array", "minItems": 3, "items": { "$ref": "#/$defs/Vec2" } },
+            "pts": { "type": "array", "minItems": 3, "items": { "$ref": "#/$defs/Vec2" } },
+            "polygon": { "type": "array", "minItems": 3, "items": { "$ref": "#/$defs/Vec2" } },
+            "depth": { "type": "number", "exclusiveMinimum": 0 },
+            "bevel": { "type": "number", "minimum": 0 },
+            "bevelSize": { "type": "number", "minimum": 0 },
+            "bevel_size": { "type": "number", "minimum": 0 },
+            "bevelSegments": { "type": "integer", "minimum": 0, "maximum": 32 },
+            "bevel_segments": { "type": "integer", "minimum": 0, "maximum": 32 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "terrain" },
+            "size": { "type": "number", "exclusiveMinimum": 0 },
+            "divisions": { "type": "integer", "minimum": 1, "maximum": 256 },
+            "divs": { "type": "integer", "minimum": 1, "maximum": 256 },
+            "height": { "type": "number", "minimum": 0 },
+            "heightScale": { "type": "number", "minimum": 0 },
+            "height_scale": { "type": "number", "minimum": 0 },
+            "seed": { "type": "integer", "minimum": 0 },
+            "octaves": { "type": "integer", "minimum": 1, "maximum": 10 }
+          }
         }
       ]
     },
@@ -364,6 +591,43 @@
         "light": { "$ref": "#/$defs/LightPreset" },
         "wireframe": { "type": "boolean" },
         "camera": { "$ref": "#/$defs/CameraSpec" },
+        "environment": { "$ref": "#/$defs/EnvironmentConfig" },
+        "lights": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/SceneLight" }
+        },
+        "sky": {
+          "oneOf": [
+            { "$ref": "#/$defs/SkyMode" },
+            { "type": "object" }
+          ]
+        },
+        "fog": {
+          "oneOf": [
+            { "$ref": "#/$defs/FogMode" },
+            { "type": "object" }
+          ]
+        },
+        "bloom": {
+          "oneOf": [
+            { "type": "boolean" },
+            { "type": "number", "minimum": 0 },
+            { "type": "object" }
+          ]
+        },
+        "tonemap": {
+          "oneOf": [
+            { "$ref": "#/$defs/TonemapMode" },
+            { "type": "object" }
+          ]
+        },
+        "ibl": {
+          "oneOf": [
+            { "$ref": "#/$defs/IblPreset" },
+            { "type": "object" }
+          ]
+        },
         "entities": {
           "type": "array",
           "items": { "$ref": "#/$defs/EntitySpec" }
@@ -458,6 +722,87 @@
             "op": { "enum": ["light", "set_light"] },
             "preset": { "$ref": "#/$defs/LightPreset" },
             "light": { "$ref": "#/$defs/LightPreset" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "properties": {
+            "op": { "enum": ["environment", "set_environment"] },
+            "environment": { "$ref": "#/$defs/EnvironmentConfig" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "properties": {
+            "op": { "enum": ["add_light", "addLight"] },
+            "light": { "$ref": "#/$defs/SceneLight" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["clear_lights", "clearLights"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "properties": {
+            "op": { "enum": ["sky", "set_sky"] },
+            "mode": { "$ref": "#/$defs/SkyMode" },
+            "sky": { "$ref": "#/$defs/SkyMode" },
+            "color": { "$ref": "#/$defs/ColorInput" },
+            "sunDirection": { "$ref": "#/$defs/Vec3" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "properties": {
+            "op": { "enum": ["fog", "set_fog"] },
+            "mode": { "$ref": "#/$defs/FogMode" },
+            "color": { "$ref": "#/$defs/ColorInput" },
+            "near": { "type": "number", "minimum": 0 },
+            "far": { "type": "number", "minimum": 0 },
+            "density": { "type": "number", "minimum": 0 },
+            "heightFalloff": { "type": "number", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "properties": {
+            "op": { "enum": ["bloom", "set_bloom"] },
+            "intensity": { "type": "number", "minimum": 0 },
+            "threshold": { "type": "number", "minimum": 0 },
+            "radius": { "type": "number", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "properties": {
+            "op": { "enum": ["tonemap", "set_tonemap"] },
+            "mode": { "$ref": "#/$defs/TonemapMode" },
+            "tonemap": { "$ref": "#/$defs/TonemapMode" },
+            "exposure": { "type": "number", "minimum": 0 },
+            "vignette": { "type": "number", "minimum": 0 },
+            "chromatic": { "type": "number", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["ibl", "set_ibl"] },
+            "preset": { "$ref": "#/$defs/IblPreset" },
+            "ibl": { "$ref": "#/$defs/IblPreset" },
+            "intensity": { "type": "number", "minimum": 0 }
           }
         },
         {
@@ -600,6 +945,47 @@
           "type": "array",
           "items": { "$ref": "#/$defs/OracleCheck" }
         }
+      }
+    },
+    "RayHit": {
+      "type": "object",
+      "required": ["instance", "geometry", "triangle", "distance", "point", "normal", "barycentric", "front_face"],
+      "properties": {
+        "instance": { "type": "integer", "minimum": 0 },
+        "geometry": { "type": "integer", "minimum": 0 },
+        "triangle": { "type": "integer", "minimum": 0 },
+        "distance": { "type": "number", "minimum": 0 },
+        "point": { "$ref": "#/$defs/Vec3" },
+        "normal": { "$ref": "#/$defs/Vec3" },
+        "barycentric": { "$ref": "#/$defs/Vec2" },
+        "front_face": { "type": "boolean" },
+        "entity": { "oneOf": [{ "type": "string" }, { "type": "null" }] }
+      }
+    },
+    "ParticleEmitterConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "origin": { "$ref": "#/$defs/Vec3" },
+        "spread": { "$ref": "#/$defs/Vec3" },
+        "velocity": { "$ref": "#/$defs/Vec3" },
+        "velocity_jitter": { "$ref": "#/$defs/Vec3" },
+        "velocityJitter": { "$ref": "#/$defs/Vec3" },
+        "gravity": { "$ref": "#/$defs/Vec3" },
+        "drag": { "type": "number", "minimum": 0 },
+        "turbulence": { "type": "number", "minimum": 0 },
+        "rate": { "type": "number", "minimum": 0 },
+        "lifetime": { "oneOf": [{ "type": "number", "exclusiveMinimum": 0 }, { "$ref": "#/$defs/Vec2" }] },
+        "size": { "oneOf": [{ "type": "number", "exclusiveMinimum": 0 }, { "$ref": "#/$defs/Vec2" }] },
+        "color_start": { "$ref": "#/$defs/ColorInput" },
+        "colorStart": { "$ref": "#/$defs/ColorInput" },
+        "color_end": { "$ref": "#/$defs/ColorInput" },
+        "colorEnd": { "$ref": "#/$defs/ColorInput" },
+        "max_particles": { "type": "integer", "minimum": 1, "maximum": 100000 },
+        "maxParticles": { "type": "integer", "minimum": 1, "maximum": 100000 },
+        "seed": { "type": "integer", "minimum": 0 },
+        "additive": { "type": "boolean" },
+        "burst": { "type": "integer", "minimum": 0 }
       }
     }
   }

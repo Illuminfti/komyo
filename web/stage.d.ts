@@ -24,7 +24,22 @@ export type ColorInput = string | number | Vec3 | Vec4;
 /** Built-in Komyo lighting presets (`0..3`). */
 export type LightPreset = 'studio' | 'sunset' | 'moon' | 'ink' | 0 | 1 | 2 | 3;
 
-/** Built-in PBR material preset names (15 presets including all Komyo-Pipe studio presets). */
+/** Built-in analytic IBL presets (`0..3`). */
+export type IblPreset = 'studio' | 'sky' | 'sunset' | 'night' | 0 | 1 | 2 | 3;
+
+/** Dynamic scene light kind. */
+export type LightKind = 'directional' | 'dir' | 'point' | 'spot';
+
+/** Procedural sky dome mode. */
+export type SkyMode = 'backdrop' | 'studio' | 'atmospheric' | 'sunset' | 'night' | 'night_stars' | 'solid';
+
+/** Atmospheric distance/height fog mode. */
+export type FogMode = 'none' | 'linear' | 'exp2';
+
+/** Final display tonemapping curve. */
+export type TonemapMode = 'aces' | 'agx' | 'neutral' | 'pbr_neutral' | 'reinhard';
+
+/** Built-in PBR material preset names (19 presets including physical PBR presets). */
 export type MaterialPreset =
   | 'matte'
   | 'metal'
@@ -40,13 +55,21 @@ export type MaterialPreset =
   | 'obsidian'
   | 'ceramic'
   | 'neon_cyan'
-  | 'neon_amber';
+  | 'neon_amber'
+  | 'car_paint'
+  | 'car-paint'
+  | 'velvet'
+  | 'crystal'
+  | 'holographic';
 
 /** Built-in camera framing presets. */
 export type CameraPreset = 'auto' | 'hero' | 'iso' | 'front' | 'side' | 'top';
 
 /** Named light preset indices. */
 export declare const LIGHT_PRESETS: Readonly<Record<'studio' | 'sunset' | 'moon' | 'ink', 0 | 1 | 2 | 3>>;
+
+/** Named analytic IBL preset indices. */
+export declare const IBL_PRESETS: Readonly<Record<'studio' | 'sky' | 'sunset' | 'night', 0 | 1 | 2 | 3>>;
 
 /** Resolved Komyo GPU material record (linear color channels). */
 export interface KomyoMaterial {
@@ -60,12 +83,20 @@ export interface KomyoMaterial {
   blend: boolean;
   double_sided: boolean;
   unlit: boolean;
+  clearcoat: number;
+  clearcoat_roughness: number;
+  sheen_color: Vec3;
+  sheen_roughness: number;
+  transmission: number;
+  ior: number;
+  iridescence: number;
+  occlusion_strength: number;
 }
 
 /** Built-in material preset definitions. */
-export declare const MATERIAL_PRESETS: Readonly<Record<MaterialPreset, Readonly<Omit<KomyoMaterial, 'name'>>>>;
+export declare const MATERIAL_PRESETS: Readonly<Record<Exclude<MaterialPreset, 'car-paint'>, Readonly<Partial<Omit<KomyoMaterial, 'name'>>>>>;
 
-/** Ergonomic material definition or patch. */
+/** Ergonomic material definition or patch (supports physical PBR extensions). */
 export interface MaterialPatch {
   preset?: MaterialPreset;
   name?: string;
@@ -88,6 +119,19 @@ export interface MaterialPatch {
   unlit?: boolean;
   normalScale?: number;
   normal_scale?: number;
+  clearcoat?: number;
+  clearcoatRoughness?: number;
+  clearcoat_roughness?: number;
+  sheen?: number | string | Vec3;
+  sheenColor?: string | number | Vec3;
+  sheen_color?: string | number | Vec3;
+  sheenRoughness?: number;
+  sheen_roughness?: number;
+  transmission?: number;
+  ior?: number;
+  iridescence?: number;
+  occlusionStrength?: number;
+  occlusion_strength?: number;
 }
 
 /** Material input: preset name, hex/int color, or structured material patch. */
@@ -105,7 +149,15 @@ export type ShapeType =
   | 'grid'
   | 'ring'
   | 'octahedron'
-  | 'icosahedron';
+  | 'icosahedron'
+  | 'roundedBox'
+  | 'rounded_box'
+  | 'torusKnot'
+  | 'torus_knot'
+  | 'tube'
+  | 'lathe'
+  | 'extrude'
+  | 'terrain';
 
 export interface BoxShape {
   type: 'box';
@@ -185,6 +237,66 @@ export interface IcosahedronShape {
   radius?: number;
 }
 
+export interface RoundedBoxShape {
+  type: 'roundedBox' | 'rounded_box';
+  size?: number | Vec3;
+  width?: number;
+  height?: number;
+  depth?: number;
+  radius?: number;
+  segments?: number;
+}
+
+export interface TorusKnotShape {
+  type: 'torusKnot' | 'torus_knot';
+  p?: number;
+  q?: number;
+  radius?: number;
+  tube?: number;
+  tubularSegments?: number;
+  radialSegments?: number;
+}
+
+export interface TubeShape {
+  type: 'tube';
+  points?: Vec3[];
+  pts?: Vec3[];
+  radius?: number;
+  tubularSegments?: number;
+  radialSegments?: number;
+  closed?: boolean;
+}
+
+export interface LatheShape {
+  type: 'lathe';
+  points?: Array<[number, number]>;
+  pts?: Array<[number, number]>;
+  profile?: Array<[number, number]>;
+  segments?: number;
+}
+
+export interface ExtrudeShape {
+  type: 'extrude';
+  points?: Array<[number, number]>;
+  pts?: Array<[number, number]>;
+  polygon?: Array<[number, number]>;
+  depth?: number;
+  bevel?: number;
+  bevelSize?: number;
+  bevelSegments?: number;
+}
+
+export interface TerrainShape {
+  type: 'terrain';
+  size?: number;
+  divisions?: number;
+  divs?: number;
+  height?: number;
+  heightScale?: number;
+  seed?: number;
+  octaves?: number;
+}
+
 /** Shape shorthand string or parameterized primitive spec. */
 export type ShapeSpec =
   | ShapeType
@@ -198,7 +310,13 @@ export type ShapeSpec =
   | GridShape
   | RingShape
   | OctahedronShape
-  | IcosahedronShape;
+  | IcosahedronShape
+  | RoundedBoxShape
+  | TorusKnotShape
+  | TubeShape
+  | LatheShape
+  | ExtrudeShape
+  | TerrainShape;
 
 /** Transform fields shared by spawn and move calls (no manual 4x4 matrices). */
 export interface TransformSpec {
@@ -258,19 +376,317 @@ export interface FocusOptions {
   fovDeg?: number;
 }
 
+/** Dynamic scene light definition (up to 16 lights, zero shader recompile). */
+export interface SceneLightSpec {
+  kind?: LightKind;
+  type?: LightKind;
+  position?: Vec3;
+  pos?: Vec3;
+  direction?: Vec3;
+  dir?: Vec3;
+  color?: string | number | Vec3;
+  intensity?: number;
+  range?: number;
+  innerCone?: number;
+  inner_cone?: number;
+  innerDeg?: number;
+  outerCone?: number;
+  outer_cone?: number;
+  outerDeg?: number;
+}
+
+/** Resolved scene light record matching Rust `SceneLight`. */
+export interface SceneLight {
+  kind: 'directional' | 'point' | 'spot';
+  position: Vec3;
+  direction: Vec3;
+  color: Vec3;
+  intensity: number;
+  range: number;
+  inner_cone: number;
+  outer_cone: number;
+}
+
+/** Full environment, multi-light, IBL, fog, sky, bloom, and post-FX configuration. */
+export interface EnvironmentConfig {
+  lights: SceneLight[];
+  ambient_sky: Vec3;
+  ambient_ground: Vec3;
+  ambient_intensity: number;
+  ibl_intensity: number;
+  ibl_preset: number;
+  fog_mode: 'none' | 'linear' | 'exp2';
+  fog_color: Vec3;
+  fog_near: number;
+  fog_far: number;
+  fog_density: number;
+  fog_height_falloff: number;
+  sky_mode: 'backdrop' | 'atmospheric' | 'sunset' | 'night_stars' | 'solid';
+  sky_color: Vec3;
+  sun_direction: Vec3;
+  bloom_intensity: number;
+  bloom_threshold: number;
+  bloom_radius: number;
+  tonemap: 'aces' | 'agx' | 'neutral' | 'reinhard';
+  exposure: number;
+  vignette: number;
+  chromatic_aberration: number;
+}
+
+/** Partial camelCase or snake_case patch accepted by `stage.setEnvironment`. */
+export interface EnvironmentPatch {
+  lights?: SceneLightSpec[];
+  ambientSky?: string | number | Vec3;
+  ambient_sky?: string | number | Vec3;
+  ambientGround?: string | number | Vec3;
+  ambient_ground?: string | number | Vec3;
+  ambientIntensity?: number;
+  ambient_intensity?: number;
+  iblIntensity?: number;
+  ibl_intensity?: number;
+  iblPreset?: IblPreset;
+  ibl_preset?: IblPreset;
+  fogMode?: FogMode;
+  fog_mode?: FogMode;
+  fogColor?: string | number | Vec3;
+  fog_color?: string | number | Vec3;
+  fogNear?: number;
+  fog_near?: number;
+  fogFar?: number;
+  fog_far?: number;
+  fogDensity?: number;
+  fog_density?: number;
+  fogHeightFalloff?: number;
+  fog_height_falloff?: number;
+  skyMode?: SkyMode;
+  sky_mode?: SkyMode;
+  skyColor?: string | number | Vec3;
+  sky_color?: string | number | Vec3;
+  sunDirection?: Vec3;
+  sun_direction?: Vec3;
+  bloomIntensity?: number;
+  bloom_intensity?: number;
+  bloomThreshold?: number;
+  bloom_threshold?: number;
+  bloomRadius?: number;
+  bloom_radius?: number;
+  tonemap?: TonemapMode;
+  exposure?: number;
+  vignette?: number;
+  chromaticAberration?: number;
+  chromatic_aberration?: number;
+  chromatic?: number;
+}
+
+export interface SkyOptions {
+  mode?: SkyMode;
+  color?: string | number | Vec3;
+  sunDirection?: Vec3;
+  sun?: Vec3;
+}
+
+export interface FogOptions {
+  mode?: FogMode;
+  color?: string | number | Vec3;
+  near?: number;
+  far?: number;
+  density?: number;
+  heightFalloff?: number;
+  height_falloff?: number;
+}
+
+export interface BloomOptions {
+  intensity?: number;
+  threshold?: number;
+  radius?: number;
+}
+
+export interface TonemapOptions {
+  mode?: TonemapMode;
+  exposure?: number;
+  vignette?: number;
+  chromatic?: number;
+  chromaticAberration?: number;
+}
+
+/** SAH-BVH raycast / screen-pick intersection record. */
+export interface RayHit {
+  instance: number;
+  geometry: number;
+  triangle: number;
+  distance: number;
+  point: Vec3;
+  normal: Vec3;
+  barycentric: [number, number];
+  front_face: boolean;
+  /** Owning Stage entity ID when mapped to a Stage entity, else `null`. */
+  entity: string | null;
+}
+
+export interface PickOptions {
+  /** Treat `(px, py)` directly as NDC in `[-1, 1]`. */
+  ndc?: boolean;
+  /** Treat `(px, py)` as CSS pixels rather than canvas backing pixels. */
+  css?: boolean;
+}
+
+/** Rust SoA particle emitter configuration. */
+export interface ParticleEmitterConfig {
+  origin?: Vec3;
+  at?: Vec3;
+  spread?: Vec3;
+  velocity?: Vec3;
+  velocityJitter?: Vec3;
+  velocity_jitter?: Vec3;
+  gravity?: Vec3;
+  drag?: number;
+  turbulence?: number;
+  rate?: number;
+  lifetime?: number | [number, number];
+  size?: number | [number, number];
+  colorStart?: ColorInput;
+  color_start?: ColorInput;
+  colorEnd?: ColorInput;
+  color_end?: ColorInput;
+  maxParticles?: number;
+  max_particles?: number;
+  seed?: number;
+  additive?: boolean;
+  burst?: number;
+}
+
 /** Complete declarative initial scene specification passed to `Stage.boot`. */
 export interface SceneSpec {
   light?: LightPreset;
   wireframe?: boolean;
   camera?: CameraPreset | CameraSpec;
+  environment?: EnvironmentPatch;
+  lights?: SceneLightSpec[];
+  sky?: SkyMode | SkyOptions;
+  fog?: FogMode | FogOptions;
+  bloom?: boolean | number | BloomOptions;
+  tonemap?: TonemapMode | TonemapOptions;
+  ibl?: IblPreset | { preset?: IblPreset; intensity?: number };
   entities?: EntitySpec[];
 }
 
-/** Interactive camera control options. */
+/** Waypoint accepted by `CameraControls.playPath`. */
+export type CameraWaypoint =
+  | Vec3
+  | { eye: Vec3; target?: Vec3; fovDeg?: number }
+  | { position: Vec3; target?: Vec3; fovDeg?: number }
+  | { target: Vec3; distance: number; yaw?: number; pitch?: number; yawDeg?: number; pitchDeg?: number; fovDeg?: number };
+
+export interface CameraFocusOptions {
+  duration?: number;
+  easing?: 'linear' | 'smoothstep' | 'smootherstep' | 'cubic';
+  fovDeg?: number;
+  yawDeg?: number;
+  pitchDeg?: number;
+  onComplete?: () => void;
+}
+
+export interface CameraPathOptions {
+  duration?: number;
+  loop?: boolean;
+  alpha?: number;
+  easing?: 'linear' | 'smoothstep' | 'smootherstep' | 'cubic';
+  lookAhead?: number;
+  onComplete?: () => void;
+}
+
+export interface CameraControlsState {
+  eye: Vec3;
+  target: Vec3;
+  distance: number;
+  yaw: number;
+  pitch: number;
+  yawDeg: number;
+  pitchDeg: number;
+  fovDeg: number;
+  near: number;
+  far: number;
+}
+
+/** Interactive camera control options (`CameraControls` / `stage.attachControls`). */
 export interface ControlsOptions {
+  enabled?: boolean;
   orbit?: boolean;
   pan?: boolean;
   zoom?: boolean;
+  fly?: boolean;
+  arrowKeys?: boolean;
+  doubleClickFocus?: boolean;
+  cancelPathOnInput?: boolean;
+  autoNearFar?: boolean;
+  damping?: number;
+  spring?: boolean;
+  orbitSpeed?: number;
+  panSpeed?: number;
+  zoomSpeed?: number;
+  flySpeed?: number;
+  flyBoost?: number;
+  minDistance?: number;
+  maxDistance?: number;
+  minPitch?: number;
+  maxPitch?: number;
+  eye?: Vec3;
+  target?: Vec3;
+  distance?: number;
+  yaw?: number;
+  yawDeg?: number;
+  pitch?: number;
+  pitchDeg?: number;
+  fovDeg?: number;
+  near?: number;
+  far?: number;
+  stage?: Stage;
+  ControlsClass?: typeof CameraControls;
+  onPick?: (px: number, py: number, event: MouseEvent) => RayHit | null;
+  onChange?: (controls: CameraControls) => void;
+}
+
+/** Zero-dependency damped camera controller + centripetal Catmull-Rom cinematic rail. */
+export declare class CameraControls {
+  canvas: HTMLCanvasElement | null;
+  enabled: boolean;
+  orbit: boolean;
+  pan: boolean;
+  zoom: boolean;
+  fly: boolean;
+  damping: number;
+  spring: boolean;
+  target: Vec3;
+  eye: Vec3;
+  distance: number;
+  yaw: number;
+  pitch: number;
+  fovDeg: number;
+  near: number;
+  far: number;
+  readonly isPlayingPath: boolean;
+  readonly pathProgress: number;
+  readonly isTweening: boolean;
+  constructor(canvasOrStage?: HTMLCanvasElement | Stage | null, options?: ControlsOptions);
+  setEnabled(enabled: boolean): this;
+  saveHome(): this;
+  reset(duration?: number): this;
+  syncFromStage(stage?: Stage, immediate?: boolean): this;
+  setState(spec: Partial<CameraControlsState>, immediate?: boolean): this;
+  getState(): CameraControlsState;
+  focus(target?: Vec3, distance?: number, yaw?: number, pitch?: number, opts?: CameraFocusOptions): this;
+  focus(options: { target?: Vec3; distance?: number; yaw?: number; pitch?: number } & CameraFocusOptions): this;
+  playPath(waypoints: CameraWaypoint[], options?: CameraPathOptions): this;
+  pausePath(): this;
+  resumePath(): this;
+  stopPath(): this;
+  orbitBy(deltaYaw: number, deltaPitch: number): this;
+  panBy(rightUnits: number, upUnits: number): this;
+  zoomBy(factor: number): this;
+  update(dt?: number): boolean;
+  applyToStage(stage?: Stage): this;
+  writeCameraView(out19?: Float32Array, aspect?: number): Float32Array;
+  dispose(): void;
 }
 
 /** Minimal Komyo WASM module interface accepted via `BootOptions.pkg`. */
@@ -336,6 +752,14 @@ export type StageOp =
   | ({ op: 'camera' | 'set_camera'; camera?: CameraPreset | CameraSpec } & CameraSpec)
   | ({ op: 'focus'; id?: string | null } & FocusOptions)
   | { op: 'light' | 'set_light'; preset?: LightPreset; light?: LightPreset }
+  | ({ op: 'environment' | 'set_environment'; environment?: EnvironmentPatch } & EnvironmentPatch)
+  | ({ op: 'add_light' | 'addLight'; light?: SceneLightSpec } & SceneLightSpec)
+  | { op: 'clear_lights' | 'clearLights' }
+  | ({ op: 'sky' | 'set_sky'; mode?: SkyMode; sky?: SkyMode } & SkyOptions)
+  | ({ op: 'fog' | 'set_fog'; fog?: FogMode | FogOptions } & FogOptions)
+  | ({ op: 'bloom' | 'set_bloom'; bloom?: boolean | number | BloomOptions } & BloomOptions)
+  | ({ op: 'tonemap' | 'set_tonemap'; mode?: TonemapMode; tonemap?: TonemapMode } & TonemapOptions)
+  | { op: 'ibl' | 'set_ibl'; preset?: IblPreset; ibl?: IblPreset; intensity?: number }
   | { op: 'wireframe'; enabled?: boolean; value?: boolean; wireframe?: boolean }
   | { op: 'play'; id: string; clip?: number | string; loop?: boolean; speed?: number; time?: number; crossfade?: number }
   | { op: 'setBone'; id: string; bone?: string | number; pitchDeg?: number; yawDeg?: number; rollDeg?: number; reset?: boolean }
@@ -391,11 +815,14 @@ export interface ActorHandle {
   readonly clips: readonly ClipMetadata[];
   /** Non-fatal animation probe warnings. */
   readonly warnings: readonly string[];
+  /** Number of glTF 2.0 morph targets on this actor (0 if none). */
+  readonly morphTargetCount: number;
   play(clipIndexOrName?: number | string, options?: PlayOptions): ActorHandle;
   crossfade(toClipIndexOrName: number | string, duration?: number, options?: Omit<PlayOptions, 'time'>): ActorHandle;
   stop(): ActorHandle;
   setBone(boneNameOrIndex: string | number, angles: BoneAngles): ActorHandle;
   resetPose(): ActorHandle;
+  setMorphWeights(weights: Float32Array | number[]): ActorHandle;
   move(patch: TransformSpec): ActorHandle;
   material(patch: MaterialInput): ActorHandle;
   focus(options?: FocusOptions): ActorHandle;
@@ -662,10 +1089,25 @@ export declare function checkManifoldMesh(
   eps?: number,
 ): TopologyReport;
 
+/**
+ * Parallel multi-threaded GLB loader using `World.extractGlbImages` +
+ * `Promise.all(createImageBitmap + OffscreenCanvas)` + `world.addGlbPredecoded`.
+ */
+export declare function addGlbAsync(
+  world: World,
+  bytes: Uint8Array | ArrayBuffer | ArrayBufferView,
+  root?: Float32Array | number[],
+  rigged?: boolean,
+  options?: { maxEdge?: number; WorldClass?: typeof World },
+): Promise<number>;
+
 /** High-level agent-first 3D stage wrapping Komyo `Viewer` and `World`. */
 export declare class Stage {
   readonly canvas: HTMLCanvasElement;
   readonly viewer: Viewer;
+
+  /** Register a custom `CameraControls` class (e.g. imported from `web/controls.js`). */
+  static useControls(ControlsClass: typeof CameraControls): void;
 
   /**
    * One-call initialization: resolves canvas, initializes WASM, creates `Viewer`,
@@ -679,6 +1121,8 @@ export declare class Stage {
 
   /** Spawn a procedural primitive entity. */
   add(spec: PrimitiveEntitySpec): EntityHandle;
+  /** Alias for `stage.add(spec)`. */
+  spawn(spec: PrimitiveEntitySpec): EntityHandle;
   /** Spawn a box primitive. */
   box(options?: Omit<PrimitiveEntitySpec, 'shape'> & Omit<BoxShape, 'type'>): EntityHandle;
   /** Spawn an XZ ground plane facing `+Y`. */
@@ -701,6 +1145,18 @@ export declare class Stage {
   octahedron(options?: Omit<PrimitiveEntitySpec, 'shape'> & Omit<OctahedronShape, 'type'>): EntityHandle;
   /** Spawn a watertight regular icosahedron primitive. */
   icosahedron(options?: Omit<PrimitiveEntitySpec, 'shape'> & Omit<IcosahedronShape, 'type'>): EntityHandle;
+  /** Spawn a watertight rounded box with smooth beveled edges and corners. */
+  roundedBox(options?: Omit<PrimitiveEntitySpec, 'shape'> & Omit<RoundedBoxShape, 'type'>): EntityHandle;
+  /** Spawn a watertight `(p, q)` torus knot using closed Bishop parallel-transport frames. */
+  torusKnot(options?: Omit<PrimitiveEntitySpec, 'shape'> & Omit<TorusKnotShape, 'type'>): EntityHandle;
+  /** Spawn a watertight Catmull-Rom spline tube with Bishop frames (capped if open). */
+  tube(options?: Omit<PrimitiveEntitySpec, 'shape'> & Omit<TubeShape, 'type'>): EntityHandle;
+  /** Spawn a 2D `(radius, y)` revolved lathe mesh. */
+  lathe(options?: Omit<PrimitiveEntitySpec, 'shape'> & Omit<LatheShape, 'type'>): EntityHandle;
+  /** Spawn a watertight extruded 2D polygon (supports concave shapes + beveled caps). */
+  extrude(options?: Omit<PrimitiveEntitySpec, 'shape'> & Omit<ExtrudeShape, 'type'>): EntityHandle;
+  /** Spawn a seeded multi-octave fBM heightfield terrain with biome vertex colors. */
+  terrain(options?: Omit<PrimitiveEntitySpec, 'shape'> & Omit<TerrainShape, 'type'>): EntityHandle;
 
   /** Shift entity along Y so its world bounding-box bottom rests exactly at `Y = 0`. */
   alignY0(id: string, options?: { syncGpu?: boolean }): Stage;
@@ -745,14 +1201,26 @@ export declare class Stage {
     options?: Omit<GlbEntitySpec, 'glb'>,
   ): Promise<ActorHandle>;
 
+  /**
+   * Load a GLB or VRM asset using parallel multi-threaded browser image decoding
+   * (`World.extractGlbImages` + `Promise.all(createImageBitmap + OffscreenCanvas)` + `world.addGlbPredecoded`).
+   */
+  addGlbAsync(
+    urlOrBytes: string | URL | ArrayBuffer | Uint8Array,
+    options?: Omit<GlbEntitySpec, 'glb'> & { maxEdge?: number },
+  ): Promise<ActorHandle>;
+
   /** Retrieve an existing entity or actor handle by ID. */
   actor(id: string): EntityHandle | ActorHandle;
 
   /** Update entity transform on GPU without rebuilding geometry or material buffers. */
   move(id: string, patch: TransformSpec): Stage;
 
-  /** Live GPU material update via `viewer.setMaterial`. */
+  /** Live GPU material update via `viewer.setMaterial` (supports physical PBR extensions). */
   material(id: string, patch: MaterialInput): Stage;
+
+  /** Alias for `stage.material(id, patch)`. */
+  setMaterial(id: string, patch: MaterialInput): Stage;
 
   /** Remove an entity and free its resources. */
   remove(id: string): Stage;
@@ -768,6 +1236,48 @@ export declare class Stage {
 
   /** Toggle wireframe rendering. */
   wireframe(enabled: boolean): Stage;
+
+  /** Merge or reset full environment, lighting, IBL, fog, sky, bloom, and tonemap settings (<10us, zero shader recompile). */
+  setEnvironment(cfg: EnvironmentPatch | null): Stage;
+
+  /** Return a deep copy of the active `EnvironmentConfig`. */
+  getEnvironment(): EnvironmentConfig;
+
+  /** Append one dynamic directional, point, or spot light (up to 16 total, zero shader recompile). */
+  addLight(light: SceneLightSpec): Stage;
+
+  /** Remove all custom dynamic lights and revert to the active lighting preset. */
+  clearLights(): Stage;
+
+  /** Set procedural sky dome mode (`backdrop`, `studio`, `atmospheric`, `sunset`, `night`, `solid`). */
+  setSky(modeOrCfg: SkyMode | SkyOptions, options?: Omit<SkyOptions, 'mode'>): Stage;
+
+  /** Configure atmospheric Linear or Exp2 distance + height fog. */
+  setFog(modeOrCfg: FogMode | FogOptions, options?: Omit<FogOptions, 'mode'>): Stage;
+
+  /** Configure lazy Dual-Kawase HDR bloom (`intensity`, `threshold`, `radius`). */
+  setBloom(cfg?: boolean | number | BloomOptions): Stage;
+
+  /** Configure final tonemapper (`aces`, `agx`, `neutral`, `reinhard`), exposure, vignette, and chromatic aberration. */
+  setTonemap(modeOrCfg: TonemapMode | TonemapOptions, options?: Omit<TonemapOptions, 'mode'>): Stage;
+
+  /** Configure analytic split-sum GGX + SH IBL preset (`studio`, `sky`, `sunset`, `night`) and intensity. */
+  setIbl(presetOrCfg: IblPreset | { preset?: IblPreset; intensity?: number }, intensity?: number): Stage;
+
+  /** Sub-10-us WASM SAH-BVH raycast in world space. Returns `RayHit` (with `entity` ID) or `null`. */
+  raycast(origin: Vec3, dir: Vec3, maxT?: number): RayHit | null;
+
+  /** Screen-space SAH-BVH click picking at canvas coordinates `(px, py)`. */
+  pick(px: number, py: number, options?: PickOptions): RayHit | null;
+
+  /** Create a pure-Rust SoA billboard particle emitter (up to 100k particles) and return its emitter ID. */
+  addParticles(cfg?: ParticleEmitterConfig): number;
+
+  /** Advance controls, actor clips, and Rust particle emitters by `dt` seconds. Returns active particle count. */
+  step(dt: number): number;
+
+  /** Attach damped Orbit/Pan/Zoom/Fly/Catmull-Rom `CameraControls` to this stage in 1 line. */
+  attachControls(options?: ControlsOptions): CameraControls;
 
   /**
    * Apply a batch of declarative operations transactionally.
