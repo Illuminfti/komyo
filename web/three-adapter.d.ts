@@ -1,3 +1,104 @@
+export type CullMode = 'back' | 'front' | 'none';
+
+export type BlendFactor =
+  | 'zero'
+  | 'one'
+  | 'src_color'
+  | 'one_minus_src_color'
+  | 'src_alpha'
+  | 'one_minus_src_alpha'
+  | 'dst_alpha'
+  | 'one_minus_dst_alpha'
+  | 'dst_color'
+  | 'one_minus_dst_color';
+
+export type BlendOp = 'add' | 'subtract' | 'reverse_subtract' | 'min' | 'max';
+
+export interface CustomBlend {
+  src_rgb: BlendFactor;
+  dst_rgb: BlendFactor;
+  op_rgb: BlendOp;
+  src_alpha: BlendFactor;
+  dst_alpha: BlendFactor;
+  op_alpha: BlendOp;
+}
+
+export type BlendMode =
+  | 'opaque'
+  | 'alpha'
+  | 'additive'
+  | 'multiply'
+  | 'premultiplied_alpha'
+  | { custom: CustomBlend };
+
+export type DepthFunc =
+  | 'less'
+  | 'less_equal'
+  | 'greater'
+  | 'greater_equal'
+  | 'equal'
+  | 'not_equal'
+  | 'always'
+  | 'never';
+
+export interface MToonParams {
+  shade_color: [number, number, number];
+  shading_shift: number;
+  shading_toony: number;
+  rim_color: [number, number, number];
+  rim_fresnel_power: number;
+  rim_lift: number;
+  matcap_factor: [number, number, number];
+  outline_width: number;
+  outline_color: [number, number, number];
+}
+
+export interface InstanceState {
+  visible: boolean;
+  layer_mask: number;
+  render_order: number | null;
+}
+
+export type Texture3DFormat = 'rgba8_unorm' | 'rgba16_float' | 'rg32_float';
+
+export type UniformValue =
+  | { type: 'float'; value: number }
+  | { type: 'int'; value: number }
+  | { type: 'vec2'; value: [number, number] }
+  | { type: 'vec3'; value: [number, number, number] }
+  | { type: 'vec4'; value: [number, number, number, number] }
+  | {
+      type: 'mat4';
+      value: [
+        [number, number, number, number],
+        [number, number, number, number],
+        [number, number, number, number],
+        [number, number, number, number],
+      ];
+    }
+  | { type: 'float_array'; value: number[] }
+  | { type: 'vec4_array'; value: [number, number, number, number][] };
+
+export type TextureBindingSource =
+  | { kind: 'scene2_d'; index: number }
+  | { kind: 'scene3_d'; index: number }
+  | { kind: 'render_target_color'; index: number }
+  | { kind: 'render_target_depth'; index: number }
+  | { kind: 'scene_color' }
+  | { kind: 'scene_depth' };
+
+export interface RawShaderDesc {
+  name: string;
+  glsl_vs: string;
+  glsl_fs: string;
+  wgsl?: string;
+  uniforms: Record<string, UniformValue>;
+  textures: Record<string, TextureBindingSource>;
+  custom_attrs: string[];
+  supports_skinning: boolean;
+  supports_morph: boolean;
+}
+
 /** Compatible with a live Komyo Viewer. No dependency on Three.js typings. */
 export interface UploadTarget {
   upload(description: string, vertices: Float32Array, indices: Uint32Array,
@@ -17,6 +118,12 @@ export interface UploadTarget {
   setClipPlanes?(planes: Float32Array): void;
   setMorphTargets?(geomIndex: number, targetCount: number, posDeltas: Float32Array, normalDeltas?: Float32Array): void;
   setMorphWeights?(id: number, weights: Float32Array): void;
+  setActiveLayerMask?(mask: number): void;
+  setInstanceState?(index: number, jsonOrVisible: string | boolean, layerMask?: number, renderOrder?: number | null): void;
+  setRawShader?(slot: number, json: string): void;
+  setRawShaderUniforms?(slot: number, json: string): void;
+  uploadTexture3D?(width: number, height: number, depth: number, format: Texture3DFormat, data: Uint8Array): number;
+  setGeometryCustomAttr?(geomIndex: number, slot: number, name: string, data: Float32Array): void;
 }
 
 export interface SceneRoot {
@@ -24,24 +131,31 @@ export interface SceneRoot {
   updateMatrixWorld(force?: boolean): void;
 }
 
+export interface ImportOptions {
+  camera?: SourceCamera;
+}
+
 export interface SceneBridge {
   readonly warnings: readonly string[];
-  /** Update transforms and CPU-baked vertex poses after advancing the source animation.
+  /** Update transforms, CPU-baked vertex poses, live raw shader uniforms and camera layer mask.
    * Reimport after structural, visibility, material or instance count changes. */
-  sync(): void;
+  sync(camera?: SourceCamera): void;
 }
 
 /** Upload a static snapshot of visible triangle meshes, retaining source object
  * references for subsequent sync calls. Drop the bridge to release those references. */
-export function importThree(viewer: UploadTarget, scene: SceneRoot): SceneBridge;
+export function importThree(viewer: UploadTarget, scene: SceneRoot, options?: ImportOptions | SourceCamera): SceneBridge;
 
 export interface SourceCamera {
   isCamera: boolean;
   coordinateSystem: number;
+  layers?: { mask: number };
   projectionMatrix: { elements: ArrayLike<number> };
   matrixWorldInverse: { elements: ArrayLike<number> };
   matrixWorld: { elements: ArrayLike<number> };
   updateWorldMatrix(parents: boolean, children: boolean): void;
 }
-/** Column-major view-projection and eye suitable for Viewer.drawCamera. */
-export function cameraView(camera: SourceCamera, target?: Float32Array): Float32Array;
+/** Column-major view-projection and eye suitable for Viewer.drawCamera.
+ * When a viewer exposing setActiveLayerMask is provided, forwards camera.layers.mask. */
+export function cameraView(camera: SourceCamera, target?: Float32Array, viewer?: UploadTarget): Float32Array;
+export function cameraView(camera: SourceCamera, viewer: UploadTarget): Float32Array;

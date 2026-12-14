@@ -9,8 +9,8 @@ pub const MAX_SCENE_LIGHTS: usize = 128;
 /// Maximum number of world clipping planes supported in [`EnvironmentConfig::clip_planes`].
 pub const MAX_CLIP_PLANES: usize = 4;
 
-/// Maximum number of compiled custom `KSL` material shader slots (`0..16`).
-pub const MAX_CUSTOM_SHADERS: u32 = 16;
+/// Maximum number of compiled custom `KSL` or raw material shader slots (`0..128`).
+pub const MAX_CUSTOM_SHADERS: u32 = 128;
 
 /// Maximum number of GPU morph targets per geometry in [`MorphTargetData`].
 pub const MAX_MORPH_TARGETS: usize = 8;
@@ -153,8 +153,138 @@ impl Default for TextureRef {
     }
 }
 
+/// Face culling mode for a [`Material`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CullMode {
+    /// Cull back faces (standard `FrontSide` rendering).
+    #[default]
+    #[serde(alias = "Back", alias = "front_side")]
+    Back,
+    /// Cull front faces (`BackSide`-only rendering, e.g. inverted-hull anime outlines).
+    #[serde(alias = "Front", alias = "back_side")]
+    Front,
+    /// Disable face culling (`DoubleSide`).
+    #[serde(alias = "None", alias = "double_side")]
+    None,
+}
+
+/// Programmable blend factor for [`CustomBlend`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendFactor {
+    Zero,
+    #[default]
+    One,
+    SrcColor,
+    OneMinusSrcColor,
+    SrcAlpha,
+    OneMinusSrcAlpha,
+    DstAlpha,
+    OneMinusDstAlpha,
+    DstColor,
+    OneMinusDstColor,
+}
+
+/// Programmable blend equation operation for [`CustomBlend`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendOp {
+    #[default]
+    Add,
+    Subtract,
+    ReverseSubtract,
+    Min,
+    Max,
+}
+
+/// Separate RGB / Alpha blend equation descriptor for [`BlendMode::Custom`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CustomBlend {
+    pub src_rgb: BlendFactor,
+    pub dst_rgb: BlendFactor,
+    pub op_rgb: BlendOp,
+    pub src_alpha: BlendFactor,
+    pub dst_alpha: BlendFactor,
+    pub op_alpha: BlendOp,
+}
+
+impl Default for CustomBlend {
+    fn default() -> Self {
+        Self {
+            src_rgb: BlendFactor::SrcAlpha,
+            dst_rgb: BlendFactor::OneMinusSrcAlpha,
+            op_rgb: BlendOp::Add,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::OneMinusSrcAlpha,
+            op_alpha: BlendOp::Add,
+        }
+    }
+}
+
+/// Material framebuffer blending mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendMode {
+    #[default]
+    Opaque,
+    Alpha,
+    Additive,
+    Multiply,
+    PremultipliedAlpha,
+    Custom(CustomBlend),
+}
+
+/// Depth buffer comparison function.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DepthFunc {
+    Less,
+    #[default]
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    Equal,
+    NotEqual,
+    Always,
+    Never,
+}
+
+/// Native `VRMC_materials_mtoon` cel-shading parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MToonParams {
+    pub shade_color: [f32; 3],
+    pub shading_shift: f32,
+    pub shading_toony: f32,
+    pub rim_color: [f32; 3],
+    pub rim_fresnel_power: f32,
+    pub rim_lift: f32,
+    pub matcap_factor: [f32; 3],
+    pub outline_width: f32,
+    pub outline_color: [f32; 3],
+}
+
+impl Default for MToonParams {
+    fn default() -> Self {
+        Self {
+            shade_color: [0.55, 0.50, 0.62],
+            shading_shift: 0.0,
+            shading_toony: 0.9,
+            rim_color: [0.0; 3],
+            rim_fresnel_power: 5.0,
+            rim_lift: 0.0,
+            matcap_factor: [1.0; 3],
+            outline_width: 0.0,
+            outline_color: [0.0; 3],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Material {
     pub name: String,
     pub base_color: [f32; 4],
@@ -191,6 +321,16 @@ pub struct Material {
     pub time_phase: f32,
     pub custom_shader: Option<u32>,
     pub custom_params: [f32; 8],
+    pub cull_mode: CullMode,
+    pub blend_mode: BlendMode,
+    pub depth_write: Option<bool>,
+    pub depth_test: bool,
+    pub depth_func: DepthFunc,
+    pub polygon_offset: Option<[f32; 2]>,
+    pub render_order: i32,
+    pub raw_shader: Option<u32>,
+    pub custom_depth_shader: Option<u32>,
+    pub mtoon: Option<MToonParams>,
 }
 impl Default for Material {
     fn default() -> Self {
@@ -230,6 +370,16 @@ impl Default for Material {
             time_phase: 0.0,
             custom_shader: None,
             custom_params: [0.0; 8],
+            cull_mode: CullMode::Back,
+            blend_mode: BlendMode::Opaque,
+            depth_write: None,
+            depth_test: true,
+            depth_func: DepthFunc::LessEqual,
+            polygon_offset: None,
+            render_order: 0,
+            raw_shader: None,
+            custom_depth_shader: None,
+            mtoon: None,
         }
     }
 }
@@ -241,6 +391,67 @@ impl Material {
             self.mr_map,
             self.emissive_map,
         ]
+    }
+
+    /// Effective face culling mode reconciling `cull_mode` with legacy `double_sided`.
+    #[must_use]
+    pub const fn effective_cull_mode(&self) -> CullMode {
+        match self.cull_mode {
+            CullMode::Front => CullMode::Front,
+            CullMode::None => CullMode::None,
+            CullMode::Back => {
+                if self.double_sided {
+                    CullMode::None
+                } else {
+                    CullMode::Back
+                }
+            }
+        }
+    }
+
+    /// Effective framebuffer blend mode reconciling `blend_mode` with legacy `blend`.
+    #[must_use]
+    pub const fn effective_blend_mode(&self) -> BlendMode {
+        match self.blend_mode {
+            BlendMode::Opaque => {
+                if self.blend {
+                    BlendMode::Alpha
+                } else {
+                    BlendMode::Opaque
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Returns `true` when this material uses framebuffer blending (alpha, additive, multiply, or custom).
+    #[must_use]
+    pub const fn is_blended(&self) -> bool {
+        !matches!(self.effective_blend_mode(), BlendMode::Opaque)
+    }
+
+    /// Effective depth write flag (defaults to `!self.is_blended()`).
+    #[must_use]
+    pub const fn effective_depth_write(&self) -> bool {
+        match self.depth_write {
+            Some(v) => v,
+            None => !self.is_blended(),
+        }
+    }
+
+    /// Returns `true` when any explicit pipeline state, raw shader, or `MToon` mode is active.
+    #[must_use]
+    pub const fn has_custom_pipeline_state(&self) -> bool {
+        matches!(self.cull_mode, CullMode::Front)
+            || !matches!(self.blend_mode, BlendMode::Opaque | BlendMode::Alpha)
+            || self.depth_write.is_some()
+            || !self.depth_test
+            || !matches!(self.depth_func, DepthFunc::LessEqual)
+            || self.polygon_offset.is_some()
+            || self.render_order != 0
+            || self.raw_shader.is_some()
+            || self.custom_depth_shader.is_some()
+            || self.mtoon.is_some()
     }
 
     /// Returns `true` when any physical `PBR` extension, occlusion map, or stylized mode is active.
@@ -265,6 +476,8 @@ impl Material {
             || (self.attenuation_color[2] - 1.0).abs() > 1e-4
             || self.stylized_mode != STYLIZED_PBR
             || self.custom_shader.is_some()
+            || self.raw_shader.is_some()
+            || self.mtoon.is_some()
     }
 
     /// Alias for [`Self::has_physical`].
@@ -345,12 +558,7 @@ impl Material {
             self.custom_params.iter().all(|v| v.is_finite()),
             "custom_params must be finite"
         );
-        if let Some(slot) = self.custom_shader {
-            ensure!(
-                slot < MAX_CUSTOM_SHADERS,
-                "custom_shader must be in 0..{MAX_CUSTOM_SHADERS}"
-            );
-        }
+        self.validate_pipeline_and_shaders()?;
         for t in self
             .maps()
             .into_iter()
@@ -362,6 +570,54 @@ impl Material {
                     && t.rotation.is_finite()
                     && t.offset.into_iter().chain(t.scale).all(f32::is_finite),
                 "invalid texture reference"
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_pipeline_and_shaders(&self) -> Result<()> {
+        if let Some(slot) = self.custom_shader {
+            ensure!(
+                slot < MAX_CUSTOM_SHADERS,
+                "custom_shader must be in 0..{MAX_CUSTOM_SHADERS}"
+            );
+        }
+        if let Some(slot) = self.raw_shader {
+            ensure!(
+                slot < MAX_CUSTOM_SHADERS,
+                "raw_shader must be in 0..{MAX_CUSTOM_SHADERS}"
+            );
+        }
+        if let Some(slot) = self.custom_depth_shader {
+            ensure!(
+                slot < MAX_CUSTOM_SHADERS,
+                "custom_depth_shader must be in 0..{MAX_CUSTOM_SHADERS}"
+            );
+        }
+        if let Some([factor, units]) = self.polygon_offset {
+            ensure!(
+                factor.is_finite() && units.is_finite(),
+                "polygon_offset must be finite"
+            );
+        }
+        if let Some(m) = self.mtoon {
+            ensure!(
+                m.shade_color
+                    .iter()
+                    .chain(&m.rim_color)
+                    .chain(&m.matcap_factor)
+                    .chain(&m.outline_color)
+                    .all(|v| v.is_finite() && *v >= 0.0)
+                    && m.shading_shift.is_finite()
+                    && (-1.0..=1.0).contains(&m.shading_shift)
+                    && m.shading_toony.is_finite()
+                    && (0.0..=1.0).contains(&m.shading_toony)
+                    && m.rim_fresnel_power.is_finite()
+                    && m.rim_fresnel_power >= 0.0
+                    && m.rim_lift.is_finite()
+                    && m.outline_width.is_finite()
+                    && m.outline_width >= 0.0,
+                "invalid MToon parameters"
             );
         }
         Ok(())
@@ -669,6 +925,7 @@ pub enum TonemapMode {
 /// bit-identically with zero extra shader work.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct EnvironmentConfig {
     pub lights: Vec<SceneLight>,
     pub ambient_sky: [f32; 3],
@@ -714,6 +971,17 @@ pub struct EnvironmentConfig {
     pub ssr_max_steps: u32,
     pub oit_enabled: bool,
     pub bloom_mip_levels: u8,
+    /// Active 32-bit render layer bitmask (default `u32::MAX` renders all layers).
+    pub active_layer_mask: u32,
+    /// Optional scene-wide override material index (e.g. for depth/mask/normal passes).
+    pub override_material: Option<usize>,
+    /// When `true` (default), shadow maps update every frame; when `false`, shadow maps
+    /// stay cached until `shadow_needs_update` is set to `true`.
+    pub shadow_auto_update: bool,
+    /// One-shot trigger to regenerate shadow maps when `shadow_auto_update` is `false`.
+    pub shadow_needs_update: bool,
+    /// Optional user-controlled texel-snapped ortho shadow bounds `[min_x, max_x, min_y, max_y, near, far]`.
+    pub shadow_bounds: Option<[f32; 6]>,
 }
 
 impl Default for EnvironmentConfig {
@@ -763,6 +1031,11 @@ impl Default for EnvironmentConfig {
             ssr_max_steps: 24,
             oit_enabled: false,
             bloom_mip_levels: 3,
+            active_layer_mask: u32::MAX,
+            override_material: None,
+            shadow_auto_update: true,
+            shadow_needs_update: true,
+            shadow_bounds: None,
         }
     }
 }
@@ -786,6 +1059,10 @@ impl EnvironmentConfig {
             && self.ssr_intensity <= 0.0
             && !self.oit_enabled
             && self.bloom_mip_levels == 3
+            && self.active_layer_mask == u32::MAX
+            && self.override_material.is_none()
+            && self.shadow_auto_update
+            && self.shadow_bounds.is_none()
             && !self.needs_finish_pro()
     }
 
@@ -942,6 +1219,15 @@ impl EnvironmentConfig {
             ensure!(
                 usize::try_from(idx).is_ok_and(|i| i < MAX_SCENE_LIGHTS),
                 "point_shadow_index must be < {MAX_SCENE_LIGHTS}"
+            );
+        }
+        if let Some(bounds) = self.shadow_bounds {
+            ensure!(
+                bounds.iter().all(|v| v.is_finite())
+                    && bounds[1] > bounds[0]
+                    && bounds[3] > bounds[2]
+                    && bounds[5] > bounds[4],
+                "invalid shadow_bounds [min_x, max_x, min_y, max_y, near, far]"
             );
         }
         Ok(())
@@ -1510,6 +1796,90 @@ pub struct Instance {
     pub transform: Mat4,
 }
 
+/// Per-instance visibility, render-layer bitmask, and render-order state stored
+/// sparsely in [`Scene::instance_states`] (zero overhead when omitted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InstanceState {
+    pub visible: bool,
+    pub layer_mask: u32,
+    pub render_order: Option<i32>,
+}
+
+impl Default for InstanceState {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            layer_mask: u32::MAX,
+            render_order: None,
+        }
+    }
+}
+
+/// Custom per-vertex `vec4` attribute stream bound at shader locations `13, 14, 15`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CustomVertexAttr {
+    pub name: String,
+    pub data: Vec<[f32; 4]>,
+}
+
+/// Texel encoding format for [`Texture3D`] (`Data3DTexture`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Texture3DFormat {
+    #[default]
+    Rgba8Unorm,
+    Rgba16Float,
+    Rg32Float,
+}
+
+impl Texture3DFormat {
+    /// Byte size of one texel in this format.
+    #[must_use]
+    pub const fn bytes_per_texel(self) -> usize {
+        match self {
+            Self::Rgba8Unorm => 4,
+            Self::Rgba16Float | Self::Rg32Float => 8,
+        }
+    }
+}
+
+/// Volumetric 3D texture (`Data3DTexture`) for 3D LUTs (e.g. `48^3` `tony-mc-mapface`)
+/// and seamless 3D caustic/smoke volumes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Texture3D {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub format: Texture3DFormat,
+    pub data: Vec<u8>,
+}
+
+impl Texture3D {
+    /// Validate dimensions (`1..=256` per axis) and byte length.
+    ///
+    /// # Errors
+    /// Rejects zero or oversized dimensions or mismatched data buffer length.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=256).contains(&self.width)
+                && (1..=256).contains(&self.height)
+                && (1..=256).contains(&self.depth),
+            "invalid 3D texture dimensions"
+        );
+        let expected = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|v| v.checked_mul(self.depth as usize))
+            .and_then(|v| v.checked_mul(self.format.bytes_per_texel()))
+            .ok_or_else(|| anyhow::anyhow!("3D texture byte size overflow"))?;
+        ensure!(
+            self.data.len() == expected,
+            "invalid 3D texture byte length"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
     /// Added to the automatic orbit camera only. Legacy VRM faces negative Z.
@@ -1527,6 +1897,12 @@ pub struct Scene {
     /// Sparse per-geometry GPU morph target buffers indexed by [`Instance::geometry`].
     /// Empty by default so scenes without GPU morph targets incur zero overhead.
     pub gpu_morph_targets: Vec<Option<MorphTargetData>>,
+    /// Sparse per-instance visibility, render-layer bitmask, and render-order state.
+    pub instance_states: Vec<InstanceState>,
+    /// Sparse per-geometry custom vertex attributes (`a_custom0..a_custom2`).
+    pub geometry_custom_attrs: Vec<Vec<CustomVertexAttr>>,
+    /// Volumetric `Data3DTexture` table (`TEXTURE_3D` / `texture_3d`).
+    pub textures_3d: Vec<Texture3D>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1622,11 +1998,54 @@ impl Scene {
             ensure!(affine(i.transform), "singular or invalid transform");
         }
         self.environment.validate()?;
+        self.validate_extensions()
+    }
+
+    fn validate_extensions(&self) -> Result<()> {
         if let Some(tex_idx) = self.environment.hdr_env_texture {
             ensure!(
                 tex_idx < self.textures.len(),
                 "invalid hdr_env_texture index"
             );
+        }
+        if let Some(mat_idx) = self.environment.override_material {
+            ensure!(
+                mat_idx < self.materials.len(),
+                "invalid override_material index"
+            );
+        }
+        for tex3d in &self.textures_3d {
+            tex3d.validate()?;
+        }
+        ensure!(
+            self.instance_states.len() <= self.instances.len(),
+            "instance_states exceeds instances length"
+        );
+        ensure!(
+            self.geometry_custom_attrs.len() <= self.geometries.len(),
+            "geometry_custom_attrs exceeds geometries length"
+        );
+        for (geom_idx, attrs) in self.geometry_custom_attrs.iter().enumerate() {
+            ensure!(
+                attrs.len() <= crate::MAX_CUSTOM_VERTEX_ATTRS,
+                "geometry custom_attrs exceeds max {}",
+                crate::MAX_CUSTOM_VERTEX_ATTRS
+            );
+            let vc = self.geometries[geom_idx].vertices.len();
+            for attr in attrs {
+                ensure!(
+                    !attr.name.is_empty() && attr.name.len() <= 64,
+                    "invalid custom vertex attribute name"
+                );
+                ensure!(
+                    attr.data.len() == vc,
+                    "custom vertex attribute length mismatch"
+                );
+                ensure!(
+                    attr.data.iter().flatten().all(|v| v.is_finite()),
+                    "non-finite custom vertex attribute"
+                );
+            }
         }
         for morph in &self.morph_targets {
             morph.validate(&self.geometries)?;
@@ -1641,6 +2060,97 @@ impl Scene {
             }
         }
         Ok(())
+    }
+
+    /// Return the [`InstanceState`] for `self.instances[index]`, falling back to
+    /// [`InstanceState::default`] when omitted.
+    #[must_use]
+    pub fn instance_state(&self, index: usize) -> InstanceState {
+        self.instance_states.get(index).copied().unwrap_or_default()
+    }
+
+    /// Returns `true` when any instance carries non-default visibility, layer mask, or render order.
+    #[must_use]
+    pub fn has_custom_instance_states(&self) -> bool {
+        self.instance_states
+            .iter()
+            .any(|s| *s != InstanceState::default())
+    }
+
+    /// Update an instance's visibility/layer/render-order state in O(1).
+    ///
+    /// # Errors
+    /// Rejects an out-of-range instance index.
+    pub fn set_instance_state(&mut self, index: usize, state: InstanceState) -> Result<()> {
+        ensure!(index < self.instances.len(), "unknown instance index");
+        if self.instance_states.len() <= index {
+            self.instance_states
+                .resize(index + 1, InstanceState::default());
+        }
+        self.instance_states[index] = state;
+        Ok(())
+    }
+
+    /// Effective render order for instance `index` (`instance_state.render_order` overriding `material.render_order`).
+    #[must_use]
+    pub fn effective_render_order(&self, index: usize) -> i32 {
+        self.instance_state(index)
+            .render_order
+            .unwrap_or_else(|| self.materials[self.instances[index].material].render_order)
+    }
+
+    /// Attach or replace a named custom per-vertex `vec4` attribute stream on `self.geometries[geom_idx]`.
+    ///
+    /// # Errors
+    /// Rejects invalid geometry index, mismatched vertex count, non-finite values, or exceeding 3 streams.
+    pub fn set_geometry_custom_attr(
+        &mut self,
+        geom_idx: usize,
+        slot: usize,
+        attr: CustomVertexAttr,
+    ) -> Result<()> {
+        ensure!(geom_idx < self.geometries.len(), "unknown geometry index");
+        ensure!(
+            slot < crate::MAX_CUSTOM_VERTEX_ATTRS,
+            "custom vertex attribute slot out of range"
+        );
+        ensure!(
+            !attr.name.is_empty() && attr.name.len() <= 64,
+            "invalid custom vertex attribute name"
+        );
+        let vc = self.geometries[geom_idx].vertices.len();
+        ensure!(
+            attr.data.len() == vc,
+            "custom vertex attribute length mismatch"
+        );
+        ensure!(
+            attr.data.iter().flatten().all(|v| v.is_finite()),
+            "non-finite custom vertex attribute"
+        );
+        if self.geometry_custom_attrs.len() <= geom_idx {
+            self.geometry_custom_attrs
+                .resize_with(geom_idx + 1, Vec::new);
+        }
+        let attrs = &mut self.geometry_custom_attrs[geom_idx];
+        while attrs.len() <= slot {
+            attrs.push(CustomVertexAttr {
+                name: format!("a_custom{}", attrs.len()),
+                data: vec![[0.0; 4]; vc],
+            });
+        }
+        attrs[slot] = attr;
+        Ok(())
+    }
+
+    /// Append a [`Texture3D`] (`Data3DTexture`) and return its index.
+    ///
+    /// # Errors
+    /// Rejects invalid dimensions or mismatched byte length.
+    pub fn push_texture_3d(&mut self, texture: Texture3D) -> Result<usize> {
+        texture.validate()?;
+        let index = self.textures_3d.len();
+        self.textures_3d.push(texture);
+        Ok(index)
     }
 
     /// Return the [`TextureSampler`] for `self.textures[index]`, falling back to
@@ -2566,7 +3076,7 @@ mod tests {
 
         assert!(
             Material {
-                custom_shader: Some(16),
+                custom_shader: Some(MAX_CUSTOM_SHADERS),
                 ..Material::default()
             }
             .validate(0)

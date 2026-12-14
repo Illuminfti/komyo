@@ -1099,7 +1099,7 @@ void main() {
     vec4 albedo = texture(u_base_map, uv_xform(v_uv, 0));
     float alpha = u_base.a * v_color.a * albedo.a;
     bool facing = gl_FrontFacing == (v_handed > 0.0);
-    if (alpha < u_options_m.z || (!facing && u_flags.z < 0.5)) { discard; }
+    if (alpha < u_options_m.z || (u_flags.z < 0.5 && !facing) || (u_flags.z > 1.5 && facing)) { discard; }
     vec3 glow = vec3(0.0);
     if (dot(u_emission.xyz, u_emission.xyz) > 0.0) {
         glow = u_emission.xyz * texture(u_emissive_map, uv_xform(v_uv, 6)).rgb;
@@ -2118,7 +2118,7 @@ void main() {
             }
         }
     }
-    if (alpha < u_options_m.z || (!facing && u_flags.z < 0.5)) { discard; }
+    if (alpha < u_options_m.z || (u_flags.z < 0.5 && !facing) || (u_flags.z > 1.5 && facing)) { discard; }
 #ifndef KOMYO_KSL
     if (u_flags.x > 0.5 && u_eye.w != 3.0) {
         vec3 unlit_rgb = color + glow;
@@ -2296,6 +2296,119 @@ void main() {
         }
         float holo_alpha = clamp(0.24 + 0.76 * holo_fres * (0.5 + 0.5 * scan), 0.18, 0.96);
         emit_fragment(holo_rgb, alpha * holo_alpha, v_world);
+        return;
+    }
+
+    if (style_mode == 5) {
+        vec3 shade_col = color * u_custom_p0.rgb;
+        float shift = u_stylized.z;
+        float toony = clamp(u_stylized.w, 0.0, 1.0);
+        float feather = max(1.0 - toony, 1e-4);
+        float inv_2f = 0.5 / feather;
+
+        vec3 mtoon_rgb = vec3(0.0);
+        if (legacy_lit) {
+            float mode = u_eye.w;
+            bool warm = mode == 1.0;
+            bool cold = mode == 2.0;
+            vec3 key = cold ? vec3(0.78, 0.90, 1.22) : (warm ? vec3(1.25, 0.82, 0.65) : vec3(1.06, 1.02, 0.96));
+            float nl = dot(n, u_sun.xyz);
+            float ramp = clamp((nl + shift + feather) * inv_2f, 0.0, 1.0);
+            float shadow = visibility_csm(v_world);
+            mtoon_rgb = mix(shade_col, color, ramp * shadow) * key * ao;
+        } else {
+            int light_count = int(u_light_meta.x + 0.5);
+            int spot_shadow_idx = int(floor(u_clip_shadow.z + 0.5));
+            int point_shadow_idx = int(floor(u_point_shadow_pos.w + 0.5));
+            bool used_dir_shadow = false;
+            int max_l = min(light_count, 8);
+            for (int i = 0; i < 8; i++) {
+                if (i >= max_l) { break; }
+                vec4 r0 = texelFetch(u_light_tex, ivec2(i, 0), 0);
+                vec4 r1 = texelFetch(u_light_tex, ivec2(i, 1), 0);
+                vec4 r2 = texelFetch(u_light_tex, ivec2(i, 2), 0);
+                vec3 l_dir;
+                float atten = 1.0;
+                float shadow = 1.0;
+                if (r0.w < 0.0) {
+                    vec3 to_light = r0.xyz - v_world;
+                    float d2 = dot(to_light, to_light);
+                    float range = -r0.w;
+                    float range2 = range * range;
+                    if (d2 >= range2) { continue; }
+                    float inv_dist = inversesqrt(max(d2, 1e-10));
+                    l_dir = to_light * inv_dist;
+                    float r2_dist = d2 / max(range2, 1e-6);
+                    float win = max(1.0 - r2_dist * r2_dist, 0.0);
+                    atten = (win * win) / (d2 + 1.0);
+                    if (i == point_shadow_idx) {
+                        shadow = point_visibility(v_world, n, l_dir);
+                    }
+                } else {
+                    int kind = int(r0.w + 0.5);
+                    if (kind == 0) {
+                        l_dir = safe_unit(-r1.xyz);
+                        if ((spot_shadow_idx < 0 || u_clip_shadow.w > 1.5) && !used_dir_shadow) {
+                            shadow = visibility_csm(v_world);
+                            used_dir_shadow = true;
+                        }
+                    } else if (kind == 3) {
+                        vec3 to_light = r0.xyz - v_world;
+                        float d2 = dot(to_light, to_light);
+                        l_dir = to_light * inversesqrt(max(d2, 1e-10));
+                        atten = 1.0 / (d2 + 1.0);
+                    } else {
+                        vec3 to_light = r0.xyz - v_world;
+                        float d2 = dot(to_light, to_light);
+                        float range = max(r1.w, 1e-3);
+                        float range2 = range * range;
+                        if (d2 >= range2) { continue; }
+                        float inv_dist = inversesqrt(max(d2, 1e-10));
+                        l_dir = to_light * inv_dist;
+                        float r2_dist = d2 / range2;
+                        float win = max(1.0 - r2_dist * r2_dist, 0.0);
+                        atten = (win * win) / (d2 + 1.0);
+                        if (kind == 2) {
+                            vec4 r3 = texelFetch(u_light_tex, ivec2(i, 3), 0);
+                            float cos_theta = dot(-l_dir, safe_unit(r1.xyz));
+                            float t = clamp((cos_theta - r3.y) / max(r3.x - r3.y, 1e-4), 0.0, 1.0);
+                            atten *= t * t * (3.0 - 2.0 * t);
+                            if (i == spot_shadow_idx) {
+                                shadow = visibility_spot(v_world);
+                            }
+                        }
+                    }
+                }
+                if (atten <= 1e-5) { continue; }
+                float nl = dot(n, l_dir);
+                float ramp = clamp((nl + shift + feather) * inv_2f, 0.0, 1.0);
+                mtoon_rgb += mix(shade_col, color, ramp * shadow) * (r2.rgb * (r2.w * atten));
+            }
+            float amb_i = u_ambient_sky.w;
+            float ibl_i = u_light_meta.y;
+            float eff_ibl = has_hdr ? (ibl_i > 0.0 ? ibl_i : 1.0) : ibl_i;
+            vec3 gi = vec3(0.0);
+            if (amb_i > 0.0) {
+                gi += mix(u_ambient_gnd.rgb, u_ambient_sky.rgb, n.y * 0.5 + 0.5) * amb_i;
+            }
+            if (eff_ibl > 0.0) {
+                int env_p = int(u_light_meta.z + 0.5);
+                gi += has_hdr ? eval_hdr_irradiance(n) : eval_ibl_irradiance(n, env_p) * eff_ibl;
+            }
+            if (max_l == 0 && amb_i <= 0.0 && eff_ibl <= 0.0) {
+                gi = vec3(0.35);
+            }
+            mtoon_rgb = (mtoon_rgb + shade_col * gi) * ao;
+        }
+        float rim_power = max(u_custom_p0.w, 0.001);
+        float rim_lift = u_custom_p1.w;
+        float rim_dot = clamp(1.0 - nv + rim_lift, 0.0, 1.0);
+        vec3 rim_term = rim_dot > 1e-5 ? (u_custom_p1.rgb * pow(rim_dot, rim_power)) : vec3(0.0);
+        vec3 out_mtoon = mtoon_rgb + rim_term + glow;
+        if (u_ambient_gnd.w > 0.5) {
+            out_mtoon = apply_fog(out_mtoon, v_world);
+        }
+        emit_fragment(out_mtoon, alpha, v_world);
         return;
     }
 

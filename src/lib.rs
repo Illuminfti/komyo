@@ -24,6 +24,11 @@ pub use hdr::{HdrImage, IblPrefilter};
 pub mod hoshi;
 pub mod ksl;
 pub use ksl::{CompiledKslMaterial, CompiledKslPost, KslGraph};
+pub mod raw_shader;
+pub use raw_shader::{
+    MAX_CUSTOM_VERTEX_ATTRS, MAX_RAW_SHADER_TEXTURES, MAX_RAW_SHADERS, RawShaderDesc,
+    TextureBindingSource, UniformValue,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mcp;
 pub mod mesh_ops;

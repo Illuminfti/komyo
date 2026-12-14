@@ -205,3 +205,410 @@ test('parented cameras preserve eye position and clip depth across rendering bac
     }
   }
 });
+
+class RichCapture extends Capture {
+  rawShaders = new Map();
+  uniformUpdates = [];
+  textures3d = [];
+  customAttrs = [];
+  layerMasks = [];
+  instanceStates = new Map();
+  environments = [];
+  setEnvironment(json) { this.environments.push(JSON.parse(json)); }
+  setMaterialPhysical() {}
+  setActiveLayerMask(mask) { this.layerMasks.push(mask); }
+  setInstanceState(index, json) { this.instanceStates.set(index, JSON.parse(json)); }
+  setRawShader(slot, json) { this.rawShaders.set(slot, JSON.parse(json)); }
+  setRawShaderUniforms(slot, json) { this.uniformUpdates.push({ slot, uniforms: JSON.parse(json) }); }
+  uploadTexture3D(width, height, depth, format, data) {
+    assert.ok(data instanceof Uint8Array);
+    const id = this.textures3d.length;
+    this.textures3d.push({ width, height, depth, format, data });
+    return id;
+  }
+  setGeometryCustomAttr(geomIndex, slot, name, data) {
+    assert.ok(data instanceof Float32Array);
+    this.customAttrs.push({ geomIndex, slot, name, data });
+  }
+}
+
+test('maps BackSide, FrontSide, and DoubleSide to native cull_mode without warnings', () => {
+  const g = triangle();
+  const front = new T.MeshStandardMaterial({ side: T.FrontSide });
+  const back = new T.MeshStandardMaterial({ side: T.BackSide });
+  const dbl = new T.MeshStandardMaterial({ side: T.DoubleSide });
+  const scene = new T.Group().add(
+    new T.Mesh(g, front),
+    new T.Mesh(g, back),
+    new T.Mesh(g, dbl),
+  );
+  const target = new Capture();
+  const bridge = importThree(target, scene);
+  assert.deepEqual(bridge.warnings, []);
+  const [mFront, mBack, mDbl] = target.scene.materials;
+  assert.equal(mFront.cull_mode, 'back');
+  assert.equal(mFront.double_sided, false);
+  assert.equal(mBack.cull_mode, 'front');
+  assert.equal(mBack.double_sided, false);
+  assert.equal(mDbl.cull_mode, 'none');
+  assert.equal(mDbl.double_sided, true);
+});
+
+test('forwards full GPU pipeline state: blend modes, depth state, polygonOffset and renderOrder', () => {
+  const g = triangle();
+  const mOpaque = new T.MeshStandardMaterial({ depthWrite: false, depthTest: false, depthFunc: T.GreaterEqualDepth });
+  const mNoBlend = new T.MeshStandardMaterial({ transparent: true, blending: T.NoBlending });
+  const mAlpha = new T.MeshStandardMaterial({ transparent: true, depthWrite: false });
+  const mPremul = new T.MeshStandardMaterial({ transparent: true, premultipliedAlpha: true });
+  const mAdditive = new T.MeshStandardMaterial({ blending: T.AdditiveBlending, depthWrite: false });
+  const mMultiply = new T.MeshStandardMaterial({ blending: T.MultiplyBlending });
+  const mCustom = new T.MeshStandardMaterial({
+    blending: T.CustomBlending,
+    blendSrc: T.OneFactor,
+    blendDst: T.OneMinusSrcColorFactor,
+    blendEquation: T.ReverseSubtractEquation,
+    blendSrcAlpha: T.ZeroFactor,
+    blendDstAlpha: T.DstAlphaFactor,
+    blendEquationAlpha: T.MaxEquation,
+    polygonOffset: true,
+    polygonOffsetFactor: -1.5,
+    polygonOffsetUnits: -4,
+    depthFunc: T.EqualDepth,
+  });
+  mCustom.renderOrder = 12;
+  const mCustomDefaultAlpha = new T.MeshStandardMaterial({
+    blending: T.CustomBlending,
+    blendSrc: T.SrcAlphaFactor,
+    blendDst: T.OneFactor,
+    blendEquation: T.MinEquation,
+    depthFunc: T.NotEqualDepth,
+  });
+  const scene = new T.Group().add(
+    new T.Mesh(g, mOpaque),
+    new T.Mesh(g, mNoBlend),
+    new T.Mesh(g, mAlpha),
+    new T.Mesh(g, mPremul),
+    new T.Mesh(g, mAdditive),
+    new T.Mesh(g, mMultiply),
+    new T.Mesh(g, mCustom),
+    new T.Mesh(g, mCustomDefaultAlpha),
+  );
+  const target = new Capture();
+  const bridge = importThree(target, scene);
+  assert.deepEqual(bridge.warnings, []);
+  const mats = target.scene.materials;
+
+  assert.equal(mats[0].blend_mode, 'opaque');
+  assert.equal(mats[0].blend, false);
+  assert.equal(mats[0].depth_write, false);
+  assert.equal(mats[0].depth_test, false);
+  assert.equal(mats[0].depth_func, 'greater_equal');
+  assert.equal(mats[0].polygon_offset, undefined);
+
+  assert.equal(mats[1].blend_mode, 'opaque');
+  assert.equal(mats[1].blend, false);
+
+  assert.equal(mats[2].blend_mode, 'alpha');
+  assert.equal(mats[2].blend, true);
+  assert.equal(mats[2].depth_write, false);
+
+  assert.equal(mats[3].blend_mode, 'premultiplied_alpha');
+  assert.equal(mats[3].blend, true);
+  assert.equal(mats[3].depth_write, true);
+
+  assert.equal(mats[4].blend_mode, 'additive');
+  assert.equal(mats[4].blend, true);
+  assert.equal(mats[4].depth_write, false);
+
+  assert.equal(mats[5].blend_mode, 'multiply');
+  assert.equal(mats[5].blend, true);
+
+  assert.deepEqual(mats[6].blend_mode, {
+    custom: {
+      src_rgb: 'one',
+      dst_rgb: 'one_minus_src_color',
+      op_rgb: 'reverse_subtract',
+      src_alpha: 'zero',
+      dst_alpha: 'dst_alpha',
+      op_alpha: 'max',
+    },
+  });
+  assert.deepEqual(mats[6].polygon_offset, [-1.5, -4]);
+  assert.equal(mats[6].depth_func, 'equal');
+  assert.equal(mats[6].render_order, 12);
+
+  assert.deepEqual(mats[7].blend_mode, {
+    custom: {
+      src_rgb: 'src_alpha',
+      dst_rgb: 'one',
+      op_rgb: 'min',
+      src_alpha: 'src_alpha',
+      dst_alpha: 'one',
+      op_alpha: 'min',
+    },
+  });
+  assert.equal(mats[7].depth_func, 'not_equal');
+});
+
+test('forwards per-instance layers.mask, renderOrder, and camera active layer mask', () => {
+  const CHAR_LAYER = 11;
+  const g = triangle();
+  const mat = new T.MeshStandardMaterial();
+  const envMesh = new T.Mesh(g, mat);
+  const charMesh = new T.Mesh(g, mat);
+  charMesh.layers.set(CHAR_LAYER);
+  charMesh.renderOrder = 7;
+  const allLayersMesh = new T.Mesh(g, mat);
+  allLayersMesh.layers.enableAll();
+  allLayersMesh.renderOrder = -3;
+
+  const cam = new T.PerspectiveCamera(50, 16 / 9, 0.1, 100);
+  cam.layers.set(CHAR_LAYER);
+  cam.position.set(0, 1, 5);
+  cam.updateMatrixWorld(true);
+
+  const scene = new T.Scene().add(envMesh, charMesh, allLayersMesh);
+  const target = new RichCapture();
+  const bridge = importThree(target, scene, { camera: cam });
+  assert.deepEqual(bridge.warnings, []);
+  assert.equal(target.scene.instances[0].layer_mask, 1);
+  assert.equal(target.scene.instances[0].render_order, undefined);
+  assert.equal(target.scene.instances[1].layer_mask, 1 << CHAR_LAYER);
+  assert.equal(target.scene.instances[1].render_order, 7);
+  assert.equal(target.scene.instances[2].layer_mask, 0xffffffff);
+  assert.equal(target.scene.instances[2].render_order, -3);
+  assert.deepEqual(target.instanceStates.get(1), {
+    visible: true,
+    layer_mask: 1 << CHAR_LAYER,
+    render_order: 7,
+  });
+  assert.deepEqual(target.layerMasks, [1 << CHAR_LAYER]);
+
+  // Changing camera layers syncs via bridge.sync() without duplicate redundant calls.
+  cam.layers.enable(0);
+  bridge.sync();
+  bridge.sync();
+  assert.deepEqual(target.layerMasks, [1 << CHAR_LAYER, (1 << CHAR_LAYER) | 1]);
+
+  // cameraView forwards camera.layers.mask even on cached camera transform hits.
+  const buf = new Float32Array(19);
+  cameraView(cam, buf, target);
+  cam.layers.set(0);
+  cameraView(cam, buf, target);
+  cameraView(cam, target);
+  assert.deepEqual(target.layerMasks.slice(-3), [(1 << CHAR_LAYER) | 1, 1, 1]);
+
+  // Embedded scene camera and flat non-skinned ShaderMaterial sync cleanly.
+  const flatShader = new T.ShaderMaterial({
+    vertexShader: '#version 300 es\nvoid main(){ gl_Position = vec4(0.0); }',
+    fragmentShader: '#version 300 es\nprecision highp float;\nuniform float uPhase;\nout vec4 o;\nvoid main(){ o = vec4(uPhase); }',
+    uniforms: { uPhase: { value: 0.25 } },
+  });
+  const embeddedCam = new T.PerspectiveCamera();
+  embeddedCam.layers.set(5);
+  const flatTarget = new RichCapture();
+  const flatBridge = importThree(flatTarget, new T.Scene().add(new T.Mesh(g, flatShader), embeddedCam));
+  assert.deepEqual(flatBridge.warnings, []);
+  assert.deepEqual(flatTarget.layerMasks, [1 << 5]);
+  flatShader.uniforms.uPhase.value = 0.75;
+  embeddedCam.layers.set(6);
+  flatBridge.sync();
+  assert.deepEqual(flatTarget.layerMasks, [1 << 5, 1 << 6]);
+  assert.equal(flatTarget.uniformUpdates.length, 1);
+  assert.deepEqual(flatTarget.uniformUpdates[0].uniforms.uPhase, { type: 'float', value: 0.75 });
+});
+
+test('compiles THREE.ShaderMaterial with typed uniforms, Data3DTexture, custom attrs and live uniform sync', () => {
+  const g = triangle();
+  g.setIndex([2, 0, 1]);
+  g.setAttribute('aInkHeadWeight', new T.Float32BufferAttribute([0.25, 0.5, 0.75], 1));
+  g.setAttribute('aOutlineWidth', new T.Float32BufferAttribute([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2));
+  g.setAttribute('skinIndex', new T.Uint16BufferAttribute(new Uint16Array(12), 4));
+  g.setAttribute('skinWeight', new T.Float32BufferAttribute([1,0,0,0, 1,0,0,0, 1,0,0,0], 4));
+
+  const tex2d = new T.DataTexture(new Uint8Array([255, 128, 64, 255]), 1, 1);
+  const lutData = new Uint8Array(2 * 2 * 2 * 4).fill(192);
+  const lut3d = new T.Data3DTexture(lutData, 2, 2, 2);
+  const float3d = new T.Data3DTexture(new Float32Array(2 * 1 * 1 * 4).fill(0.5), 2, 1, 1);
+  float3d.type = T.FloatType;
+
+  const mat4 = new T.Matrix4().makeTranslation(1, 2, 3);
+  const shaderMat = new T.ShaderMaterial({
+    name: 'cel_outline',
+    side: T.BackSide,
+    vertexShader: `#version 300 es
+#pragma komyo_frame
+#pragma komyo_skin
+#pragma komyo_custom_attrs
+uniform float uTime;
+void main() { gl_Position = u_vp * komyo_model_matrix() * komyo_skin_matrix() * vec4(a_pos, 1.0); }`,
+    fragmentShader: `#version 300 es
+precision highp float;
+uniform int uSteps;
+uniform float uTime;
+uniform vec2 uScreen;
+uniform vec3 uTint;
+uniform vec4 uParams;
+uniform mat4 uXform;
+uniform float uWeights[3];
+uniform vec4 uZones[2];
+uniform sampler2D uAlbedo;
+uniform sampler3D uLut3D;
+uniform sampler3D uFog3D;
+out vec4 o_col;
+void main() { o_col = vec4(uTint, 1.0); }`,
+    uniforms: {
+      uSteps: { value: 3 },
+      uTime: { value: 1.25 },
+      uScreen: { value: new T.Vector2(1920, 1080) },
+      uTint: { value: new T.Color(0.8, 0.4, 0.2) },
+      uParams: { value: new T.Vector4(0.1, 0.2, 0.3, 0.4) },
+      uXform: { value: mat4 },
+      uWeights: { value: new Float32Array([0.2, 0.5, 0.8]) },
+      uZones: { value: [new T.Vector4(1, 2, 3, 4), new T.Vector4(5, 6, 7, 8)] },
+      uAlbedo: { value: tex2d },
+      uLut3D: { value: lut3d },
+      uFog3D: { value: float3d },
+      uEmpty: { value: null },
+    },
+  });
+  const depthMat = new T.ShaderMaterial({
+    name: 'cel_depth',
+    vertexShader: '#version 300 es\nvoid main() { gl_Position = vec4(0.0); }',
+    fragmentShader: '#version 300 es\nprecision highp float;\nout vec4 o; void main() { o = vec4(1.0); }',
+  });
+
+  const mesh = new T.SkinnedMesh(g, shaderMat);
+  mesh.customDepthMaterial = depthMat;
+  const bone = new T.Bone();
+  mesh.add(bone);
+  mesh.bind(new T.Skeleton([bone]));
+
+  const target = new RichCapture();
+  const bridge = importThree(target, new T.Scene().add(mesh));
+  assert.deepEqual(bridge.warnings.filter(w => !w.includes('normals')), []);
+
+  const rec = target.scene.materials[0];
+  assert.equal(rec.cull_mode, 'front');
+  assert.equal(rec.double_sided, false);
+  assert.equal(rec.raw_shader, 0);
+  assert.equal(rec.custom_depth_shader, 1);
+
+  assert.equal(target.textures3d.length, 2);
+  assert.equal(target.textures3d[0].format, 'rgba8_unorm');
+  assert.deepEqual([target.textures3d[0].width, target.textures3d[0].height, target.textures3d[0].depth], [2, 2, 2]);
+  assert.equal(target.textures3d[0].data.length, 32);
+  assert.equal(target.textures3d[1].format, 'rgba16_float');
+  assert.equal(target.textures3d[1].data.length, 16);
+
+  // Verify custom vertex attributes are compacted in index order [2, 0, 1] and padded to vec4.
+  assert.equal(target.customAttrs.length, 2);
+  assert.equal(target.customAttrs[0].name, 'aInkHeadWeight');
+  assert.equal(target.customAttrs[0].slot, 0);
+  assert.deepEqual(Array.from(target.customAttrs[0].data), [
+    0.75, 0, 0, 0,
+    0.25, 0, 0, 0,
+    0.5, 0, 0, 0,
+  ]);
+  assert.equal(target.customAttrs[1].name, 'aOutlineWidth');
+  assert.equal(target.customAttrs[1].slot, 1);
+  assert.deepEqual(Array.from(target.customAttrs[1].data), [
+    5, 6, 0, 0,
+    1, 2, 0, 0,
+    3, 4, 0, 0,
+  ]);
+
+  const desc = target.rawShaders.get(0);
+  assert.equal(desc.name, 'cel_outline');
+  assert.equal(desc.supports_skinning, true);
+  assert.equal(desc.supports_morph, false);
+  assert.deepEqual(desc.custom_attrs, ['aInkHeadWeight', 'aOutlineWidth']);
+  assert.deepEqual(desc.uniforms.uSteps, { type: 'int', value: 3 });
+  assert.deepEqual(desc.uniforms.uTime, { type: 'float', value: 1.25 });
+  assert.deepEqual(desc.uniforms.uScreen, { type: 'vec2', value: [1920, 1080] });
+  assert.deepEqual(desc.uniforms.uTint, { type: 'vec3', value: [0.8, 0.4, 0.2] });
+  assert.deepEqual(desc.uniforms.uParams, { type: 'vec4', value: [0.1, 0.2, 0.3, 0.4] });
+  assert.deepEqual(desc.uniforms.uXform, {
+    type: 'mat4',
+    value: [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [1, 2, 3, 1]],
+  });
+  assert.deepEqual(desc.uniforms.uWeights.type, 'float_array');
+  assert.equal(desc.uniforms.uWeights.value.length, 3);
+  assert.deepEqual(desc.uniforms.uZones, {
+    type: 'vec4_array',
+    value: [[1, 2, 3, 4], [5, 6, 7, 8]],
+  });
+  assert.deepEqual(desc.textures.uAlbedo, { kind: 'scene2_d', index: 0 });
+  assert.deepEqual(desc.textures.uLut3D, { kind: 'scene3_d', index: 0 });
+  assert.deepEqual(desc.textures.uFog3D, { kind: 'scene3_d', index: 1 });
+
+  // Hot-sync mutable shader uniforms on sync() and skip when unchanged.
+  shaderMat.uniforms.uTime.value = 4.5;
+  shaderMat.uniforms.uTint.value.set(0.1, 0.5, 0.9);
+  bridge.sync();
+  bridge.sync();
+  assert.equal(target.uniformUpdates.length, 1);
+  assert.equal(target.uniformUpdates[0].slot, 0);
+  assert.deepEqual(target.uniformUpdates[0].uniforms.uTime, { type: 'float', value: 4.5 });
+  assert.deepEqual(target.uniformUpdates[0].uniforms.uTint, { type: 'vec3', value: [0.1, 0.5, 0.9] });
+
+  // Legacy viewer without setRawShader preserves fallback warning behavior.
+  const legacy = new Capture();
+  const legacyBridge = importThree(legacy, new T.Mesh(triangle(), shaderMat));
+  assert.ok(legacyBridge.warnings.some(w => w.includes('shader')));
+  assert.equal(legacy.scene.materials[0].raw_shader, undefined);
+});
+
+test('maps VRM userData.vrmMaterialProperties and MToon material fields into record.mtoon', () => {
+  const g = triangle();
+  const vrmMat = new T.MeshStandardMaterial({ name: 'vrm_body' });
+  vrmMat.userData.vrmMaterialProperties = {
+    shadeColorFactor: [0.42, 0.34, 0.52],
+    shadingShiftFactor: -0.15,
+    shadingToonyFactor: 0.88,
+    parametricRimColorFactor: new T.Color(0.9, 0.7, 1.0),
+    parametricRimFresnelPowerFactor: 4.2,
+    parametricRimLiftFactor: 0.12,
+    matcapFactor: [0.8, 0.8, 0.9],
+    outlineWidthFactor: 0.0035,
+    outlineColorFactor: [0.12, 0.08, 0.16],
+  };
+
+  const directMToon = new T.Material();
+  directMToon.name = 'direct_mtoon';
+  directMToon.isMToonMaterial = true;
+  directMToon.shadeColorFactor = new T.Color(0.3, 0.2, 0.4);
+  directMToon.shadingShiftFactor = 0.2;
+  directMToon.shadingToonyFactor = 0.75;
+  directMToon.parametricRimColorFactor = new T.Color(1, 0.5, 0.25);
+  directMToon.parametricRimFresnelPowerFactor = 3.0;
+  directMToon.parametricRimLiftFactor = 0.05;
+  directMToon.outlineWidthFactor = 0.005;
+
+  const scene = new T.Group().add(new T.Mesh(g, vrmMat), new T.Mesh(g, directMToon));
+  const target = new Capture();
+  const bridge = importThree(target, scene);
+  assert.deepEqual(bridge.warnings, []);
+  assert.deepEqual(target.scene.materials[0].mtoon, {
+    shade_color: [0.42, 0.34, 0.52],
+    shading_shift: -0.15,
+    shading_toony: 0.88,
+    rim_color: [0.9, 0.7, 1.0],
+    rim_fresnel_power: 4.2,
+    rim_lift: 0.12,
+    matcap_factor: [0.8, 0.8, 0.9],
+    outline_width: 0.0035,
+    outline_color: [0.12, 0.08, 0.16],
+  });
+  assert.deepEqual(target.scene.materials[1].mtoon, {
+    shade_color: [0.3, 0.2, 0.4],
+    shading_shift: 0.2,
+    shading_toony: 0.75,
+    rim_color: [1, 0.5, 0.25],
+    rim_fresnel_power: 3.0,
+    rim_lift: 0.05,
+    matcap_factor: [1, 1, 1],
+    outline_width: 0.005,
+    outline_color: [0, 0, 0],
+  });
+});

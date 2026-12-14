@@ -1,7 +1,12 @@
 //! Select render state per batch. Only shader variants used by the scene
 //! incur pipeline compilation. All variants share the same source modules.
 use super::{Camera, DEPTH, Format, Material, Pose, Vertex, gpu, resources, skin};
+use crate::{
+    BlendFactor, BlendMode, BlendOp, CullMode, DepthFunc, MAX_CUSTOM_VERTEX_ATTRS, RawShaderDesc,
+    TextureBindingSource, UniformValue,
+};
 use bytemuck::{Pod, Zeroable};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,9 +67,11 @@ impl Kind {
             && (has_fog
                 || m.transmission > 0.01
                 || m.stylized_mode != 0
-                || m.custom_shader.is_some())
+                || m.custom_shader.is_some()
+                || m.has_custom_pipeline_state()
+                || m.mtoon.is_some())
         {
-            return if m.blend { Blend } else { Solid };
+            return if m.is_blended() { Blend } else { Solid };
         }
         Self::choose(m, camera, shadow, mesh, front, shared_root)
     }
@@ -86,13 +93,15 @@ impl Kind {
         if camera.wireframe {
             return Wire;
         }
-        if camera.light == 3 || !m.unlit {
-            return if m.blend { Blend } else { Solid };
+        let blended = m.is_blended();
+        if camera.light == 3 || !m.unlit || m.has_custom_pipeline_state() || m.mtoon.is_some() {
+            return if blended { Blend } else { Solid };
         }
+        let double_sided = m.effective_cull_mode() == CullMode::None;
         let plain = mesh.white && m.emissive.iter().all(|&x| x == 0.);
         // Only single-sided, non-mirrored draws can rely on CCW raster culling.
-        if plain && shared_root && front && !m.double_sided {
-            return if m.blend {
+        if plain && shared_root && front && !double_sided {
+            return if blended {
                 ProjectBlend
             } else if m.alpha_cutoff == 0. {
                 ProjectFront
@@ -100,15 +109,15 @@ impl Kind {
                 ProjectMask
             };
         }
-        if plain && !m.blend && m.alpha_cutoff == 0. {
-            if m.double_sided {
+        if plain && !blended && m.alpha_cutoff == 0. {
+            if double_sided {
                 return if shared_root { ProjectBoth } else { OpaqueBoth };
             }
             if front {
                 return OpaqueFront;
             }
         }
-        if m.blend { Translucent } else { Color }
+        if blended { Translucent } else { Color }
     }
     pub fn projected(self) -> bool {
         matches!(
@@ -185,6 +194,490 @@ fn layout(d: &gpu::Device, groups: &[Option<&gpu::BindGroupLayout>]) -> gpu::Pip
         bind_group_layouts: groups,
         immediate_size: 0,
     })
+}
+
+/// Compact hashable pipeline state key used ONLY when `material.has_custom_pipeline_state()`
+/// is true (default materials stay on the zero-overhead `OnceLock` array).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PipelineStateKey {
+    pub kind: u8,
+    /// `0` = None, `1` = Back, `2` = Front (after handedness flip when `!front`).
+    pub cull: u8,
+    pub blend_mode: BlendMode,
+    pub depth_write: bool,
+    pub depth_test: bool,
+    pub depth_func: DepthFunc,
+    pub bias_constant: i32,
+    pub bias_slope_bits: u32,
+}
+
+impl PipelineStateKey {
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn from_material(kind: Kind, m: &Material, front: bool, uniform_handedness: bool) -> Self {
+        let cull = match m.effective_cull_mode() {
+            CullMode::None => 0,
+            CullMode::Back => {
+                if front {
+                    1
+                } else if uniform_handedness {
+                    2
+                } else {
+                    0
+                }
+            }
+            CullMode::Front => {
+                if front {
+                    2
+                } else {
+                    u8::from(uniform_handedness)
+                }
+            }
+        };
+        let (bias_constant, bias_slope_bits) = match m.polygon_offset {
+            Some([factor, units]) => {
+                let constant = units.clamp(-1_000_000.0, 1_000_000.0) as i32;
+                let slope_bits = if factor == 0.0 {
+                    0.0_f32.to_bits()
+                } else {
+                    factor.to_bits()
+                };
+                (constant, slope_bits)
+            }
+            None => (0, 0),
+        };
+        Self {
+            kind: kind as u8,
+            cull,
+            blend_mode: m.effective_blend_mode(),
+            depth_write: m.effective_depth_write(),
+            depth_test: m.depth_test,
+            depth_func: m.depth_func,
+            bias_constant,
+            bias_slope_bits,
+        }
+    }
+
+    #[must_use]
+    pub fn gpu_cull_mode(self) -> Option<gpu::Face> {
+        match self.cull {
+            1 => Some(gpu::Face::Back),
+            2 => Some(gpu::Face::Front),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn gpu_blend_state(self) -> Option<gpu::BlendState> {
+        map_blend_mode(self.blend_mode)
+    }
+
+    #[must_use]
+    pub fn gpu_depth_state(self) -> gpu::DepthStencilState {
+        gpu::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(self.depth_write),
+            depth_compare: Some(if self.depth_test {
+                map_depth_func(self.depth_func)
+            } else {
+                gpu::CompareFunction::Always
+            }),
+            stencil: gpu::StencilState::default(),
+            bias: gpu::DepthBiasState {
+                constant: self.bias_constant,
+                slope_scale: f32::from_bits(self.bias_slope_bits),
+                clamp: 0.0,
+            },
+        }
+    }
+}
+
+fn map_blend_factor(f: BlendFactor) -> gpu::BlendFactor {
+    match f {
+        BlendFactor::Zero => gpu::BlendFactor::Zero,
+        BlendFactor::One => gpu::BlendFactor::One,
+        BlendFactor::SrcColor => gpu::BlendFactor::Src,
+        BlendFactor::OneMinusSrcColor => gpu::BlendFactor::OneMinusSrc,
+        BlendFactor::SrcAlpha => gpu::BlendFactor::SrcAlpha,
+        BlendFactor::OneMinusSrcAlpha => gpu::BlendFactor::OneMinusSrcAlpha,
+        BlendFactor::DstAlpha => gpu::BlendFactor::DstAlpha,
+        BlendFactor::OneMinusDstAlpha => gpu::BlendFactor::OneMinusDstAlpha,
+        BlendFactor::DstColor => gpu::BlendFactor::Dst,
+        BlendFactor::OneMinusDstColor => gpu::BlendFactor::OneMinusDst,
+    }
+}
+
+fn map_blend_op(op: BlendOp) -> gpu::BlendOperation {
+    match op {
+        BlendOp::Add => gpu::BlendOperation::Add,
+        BlendOp::Subtract => gpu::BlendOperation::Subtract,
+        BlendOp::ReverseSubtract => gpu::BlendOperation::ReverseSubtract,
+        BlendOp::Min => gpu::BlendOperation::Min,
+        BlendOp::Max => gpu::BlendOperation::Max,
+    }
+}
+
+fn map_blend_component(src: BlendFactor, dst: BlendFactor, op: BlendOp) -> gpu::BlendComponent {
+    let operation = map_blend_op(op);
+    if matches!(
+        operation,
+        gpu::BlendOperation::Min | gpu::BlendOperation::Max
+    ) {
+        return gpu::BlendComponent {
+            src_factor: gpu::BlendFactor::One,
+            dst_factor: gpu::BlendFactor::One,
+            operation,
+        };
+    }
+    gpu::BlendComponent {
+        src_factor: map_blend_factor(src),
+        dst_factor: map_blend_factor(dst),
+        operation,
+    }
+}
+
+pub(super) fn map_blend_mode(mode: BlendMode) -> Option<gpu::BlendState> {
+    match mode {
+        BlendMode::Opaque => None,
+        BlendMode::Alpha => Some(gpu::BlendState::ALPHA_BLENDING),
+        BlendMode::Additive => Some(gpu::BlendState {
+            color: gpu::BlendComponent {
+                src_factor: gpu::BlendFactor::SrcAlpha,
+                dst_factor: gpu::BlendFactor::One,
+                operation: gpu::BlendOperation::Add,
+            },
+            alpha: gpu::BlendComponent {
+                src_factor: gpu::BlendFactor::One,
+                dst_factor: gpu::BlendFactor::One,
+                operation: gpu::BlendOperation::Add,
+            },
+        }),
+        BlendMode::Multiply => Some(gpu::BlendState {
+            color: gpu::BlendComponent {
+                src_factor: gpu::BlendFactor::Zero,
+                dst_factor: gpu::BlendFactor::Src,
+                operation: gpu::BlendOperation::Add,
+            },
+            alpha: gpu::BlendComponent {
+                src_factor: gpu::BlendFactor::Zero,
+                dst_factor: gpu::BlendFactor::SrcAlpha,
+                operation: gpu::BlendOperation::Add,
+            },
+        }),
+        BlendMode::PremultipliedAlpha => Some(gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        BlendMode::Custom(c) => Some(gpu::BlendState {
+            color: map_blend_component(c.src_rgb, c.dst_rgb, c.op_rgb),
+            alpha: map_blend_component(c.src_alpha, c.dst_alpha, c.op_alpha),
+        }),
+    }
+}
+
+pub(super) fn map_depth_func(func: DepthFunc) -> gpu::CompareFunction {
+    match func {
+        DepthFunc::Less => gpu::CompareFunction::Less,
+        DepthFunc::LessEqual => gpu::CompareFunction::LessEqual,
+        DepthFunc::Greater => gpu::CompareFunction::Greater,
+        DepthFunc::GreaterEqual => gpu::CompareFunction::GreaterEqual,
+        DepthFunc::Equal => gpu::CompareFunction::Equal,
+        DepthFunc::NotEqual => gpu::CompareFunction::NotEqual,
+        DepthFunc::Always => gpu::CompareFunction::Always,
+        DepthFunc::Never => gpu::CompareFunction::Never,
+    }
+}
+
+pub(super) const RAW_UNIFORM_FLOATS: usize = 256;
+
+/// Deterministically pack named raw shader uniforms in sorted key order into a
+/// 256-float (`array<vec4f, 64>`) uniform buffer with WGSL `std140` alignment.
+#[must_use]
+pub(super) fn pack_raw_uniforms(
+    uniforms: &BTreeMap<String, UniformValue>,
+) -> [f32; RAW_UNIFORM_FLOATS] {
+    let mut out = [0.0_f32; RAW_UNIFORM_FLOATS];
+    let mut cursor = 0usize;
+    for val in uniforms.values() {
+        match val {
+            UniformValue::Float(v) => {
+                if cursor < RAW_UNIFORM_FLOATS {
+                    out[cursor] = *v;
+                    cursor += 1;
+                }
+            }
+            UniformValue::Int(v) => {
+                if cursor < RAW_UNIFORM_FLOATS {
+                    #[allow(clippy::cast_precision_loss)]
+                    {
+                        out[cursor] = *v as f32;
+                    }
+                    cursor += 1;
+                }
+            }
+            UniformValue::Vec2(v) => {
+                cursor = (cursor + 1) & !1;
+                if cursor + 2 <= RAW_UNIFORM_FLOATS {
+                    out[cursor..cursor + 2].copy_from_slice(v);
+                    cursor += 2;
+                }
+            }
+            UniformValue::Vec3(v) => {
+                cursor = (cursor + 3) & !3;
+                if cursor + 3 <= RAW_UNIFORM_FLOATS {
+                    out[cursor..cursor + 3].copy_from_slice(v);
+                    cursor += 3;
+                }
+            }
+            UniformValue::Vec4(v) => {
+                cursor = (cursor + 3) & !3;
+                if cursor + 4 <= RAW_UNIFORM_FLOATS {
+                    out[cursor..cursor + 4].copy_from_slice(v);
+                    cursor += 4;
+                }
+            }
+            UniformValue::Mat4(m) => {
+                cursor = (cursor + 3) & !3;
+                if cursor + 16 <= RAW_UNIFORM_FLOATS {
+                    for (col_idx, col) in m.iter().enumerate() {
+                        let base = cursor + col_idx * 4;
+                        out[base..base + 4].copy_from_slice(col);
+                    }
+                    cursor += 16;
+                }
+            }
+            UniformValue::FloatArray(vals) => {
+                let take = vals.len().min(RAW_UNIFORM_FLOATS.saturating_sub(cursor));
+                if take > 0 {
+                    out[cursor..cursor + take].copy_from_slice(&vals[..take]);
+                    cursor += take;
+                }
+            }
+            UniformValue::Vec4Array(vals) => {
+                cursor = (cursor + 3) & !3;
+                for v in vals {
+                    if cursor + 4 <= RAW_UNIFORM_FLOATS {
+                        out[cursor..cursor + 4].copy_from_slice(v);
+                        cursor += 4;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct RawPipelineKey {
+    pub skinned: bool,
+    pub custom_attrs: u8,
+    pub state: PipelineStateKey,
+}
+
+pub(super) struct RawShaderPipeline {
+    shader: gpu::ShaderModule,
+    vs_entry: Option<String>,
+    vs_skin_entry: Option<String>,
+    fs_entry: Option<String>,
+    pub uniform_buf: gpu::Buffer,
+    pub bind_group: Option<gpu::BindGroup>,
+    pub bind_group_dirty: bool,
+    pub pipelines: HashMap<RawPipelineKey, gpu::RenderPipeline>,
+}
+
+impl RawShaderPipeline {
+    pub fn new(
+        d: &gpu::Device,
+        q: &gpu::Queue,
+        wgsl: &str,
+        uniforms: &[f32; RAW_UNIFORM_FLOATS],
+    ) -> Self {
+        let shader = d.create_shader_module(gpu::ShaderModuleDescriptor {
+            label: Some("raw_wgsl_shader"),
+            source: gpu::ShaderSource::Wgsl(wgsl.into()),
+        });
+        let vs_entry = wgsl.contains("fn vs_main").then(|| "vs_main".to_string());
+        let vs_skin_entry = if wgsl.contains("fn vs_skin") {
+            Some("vs_skin".to_string())
+        } else {
+            vs_entry.clone()
+        };
+        let fs_entry = wgsl.contains("fn fs_main").then(|| "fs_main".to_string());
+        let uniform_buf = resources::uniform(d, RAW_UNIFORM_FLOATS * size_of::<f32>());
+        q.write_buffer(&uniform_buf, 0, bytemuck::cast_slice(uniforms));
+        Self {
+            shader,
+            vs_entry,
+            vs_skin_entry,
+            fs_entry,
+            uniform_buf,
+            bind_group: None,
+            bind_group_dirty: true,
+            pipelines: HashMap::new(),
+        }
+    }
+
+    pub fn get_or_create(
+        &mut self,
+        d: &gpu::Device,
+        pipe_layout: &gpu::PipelineLayout,
+        color: Format,
+        key: RawPipelineKey,
+    ) -> (&gpu::RenderPipeline, bool) {
+        if self.pipelines.contains_key(&key) {
+            return (&self.pipelines[&key], false);
+        }
+        let vertex = gpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4];
+        let transforms = gpu::vertex_attr_array![4=>Float32x4,5=>Float32x4,6=>Float32x4,7=>Float32x4,8=>Float32x4,9=>Float32x4,10=>Float32x4];
+        let skin_attrs = gpu::vertex_attr_array![11=>Uint8x4,12=>Unorm16x4];
+        let custom0 = gpu::vertex_attr_array![13=>Float32x4];
+        let custom1 = gpu::vertex_attr_array![14=>Float32x4];
+        let custom2 = gpu::vertex_attr_array![15=>Float32x4];
+        let custom_attr_arrays = [&custom0[..], &custom1[..], &custom2[..]];
+
+        let mut buffers: Vec<Option<gpu::VertexBufferLayout<'_>>> = Vec::with_capacity(6);
+        buffers.push(Some(gpu::VertexBufferLayout {
+            array_stride: size_of::<Vertex>() as u64,
+            step_mode: gpu::VertexStepMode::Vertex,
+            attributes: &vertex,
+        }));
+        buffers.push(Some(gpu::VertexBufferLayout {
+            array_stride: size_of::<Pose>() as u64,
+            step_mode: gpu::VertexStepMode::Instance,
+            attributes: &transforms,
+        }));
+        if key.skinned {
+            buffers.push(Some(gpu::VertexBufferLayout {
+                array_stride: size_of::<skin::PackedVertex>() as u64,
+                step_mode: gpu::VertexStepMode::Vertex,
+                attributes: &skin_attrs,
+            }));
+        }
+        let attr_count = usize::from(key.custom_attrs).min(MAX_CUSTOM_VERTEX_ATTRS);
+        for attrs in custom_attr_arrays.iter().take(attr_count) {
+            buffers.push(Some(gpu::VertexBufferLayout {
+                array_stride: size_of::<[f32; 4]>() as u64,
+                step_mode: gpu::VertexStepMode::Vertex,
+                attributes: attrs,
+            }));
+        }
+
+        let targets = [Some(gpu::ColorTargetState {
+            format: color,
+            blend: key.state.gpu_blend_state(),
+            write_mask: gpu::ColorWrites::ALL,
+        })];
+        let vs_name = if key.skinned {
+            self.vs_skin_entry.as_deref()
+        } else {
+            self.vs_entry.as_deref()
+        };
+        let pipe = d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+            label: Some("raw_wgsl_pipeline"),
+            layout: Some(pipe_layout),
+            vertex: gpu::VertexState {
+                module: &self.shader,
+                entry_point: vs_name,
+                buffers: &buffers,
+                compilation_options: gpu::PipelineCompilationOptions::default(),
+            },
+            primitive: gpu::PrimitiveState {
+                cull_mode: key.state.gpu_cull_mode(),
+                topology: gpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: Some(key.state.gpu_depth_state()),
+            multisample: gpu::MultisampleState {
+                count: 4,
+                ..Default::default()
+            },
+            fragment: Some(gpu::FragmentState {
+                module: &self.shader,
+                entry_point: self.fs_entry.as_deref(),
+                targets: &targets,
+                compilation_options: gpu::PipelineCompilationOptions::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.pipelines.insert(key, pipe);
+        (&self.pipelines[&key], true)
+    }
+}
+
+pub(super) struct RawShaderEntry {
+    pub hash: u64,
+    pub desc: RawShaderDesc,
+    pub uniforms: BTreeMap<String, UniformValue>,
+    pub tex_2d_sources: Vec<TextureBindingSource>,
+    pub tex_3d_source: Option<usize>,
+    pub needs_scene_color: bool,
+    pub needs_scene_depth: bool,
+    pub has_dynamic_targets: bool,
+    pub gpu: Option<RawShaderPipeline>,
+}
+
+impl RawShaderEntry {
+    pub fn new(d: &gpu::Device, q: &gpu::Queue, desc: RawShaderDesc) -> Self {
+        let hash = desc.source_hash();
+        let uniforms = desc.uniforms.clone();
+        let mut tex_2d_sources = Vec::with_capacity(4);
+        let mut tex_3d_source = None;
+        let mut needs_scene_color = false;
+        let mut needs_scene_depth = false;
+        let mut has_dynamic_targets = false;
+        for &src in desc.textures.values() {
+            match src {
+                TextureBindingSource::Scene3D(idx) => {
+                    if tex_3d_source.is_none() {
+                        tex_3d_source = Some(idx);
+                    }
+                }
+                other => {
+                    if matches!(other, TextureBindingSource::SceneColor) {
+                        needs_scene_color = true;
+                        has_dynamic_targets = true;
+                    } else if matches!(other, TextureBindingSource::SceneDepth) {
+                        needs_scene_depth = true;
+                        has_dynamic_targets = true;
+                    } else if matches!(
+                        other,
+                        TextureBindingSource::RenderTargetColor(_)
+                            | TextureBindingSource::RenderTargetDepth(_)
+                    ) {
+                        has_dynamic_targets = true;
+                    }
+                    if tex_2d_sources.len() < 4 {
+                        tex_2d_sources.push(other);
+                    }
+                }
+            }
+        }
+        let packed = pack_raw_uniforms(&uniforms);
+        let gpu = desc
+            .wgsl
+            .as_deref()
+            .map(|src| RawShaderPipeline::new(d, q, src, &packed));
+        Self {
+            hash,
+            desc,
+            uniforms,
+            tex_2d_sources,
+            tex_3d_source,
+            needs_scene_color,
+            needs_scene_depth,
+            has_dynamic_targets,
+            gpu,
+        }
+    }
+
+    pub fn update_uniforms(&mut self, q: &gpu::Queue, updates: BTreeMap<String, UniformValue>) {
+        for (k, v) in updates {
+            self.uniforms.insert(k, v);
+        }
+        if let Some(gpu) = &self.gpu {
+            let packed = pack_raw_uniforms(&self.uniforms);
+            q.write_buffer(&gpu.uniform_buf, 0, bytemuck::cast_slice(&packed));
+        }
+    }
 }
 
 const PARTICLE_ADDITIVE_BLEND: gpu::BlendState = gpu::BlendState {
@@ -586,6 +1079,7 @@ pub(super) struct KslMaterialPipeline {
     blend: OnceLock<gpu::RenderPipeline>,
     wboit: OnceLock<gpu::RenderPipeline>,
     shadow: OnceLock<gpu::RenderPipeline>,
+    custom_cache: HashMap<PipelineStateKey, gpu::RenderPipeline>,
 }
 
 impl KslMaterialPipeline {
@@ -603,6 +1097,7 @@ impl KslMaterialPipeline {
             blend: OnceLock::new(),
             wboit: OnceLock::new(),
             shadow: OnceLock::new(),
+            custom_cache: HashMap::new(),
         }
     }
 
@@ -624,6 +1119,45 @@ impl KslMaterialPipeline {
     pub fn shadow(&self, d: &gpu::Device, regular: &Pipelines) -> &gpu::RenderPipeline {
         self.shadow
             .get_or_init(|| ksl_shadow_pipeline(d, &regular.main, &self.shader))
+    }
+
+    pub fn get_custom(
+        &mut self,
+        d: &gpu::Device,
+        regular: &Pipelines,
+        state: PipelineStateKey,
+    ) -> (&gpu::RenderPipeline, bool) {
+        if self.custom_cache.contains_key(&state) {
+            return (&self.custom_cache[&state], false);
+        }
+        let kind = if state.blend_mode == BlendMode::Opaque {
+            Solid
+        } else {
+            Blend
+        };
+        let pipe = pipeline_with_state(
+            d,
+            &regular.main,
+            &self.shader,
+            kind,
+            regular.color,
+            false,
+            Some(state),
+        );
+        self.custom_cache.insert(state, pipe);
+        (&self.custom_cache[&state], true)
+    }
+
+    pub fn is_solid_cached(&self) -> bool {
+        self.solid.get().is_some()
+    }
+
+    pub fn is_blend_cached(&self) -> bool {
+        self.blend.get().is_some()
+    }
+
+    pub fn is_shadow_cached(&self) -> bool {
+        self.shadow.get().is_some()
     }
 }
 
@@ -852,6 +1386,7 @@ impl ParticleCompute {
 
 pub(super) struct Pipelines {
     pub(super) main: gpu::PipelineLayout,
+    pub(super) raw_main: gpu::PipelineLayout,
     shadow: gpu::PipelineLayout,
     shadow_opaque: gpu::PipelineLayout,
     projected: gpu::PipelineLayout,
@@ -863,6 +1398,7 @@ pub(super) struct Pipelines {
     pub(super) color: Format,
     skinned: bool,
     cache: [OnceLock<gpu::RenderPipeline>; Kind::Post as usize],
+    custom_cache: HashMap<PipelineStateKey, gpu::RenderPipeline>,
 }
 impl Pipelines {
     #[allow(clippy::too_many_arguments)]
@@ -870,6 +1406,7 @@ impl Pipelines {
         d: &gpu::Device,
         globals: &gpu::BindGroupLayout,
         mat: &resources::MaterialLayout,
+        raw_mat: &gpu::BindGroupLayout,
         shadow: &gpu::BindGroupLayout,
         empty: &gpu::BindGroupLayout,
         morph: &gpu::BindGroupLayout,
@@ -880,6 +1417,7 @@ impl Pipelines {
     ) -> Self {
         Self {
             main: layout(d, &[Some(globals), Some(&mat.full), Some(shadow)]),
+            raw_main: layout(d, &[Some(globals), Some(raw_mat), Some(shadow)]),
             shadow: layout(d, &[Some(globals), Some(&mat.full)]),
             shadow_opaque: layout(d, &[Some(globals)]),
             projected: layout(d, &[Some(globals), Some(&mat.base), Some(shadow)]),
@@ -897,6 +1435,7 @@ impl Pipelines {
             color,
             skinned,
             cache: std::array::from_fn(|_| OnceLock::new()),
+            custom_cache: HashMap::new(),
         }
     }
     pub fn get(&self, d: &gpu::Device, kind: Kind) -> &gpu::RenderPipeline {
@@ -928,6 +1467,38 @@ impl Pipelines {
             };
             pipeline(d, group, &self.shader, kind, self.color, self.skinned)
         })
+    }
+
+    pub fn get_custom(
+        &mut self,
+        d: &gpu::Device,
+        kind: Kind,
+        state: PipelineStateKey,
+    ) -> (&gpu::RenderPipeline, bool) {
+        if self.custom_cache.contains_key(&state) {
+            return (&self.custom_cache[&state], false);
+        }
+        let group = match kind {
+            ShadowOpaque => &self.shadow_opaque,
+            Shadow => &self.shadow,
+            MorphShadowOpaque | MorphShadow | MorphSolid | MorphBlend | MorphWboit => {
+                &self.morph_main
+            }
+            MegaShadowOpaque | MegaShadow | MegaSolid => &self.mega_main,
+            _ if kind.projected() => &self.projected,
+            _ => &self.main,
+        };
+        let pipe = pipeline_with_state(
+            d,
+            group,
+            &self.shader,
+            kind,
+            self.color,
+            self.skinned,
+            Some(state),
+        );
+        self.custom_cache.insert(state, pipe);
+        (&self.custom_cache[&state], true)
     }
 }
 
@@ -1292,7 +1863,6 @@ fn particle_pipeline(
     })
 }
 
-#[allow(clippy::too_many_lines)]
 fn pipeline(
     d: &gpu::Device,
     layout: &gpu::PipelineLayout,
@@ -1300,6 +1870,19 @@ fn pipeline(
     kind: Kind,
     color: Format,
     skinned: bool,
+) -> gpu::RenderPipeline {
+    pipeline_with_state(d, layout, shader, kind, color, skinned, None)
+}
+
+#[allow(clippy::too_many_lines)]
+fn pipeline_with_state(
+    d: &gpu::Device,
+    layout: &gpu::PipelineLayout,
+    shader: &gpu::ShaderModule,
+    kind: Kind,
+    color: Format,
+    skinned: bool,
+    custom_state: Option<PipelineStateKey>,
 ) -> gpu::RenderPipeline {
     let shadow_opaque = matches!(kind, ShadowOpaque | MorphShadowOpaque | MegaShadowOpaque);
     let shadow = matches!(
@@ -1371,9 +1954,13 @@ fn pipeline(
             &mega_full
         },
     })];
+    let target_blend = match custom_state {
+        Some(st) if !post && !shadow && !wboit => st.gpu_blend_state(),
+        _ => blend.then_some(gpu::BlendState::ALPHA_BLENDING),
+    };
     let single_target = [Some(gpu::ColorTargetState {
         format: color,
-        blend: blend.then_some(gpu::BlendState::ALPHA_BLENDING),
+        blend: target_blend,
         write_mask: gpu::ColorWrites::ALL,
     })];
     let wboit_targets = [
@@ -1388,6 +1975,24 @@ fn pipeline(
             write_mask: gpu::ColorWrites::ALL,
         }),
     ];
+    let cull_mode = match custom_state {
+        Some(st) if !post && !shadow && kind != Wire => st.gpu_cull_mode(),
+        _ => matches!(
+            kind,
+            OpaqueFront | ProjectFront | ProjectMask | ProjectBlend
+        )
+        .then_some(gpu::Face::Back),
+    };
+    let depth_stencil = if post {
+        None
+    } else if let Some(st) = custom_state
+        && !shadow
+        && !wboit
+    {
+        Some(st.gpu_depth_state())
+    } else {
+        Some(depth_state(shadow, blend))
+    };
     d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
         label: Some(kind.vertex(skinned)),
         layout: Some(layout),
@@ -1408,11 +2013,7 @@ fn pipeline(
             compilation_options: gpu::PipelineCompilationOptions::default(),
         },
         primitive: gpu::PrimitiveState {
-            cull_mode: matches!(
-                kind,
-                OpaqueFront | ProjectFront | ProjectMask | ProjectBlend
-            )
-            .then_some(gpu::Face::Back),
+            cull_mode,
             topology: if kind == Wire {
                 gpu::PrimitiveTopology::LineList
             } else {
@@ -1420,7 +2021,7 @@ fn pipeline(
             },
             ..Default::default()
         },
-        depth_stencil: (!post).then(|| depth_state(shadow, blend)),
+        depth_stencil,
         multisample: gpu::MultisampleState {
             count: if shadow || post { 1 } else { 4 },
             ..Default::default()
@@ -1469,5 +2070,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pipeline_state_key_maps_cull_blend_depth_and_polygon_offset() {
+        use crate::CustomBlend;
+
+        // Inverted hull: Front cull flips to Back when mirrored (!front).
+        let hull = Material {
+            cull_mode: CullMode::Front,
+            polygon_offset: Some([1.5, -2.0]),
+            depth_func: DepthFunc::GreaterEqual,
+            depth_write: Some(false),
+            ..Material::default()
+        };
+        let k_front = PipelineStateKey::from_material(Solid, &hull, true, true);
+        assert_eq!(k_front.gpu_cull_mode(), Some(gpu::Face::Front));
+        let ds = k_front.gpu_depth_state();
+        assert_eq!(ds.depth_write_enabled, Some(false));
+        assert_eq!(ds.depth_compare, Some(gpu::CompareFunction::GreaterEqual));
+        assert_eq!(ds.bias.constant, -2);
+        assert!((ds.bias.slope_scale - 1.5).abs() < 1e-6);
+
+        let k_mirrored = PipelineStateKey::from_material(Solid, &hull, false, true);
+        assert_eq!(k_mirrored.gpu_cull_mode(), Some(gpu::Face::Back));
+
+        let k_mixed = PipelineStateKey::from_material(Solid, &hull, false, false);
+        assert_eq!(k_mixed.gpu_cull_mode(), None);
+
+        // depth_test=false maps to Always without removing depth_stencil attachment.
+        let no_depth = Material {
+            depth_test: false,
+            depth_write: Some(false),
+            blend_mode: BlendMode::Custom(CustomBlend {
+                src_rgb: BlendFactor::SrcAlpha,
+                dst_rgb: BlendFactor::DstColor,
+                op_rgb: BlendOp::Min,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::OneMinusSrcAlpha,
+                op_alpha: BlendOp::ReverseSubtract,
+            }),
+            ..Material::default()
+        };
+        let k_nd = PipelineStateKey::from_material(Blend, &no_depth, true, true);
+        assert_eq!(
+            k_nd.gpu_depth_state().depth_compare,
+            Some(gpu::CompareFunction::Always)
+        );
+        let bs = k_nd.gpu_blend_state().expect("custom blend");
+        // WebGPU Min op forces One/One blend factors.
+        assert_eq!(bs.color.operation, gpu::BlendOperation::Min);
+        assert_eq!(bs.color.src_factor, gpu::BlendFactor::One);
+        assert_eq!(bs.color.dst_factor, gpu::BlendFactor::One);
+        assert_eq!(bs.alpha.operation, gpu::BlendOperation::ReverseSubtract);
+    }
+
+    #[test]
+    fn pack_raw_uniforms_is_deterministic_and_aligned() {
+        let mut map = BTreeMap::new();
+        map.insert("a_scalar".to_string(), UniformValue::Float(2.5));
+        map.insert("b_vec3".to_string(), UniformValue::Vec3([1.0, 2.0, 3.0]));
+        map.insert("c_int".to_string(), UniformValue::Int(7));
+        let packed = pack_raw_uniforms(&map);
+        assert!((packed[0] - 2.5).abs() < 1e-6);
+        assert_eq!(
+            [packed[4], packed[5], packed[6]].map(f32::to_bits),
+            [1.0_f32, 2.0, 3.0].map(f32::to_bits)
+        );
+        assert!((packed[7] - 7.0).abs() < 1e-6);
     }
 }

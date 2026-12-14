@@ -169,7 +169,7 @@ impl Plan {
             let mat = &scene.materials[inst.material];
             if mat.transmission > 0.01 {
                 transmissive.push(idx);
-            } else if mat.blend {
+            } else if mat.is_blended() {
                 blend.push(idx);
             } else {
                 opaque.push(idx);
@@ -178,26 +178,38 @@ impl Plan {
         opaque.sort_unstable_by_key(|i| {
             let x = scene.instances[*i];
             let m = &scene.materials[x.material];
-            // Keep opaque shader, cull state, and actor geometries together while
+            // Keep opaque shader, cull state, render_order, and actor geometries together while
             // preserving adjacent (geometry, material) instance batching.
             (
+                scene.effective_render_order(*i),
                 m.unlit,
-                m.double_sided,
+                m.effective_cull_mode() as u8,
                 m.alpha_cutoff > 0.,
+                m.raw_shader,
                 x.geometry,
                 x.material,
             )
         });
-        let single_opaque_pair =
-            if blend.is_empty() && transmissive.is_empty() && !scene.instances.is_empty() {
-                let first = scene.instances[0];
-                let uniform = scene.instances[1..]
+        let allow_single = !scene.has_custom_instance_states()
+            && scene.environment.active_layer_mask == u32::MAX
+            && scene.environment.override_material.is_none();
+        let single_opaque_pair = if allow_single
+            && blend.is_empty()
+            && transmissive.is_empty()
+            && !scene.instances.is_empty()
+        {
+            let first = scene.instances[0];
+            let first_mat = &scene.materials[first.material];
+            let uniform = !first_mat.has_custom_pipeline_state()
+                && first_mat.raw_shader.is_none()
+                && first_mat.custom_shader.is_none()
+                && scene.instances[1..]
                     .iter()
                     .all(|inst| inst.geometry == first.geometry && inst.material == first.material);
-                uniform.then_some((first.geometry, first.material))
-            } else {
-                None
-            };
+            uniform.then_some((first.geometry, first.material))
+        } else {
+            None
+        };
         let single_models = if single_opaque_pair.is_some() {
             Vec::with_capacity(scene.instances.len())
         } else {
@@ -278,7 +290,7 @@ impl Plan {
             self.opaque.clear();
             for (idx, inst) in scene.instances.iter().enumerate() {
                 let mat = &scene.materials[inst.material];
-                if mat.transmission <= 0.01 && !mat.blend {
+                if mat.transmission <= 0.01 && !mat.is_blended() {
                     self.opaque.push(idx);
                 }
             }
@@ -286,21 +298,32 @@ impl Plan {
                 let x = scene.instances[*i];
                 let m = &scene.materials[x.material];
                 (
+                    scene.effective_render_order(*i),
                     m.unlit,
-                    m.double_sided,
+                    m.effective_cull_mode() as u8,
                     m.alpha_cutoff > 0.,
+                    m.raw_shader,
                     x.geometry,
                     x.material,
                 )
             });
+        }
+        if scene.has_custom_instance_states()
+            || scene.environment.active_layer_mask != u32::MAX
+            || scene.environment.override_material.is_some()
+        {
+            return;
         }
         let eligible_count = self
             .opaque
             .iter()
             .filter(|&&idx| {
                 let inst = scene.instances[idx];
+                let mat = &scene.materials[inst.material];
                 !excluded_geoms.get(inst.geometry).copied().unwrap_or(false)
-                    && scene.materials[inst.material].custom_shader.is_none()
+                    && mat.custom_shader.is_none()
+                    && mat.raw_shader.is_none()
+                    && !mat.has_custom_pipeline_state()
             })
             .count();
         if eligible_count < MEGA_BATCH_MIN_GEOMS {
@@ -325,7 +348,7 @@ impl Plan {
         for &idx in &self.opaque {
             let inst = scene.instances[idx];
             let mat = &scene.materials[inst.material];
-            if mat.custom_shader.is_some() {
+            if mat.custom_shader.is_some() || mat.has_custom_pipeline_state() {
                 continue;
             }
             if excluded_geoms.get(inst.geometry).copied().unwrap_or(false)
@@ -690,9 +713,16 @@ impl Plan {
         if projected_geoms.get(geom).copied().unwrap_or(false) {
             return false;
         }
+        if scene.has_custom_instance_states()
+            || scene.environment.active_layer_mask != u32::MAX
+            || scene.environment.override_material.is_some()
+        {
+            return false;
+        }
         let mat = &scene.materials[mat_idx];
         mat.unlit
-            && !mat.blend
+            && !mat.is_blended()
+            && !mat.has_custom_pipeline_state()
             && mat.emissive.iter().all(|&val| val == 0.)
             && (mat.double_sided || self.single_all_front == Some(true))
             && self.is_all_white(scene)
@@ -860,11 +890,17 @@ impl Plan {
         projected_geoms: &[bool],
         force_normals: bool,
     ) {
-        if !force_normals && let Some((geom, mat_idx)) = self.single_opaque_pair {
+        if !force_normals
+            && !scene.has_custom_instance_states()
+            && scene.environment.active_layer_mask == u32::MAX
+            && scene.environment.override_material.is_none()
+            && let Some((geom, mat_idx)) = self.single_opaque_pair
+        {
             let mat = &scene.materials[mat_idx];
             let not_projected = !projected_geoms.get(geom).copied().unwrap_or(false);
             if mat.unlit
-                && !mat.blend
+                && !mat.is_blended()
+                && !mat.has_custom_pipeline_state()
                 && not_projected
                 && mat.emissive.iter().all(|&val| val == 0.)
                 && self.is_all_white(scene)
@@ -876,10 +912,12 @@ impl Plan {
             }
         }
         let mode = if !force_normals
-            && scene
-                .materials
-                .iter()
-                .all(|mat| mat.unlit && mat.emissive.iter().all(|&val| val == 0.))
+            && scene.environment.override_material.is_none()
+            && scene.materials.iter().all(|mat| {
+                mat.unlit
+                    && !mat.has_custom_pipeline_state()
+                    && mat.emissive.iter().all(|&val| val == 0.)
+            })
             && self.is_all_white(scene)
         {
             Some(CompactMode::Mvp(gl_vp))
@@ -992,6 +1030,9 @@ impl Plan {
         compact_mode: Option<CompactMode>,
     ) {
         let planes = frustum_planes(vp);
+        let active_layer_mask = scene.environment.active_layer_mask;
+        let override_mat = scene.environment.override_material;
+        let has_inst_states = !scene.instance_states.is_empty();
         if self.transmissive.len() > 1 {
             let distance = |idx: usize| {
                 let inst = &scene.instances[idx];
@@ -999,8 +1040,13 @@ impl Plan {
                     .transform_point3(self.bounds[inst.geometry].center)
                     .distance_squared(eye)
             };
-            self.transmissive
-                .sort_unstable_by(|a, b| distance(*b).total_cmp(&distance(*a)).then(a.cmp(b)));
+            self.transmissive.sort_unstable_by(|a, b| {
+                scene
+                    .effective_render_order(*a)
+                    .cmp(&scene.effective_render_order(*b))
+                    .then_with(|| distance(*b).total_cmp(&distance(*a)))
+                    .then(a.cmp(b))
+            });
         }
         if self.blend.len() > 1 {
             let distance = |idx: usize| {
@@ -1009,8 +1055,13 @@ impl Plan {
                     .transform_point3(self.bounds[inst.geometry].center)
                     .distance_squared(eye)
             };
-            self.blend
-                .sort_unstable_by(|a, b| distance(*b).total_cmp(&distance(*a)).then(a.cmp(b)));
+            self.blend.sort_unstable_by(|a, b| {
+                scene
+                    .effective_render_order(*a)
+                    .cmp(&scene.effective_render_order(*b))
+                    .then_with(|| distance(*b).total_cmp(&distance(*a)))
+                    .then(a.cmp(b))
+            });
         }
         self.batches.clear();
         self.mega_draws.clear();
@@ -1061,17 +1112,26 @@ impl Plan {
                 _ => self.blend.len(),
             };
             let mut last_skipped = false;
+            let mut last_render_order = 0i32;
             for pos in 0..len {
                 let idx = match phase {
                     0 => self.opaque[pos],
                     1 => self.transmissive[pos],
                     _ => self.blend[pos],
                 };
+                if has_inst_states || active_layer_mask != u32::MAX {
+                    let st = scene.instance_state(idx);
+                    if !st.visible || (st.layer_mask & active_layer_mask) == 0 {
+                        continue;
+                    }
+                }
                 let inst = scene.instances[idx];
                 if !visible(self.bounds[inst.geometry], inst.transform, &planes) {
                     continue;
                 }
-                let mat = &scene.materials[inst.material];
+                let mat_idx = override_mat.unwrap_or(inst.material);
+                let mat = &scene.materials[mat_idx];
+                let render_order = scene.effective_render_order(idx);
                 let lit = !mat.unlit;
                 self.has_lit |= lit;
                 let (skipped, front, base) = if let Some(mode) = active_compact {
@@ -1120,10 +1180,13 @@ impl Plan {
                             ax.dot(ay.cross(az)) > 0.
                         };
                         let skip = allow_skip
+                            && !mat.has_custom_pipeline_state()
+                            && mat.custom_shader.is_none()
+                            && mat.raw_shader.is_none()
                             && projected_geoms.get(inst.geometry).copied().unwrap_or(false)
                             && mat.emissive.iter().all(|&val| val == 0.)
                             && if mat.double_sided {
-                                !mat.blend && mat.alpha_cutoff == 0.
+                                !mat.is_blended() && mat.alpha_cutoff == 0.
                             } else {
                                 front
                             };
@@ -1147,21 +1210,23 @@ impl Plan {
                 if self.batches.len() > phase_start
                     && let Some(last) = self.batches.last_mut()
                     && last.geometry == inst.geometry
-                    && last.material == inst.material
+                    && last.material == mat_idx
                     && phase == 0
-                    && !mat.blend
+                    && !mat.is_blended()
                     && last_skipped == skipped
+                    && last_render_order == render_order
                 {
                     last.front &= front;
                     last.range.end += 1;
                 } else {
                     self.batches.push(Batch {
                         geometry: inst.geometry,
-                        material: inst.material,
+                        material: mat_idx,
                         range: if skipped { 0..1 } else { base..base + 1 },
                         front,
                     });
                     last_skipped = skipped;
+                    last_render_order = render_order;
                 }
             }
         }

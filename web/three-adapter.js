@@ -237,6 +237,493 @@ function clamp(v, lo, hi) {
   return Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : lo;
 }
 
+function clampI32(v) {
+  if (!Number.isFinite(v)) return 0;
+  const t = Math.trunc(v);
+  if (t > 2147483647) return 2147483647;
+  if (t < -2147483648) return -2147483648;
+  return t;
+}
+
+function finiteOr(v, fallback) {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function readRgb(val, fallback) {
+  if (!val) return fallback;
+  if (Array.isArray(val) || ArrayBuffer.isView(val)) {
+    if (val.length >= 3) {
+      return [
+        Math.max(0, finiteOr(val[0], fallback[0])),
+        Math.max(0, finiteOr(val[1], fallback[1])),
+        Math.max(0, finiteOr(val[2], fallback[2])),
+      ];
+    }
+    return fallback;
+  }
+  if (typeof val === 'object' && ('r' in val || 'g' in val || 'b' in val)) {
+    return [
+      Math.max(0, finiteOr(val.r, fallback[0])),
+      Math.max(0, finiteOr(val.g, fallback[1])),
+      Math.max(0, finiteOr(val.b, fallback[2])),
+    ];
+  }
+  return fallback;
+}
+
+function threeCullMode(side) {
+  if (side === 1) return 'front';
+  if (side === 2) return 'none';
+  return 'back';
+}
+
+function threeBlendFactor(code, fallback) {
+  switch (code) {
+    case 200: case 0: return 'zero';
+    case 201: case 1: return 'one';
+    case 202: case 0x0300: return 'src_color';
+    case 203: case 0x0301: return 'one_minus_src_color';
+    case 204: case 0x0302: return 'src_alpha';
+    case 205: case 0x0303: return 'one_minus_src_alpha';
+    case 206: case 0x0304: return 'dst_alpha';
+    case 207: case 0x0305: return 'one_minus_dst_alpha';
+    case 208: case 0x0306: return 'dst_color';
+    case 209: case 0x0307: return 'one_minus_dst_color';
+    case 210: case 0x0308: return 'src_alpha';
+    default: return fallback;
+  }
+}
+
+function threeBlendOp(code, fallback) {
+  switch (code) {
+    case 100: case 0x8006: return 'add';
+    case 101: case 0x800a: return 'subtract';
+    case 102: case 0x800b: return 'reverse_subtract';
+    case 103: case 0x8007: return 'min';
+    case 104: case 0x8008: return 'max';
+    default: return fallback;
+  }
+}
+
+function threeBlendMode(source) {
+  const blending = source.blending;
+  if (blending === 0) return 'opaque';
+  if (blending === 2) return 'additive';
+  if (blending === 3) {
+    return {
+      custom: {
+        src_rgb: 'zero',
+        dst_rgb: 'one_minus_src_color',
+        op_rgb: 'add',
+        src_alpha: 'zero',
+        dst_alpha: 'one',
+        op_alpha: 'add',
+      },
+    };
+  }
+  if (blending === 4) return 'multiply';
+  if (blending === 5) {
+    const srcRgb = threeBlendFactor(source.blendSrc, 'src_alpha');
+    const dstRgb = threeBlendFactor(source.blendDst, 'one_minus_src_alpha');
+    const opRgb = threeBlendOp(source.blendEquation, 'add');
+    const srcAlpha = source.blendSrcAlpha != null
+      ? threeBlendFactor(source.blendSrcAlpha, srcRgb)
+      : srcRgb;
+    const dstAlpha = source.blendDstAlpha != null
+      ? threeBlendFactor(source.blendDstAlpha, dstRgb)
+      : dstRgb;
+    const opAlpha = source.blendEquationAlpha != null
+      ? threeBlendOp(source.blendEquationAlpha, opRgb)
+      : opRgb;
+    return {
+      custom: {
+        src_rgb: srcRgb,
+        dst_rgb: dstRgb,
+        op_rgb: opRgb,
+        src_alpha: srcAlpha,
+        dst_alpha: dstAlpha,
+        op_alpha: opAlpha,
+      },
+    };
+  }
+  if (!source.transparent) return 'opaque';
+  return source.premultipliedAlpha ? 'premultiplied_alpha' : 'alpha';
+}
+
+function threeDepthFunc(code) {
+  switch (code) {
+    case 0: case 0x0200: return 'never';
+    case 1: case 0x0207: return 'always';
+    case 2: case 0x0201: return 'less';
+    case 3: case 0x0203: return 'less_equal';
+    case 4: case 0x0202: return 'equal';
+    case 5: case 0x0206: return 'greater_equal';
+    case 6: case 0x0204: return 'greater';
+    case 7: case 0x0205: return 'not_equal';
+    default: return 'less_equal';
+  }
+}
+
+function extractMToon(source) {
+  const ud = source?.userData;
+  const vrm = ud?.vrmMaterialProperties || null;
+  const ext = ud?.gltfExtensions?.VRMC_materials_mtoon || null;
+  const direct = Boolean(
+    source?.isMToonMaterial ||
+    source?.shadeColorFactor !== undefined ||
+    source?.shadingShiftFactor !== undefined ||
+    source?.shadingToonyFactor !== undefined ||
+    source?.parametricRimColorFactor !== undefined ||
+    source?.parametricRimFresnelPowerFactor !== undefined ||
+    source?.parametricRimLiftFactor !== undefined ||
+    source?.outlineWidthFactor !== undefined,
+  );
+  if (!vrm && !ext && !direct) return null;
+  const vp = vrm?.vectorProperties;
+  const fp = vrm?.floatProperties;
+  const pick = (...vals) => {
+    for (const v of vals) {
+      if (v !== undefined && v !== null) return v;
+    }
+    return undefined;
+  };
+  const shadeColor = readRgb(
+    pick(source.shadeColorFactor, vrm?.shadeColorFactor, ext?.shadeColorFactor, vp?._ShadeColor),
+    [0.55, 0.50, 0.62],
+  );
+  const shadingShift = clamp(
+    finiteOr(pick(source.shadingShiftFactor, vrm?.shadingShiftFactor, ext?.shadingShiftFactor, fp?._ShadeShift), 0),
+    -1, 1,
+  );
+  const shadingToony = clamp(
+    finiteOr(pick(source.shadingToonyFactor, vrm?.shadingToonyFactor, ext?.shadingToonyFactor, fp?._ShadeToony), 0.9),
+    0, 1,
+  );
+  const rimColor = readRgb(
+    pick(source.parametricRimColorFactor, vrm?.parametricRimColorFactor, ext?.parametricRimColorFactor, vp?._RimColor),
+    [0, 0, 0],
+  );
+  const rimFresnelPower = Math.max(
+    0,
+    finiteOr(
+      pick(source.parametricRimFresnelPowerFactor, vrm?.parametricRimFresnelPowerFactor, ext?.parametricRimFresnelPowerFactor, fp?._RimFresnelPower),
+      5,
+    ),
+  );
+  const rimLift = finiteOr(
+    pick(source.parametricRimLiftFactor, vrm?.parametricRimLiftFactor, ext?.parametricRimLiftFactor, fp?._RimLift),
+    0,
+  );
+  const matcapFactor = readRgb(
+    pick(source.matcapFactor, vrm?.matcapFactor, vrm?.matcapColorFactor, ext?.matcapFactor),
+    [1, 1, 1],
+  );
+  const outlineWidth = Math.max(
+    0,
+    finiteOr(pick(source.outlineWidthFactor, vrm?.outlineWidthFactor, ext?.outlineWidthFactor, fp?._OutlineWidth), 0),
+  );
+  const outlineColor = readRgb(
+    pick(source.outlineColorFactor, source.outlineColor, vrm?.outlineColorFactor, vrm?.outlineColor, ext?.outlineColorFactor, vp?._OutlineColor),
+    [0, 0, 0],
+  );
+  return {
+    shade_color: shadeColor,
+    shading_shift: shadingShift,
+    shading_toony: shadingToony,
+    rim_color: rimColor,
+    rim_fresnel_power: rimFresnelPower,
+    rim_lift: rimLift,
+    matcap_factor: matcapFactor,
+    outline_width: outlineWidth,
+    outline_color: outlineColor,
+  };
+}
+
+const F32_TMP = new Float32Array(1);
+const U32_TMP = new Uint32Array(F32_TMP.buffer);
+
+function float32ToFloat16(val) {
+  if (!Number.isFinite(val)) return 0;
+  F32_TMP[0] = val;
+  const x = U32_TMP[0];
+  const sign = (x >>> 16) & 0x8000;
+  const exp = ((x >>> 23) & 0xff) - 127 + 15;
+  const frac = x & 0x007fffff;
+  if (exp <= 0) {
+    if (exp < -10) return sign;
+    const sub = (frac | 0x00800000) >>> (1 - exp);
+    return sign | ((sub + 0x00001000) >>> 13);
+  }
+  if (exp >= 31) return sign | 0x7bff;
+  const body = Math.min(0x7bff, (exp << 10) + ((frac + 0x00001000) >>> 13));
+  return sign | body;
+}
+
+function packTexture3D(tex) {
+  const img = tex?.image;
+  const width = img?.width, height = img?.height, depth = img?.depth;
+  const raw = img?.data;
+  if (![width, height, depth].every(n => Number.isInteger(n) && n >= 1 && n <= 256) || !raw) {
+    throw Error('3D texture unavailable or dimensions outside 1..256.');
+  }
+  const texels = width * height * depth;
+  if ((raw instanceof Uint8Array || raw instanceof Uint8ClampedArray) && raw.length === texels * 4) {
+    const copy = new Uint8Array(raw.length);
+    copy.set(raw);
+    return { width, height, depth, format: 'rgba8_unorm', data: copy };
+  }
+  if (raw instanceof Uint16Array && raw.length === texels * 4) {
+    const copy = new Uint8Array(raw.byteLength);
+    copy.set(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+    return { width, height, depth, format: 'rgba16_float', data: copy };
+  }
+  if (raw instanceof Float32Array && raw.length === texels * 2) {
+    const copy = new Uint8Array(raw.byteLength);
+    copy.set(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+    return { width, height, depth, format: 'rg32_float', data: copy };
+  }
+  if (raw instanceof Float32Array && raw.length === texels * 4) {
+    const half = new Uint16Array(raw.length);
+    for (let i = 0; i < raw.length; i++) half[i] = float32ToFloat16(raw[i]);
+    return {
+      width,
+      height,
+      depth,
+      format: 'rgba16_float',
+      data: new Uint8Array(half.buffer),
+    };
+  }
+  throw Error('Unsupported 3D texture format or byte length.');
+}
+
+const STANDARD_VERTEX_ATTRS = new Set([
+  'position', 'normal', 'uv', 'uv1', 'color', 'skinIndex', 'skinWeight', 'tangent',
+]);
+
+function extractCustomAttrs(geom, sourceIndices, geomId, outEntries, warn) {
+  const attrs = geom?.attributes;
+  if (!attrs) return [];
+  const names = [];
+  let overflow = false;
+  const vCount = sourceIndices.length;
+  for (const name of Object.keys(attrs)) {
+    if (STANDARD_VERTEX_ATTRS.has(name)) continue;
+    if (!name || name.length > 64) continue;
+    const a = attrs[name];
+    if (!a || typeof a.getX !== 'function' || !a.count) continue;
+    if (names.length >= 3) {
+      overflow = true;
+      continue;
+    }
+    const slot = names.length;
+    names.push(name);
+    const data = new Float32Array(vCount * 4);
+    const itemSize = a.itemSize || 1;
+    for (let i = 0; i < vCount; i++) {
+      const j = sourceIndices[i];
+      const o = i * 4;
+      const x = a.getX(j);
+      const y = itemSize >= 2 ? a.getY(j) : 0;
+      const z = itemSize >= 3 ? a.getZ(j) : 0;
+      const w = itemSize >= 4 ? a.getW(j) : 0;
+      data[o] = Number.isFinite(x) ? x : 0;
+      data[o + 1] = Number.isFinite(y) ? y : 0;
+      data[o + 2] = Number.isFinite(z) ? z : 0;
+      data[o + 3] = Number.isFinite(w) ? w : 0;
+    }
+    outEntries.push({ geomId, slot, name, data });
+  }
+  if (overflow) {
+    warn('At most 3 custom vertex attributes are supported per geometry; extra attributes were ignored.');
+  }
+  return names;
+}
+
+const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function parseGlslUniformKinds(glslVs, glslFs) {
+  const kinds = new Map();
+  const src = `${glslVs}\n${glslFs}`;
+  const re = /\buniform\s+(?:(?:highp|mediump|lowp)\s+)?(int|bool|float|vec2|vec3|vec4|mat4)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(\[)?/g;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    const [, glslType, name, bracket] = m;
+    kinds.set(name, bracket ? `${glslType}_array` : glslType);
+  }
+  return kinds;
+}
+
+function convertUniformValue(name, entry, glslKinds, warn) {
+  if (!entry || entry.value === null || entry.value === undefined) return null;
+  const val = entry.value;
+  if (val.isTexture || val.isData3DTexture || val.isCubeTexture) return null;
+  const declared = glslKinds?.get(name);
+  if (typeof val === 'boolean') {
+    return { type: 'int', value: val ? 1 : 0 };
+  }
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) {
+      warn(`Skipped non-finite shader uniform "${name}".`);
+      return null;
+    }
+    if (entry.type === 'i' || declared === 'int' || declared === 'bool') {
+      return { type: 'int', value: clampI32(val) };
+    }
+    return { type: 'float', value: val };
+  }
+  if (val.isVector2) {
+    const arr = [val.x, val.y];
+    if (!arr.every(Number.isFinite)) return null;
+    return { type: 'vec2', value: arr };
+  }
+  if (val.isVector3) {
+    const arr = [val.x, val.y, val.z];
+    if (!arr.every(Number.isFinite)) return null;
+    return { type: 'vec3', value: arr };
+  }
+  if (val.isColor) {
+    const arr = [val.r, val.g, val.b];
+    if (!arr.every(Number.isFinite)) return null;
+    return { type: 'vec3', value: arr };
+  }
+  if (val.isVector4 || val.isQuaternion) {
+    const arr = [val.x, val.y, val.z, val.w];
+    if (!arr.every(Number.isFinite)) return null;
+    return { type: 'vec4', value: arr };
+  }
+  if (val.isMatrix4 && val.elements && val.elements.length >= 16) {
+    const e = val.elements;
+    for (let i = 0; i < 16; i++) {
+      if (!Number.isFinite(e[i])) return null;
+    }
+    return {
+      type: 'mat4',
+      value: [
+        [e[0], e[1], e[2], e[3]],
+        [e[4], e[5], e[6], e[7]],
+        [e[8], e[9], e[10], e[11]],
+        [e[12], e[13], e[14], e[15]],
+      ],
+    };
+  }
+  if (Array.isArray(val) || ArrayBuffer.isView(val)) {
+    const len = val.length;
+    if (!len) return null;
+    if (Array.isArray(val) && typeof val[0] === 'object' && val[0] !== null) {
+      const limit = Math.min(len, 64);
+      if (len > 64) warn(`Shader uniform "${name}" exceeded 64 vec4 entries and was truncated.`);
+      const out = [];
+      for (let i = 0; i < limit; i++) {
+        const el = val[i];
+        let v;
+        if (el?.isVector4 || el?.isQuaternion) v = [el.x, el.y, el.z, el.w];
+        else if (el?.isVector3) v = [el.x, el.y, el.z, 0];
+        else if (el?.isColor) v = [el.r, el.g, el.b, 1];
+        else if (Array.isArray(el) && el.length >= 4) v = [el[0], el[1], el[2], el[3]];
+        else return null;
+        if (!v.every(Number.isFinite)) return null;
+        out.push(v);
+      }
+      return { type: 'vec4_array', value: out };
+    }
+    if (declared === 'vec4_array' && len % 4 === 0) {
+      const vecCount = Math.min(len / 4, 64);
+      const out = [];
+      for (let i = 0; i < vecCount; i++) {
+        const o = i * 4;
+        const v = [val[o], val[o + 1], val[o + 2], val[o + 3]];
+        if (!v.every(Number.isFinite)) return null;
+        out.push(v);
+      }
+      return { type: 'vec4_array', value: out };
+    }
+    if (Array.isArray(val)) {
+      if (len === 2 && declared === 'vec2' && Number.isFinite(val[0]) && Number.isFinite(val[1])) {
+        return { type: 'vec2', value: [val[0], val[1]] };
+      }
+      if (len === 3 && declared === 'vec3' && val.every(Number.isFinite)) {
+        return { type: 'vec3', value: [val[0], val[1], val[2]] };
+      }
+      if (len === 4 && declared === 'vec4' && val.every(Number.isFinite)) {
+        return { type: 'vec4', value: [val[0], val[1], val[2], val[3]] };
+      }
+    }
+    const limit = Math.min(len, 256);
+    if (len > 256) warn(`Shader uniform "${name}" exceeded 256 float entries and was truncated.`);
+    const out = new Array(limit);
+    for (let i = 0; i < limit; i++) {
+      const x = val[i];
+      if (!Number.isFinite(x)) return null;
+      out[i] = x;
+    }
+    return { type: 'float_array', value: out };
+  }
+  return null;
+}
+
+function extractShaderUniforms(uniformsObj, glslKinds, warn) {
+  const out = {};
+  if (!uniformsObj || typeof uniformsObj !== 'object') return out;
+  for (const name of Object.keys(uniformsObj)) {
+    if (!name || name.length > 64 || !IDENT_RE.test(name)) continue;
+    const converted = convertUniformValue(name, uniformsObj[name], glslKinds, warn);
+    if (converted !== null) out[name] = converted;
+  }
+  return out;
+}
+
+function extractShaderTextures(uniformsObj, images, registerTexture3D, warn) {
+  const out = {};
+  if (!uniformsObj || typeof uniformsObj !== 'object') return out;
+  let count = 0;
+  for (const name of Object.keys(uniformsObj)) {
+    if (!name || name.length > 64 || !IDENT_RE.test(name)) continue;
+    const val = uniformsObj[name]?.value;
+    if (!val || typeof val !== 'object') continue;
+    const explicit = val.userData?.komyoBinding;
+    if (explicit) {
+      if (count >= 8) {
+        warn('Raw shader exceeded 8 texture bindings; extra textures were ignored.');
+        continue;
+      }
+      if (explicit === 'scene_color' || explicit === 'scene_depth') {
+        out[name] = { kind: explicit };
+        count++;
+        continue;
+      }
+      if (typeof explicit === 'object' && typeof explicit.kind === 'string') {
+        out[name] = explicit;
+        count++;
+        continue;
+      }
+    }
+    if (val.isData3DTexture) {
+      if (count >= 8) {
+        warn('Raw shader exceeded 8 texture bindings; extra textures were ignored.');
+        continue;
+      }
+      const idx = registerTexture3D(val);
+      if (idx !== null) {
+        out[name] = { kind: 'scene3_d', index: idx };
+        count++;
+      }
+      continue;
+    }
+    if (val.isTexture && !val.isCubeTexture) {
+      if (count >= 8) {
+        warn('Raw shader exceeded 8 texture bindings; extra textures were ignored.');
+        continue;
+      }
+      const ref = images.reference(val);
+      if (ref) {
+        out[name] = { kind: 'scene2_d', index: ref.texture };
+        count++;
+      }
+    }
+  }
+  return out;
+}
+
 function unitDir(from, to) {
   const dx = (to ? to[12] : 0) - from[12];
   const dy = (to ? to[13] : 0) - from[13];
@@ -245,18 +732,31 @@ function unitDir(from, to) {
   return len > 1e-6 ? [dx / len, dy / len, dz / len] : [0, -1, 0];
 }
 
-function materials(description, images, warn, canPhysical) {
+function materials(description, images, warn, canPhysical, rawShaders) {
   // Material identity is intentional. Equal factors do not imply shared edits.
   const handles = new Map();
-  return function material(source, tint, i) {
+  return function material(source, tint, i, meshCtx) {
     const r = tint?.getX(i) ?? 1, g = tint?.getY(i) ?? 1, b = tint?.getZ(i) ?? 1;
-    const key = tint ? [r, g, b].join(',') : '';
+    const depthMat = meshCtx?.customDepthMaterial || source.customDepthMaterial || null;
+    const rawSlot = (rawShaders && source.isShaderMaterial)
+      ? rawShaders.register(source, meshCtx)
+      : null;
+    const depthSlot = (rawShaders && depthMat?.isShaderMaterial)
+      ? rawShaders.register(depthMat, meshCtx)
+      : null;
+    const tintKey = tint ? [r, g, b].join(',') : '';
+    const key = depthSlot !== null ? `${tintKey}#d${depthSlot}` : tintKey;
     if (!handles.has(source)) handles.set(source, new Map());
     const variants = handles.get(source);
     if (variants.has(key)) return variants.get(key);
-    if (Object.hasOwn(source, 'onBeforeCompile') || source.isShaderMaterial || source.isNodeMaterial) {
+    const mtoon = extractMToon(source);
+    if (source.isShaderMaterial) {
+      if (!rawShaders) {
+        warn('Custom shader hooks and node materials are skipped. Only standard material fields are read.');
+      }
+    } else if (Object.hasOwn(source, 'onBeforeCompile') || source.isNodeMaterial) {
       warn('Custom shader hooks and node materials are skipped. Only standard material fields are read.');
-    } else if (!source.isMeshStandardMaterial && !source.isMeshBasicMaterial) {
+    } else if (!source.isMeshStandardMaterial && !source.isMeshBasicMaterial && !mtoon) {
       warn('Non-standard materials are approximated with metallic/roughness shading.');
     }
     const occTex = source.aoMap || source.occlusionMap || null;
@@ -268,7 +768,6 @@ function materials(description, images, warn, canPhysical) {
     } else if (source.displacementMap || source.bumpMap) {
       warn('Displacement and bump maps are ignored.');
     }
-    if (source.side === 1) warn('Back-side-only materials are rendered double sided.');
     if (source.normalScale && source.normalScale.x !== source.normalScale.y) {
       warn('The X normal scale is applied to both axes.');
     }
@@ -289,6 +788,9 @@ function materials(description, images, warn, canPhysical) {
     }
     const emissiveMap = images.reference(source.emissiveMap);
     const color = source.color, intensity = source.emissiveIntensity ?? 1;
+    const cullMode = threeCullMode(source.side);
+    const blendMode = threeBlendMode(source);
+    const isBlended = blendMode !== 'opaque';
     const record = {
       name: source.name || '',
       base_color: [(color?.r ?? 1) * r, (color?.g ?? 1) * g, (color?.b ?? 1) * b, source.opacity ?? 1],
@@ -301,10 +803,27 @@ function materials(description, images, warn, canPhysical) {
       emissive_map: emissiveMap,
       normal_scale: source.normalScale?.x ?? 1,
       alpha_cutoff: source.alphaTest || 0,
-      blend: Boolean(source.transparent),
-      double_sided: source.side === 2 || source.side === 1,
+      blend: isBlended,
+      double_sided: source.side === 2,
       unlit: Boolean(source.isMeshBasicMaterial),
+      cull_mode: cullMode,
+      blend_mode: blendMode,
+      depth_test: typeof source.depthTest === 'boolean' ? source.depthTest : true,
+      depth_func: threeDepthFunc(source.depthFunc),
+      render_order: Number.isFinite(source.renderOrder) ? clampI32(source.renderOrder) : 0,
     };
+    if (typeof source.depthWrite === 'boolean' && (isBlended || source.depthWrite === false)) {
+      record.depth_write = source.depthWrite;
+    }
+    if (source.polygonOffset) {
+      record.polygon_offset = [
+        finiteOr(source.polygonOffsetFactor, 0),
+        finiteOr(source.polygonOffsetUnits, 0),
+      ];
+    }
+    if (rawSlot !== null) record.raw_shader = rawSlot;
+    if (depthSlot !== null) record.custom_depth_shader = depthSlot;
+    if (mtoon) record.mtoon = mtoon;
     if (canPhysical) {
       if (occTex) {
         const occRef = images.reference(occTex);
@@ -615,17 +1134,117 @@ function packPointsObject(obj, scratch) {
   return out;
 }
 
-export function importThree(viewer, scene) {
+export function importThree(viewer, scene, options) {
   const warnings = new Set(), warn = message => warnings.add(message);
   const canEnv = typeof viewer.setEnvironment === 'function';
   const canPhysical = typeof viewer.setMaterialPhysical === 'function';
   const canLines = typeof viewer.setLineBatch === 'function';
   const canSprites = typeof viewer.setSpriteBatch === 'function';
   const canGpuMorph = typeof viewer.setMorphTargets === 'function' && typeof viewer.setMorphWeights === 'function';
+  const canRawShader = typeof viewer.setRawShader === 'function';
+  const canRawShaderUniforms = typeof viewer.setRawShaderUniforms === 'function';
+  const canTexture3D = typeof viewer.uploadTexture3D === 'function';
+  const canCustomAttr = typeof viewer.setGeometryCustomAttr === 'function';
+  const canLayerMask = typeof viewer.setActiveLayerMask === 'function';
+  const canInstanceState = typeof viewer.setInstanceState === 'function';
+  let activeCamera = options?.isCamera ? options : (options?.camera?.isCamera ? options.camera : null);
   const description = { geometries: [], materials: [], textures: [], instances: [] };
   const images = maps(description, warn);
-  const material = materials(description, images, warn, canPhysical);
+  const textures3dMap = new Map();
+  const textures3dEntries = [];
+  function registerTexture3D(tex3d) {
+    if (!tex3d) return null;
+    if (textures3dMap.has(tex3d)) return textures3dMap.get(tex3d);
+    let packed;
+    try { packed = packTexture3D(tex3d); }
+    catch (error) {
+      warn('Skipped 3D texture. ' + error.message);
+      textures3dMap.set(tex3d, null);
+      return null;
+    }
+    const index = textures3dEntries.length;
+    textures3dEntries.push({ index, ...packed });
+    textures3dMap.set(tex3d, index);
+    return index;
+  }
+  const rawShaderBySource = new Map();
+  const rawShaderEntries = [];
+  const rawShaders = canRawShader ? {
+    register(source, meshCtx) {
+      let entry = rawShaderBySource.get(source);
+      if (entry) {
+        if (meshCtx?.supportsSkinning) entry.desc.supports_skinning = true;
+        if (meshCtx?.supportsMorph) entry.desc.supports_morph = true;
+        if (meshCtx?.customAttrs?.length) {
+          for (const attrName of meshCtx.customAttrs) {
+            if (!entry.desc.custom_attrs.includes(attrName) && entry.desc.custom_attrs.length < 3) {
+              entry.desc.custom_attrs.push(attrName);
+            }
+          }
+        }
+        return entry.slot;
+      }
+      if (rawShaderEntries.length >= 128) {
+        warn('Scene exceeds 128 raw shader slots; extra ShaderMaterials were skipped.');
+        return null;
+      }
+      const glslVs = typeof source.vertexShader === 'string' ? source.vertexShader : '';
+      const glslFs = typeof source.fragmentShader === 'string' ? source.fragmentShader : '';
+      if (!glslVs.trim() || !glslFs.trim()) {
+        warn('Skipped ShaderMaterial with empty vertex or fragment shader source.');
+        return null;
+      }
+      const slot = rawShaderEntries.length;
+      const glslKinds = parseGlslUniformKinds(glslVs, glslFs);
+      const uniforms = extractShaderUniforms(source.uniforms, glslKinds, warn);
+      const textures = extractShaderTextures(source.uniforms, images, registerTexture3D, warn);
+      const customAttrs = meshCtx?.customAttrs ? meshCtx.customAttrs.slice(0, 3) : [];
+      const desc = {
+        name: source.name || `shader_${slot}`,
+        glsl_vs: glslVs,
+        glsl_fs: glslFs,
+        uniforms,
+        textures,
+        custom_attrs: customAttrs,
+        supports_skinning: Boolean(meshCtx?.supportsSkinning),
+        supports_morph: Boolean(meshCtx?.supportsMorph),
+      };
+      if (typeof source.userData?.wgsl === 'string' && source.userData.wgsl.trim().length > 0) {
+        desc.wgsl = source.userData.wgsl;
+      }
+      entry = {
+        slot,
+        source,
+        glslKinds,
+        desc,
+        lastUniformsJson: JSON.stringify(uniforms),
+      };
+      rawShaderBySource.set(source, entry);
+      rawShaderEntries.push(entry);
+      return slot;
+    },
+  } : null;
+  const material = materials(description, images, warn, canPhysical, rawShaders);
   const geometry = new Map(), parts = [];
+  const geomCustomAttrNames = new Map();
+  const customAttrEntries = [];
+  const instanceLayerMasks = [];
+  let hasCustomLayers = Boolean(
+    activeCamera?.layers && typeof activeCamera.layers.mask === 'number' &&
+    (activeCamera.layers.mask >>> 0) !== 1,
+  );
+  function pushInstance(geomId, matId, mesh) {
+    const inst = { geometry: geomId, material: matId };
+    const rawMask = mesh?.layers && typeof mesh.layers.mask === 'number'
+      ? (mesh.layers.mask >>> 0)
+      : null;
+    if (rawMask !== null && rawMask !== 1) hasCustomLayers = true;
+    instanceLayerMasks.push(rawMask);
+    if (Number.isFinite(mesh?.renderOrder) && Math.trunc(mesh.renderOrder) !== 0) {
+      inst.render_order = clampI32(mesh.renderOrder);
+    }
+    description.instances.push(inst);
+  }
   const simpleMeshes = [], simpleOffsets = [];
   const instancedMeshes = [], instancedOffsets = [], instancedCounts = [];
   const batchedMeshes = [];
@@ -696,6 +1315,15 @@ export function importThree(viewer, scene) {
   }
 
   scene.traverseVisible(mesh => {
+    if (mesh.isCamera) {
+      if (!activeCamera) {
+        activeCamera = mesh;
+        if (mesh.layers && typeof mesh.layers.mask === 'number' && (mesh.layers.mask >>> 0) !== 1) {
+          hasCustomLayers = true;
+        }
+      }
+      return;
+    }
     if (mesh.isLight) {
       if (!canEnv) {
         warn('Scene lights are replaced by the viewer studio.');
@@ -804,10 +1432,10 @@ export function importThree(viewer, scene) {
         getY: idx => colorData[idx * 4 + 1],
         getZ: idx => colorData[idx * 4 + 2],
       } : null;
-      const sharedMatId = colorTint ? null : material(matSource);
       const localGeomIds = new Map();
       const activeIds = [];
       const baseOffset = description.instances.length * 16;
+      const sharedMatByGeom = new Map();
       for (let instId = 0; instId < instInfo.length; instId++) {
         const info = instInfo[instId];
         if (!info || !info.active || !info.visible) continue;
@@ -828,11 +1456,30 @@ export function importThree(viewer, scene) {
             vertex_count: part.source.length,
             index_count: length,
           }) - 1;
+          if (canCustomAttr || canRawShader) {
+            const customNames = extractCustomAttrs(g, part.source, mappedGeomId, customAttrEntries, warn);
+            geomCustomAttrNames.set(mappedGeomId, customNames);
+          }
           localGeomIds.set(gIdx, mappedGeomId);
         }
         if (description.instances.length + 1 > 1_000_000) throw Error('Too many instances.');
-        const matId = sharedMatId !== null ? sharedMatId : material(matSource, colorTint, instId);
-        description.instances.push({ geometry: mappedGeomId, material: matId });
+        const meshCtx = {
+          customAttrs: geomCustomAttrNames.get(mappedGeomId) || [],
+          supportsSkinning: false,
+          supportsMorph: false,
+          customDepthMaterial: mesh.customDepthMaterial || null,
+        };
+        let matId;
+        if (colorTint) {
+          matId = material(matSource, colorTint, instId, meshCtx);
+        } else {
+          matId = sharedMatByGeom.get(mappedGeomId);
+          if (matId === undefined) {
+            matId = material(matSource, null, 0, meshCtx);
+            sharedMatByGeom.set(mappedGeomId, matId);
+          }
+        }
+        pushInstance(mappedGeomId, matId, mesh);
         activeIds.push(instId);
       }
       if (activeIds.length > 0) {
@@ -910,6 +1557,10 @@ export function importThree(viewer, scene) {
           vertex_count: part.source.length, index_count: length,
         }) - 1;
         variants.set(key, gId);
+        if (canCustomAttr || canRawShader) {
+          const customNames = extractCustomAttrs(g, part.source, gId, customAttrEntries, warn);
+          geomCustomAttrNames.set(gId, customNames);
+        }
         if (useGpuMorph) {
           const targetCount = morphPosAttrs.length;
           const vCount = part.source.length;
@@ -957,13 +1608,28 @@ export function importThree(viewer, scene) {
         simpleOffsets.push(offset);
       }
       const id = variants.get(key);
-      const shared = mesh.instanceColor ? null : material(m);
+      const meshCtx = {
+        customAttrs: geomCustomAttrNames.get(id) || [],
+        supportsSkinning: Boolean(mesh.isSkinnedMesh || (attr.skinIndex && attr.skinWeight)),
+        supportsMorph: Boolean(morphPosAttrs && morphPosAttrs.length > 0),
+        customDepthMaterial: mesh.customDepthMaterial || null,
+      };
+      const shared = mesh.instanceColor ? null : material(m, null, 0, meshCtx);
       for (let i = 0; i < count; i++) {
-        description.instances.push({ geometry: id, material: shared ?? material(m, mesh.instanceColor, i) });
+        const matId = shared ?? material(m, mesh.instanceColor, i, meshCtx);
+        pushInstance(id, matId, mesh);
       }
     }
   });
 
+  if (hasCustomLayers) {
+    for (let i = 0; i < description.instances.length; i++) {
+      const mask = instanceLayerMasks[i];
+      if (mask !== null && mask !== undefined) {
+        description.instances[i].layer_mask = mask;
+      }
+    }
+  }
   const hasOverlays = lineObjects.length > 0 || spriteEntries.length > 0 || pointsEntries.length > 0;
   if (!description.instances.length) {
     if (!hasOverlays) throw Error('No visible triangles in the scene.');
@@ -1040,7 +1706,9 @@ export function importThree(viewer, scene) {
       if (typeof nodes[k].quaternion?._x !== 'number') hasPrivateQuat = false;
       if (k > 0 && nodeParents[k] >= 0) hasChild[nodeParents[k]] = 1;
     }
-    if (instancedCount === 0 && batchedCount === 0 && gpuMorphCount === 0 && !hasOverlays && simpleCount === nodeCount - 1 && hasPrivateQuat) {
+    if (instancedCount === 0 && batchedCount === 0 && gpuMorphCount === 0 &&
+        rawShaderEntries.length === 0 && !(canLayerMask && activeCamera) &&
+        !hasOverlays && simpleCount === nodeCount - 1 && hasPrivateQuat) {
       isFlatDirect = true;
       for (let i = 0; i < simpleCount; i++) {
         if (simpleMeshes[i] !== nodes[i + 1] || simpleMeshes[i].parent !== scene || simpleOffsetArr[i] !== i * 16) {
@@ -1421,7 +2089,81 @@ export function importThree(viewer, scene) {
       }
     }
   }
+  function syncRawShaderUniforms() {
+    if (!canRawShaderUniforms || rawShaderEntries.length === 0) return;
+    for (let k = 0; k < rawShaderEntries.length; k++) {
+      const entry = rawShaderEntries[k];
+      const next = extractShaderUniforms(entry.source.uniforms, entry.glslKinds, warn);
+      const json = JSON.stringify(next);
+      if (json !== entry.lastUniformsJson) {
+        entry.lastUniformsJson = json;
+        viewer.setRawShaderUniforms(entry.slot, json);
+      }
+    }
+  }
+  let lastLayerMask = null;
+  function syncCameraLayer(cameraOverride) {
+    if (!canLayerMask) return;
+    const cam = cameraOverride?.isCamera ? cameraOverride : activeCamera;
+    if (!cam?.layers || typeof cam.layers.mask !== 'number') return;
+    const mask = cam.layers.mask >>> 0;
+    if (mask !== lastLayerMask) {
+      lastLayerMask = mask;
+      viewer.setActiveLayerMask(mask);
+    }
+  }
   viewer.upload(JSON.stringify(description), vertices, indices, images.pack(), matrices);
+  if (canInstanceState) {
+    for (let i = 0; i < description.instances.length; i++) {
+      const inst = description.instances[i];
+      if (inst.layer_mask !== undefined || inst.render_order !== undefined) {
+        const layerMask = inst.layer_mask ?? 0xffffffff;
+        const renderOrder = inst.render_order ?? null;
+        if (viewer.setInstanceState.length === 2) {
+          viewer.setInstanceState(i, JSON.stringify({
+            visible: true,
+            layer_mask: layerMask,
+            render_order: renderOrder,
+          }));
+        } else {
+          viewer.setInstanceState(i, true, layerMask, renderOrder);
+        }
+      }
+    }
+  }
+  if (textures3dEntries.length > 0 && canTexture3D) {
+    const remap = new Map();
+    for (let k = 0; k < textures3dEntries.length; k++) {
+      const t = textures3dEntries[k];
+      const assigned = viewer.uploadTexture3D(t.width, t.height, t.depth, t.format, t.data);
+      if (typeof assigned === 'number' && Number.isInteger(assigned) && assigned >= 0 && assigned !== t.index) {
+        remap.set(t.index, assigned);
+      }
+    }
+    if (remap.size > 0) {
+      for (let k = 0; k < rawShaderEntries.length; k++) {
+        const textures = rawShaderEntries[k].desc.textures;
+        for (const name of Object.keys(textures)) {
+          const b = textures[name];
+          if (b && b.kind === 'scene3_d' && remap.has(b.index)) {
+            b.index = remap.get(b.index);
+          }
+        }
+      }
+    }
+  }
+  if (customAttrEntries.length > 0 && canCustomAttr) {
+    for (let k = 0; k < customAttrEntries.length; k++) {
+      const entry = customAttrEntries[k];
+      viewer.setGeometryCustomAttr(entry.geomId, entry.slot, entry.name, entry.data);
+    }
+  }
+  if (rawShaderEntries.length > 0 && canRawShader) {
+    for (let k = 0; k < rawShaderEntries.length; k++) {
+      const entry = rawShaderEntries[k];
+      viewer.setRawShader(entry.slot, JSON.stringify(entry.desc));
+    }
+  }
   if (gpuMorphCount > 0) {
     for (let k = 0; k < gpuMorphCount; k++) {
       const entry = gpuMorphEntries[k];
@@ -1443,14 +2185,18 @@ export function importThree(viewer, scene) {
     if (hdrEnvConfig !== null) Object.assign(env, hdrEnvConfig);
     viewer.setEnvironment(JSON.stringify(env));
   }
-  function syncGeneral() {
+  syncCameraLayer(null);
+  function syncGeneral(cameraOverride) {
     update();
     viewer.setTransforms(matrices);
     if (poseCount > 0) viewer.setVertices(vertices);
     if (gpuMorphCount > 0) syncGpuMorphs(false);
+    if (rawShaderEntries.length > 0) syncRawShaderUniforms();
     if (hasOverlays) syncOverlays();
+    syncCameraLayer(cameraOverride);
   }
-  function syncFlat() {
+  function syncFlat(cameraOverride) {
+    if (cameraOverride) syncCameraLayer(cameraOverride);
     if (scene.parent === null && !hadParent && scene.matrixAutoUpdate &&
         !scene.matrixWorldNeedsUpdate && scene.matrixWorldAutoUpdate && identity[0] === 1) {
       const p = scene.position, q = scene.quaternion, s = scene.scale;
@@ -1507,9 +2253,21 @@ const lastCameraState = new Float64Array(26);
 const lastCameraOut = new Float32Array(19);
 
 /** Fill an existing buffer with a Three camera, including its world-space eye.
- * Three's WebGL cameras use [-1, 1] depth. WebGPU cameras already use [0, 1]. */
-export function cameraView(camera, target = new Float32Array(19)) {
-  if (!camera?.isCamera || target.length !== 19) throw Error('Expected a camera and 19 floats.');
+ * Three's WebGL cameras use [-1, 1] depth. WebGPU cameras already use [0, 1].
+ * When a viewer exposing setActiveLayerMask is supplied, forwards camera.layers.mask. */
+export function cameraView(camera, target = new Float32Array(19), viewer = null) {
+  let outTarget = target;
+  let layerViewer = viewer;
+  if (target && typeof target.setActiveLayerMask === 'function' && target.length !== 19) {
+    layerViewer = target;
+    outTarget = new Float32Array(19);
+  }
+  if (!camera?.isCamera || outTarget.length !== 19) throw Error('Expected a camera and 19 floats.');
+  if (layerViewer && typeof layerViewer.setActiveLayerMask === 'function' &&
+      camera.layers && typeof camera.layers.mask === 'number') {
+    layerViewer.setActiveLayerMask(camera.layers.mask >>> 0);
+  }
+  target = outTarget;
   const a = camera.projectionMatrix.elements;
   const cs = camera.coordinateSystem;
   const canCache = camera.parent === null && camera.matrixAutoUpdate === true &&

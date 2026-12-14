@@ -1,7 +1,9 @@
 use crate::{
-    EnvironmentConfig, Geometry, Instance, LineVertex, MAX_CLIP_PLANES, MAX_CUSTOM_SHADERS,
-    MAX_MORPH_TARGETS, Material, MorphTargetData, SamplerFilter, SamplerWrap, Scene,
-    SpriteInstance, Texture, TextureSampler, Vertex, World,
+    CustomVertexAttr, EnvironmentConfig, Geometry, Instance, InstanceState, LineVertex,
+    MAX_CLIP_PLANES, MAX_CUSTOM_SHADERS, MAX_CUSTOM_VERTEX_ATTRS, MAX_MORPH_TARGETS,
+    MAX_RAW_SHADERS, Material, MorphTargetData, RawShaderDesc, SamplerFilter, SamplerWrap, Scene,
+    SpriteInstance, Texture, Texture3D, Texture3DFormat, TextureSampler, UniformValue, Vertex,
+    World,
     bvh::SceneBvh,
     from_glb, from_streams,
     hdr::{HdrImage, PMREM_MIPS, decode_exr_hdr, decode_rgbe_hdr, generate_studio_hdr},
@@ -1076,6 +1078,217 @@ impl Viewer {
             Backend::WebGpu { gpu, .. } => gpu.clear_custom_shader(slot as usize),
             #[cfg(feature = "webgl")]
             Backend::WebGl2(gpu) => gpu.clear_custom_shader(slot as usize),
+        }
+    }
+    /// Compile and mount an unrestricted raw GLSL/WGSL shader descriptor into `slot` (`0..128`).
+    #[wasm_bindgen(js_name=setRawShader)]
+    pub fn set_raw_shader(&mut self, slot: u32, desc_json: &str) -> Result<(), JsValue> {
+        let idx = slot as usize;
+        if idx >= MAX_RAW_SHADERS {
+            return Err(error("raw shader slot out of range"));
+        }
+        let desc: RawShaderDesc = serde_json::from_str(desc_json).map_err(error)?;
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.set_raw_shader(idx, desc).map_err(error),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.set_raw_shader(idx, desc).map_err(error),
+        }
+    }
+    /// Update named uniforms on a mounted raw shader slot without recompiling.
+    #[wasm_bindgen(js_name=setRawShaderUniforms)]
+    pub fn set_raw_shader_uniforms(
+        &mut self,
+        slot: u32,
+        uniforms_json: &str,
+    ) -> Result<(), JsValue> {
+        let idx = slot as usize;
+        if idx >= MAX_RAW_SHADERS {
+            return Err(error("raw shader slot out of range"));
+        }
+        let uniforms: std::collections::BTreeMap<String, UniformValue> =
+            serde_json::from_str(uniforms_json).map_err(error)?;
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => {
+                gpu.set_raw_shader_uniforms(idx, uniforms).map_err(error)
+            }
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.set_raw_shader_uniforms(idx, uniforms).map_err(error),
+        }
+    }
+    /// Remove any mounted raw shader in `slot`.
+    #[wasm_bindgen(js_name=clearRawShader)]
+    pub fn clear_raw_shader(&mut self, slot: u32) {
+        let idx = slot as usize;
+        if idx < MAX_RAW_SHADERS {
+            match &mut self.backend {
+                Backend::WebGpu { gpu, .. } => gpu.clear_raw_shader(idx),
+                #[cfg(feature = "webgl")]
+                Backend::WebGl2(gpu) => gpu.clear_raw_shader(idx),
+            }
+        }
+    }
+    /// Initiate async/parallel shader prewarming (`KHR_parallel_shader_compile` on WebGL 2).
+    #[wasm_bindgen(js_name=prewarmShaders)]
+    pub fn prewarm_shaders(&mut self) -> Result<u32, JsValue> {
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.prewarm_shaders().map_err(error),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.prewarm_shaders().map_err(error),
+        }
+    }
+    /// Return the number of shader programs still compiling asynchronously (`0` when ready).
+    #[wasm_bindgen(js_name=pendingShaderCompiles)]
+    pub fn pending_shader_compiles(&mut self) -> u32 {
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.pending_shader_compiles(),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.pending_shader_compiles(),
+        }
+    }
+    /// Upload a volumetric `Data3DTexture` (`rgba8_unorm`, `rgba16_float`, or `rg32_float`)
+    /// and return its assigned 3D texture index.
+    #[wasm_bindgen(js_name=uploadTexture3D)]
+    pub fn upload_texture_3d(
+        &mut self,
+        width: u32,
+        height: u32,
+        depth: u32,
+        format: &str,
+        data: &[u8],
+    ) -> Result<u32, JsValue> {
+        let fmt = match format.trim().to_ascii_lowercase().as_str() {
+            "rgba8" | "rgba8_unorm" | "rgba8unorm" => Texture3DFormat::Rgba8Unorm,
+            "rgba16f" | "rgba16_float" | "rgba16float" => Texture3DFormat::Rgba16Float,
+            "rg32f" | "rg32_float" | "rg32float" => Texture3DFormat::Rg32Float,
+            other => return Err(error(format!("unsupported 3D texture format '{other}'"))),
+        };
+        let tex = Texture3D {
+            width,
+            height,
+            depth,
+            format: fmt,
+            data: data.to_vec(),
+        };
+        let idx = match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.push_texture_3d(tex).map_err(error)?,
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.push_texture_3d(tex).map_err(error)?,
+        };
+        u32::try_from(idx).map_err(error)
+    }
+    /// Attach or update a custom per-vertex `vec4` attribute stream (`slot` in `0..3`, locations `13..15`).
+    #[wasm_bindgen(js_name=setGeometryCustomAttr)]
+    pub fn set_geometry_custom_attr(
+        &mut self,
+        geom_idx: u32,
+        slot: u32,
+        name: &str,
+        data: &js_sys::Float32Array,
+    ) -> Result<(), JsValue> {
+        let s = slot as usize;
+        if s >= MAX_CUSTOM_VERTEX_ATTRS {
+            return Err(error("custom vertex attribute slot out of range"));
+        }
+        let attr = CustomVertexAttr {
+            name: name.to_string(),
+            data: copy_vec4_js(data)?,
+        };
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu
+                .set_geometry_custom_attr(geom_idx as usize, s, attr)
+                .map_err(error),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu
+                .set_geometry_custom_attr(geom_idx as usize, s, attr)
+                .map_err(error),
+        }
+    }
+    /// Update per-instance visibility, layer mask, and render order in O(1) via JSON.
+    #[wasm_bindgen(js_name=setInstanceState)]
+    pub fn set_instance_state(&mut self, index: u32, state_json: &str) -> Result<(), JsValue> {
+        let state: InstanceState = serde_json::from_str(state_json).map_err(error)?;
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => {
+                gpu.set_instance_state(index as usize, state).map_err(error)
+            }
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.set_instance_state(index as usize, state).map_err(error),
+        }
+    }
+    /// Patch any material pipeline/shader/MToon fields in place without reloading the scene.
+    #[wasm_bindgen(js_name=setMaterialState)]
+    pub fn set_material_state(&mut self, index: u32, patch_json: &str) -> Result<(), JsValue> {
+        let idx = index as usize;
+        let current = backend_scene_ref(&self.backend)
+            .materials
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| error("material index out of range"))?;
+        let mut base = serde_json::to_value(&current).map_err(error)?;
+        let patch: serde_json::Value = serde_json::from_str(patch_json).map_err(error)?;
+        let (Some(base_obj), Some(patch_obj)) = (base.as_object_mut(), patch.as_object()) else {
+            return Err(error("material patch must be a JSON object"));
+        };
+        for (k, v) in patch_obj {
+            base_obj.insert(k.clone(), v.clone());
+        }
+        let updated: Material = serde_json::from_value(base).map_err(error)?;
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.update_material_state(idx, updated).map_err(error),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.update_material_state(idx, updated).map_err(error),
+        }
+    }
+    /// Set the active 32-bit render layer bitmask (e.g. `1 << 11` for `CHAR_LAYER`).
+    #[wasm_bindgen(js_name=setActiveLayerMask)]
+    pub fn set_active_layer_mask(&mut self, mask: u32) -> Result<(), JsValue> {
+        let mut env = backend_scene_ref(&self.backend).environment.clone();
+        env.active_layer_mask = mask;
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.set_environment(env).map_err(error),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.set_environment(env).map_err(error),
+        }
+    }
+    /// Set or clear a scene-wide override material index.
+    #[wasm_bindgen(js_name=setOverrideMaterial)]
+    pub fn set_override_material(&mut self, mat_idx: Option<u32>) -> Result<(), JsValue> {
+        let mut env = backend_scene_ref(&self.backend).environment.clone();
+        env.override_material = mat_idx.map(|i| i as usize);
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.set_environment(env).map_err(error),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.set_environment(env).map_err(error),
+        }
+    }
+    /// Configure shadow update cadence (`auto_update`, `needs_update`) and optional texel-snapped `bounds`.
+    #[wasm_bindgen(js_name=setShadowConfig)]
+    pub fn set_shadow_config(&mut self, config_json: &str) -> Result<(), JsValue> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ShadowCfg {
+            auto_update: Option<bool>,
+            needs_update: Option<bool>,
+            bounds: Option<[f32; 6]>,
+            clear_bounds: Option<bool>,
+        }
+        let cfg: ShadowCfg = serde_json::from_str(config_json).map_err(error)?;
+        let mut env = backend_scene_ref(&self.backend).environment.clone();
+        if let Some(a) = cfg.auto_update {
+            env.shadow_auto_update = a;
+        }
+        if let Some(n) = cfg.needs_update {
+            env.shadow_needs_update = n;
+        }
+        if cfg.clear_bounds == Some(true) {
+            env.shadow_bounds = None;
+        } else if let Some(b) = cfg.bounds {
+            env.shadow_bounds = Some(b);
+        }
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.set_environment(env).map_err(error),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.set_environment(env).map_err(error),
         }
     }
     /// Compile and mount a custom `KSL` post-process shader (or clear when `null`/empty).

@@ -1,6 +1,6 @@
 //! Compact scene interchange. JSON describes topology only. Geometry, texture
 //! and transform data cross the Wasm boundary once as contiguous typed arrays.
-use crate::{Geometry, Instance, Material, Scene, Texture, Vertex};
+use crate::{Geometry, Instance, InstanceState, Material, Scene, Texture, Vertex};
 use anyhow::{Context, Result, ensure};
 use glam::Mat4;
 use serde::Deserialize;
@@ -12,6 +12,8 @@ struct Description {
     materials: Vec<Material>,
     textures: Vec<Image>,
     instances: Vec<Placement>,
+    #[serde(default)]
+    instance_states: Vec<InstanceState>,
 }
 #[derive(Deserialize)]
 struct Mesh {
@@ -61,6 +63,7 @@ pub fn from_streams(
     );
     let mut scene = Scene {
         materials: desc.materials,
+        instance_states: desc.instance_states,
         ..Default::default()
     };
     let mut vs: &[Vertex] = bytemuck::try_cast_slice(vertices)

@@ -936,7 +936,7 @@ fn eval_main_fragment(v: Out, front: bool) -> vec4f {
         ksl_discard = ks.discard_frag;
     }
     if alpha < mat.options.z
-        || (!facing && mat.flags.z < 0.5)
+        || (mat.flags.z < 0.5 && select(!facing, facing, mat.flags.w > 0.5))
         || is_clipped(v.world)
         || (stylized_mode == 4u && dissolve_n < saturate(stylized_param))
         || ksl_discard
@@ -1251,6 +1251,84 @@ fn eval_main_fragment(v: Out, front: bool) -> vec4f {
         let threshold = saturate(stylized_param);
         let edge = 1.0 - smoothstep(0.0, 0.10, dissolve_n - threshold);
         result += mix(vec3f(0.15, 0.85, 1.6), vec3f(2.8, 0.95, 0.2), edge) * edge * 2.2;
+    } else if stylized_mode == 5u {
+        // Native VRMC_materials_mtoon 2-band cel shading + parametric Fresnel rim.
+        let shade_tint = mat.custom_p0.rgb;
+        let shift = mat.custom_p0.w;
+        let toony = clamp(mat.stylized.z, 0.0, 1.0);
+        let rim_col = mat.custom_p1.rgb;
+        let rim_pow = max(mat.custom_p1.w, 0.001);
+        let rim_lift = mat.stylized.w;
+        let feather = max(1.0 - toony, 1e-4);
+        let lit_col = color;
+        let shade_col = color * shade_tint;
+        var mtoon_direct = vec3f(0.0);
+        if light_count > 0u {
+            var first_dir_idx = 255u;
+            for (var d = 0u; d < light_count; d++) {
+                if u32(cluster.lights[d].pos_kind.w + 0.5) == 0u {
+                    first_dir_idx = d;
+                    break;
+                }
+            }
+            let count_eval = min(light_count, 8u);
+            for (var i = 0u; i < count_eval; i++) {
+                let lt = cluster.lights[i];
+                let kind = u32(lt.pos_kind.w + 0.5);
+                var ml = vec3f(0.0, 1.0, 0.0);
+                var att = 1.0;
+                var vis = 1.0;
+                if kind == 0u {
+                    ml = safe_unit(-lt.dir_range.xyz);
+                    if spot_shadow_idx < -0.5 && i == first_dir_idx {
+                        vis = shadow;
+                    }
+                } else if kind == 1u || kind == 2u {
+                    let to_l = lt.pos_kind.xyz - v.world;
+                    let dist = length(to_l);
+                    ml = to_l / max(dist, 1e-5);
+                    let ratio = dist / max(lt.dir_range.w, 1e-4);
+                    let r2 = ratio * ratio;
+                    let win = saturate(1.0 - r2 * r2);
+                    att = (win * win) / (dist * dist + 1.0);
+                    if kind == 1u {
+                        if point_shadow_idx >= -0.5 && i == u32(point_shadow_idx + 0.5) {
+                            vis = visibility_point(v.world);
+                        }
+                    } else {
+                        let cos_theta = dot(-ml, safe_unit(lt.dir_range.xyz));
+                        let cos_in = lt.cone_area.x;
+                        let cos_out = lt.cone_area.y;
+                        let st = saturate((cos_theta - cos_out) / max(cos_in - cos_out, 1e-4));
+                        att *= st * st * (3.0 - 2.0 * st);
+                        if spot_shadow_idx >= -0.5 && i == u32(spot_shadow_idx + 0.5) {
+                            vis = shadow;
+                        }
+                    }
+                } else {
+                    ml = safe_unit(lt.pos_kind.xyz - v.world);
+                    att = 0.5;
+                }
+                let shade_t = saturate((dot(n, ml) + shift + feather) / (2.0 * feather)) * vis;
+                mtoon_direct += mix(shade_col, lit_col, shade_t) * (lt.color_intensity.rgb * att);
+            }
+        } else {
+            let warm = mode == 1.;
+            let cold = mode == 2.;
+            let key = select(
+                select(vec3f(1.06, 1.02, 0.96), vec3f(1.25, 0.82, 0.65), warm),
+                vec3f(0.78, 0.90, 1.22),
+                cold,
+            );
+            let ml = frame.sun.xyz;
+            let shade_t = saturate((dot(n, ml) + shift + feather) / (2.0 * feather)) * shadow;
+            mtoon_direct = mix(shade_col, lit_col, shade_t) * key;
+        }
+        let legacy_mtoon = light_count == 0u && env.ambient_sky.w <= 0.0 && ibl_intensity <= 0.0 && !has_hdr;
+        let gi = select(ambient_irr, vec3f(0.0), legacy_mtoon);
+        let rim_dot = saturate(1.0 - nv + rim_lift);
+        let rim_term = select(vec3f(0.0), rim_col * pow(rim_dot, rim_pow), rim_dot > 1e-5);
+        result = (mtoon_direct + shade_col * gi) * ao + rim_term;
     }
 
     if mode == 3. && stylized_mode == 0u && !KSL_ENABLED {
@@ -1498,7 +1576,8 @@ fn color_vertex(v: ColorIn, p: vec3f) -> ColorOut {
     let albedo = textureSample(base_map,base_sampler,v.uv);
     let alpha = mat.base.a*v.color.a*albedo.a;
     let glow = mat.emission.xyz*textureSample(emissive_map,emissive_sampler,v.emissive_uv).rgb;
-    if alpha<mat.options.z || (front != (v.handed > 0.) && mat.flags.z<0.5) { discard; }
+    let facing = front == (v.handed > 0.);
+    if alpha < mat.options.z || (mat.flags.z < 0.5 && select(!facing, facing, mat.flags.w > 0.5)) { discard; }
     return vec4f(albedo.rgb*mat.base.rgb*v.color.rgb + glow, select(1.,alpha,mat.flags.y>0.5));
 }
 struct TexturedIn {

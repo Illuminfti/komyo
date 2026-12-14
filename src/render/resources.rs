@@ -1,8 +1,8 @@
 use super::plan::Pose;
 use crate::{
-    EnvironmentConfig, Geometry, MAX_CLIP_PLANES, MAX_SCENE_LIGHTS, Material, MorphTargetData,
-    SamplerFilter, SamplerWrap, Scene, TILE_GRID_X, TILE_GRID_Y, Texture, TextureRef,
-    TextureSampler, Vertex, build_tile_light_grid,
+    CullMode, EnvironmentConfig, Geometry, MAX_CLIP_PLANES, MAX_SCENE_LIGHTS, Material,
+    MorphTargetData, SamplerFilter, SamplerWrap, Scene, TILE_GRID_X, TILE_GRID_Y, Texture,
+    Texture3D, Texture3DFormat, TextureRef, TextureSampler, Vertex, build_tile_light_grid,
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -185,6 +185,35 @@ pub(super) fn texture_array_entry(binding: u32) -> BindGroupLayoutEntry {
         },
         count: None,
     }
+}
+
+pub(super) fn texture_3d_entry(binding: u32) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::Texture {
+            sample_type: TextureSampleType::Float { filterable: true },
+            view_dimension: TextureViewDimension::D3,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+pub(super) fn raw_shader_layout(d: &Device) -> BindGroupLayout {
+    layout(
+        d,
+        &[
+            uniform_entry(),
+            sampler_entry(1, false),
+            texture_entry(2, false),
+            texture_entry(3, false),
+            texture_entry(4, false),
+            texture_entry(5, false),
+            sampler_entry(6, false),
+            texture_3d_entry(7),
+        ],
+    )
 }
 
 pub(super) fn unfilterable_texture_entry(binding: u32) -> BindGroupLayoutEntry {
@@ -385,6 +414,129 @@ pub(super) fn black_view(d: &Device, q: &Queue) -> TextureView {
         rgba: vec![0; 4],
     };
     upload_texture(d, q, &black, TextureFormat::Rgba8Unorm)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff).cast_signed();
+    let frac = bits & 0x007f_ffff;
+    if exp == 0xff {
+        let nan_bit = if frac != 0 { 0x0200_u16 } else { 0 };
+        return sign | 0x7c00 | nan_bit;
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let shift = (14 - new_exp) as u32;
+        let mant = (frac | 0x0080_0000) >> shift;
+        return sign | (mant as u16);
+    }
+    let rounded = frac + 0x0000_1000;
+    if rounded >= 0x0080_0000 {
+        let inc_exp = new_exp + 1;
+        if inc_exp >= 31 {
+            return sign | 0x7c00;
+        }
+        return sign | ((inc_exp as u16) << 10);
+    }
+    sign | ((new_exp as u16) << 10) | ((rounded >> 13) as u16)
+}
+
+pub(super) struct Texture3DGpu {
+    #[allow(dead_code)]
+    pub texture: wgpu::Texture,
+    pub view: TextureView,
+    pub sampler: Sampler,
+    #[allow(dead_code)]
+    pub dims: [u32; 3],
+    #[allow(dead_code)]
+    pub format: Texture3DFormat,
+}
+
+impl Texture3DGpu {
+    pub fn new(d: &Device, q: &Queue, t: &Texture3D) -> Self {
+        let (gpu_format, bpp, owned_buf): (TextureFormat, u32, Option<Vec<u8>>) = match t.format {
+            Texture3DFormat::Rgba8Unorm => (TextureFormat::Rgba8Unorm, 4, None),
+            Texture3DFormat::Rgba16Float => (TextureFormat::Rgba16Float, 8, None),
+            Texture3DFormat::Rg32Float => {
+                if d.features().contains(wgpu::Features::FLOAT32_FILTERABLE) {
+                    (TextureFormat::Rg32Float, 8, None)
+                } else {
+                    // Convert RG32F to filterable RG16F so Linear ClampToEdge works on every WebGPU device.
+                    let mut half = Vec::with_capacity(t.data.len() / 2);
+                    for chunk in t.data.chunks_exact(4) {
+                        let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        half.extend_from_slice(&f32_to_f16(f).to_le_bytes());
+                    }
+                    (TextureFormat::Rg16Float, 4, Some(half))
+                }
+            }
+        };
+        let size = Extent3d {
+            width: t.width,
+            height: t.height,
+            depth_or_array_layers: t.depth,
+        };
+        let texture = d.create_texture(&TextureDescriptor {
+            label: Some("texture 3d"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D3,
+            format: gpu_format,
+            usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let bytes = owned_buf.as_deref().unwrap_or(&t.data);
+        q.write_texture(
+            texture.as_image_copy(),
+            bytes,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(t.width * bpp),
+                rows_per_image: Some(t.height),
+            },
+            size,
+        );
+        let view = texture.create_view(&TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::D3),
+            ..Default::default()
+        });
+        let sampler = d.create_sampler(&SamplerDescriptor {
+            label: Some("texture 3d linear clamp"),
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            address_mode_w: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            texture,
+            view,
+            sampler,
+            dims: [t.width, t.height, t.depth],
+            format: t.format,
+        }
+    }
+
+    pub fn dummy(d: &Device, q: &Queue) -> Self {
+        let tex = Texture3D {
+            width: 1,
+            height: 1,
+            depth: 1,
+            format: Texture3DFormat::Rgba8Unorm,
+            data: vec![255, 255, 255, 255],
+        };
+        Self::new(d, q, &tex)
+    }
 }
 
 #[repr(C)]
@@ -704,6 +856,48 @@ struct SurfaceParams {
     custom_p1: [f32; 4],
     uv: [[f32; 4]; 10],
 }
+fn pack_stylized_params(m: &Material) -> (f32, f32, f32, [f32; 4], [f32; 4]) {
+    if let Some(mt) = m.mtoon
+        && m.custom_shader.is_none()
+    {
+        (
+            5.0_f32,
+            mt.shading_toony,
+            mt.rim_lift,
+            [
+                mt.shade_color[0],
+                mt.shade_color[1],
+                mt.shade_color[2],
+                mt.shading_shift,
+            ],
+            [
+                mt.rim_color[0],
+                mt.rim_color[1],
+                mt.rim_color[2],
+                mt.rim_fresnel_power,
+            ],
+        )
+    } else {
+        (
+            f32::from(m.stylized_mode),
+            0.0,
+            0.0,
+            [
+                m.custom_params[0],
+                m.custom_params[1],
+                m.custom_params[2],
+                m.custom_params[3],
+            ],
+            [
+                m.custom_params[4],
+                m.custom_params[5],
+                m.custom_params[6],
+                m.custom_params[7],
+            ],
+        )
+    }
+}
+
 impl From<&Material> for SurfaceParams {
     fn from(m: &Material) -> Self {
         let mut uv = [[0.; 4]; 10];
@@ -718,6 +912,8 @@ impl From<&Material> for SurfaceParams {
             uv[i * 2] = [t.scale[0] * c, -t.scale[1] * s, t.offset[0], 0.];
             uv[i * 2 + 1] = [t.scale[0] * s, t.scale[1] * c, t.offset[1], 0.];
         }
+        let cull = m.effective_cull_mode();
+        let (stylized_mode, stylized_z, stylized_w, custom_p0, custom_p1) = pack_stylized_params(m);
         Self {
             base: m.base_color,
             emission: [m.emissive[0], m.emissive[1], m.emissive[2], m.normal_scale],
@@ -729,9 +925,9 @@ impl From<&Material> for SurfaceParams {
             ],
             flags: [
                 f32::from(m.unlit),
-                f32::from(m.blend),
-                f32::from(m.double_sided),
-                0.,
+                f32::from(m.is_blended()),
+                f32::from(cull == CullMode::None),
+                f32::from(cull == CullMode::Front),
             ],
             physical: [m.clearcoat, m.clearcoat_roughness, m.transmission, m.ior],
             sheen: [
@@ -762,21 +958,11 @@ impl From<&Material> for SurfaceParams {
                 m.attenuation_color[0],
                 m.attenuation_color[1],
                 m.attenuation_color[2],
-                f32::from(m.stylized_mode),
+                stylized_mode,
             ],
-            stylized: [m.stylized_param, m.time_phase, 0.0, 0.0],
-            custom_p0: [
-                m.custom_params[0],
-                m.custom_params[1],
-                m.custom_params[2],
-                m.custom_params[3],
-            ],
-            custom_p1: [
-                m.custom_params[4],
-                m.custom_params[5],
-                m.custom_params[6],
-                m.custom_params[7],
-            ],
+            stylized: [m.stylized_param, m.time_phase, stylized_z, stylized_w],
+            custom_p0,
+            custom_p1,
             uv,
         }
     }
@@ -907,6 +1093,7 @@ pub(super) struct Surfaces {
     white_linear: TextureView,
     white_sprite: BindGroup,
     samplers: SamplerCache,
+    pub textures_3d: Vec<Texture3DGpu>,
     pub groups: Vec<SurfaceGroups>,
 }
 impl Surfaces {
@@ -929,6 +1116,11 @@ impl Surfaces {
         slots.resize_with(scene.textures.len(), TextureSlot::default);
         let mut sprite_groups = Vec::with_capacity(scene.textures.len());
         sprite_groups.resize_with(scene.textures.len(), || None);
+        let textures_3d = scene
+            .textures_3d
+            .iter()
+            .map(|tex| Texture3DGpu::new(d, q, tex))
+            .collect();
         let mut s = Self {
             slots,
             sprite_groups,
@@ -936,6 +1128,7 @@ impl Surfaces {
             white_linear,
             white_sprite,
             samplers,
+            textures_3d,
             groups: Vec::with_capacity(scene.materials.len()),
         };
         for m in &scene.materials {
@@ -943,6 +1136,28 @@ impl Surfaces {
             s.groups.push(group);
         }
         s
+    }
+
+    pub fn push_texture_3d(&mut self, d: &Device, q: &Queue, tex: &Texture3D) {
+        self.textures_3d.push(Texture3DGpu::new(d, q, tex));
+    }
+
+    pub fn texture_3d(&self, index: usize) -> Option<&Texture3DGpu> {
+        self.textures_3d.get(index)
+    }
+
+    pub fn ensure_srgb_view(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        scene: &Scene,
+        index: usize,
+    ) -> Option<&TextureView> {
+        if index >= scene.textures.len() || index >= self.slots.len() {
+            return None;
+        }
+        self.ensure_slot(d, q, &scene.textures[index], index, true);
+        self.slots[index].srgb.as_ref().map(|u| &u.view)
     }
 
     pub fn push_texture_slot(&mut self) {
@@ -1479,6 +1694,9 @@ impl BatchArena {
         let mut covered_material = vec![false; scene.materials.len()];
         if d.limits().max_storage_buffers_per_shader_stage == 0
             || scene.instances.len() < MEGA_BATCH_MIN_GEOMS
+            || scene.has_custom_instance_states()
+            || scene.environment.active_layer_mask != u32::MAX
+            || scene.environment.override_material.is_some()
         {
             return Self {
                 batches: Vec::new(),
@@ -1492,11 +1710,18 @@ impl BatchArena {
             let mat = &scene.materials[inst.material];
             let is_skinned = skinned_geoms.get(inst.geometry).copied().unwrap_or(false);
             let is_morphed = scene.morph_targets_for(inst.geometry).is_some();
-            if mat.blend
+            let has_custom_attrs = scene
+                .geometry_custom_attrs
+                .get(inst.geometry)
+                .is_some_and(|a| !a.is_empty());
+            if mat.is_blended()
                 || mat.transmission > 0.01
                 || mat.custom_shader.is_some()
+                || mat.raw_shader.is_some()
+                || mat.has_custom_pipeline_state()
                 || is_skinned
                 || is_morphed
+                || has_custom_attrs
             {
                 disqualified[inst.material] = true;
                 continue;
@@ -1624,4 +1849,46 @@ fn uniform_block_layouts_are_16_byte_aligned() {
     assert!(right.dot(Vec3::X) > 0.99);
     assert!(right.dot(up).abs() < 1e-4);
     assert!(fwd.dot((Vec3::ZERO - Vec3::new(0.0, 2.0, 6.0)).normalize()) > 0.99);
+}
+
+#[test]
+fn surface_params_packs_mtoon_and_cull_blend_flags() {
+    use crate::{BlendMode, MToonParams};
+
+    let m = Material {
+        cull_mode: CullMode::Front,
+        blend_mode: BlendMode::Additive,
+        mtoon: Some(MToonParams {
+            shade_color: [0.3, 0.25, 0.4],
+            shading_shift: -0.15,
+            shading_toony: 0.85,
+            rim_color: [0.9, 0.7, 0.5],
+            rim_fresnel_power: 4.0,
+            rim_lift: 0.1,
+            ..MToonParams::default()
+        }),
+        ..Material::default()
+    };
+    let p = SurfaceParams::from(&m);
+    assert_eq!(p.flags[1].to_bits(), 1.0_f32.to_bits());
+    assert_eq!(p.flags[2].to_bits(), 0.0_f32.to_bits());
+    assert_eq!(p.flags[3].to_bits(), 1.0_f32.to_bits());
+    assert_eq!(p.attenuation_style[3].to_bits(), 5.0_f32.to_bits());
+    assert_eq!(p.stylized[2].to_bits(), 0.85_f32.to_bits());
+    assert_eq!(p.stylized[3].to_bits(), 0.1_f32.to_bits());
+    assert_eq!(
+        p.custom_p0.map(f32::to_bits),
+        [0.3_f32, 0.25, 0.4, -0.15].map(f32::to_bits)
+    );
+    assert_eq!(
+        p.custom_p1.map(f32::to_bits),
+        [0.9_f32, 0.7, 0.5, 4.0].map(f32::to_bits)
+    );
+
+    // f32 -> f16 IEEE-754 spot checks.
+    assert_eq!(f32_to_f16(0.0), 0x0000);
+    assert_eq!(f32_to_f16(1.0), 0x3c00);
+    assert_eq!(f32_to_f16(-2.0), 0xc000);
+    assert_eq!(f32_to_f16(0.5), 0x3800);
+    assert_eq!(f32_to_f16(1.5), 0x3e00);
 }
