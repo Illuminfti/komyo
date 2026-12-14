@@ -14,6 +14,7 @@
     <symbol id="i-camera" viewBox="0 0 24 24"><path d="M3 7h4l2-3h6l2 3h4a1 1 0 0 1 1 1v11H2V8a1 1 0 0 1 1-1Z"/><circle cx="12" cy="12.5" r="4"/></symbol>
     <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4v16l13-8Z" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="3"/></symbol>
+    <symbol id="i-worlds" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><ellipse cx="12" cy="12" rx="8.5" ry="3.4" transform="rotate(-24 12 12)"/><circle cx="12" cy="12" r="2.1" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-light" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
     <symbol id="i-wire" viewBox="0 0 24 24"><path d="M12 2 21 7v10l-9 5-9-5V7ZM3 7l9 5 9-5M12 22V12m0-10v10m-9 5 9-5 9 5"/></symbol>
     <symbol id="i-reset" viewBox="0 0 24 24"><path d="M4 4v6h6M4 10a8.4 8.4 0 1 1 1.1 7"/></symbol>
@@ -24,7 +25,7 @@
   </svg>
 
   <canvas id="canvas" tabindex="0" aria-label="3D model" aria-describedby="gestures"></canvas>
-  <p id="gestures" class="sr">Drag or use arrow keys to orbit. Scroll, pinch or use plus and minus to zoom. H hides or restores controls.</p>
+  <p id="gestures" class="sr">Drag or use arrow keys to orbit. Scroll, pinch or use plus and minus to zoom. Keys 1 to 6 switch showcase worlds. H hides or restores controls.</p>
 
   <header>
     <h1>
@@ -40,8 +41,8 @@
     <nav id="files" aria-label="Model and export" inert>
       <button id="restore" title="Return to Armillary" aria-label="Return to Armillary" hidden><svg><use href="#i-back"/></svg><span>Armillary</span></button>
       <button id="save" title="Save PNG (S)" aria-label="Save PNG" aria-keyshortcuts="s"><svg><use href="#i-camera"/></svg></button>
-      <button id="open" title="Open a local GLB (O)" aria-keyshortcuts="o"><svg><use href="#i-open"/></svg>Open GLB</button>
-      <input id="file" type="file" accept=".glb,model/gltf-binary" hidden>
+      <button id="open" title="Open a local 3D model, splat, or HDR/EXR (O)" aria-keyshortcuts="o"><svg><use href="#i-open"/></svg>Open 3D</button>
+      <input id="file" type="file" accept=".glb,.obj,.stl,.ply,.splat,.hdr,.exr,model/gltf-binary" hidden>
     </nav>
   </header>
 
@@ -52,6 +53,20 @@
     </div>
     <div class="tools" role="group" aria-label="View controls">
       <button id="play" aria-label="Pause motion" title="Pause motion (Space)" aria-keyshortcuts="Space"><svg><use href="#i-pause"/></svg></button>
+      <div class="worlds">
+        <button id="worlds" aria-expanded="false" aria-controls="worlds-panel" title="Showcase worlds (1-6)">
+          <svg><use href="#i-worlds"/></svg><span id="world-name">Worlds</span><svg class="caret"><use href="#i-up"/></svg>
+        </button>
+        <div class="panel" id="worlds-panel" role="group" aria-label="Showcase worlds" hidden>
+          <button data-world="armillary" aria-pressed="true"><span class="w-title">Armillary</span><span class="w-tag">Kinetic</span></button>
+          <button data-world="crystal" aria-pressed="false"><span class="w-title">Crystal Sanctuary</span><span class="w-tag">Optics</span></button>
+          <button data-world="softbox" aria-pressed="false"><span class="w-title">Softbox Studio</span><span class="w-tag">LTC Area</span></button>
+          <button data-world="ksl" aria-pressed="false"><span class="w-title">KSL Shader Forge</span><span class="w-tag">KSL</span></button>
+          <button data-world="nebula" aria-pressed="false"><span class="w-title">Gaussian Nebula</span><span class="w-tag">3DGS</span></button>
+          <button data-world="section" aria-pressed="false"><span class="w-title">Section Cut</span><span class="w-tag">Clip</span></button>
+        </div>
+      </div>
+      <span class="tool-sep" aria-hidden="true"></span>
       <div class="lights">
         <button id="lighting" aria-expanded="false" aria-controls="presets" title="Lighting (L)" aria-keyshortcuts="l">
           <svg><use href="#i-light"/></svg><span id="light-name">Studio</span><svg class="caret"><use href="#i-up"/></svg>
@@ -68,7 +83,7 @@
       <button id="clean" aria-label="Hide controls" title="Hide controls (H)" aria-keyshortcuts="h"><svg><use href="#i-clean"/></svg></button>
     </div>
     <details id="info">
-      <summary title="Scene details and controls">
+      <summary title="Scene details and studio controls">
         <span id="backend"></span><span class="summary-metrics"></span><svg class="caret"><use href="#i-up"/></svg>
       </summary>
       <div class="panel">
@@ -78,11 +93,39 @@
           <dt>Draw calls</dt><dd id="draws"></dd>
           <dt>Geometries</dt><dd id="geometries"></dd>
           <dt>Materials</dt><dd id="materials"></dd>
+          <dt id="splats-label" hidden>3D Gaussians</dt><dd id="splats-count" hidden></dd>
           <dt>Resolution</dt><dd id="resolution"></dd>
         </dl>
+        <section class="studio-controls" aria-label="Studio adjustments">
+          <div class="studio-head">Studio</div>
+          <label class="ctrl-row">
+            <span>Exposure</span>
+            <input id="ctrl-exposure" type="range" min="0.5" max="2.2" step="0.05" value="1.00">
+            <output id="val-exposure" for="ctrl-exposure">1.00</output>
+          </label>
+          <label class="ctrl-row">
+            <span>Bloom</span>
+            <input id="ctrl-bloom" type="range" min="0" max="1.4" step="0.05" value="0.00">
+            <output id="val-bloom" for="ctrl-bloom">0.00</output>
+          </label>
+          <div class="ctrl-toggle-row">
+            <span>Reflections (SSR)</span>
+            <button id="ctrl-ssr" type="button" class="mini-toggle" aria-pressed="false">Off</button>
+          </div>
+          <div class="ctrl-row ctrl-cut">
+            <button id="ctrl-cut-toggle" type="button" class="mini-toggle" aria-pressed="false">Cut</button>
+            <input id="ctrl-cut" type="range" min="-1.4" max="1.4" step="0.04" value="0.28">
+            <output id="val-cut" for="ctrl-cut">0.28</output>
+          </div>
+          <div class="studio-actions">
+            <button id="btn-probe" type="button" class="action-btn">Capture Probe</button>
+            <button id="btn-pathtrace" type="button" class="action-btn">Path Trace</button>
+          </div>
+        </section>
         <dl>
           <dt>Orbit</dt><dd>Drag / arrows</dd>
           <dt>Zoom</dt><dd>Pinch / scroll / ±</dd>
+          <dt>Worlds</dt><dd>Keys 1-6</dd>
           <dt>Motion</dt><dd>Space</dd>
           <dt>Hide controls</dt><dd>H</dd>
         </dl>
@@ -91,9 +134,20 @@
     </details>
   </footer>
 
+  <aside id="pt-card" class="panel" aria-label="Path traced preview" hidden>
+    <div class="pt-head">
+      <span id="pt-title">Path Traced · 12 spp</span>
+      <div class="pt-btns">
+        <button id="pt-save" type="button" class="mini-toggle">Save PNG</button>
+        <button id="pt-close" type="button" aria-label="Close path trace preview"><svg><use href="#i-close"/></svg></button>
+      </div>
+    </div>
+    <canvas id="pt-canvas" width="320" height="200"></canvas>
+  </aside>
+
   <div id="startup" role="status">Preparing the studio</div>
   <div id="notice" hidden><span role="status"></span><button aria-label="Dismiss"><svg><use href="#i-close"/></svg></button></div>
-  <div id="drop" hidden>Drop a GLB to open</div>
+  <div id="drop" hidden>Drop a 3D model, splat, or HDR/EXR</div>
   <noscript>Enable JavaScript to run the 3D viewer.</noscript>
   <script type="module" src="./app.js"></script>
 </body>

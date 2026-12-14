@@ -3,12 +3,14 @@
 //! The scene keeps instance slots stable so only matrices need to cross to the renderer.
 
 use anyhow::Result;
+use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Duration;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
 use crate::{
-    Geometry, Instance, Material, Scene, Vertex,
+    EnvironmentConfig, Geometry, IBL_SUNSET, Instance, Material, Scene, SceneLight, SkyMode,
+    TonemapMode, Vertex,
     effects::{Burst, SparkPool},
     motion::{Feedback, FixedClock, JointPose, Skeleton},
     render::Camera,
@@ -19,13 +21,27 @@ const STARS: [i16; 12] = [1, 2, 1, -1, -2, -1, 0, 0, 2, 1, 0, -1];
 
 const BEAT: u16 = 25; // 500 ms at 50 Hz
 const SPARKS: usize = 32;
-const GUIDES: usize = 5;
-const BODY: usize = 1;
-const WING: usize = 2;
-const STAR: usize = 3;
-const SPARK: usize = 4;
-const SPARK_START: usize = GUIDES + 6 + 8;
+const STATIC_SLOTS: usize = 16;
+const BIRD_SLOTS: usize = 9;
+const STAR_SLOTS: usize = 8;
+const SPARK_START: usize = STATIC_SLOTS + BIRD_SLOTS + STAR_SLOTS;
 const SLOTS: usize = SPARK_START + SPARKS;
+
+const GEOM_OCTA: usize = 0;
+const GEOM_STAR: usize = 1;
+const GEOM_WING_L: usize = 2;
+const GEOM_WING_R: usize = 3;
+const GEOM_RING: usize = 4;
+
+const MAT_GUIDE: usize = 0;
+const MAT_HORIZON: usize = 1;
+const MAT_NODE: usize = 2;
+const MAT_BEACON: usize = 3;
+const MAT_BODY: usize = 4;
+const MAT_WING: usize = 5;
+const MAT_STAR: usize = 6;
+const MAT_STAR_CORE: usize = 7;
+const MAT_SPARK: usize = 8;
 
 /// One run of Hoshi. Lane positions are integers from -2 through 2.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
@@ -113,8 +129,8 @@ impl Hoshi {
                         seed: self.beat as u64,
                         count: SPARKS,
                         origin: Vec3::new(self.x, 0.15, 0.2),
-                        spread: 3.8,
-                        size: 0.058,
+                        spread: 4.1,
+                        size: 0.068,
                         lifetime: Duration::from_millis(420),
                         ..Burst::default()
                     })?;
@@ -128,140 +144,447 @@ impl Hoshi {
 
     fn pose(&mut self) -> Result<()> {
         let phase = f32::from(self.tick) / f32::from(BEAT);
-        let flap = 0.38 + 0.24 * (phase * std::f32::consts::TAU).cos();
+        let beat_pulse = (phase * TAU).cos();
+        let flap = 0.08 + 0.24 * (phase * TAU).sin();
+        let bank = 0.26 * (self.x - f32::from(self.lane));
         let wing = |side: f32| JointPose {
             rotation: Quat::from_rotation_z(side * flap),
             ..JointPose::default()
         };
         let root = JointPose {
-            translation: Vec3::X * self.x,
-            rotation: Quat::from_rotation_z(0.25 * (self.x - f32::from(self.lane))),
+            translation: Vec3::new(self.x, 0.02 * (phase * TAU).sin(), 0.0),
+            rotation: Quat::from_rotation_z(bank) * Quat::from_rotation_y(-0.22 * bank),
             ..JointPose::default()
         };
         self.bird
             .pose(&[root, wing(-1.), wing(1.)], Mat4::IDENTITY)?;
 
-        // Keep the five lane guides and reuse the dynamic instance allocation.
+        // Keep static stage guides/nodes and reuse the dynamic instance allocation.
         let instances = &mut self.scene.instances;
-        instances.truncate(GUIDES);
-        let mut gem = |material, parent, offset, scale| {
-            instances.push(Instance {
-                geometry: 0,
-                material,
-                transform: parent * Mat4::from_translation(offset) * Mat4::from_scale(scale),
-            });
-        };
-        let bird = self.bird.world();
-        gem(BODY, bird[0], Vec3::ZERO, Vec3::new(0.15, 0.34, 0.18));
-        gem(
-            STAR,
-            bird[0],
-            Vec3::new(0., 0.29, 0.08),
-            Vec3::new(0.07, 0.13, 0.07),
+        instances.truncate(STATIC_SLOTS);
+        push_bird_instances(
+            instances,
+            self.bird.world(),
+            self.x,
+            self.beat,
+            phase,
+            beat_pulse,
         );
-        for (side, joint) in [(-1., bird[1]), (1., bird[2])] {
-            gem(
-                WING,
-                joint,
-                Vec3::X * (side * 0.34),
-                Vec3::new(0.42, 0.14, 0.1),
-            );
-            gem(
-                BODY,
-                joint,
-                Vec3::new(side * 0.25, -0.09, -0.03),
-                Vec3::new(0.30, 0.08, 0.08),
-            );
-        }
-        for (row, &lane) in [1., 2., 3., 4.].into_iter().zip(&STARS[self.beat..]) {
-            let y = row - phase;
-            let position = Mat4::from_translation(Vec3::new(f32::from(lane), y, 0.))
-                * Mat4::from_rotation_y(1.7 * y);
-            gem(STAR, position, Vec3::ZERO, Vec3::new(0.14, 0.29, 0.14));
-            gem(STAR, position, Vec3::ZERO, Vec3::new(0.24, 0.08, 0.24));
-        }
+        push_star_instances(instances, self.beat, phase);
 
-        // Unused slots sit inside the center guide. Keeping them invertible
-        // preserves the normal matrices, the camera fit and the draw layout.
-        let parked = |material| Instance {
-            geometry: 0,
-            material,
-            transform: Mat4::from_translation(Vec3::new(0., 1.9, -0.3))
-                * Mat4::from_scale(Vec3::splat(1e-4)),
-        };
-        instances.resize(SPARK_START, parked(STAR));
+        // Update dynamic point lights in the scene environment so native renders match browser.
+        if self.scene.environment.lights.len() >= 3 {
+            self.scene.environment.lights[1].position = [self.x, 0.15, 0.65];
+            if let Some(&next_lane) = STARS.get(self.beat) {
+                self.scene.environment.lights[2].position =
+                    [f32::from(next_lane), 1.0 - phase, 0.55];
+            }
+        }
 
         // A shared opaque tint batches the whole burst. Fade by shrinking each
         // spark rather than sorting and drawing a transparent mesh per spark.
         let facing =
             Quat::from_rotation_y(self.camera.yaw) * Quat::from_rotation_x(-self.camera.pitch);
         for (i, spark) in self.sparks.billboards(facing)?.enumerate() {
-            let streak = Mat4::from_scale(Vec3::new(0.35, [0.65, 0.95, 1.25, 1.55][i % 4], 0.35));
+            let streak = Mat4::from_scale(Vec3::new(0.38, [0.75, 1.05, 1.4, 1.75][i % 4], 0.38));
             instances.push(Instance {
-                geometry: 0,
-                material: SPARK,
+                geometry: GEOM_OCTA,
+                material: MAT_SPARK,
                 transform: spark.transform * streak,
             });
         }
-        instances.resize(SLOTS, parked(SPARK));
+        instances.resize(SLOTS, parked_instance(GEOM_OCTA, MAT_SPARK));
         Ok(())
     }
 }
 
-fn stage() -> Scene {
-    // All the guides, stars, wings and sparks share one flat-shaded octahedron.
+fn parked_transform() -> Mat4 {
+    Mat4::from_translation(Vec3::new(0., 1.9, -0.3)) * Mat4::from_scale(Vec3::splat(1e-4))
+}
+
+fn parked_instance(geometry: usize, material: usize) -> Instance {
+    Instance {
+        geometry,
+        material,
+        transform: parked_transform(),
+    }
+}
+
+fn push_bird_instances(
+    instances: &mut Vec<Instance>,
+    bird: &[Mat4],
+    bird_x: f32,
+    beat: usize,
+    phase: f32,
+    beat_pulse: f32,
+) {
+    let mut push = |geometry, material, transform| {
+        instances.push(Instance {
+            geometry,
+            material,
+            transform,
+        });
+    };
+    let halo_scale = 0.46 + 0.035 * (0.5 + 0.5 * beat_pulse);
+    let beat_f = f32::from(u8::try_from(beat).unwrap_or(u8::MAX));
+    let halo_spin = (beat_f + phase) * 0.9;
+    push(
+        GEOM_RING,
+        MAT_BEACON,
+        Mat4::from_translation(Vec3::new(bird_x, -0.10, -0.16))
+            * Mat4::from_rotation_x(1.18)
+            * Mat4::from_rotation_z(halo_spin)
+            * Mat4::from_scale(Vec3::new(halo_scale, halo_scale, 0.14)),
+    );
+    push(
+        GEOM_OCTA,
+        MAT_BODY,
+        bird[0] * Mat4::from_scale(Vec3::new(0.14, 0.36, 0.18)),
+    );
+    push(
+        GEOM_STAR,
+        MAT_STAR,
+        bird[0]
+            * Mat4::from_translation(Vec3::new(0.0, 0.31, 0.09))
+            * Mat4::from_scale(Vec3::new(0.105, 0.135, 0.085)),
+    );
+    push(
+        GEOM_OCTA,
+        MAT_WING,
+        bird[0]
+            * Mat4::from_translation(Vec3::new(0.0, 0.04, 0.12))
+            * Mat4::from_scale(Vec3::new(0.08, 0.15, 0.07)),
+    );
+    push(
+        GEOM_OCTA,
+        MAT_BODY,
+        bird[0]
+            * Mat4::from_translation(Vec3::new(0.0, -0.30, -0.04))
+            * Mat4::from_scale(Vec3::new(0.12, 0.19, 0.065)),
+    );
+    push(
+        GEOM_WING_L,
+        MAT_WING,
+        bird[1]
+            * Mat4::from_translation(Vec3::new(-0.06, 0.02, 0.0))
+            * Mat4::from_scale(Vec3::new(0.76, 0.50, 0.54)),
+    );
+    push(
+        GEOM_WING_L,
+        MAT_BODY,
+        bird[1]
+            * Mat4::from_translation(Vec3::new(-0.05, -0.07, -0.04))
+            * Mat4::from_scale(Vec3::new(0.50, 0.34, 0.42)),
+    );
+    push(
+        GEOM_WING_R,
+        MAT_WING,
+        bird[2]
+            * Mat4::from_translation(Vec3::new(0.06, 0.02, 0.0))
+            * Mat4::from_scale(Vec3::new(0.76, 0.50, 0.54)),
+    );
+    push(
+        GEOM_WING_R,
+        MAT_BODY,
+        bird[2]
+            * Mat4::from_translation(Vec3::new(0.05, -0.07, -0.04))
+            * Mat4::from_scale(Vec3::new(0.50, 0.34, 0.42)),
+    );
+}
+
+fn push_star_instances(instances: &mut Vec<Instance>, beat: usize, phase: f32) {
+    // Four upcoming falling stars: outer 8-point HDR crystal + inner white-gold core.
+    for (idx, row) in [1.0_f32, 2.0, 3.0, 4.0].into_iter().enumerate() {
+        if let Some(&lane) = STARS.get(beat + idx) {
+            let y = row - phase;
+            let proximity = 1.0 - (y * 0.25).clamp(0.0, 1.0);
+            let swell = 1.0 + 0.16 * proximity * proximity + 0.05 * (phase * TAU).sin().abs();
+            let center = Mat4::from_translation(Vec3::new(f32::from(lane), y, 0.0));
+            instances.push(Instance {
+                geometry: GEOM_STAR,
+                material: MAT_STAR,
+                transform: center
+                    * Mat4::from_rotation_y(1.65 * y + 0.45 * row)
+                    * Mat4::from_rotation_z(0.14 * (y * 2.1).sin())
+                    * Mat4::from_scale(Vec3::new(0.35, 0.40, 0.22) * swell),
+            });
+            instances.push(Instance {
+                geometry: GEOM_OCTA,
+                material: MAT_STAR_CORE,
+                transform: center
+                    * Mat4::from_rotation_y(-2.4 * y)
+                    * Mat4::from_scale(Vec3::new(0.095, 0.145, 0.095) * swell),
+            });
+        } else {
+            instances.push(parked_instance(GEOM_STAR, MAT_STAR));
+            instances.push(parked_instance(GEOM_OCTA, MAT_STAR_CORE));
+        }
+    }
+}
+
+fn push_tri(mesh: &mut Geometry, a: Vec3, b: Vec3, c: Vec3) {
+    let normal = (b - a).cross(c - a).normalize();
+    let base = u32::try_from(mesh.vertices.len()).expect("hoshi mesh vertex count fits u32");
+    for point in [a, b, c] {
+        mesh.vertices.push(Vertex {
+            position: point.to_array(),
+            normal: normal.to_array(),
+            color: [1.; 4],
+            ..Vertex::default()
+        });
+    }
+    mesh.indices.extend([base, base + 1, base + 2]);
+}
+
+fn octahedron_mesh() -> Geometry {
     let mut mesh = Geometry::default();
     for x in [-Vec3::X, Vec3::X] {
         for y in [-Vec3::Y, Vec3::Y] {
             for z in [-Vec3::Z, Vec3::Z] {
-                let normal = (x + y + z).normalize();
                 let face = if x.cross(y).dot(z) > 0. {
                     [x, y, z]
                 } else {
                     [y, x, z]
                 };
-                for point in face {
-                    mesh.vertices.push(Vertex {
-                        position: point.to_array(),
-                        normal: normal.to_array(),
-                        color: [1.; 4],
-                        ..Vertex::default()
-                    });
-                }
+                push_tri(&mut mesh, face[0], face[1], face[2]);
             }
         }
     }
-    mesh.indices.extend(0..24);
-    let paint = |base_color| Material {
-        base_color,
-        roughness: 0.32,
-        ..Material::default()
+    mesh
+}
+
+fn star_mesh() -> Geometry {
+    let mut mesh = Geometry::default();
+    let mut ring = [Vec3::ZERO; 16];
+    for (i, slot) in ring.iter_mut().enumerate() {
+        let angle = FRAC_PI_2 + f32::from(u8::try_from(i).expect("16 fits u8")) * (TAU / 16.0);
+        let radius = match i % 4 {
+            0 if i % 8 == 0 => 1.0,
+            0 => 0.84,
+            2 => 0.56,
+            _ => 0.23,
+        };
+        *slot = Vec3::new(radius * angle.cos(), radius * angle.sin(), 0.0);
+    }
+    let front = Vec3::new(0.0, 0.0, 0.34);
+    let back = Vec3::new(0.0, 0.0, -0.34);
+    for i in 0..16 {
+        let p0 = ring[i];
+        let p1 = ring[(i + 1) % 16];
+        push_tri(&mut mesh, front, p0, p1);
+        push_tri(&mut mesh, back, p1, p0);
+    }
+    mesh
+}
+
+fn origami_wing_mesh(side: f32) -> Geometry {
+    let mut mesh = Geometry::default();
+    let root = Vec3::ZERO;
+    let trail = Vec3::new(0.42 * side, -0.18, -0.04);
+    let tip = Vec3::new(side, 0.14, -0.06);
+    let lead = Vec3::new(0.48 * side, 0.22, 0.04);
+    let ridge_f = Vec3::new(0.44 * side, 0.02, 0.13);
+    let ridge_b = Vec3::new(0.44 * side, -0.01, -0.11);
+    let ring = if side >= 0.0 {
+        [root, trail, tip, lead]
+    } else {
+        [root, lead, tip, trail]
     };
-    let mut scene = Scene {
-        geometries: vec![mesh],
-        materials: vec![
-            paint([0.06, 0.16, 0.24, 1.]),
-            paint([0.88, 0.96, 1., 1.]),
-            paint([0.04, 0.68, 0.88, 1.]),
-            Material {
-                emissive: [0.72, 0.16, 0.02],
-                ..paint([1., 0.55, 0.06, 1.])
-            },
-            Material {
-                base_color: [1.9, 1.04, 0.32, 1.],
-                unlit: true,
-                ..Material::default()
-            },
+    for i in 0..4 {
+        let p0 = ring[i];
+        let p1 = ring[(i + 1) % 4];
+        push_tri(&mut mesh, ridge_f, p0, p1);
+        push_tri(&mut mesh, ridge_b, p1, p0);
+    }
+    mesh
+}
+
+fn octa_ring_mesh() -> Geometry {
+    let mut mesh = Geometry::default();
+    let outer_r = 1.0_f32;
+    let inner_r = 0.87_f32;
+    let mid_r = 0.935_f32;
+    let half_z = 0.09_f32;
+    let mut outer = [Vec3::ZERO; 8];
+    let mut inner = [Vec3::ZERO; 8];
+    let mut front = [Vec3::ZERO; 8];
+    let mut back = [Vec3::ZERO; 8];
+    for i in 0..8 {
+        let angle = f32::from(u8::try_from(i).expect("8 fits u8")) * (TAU / 8.0) + (TAU / 16.0);
+        let (sin_a, cos_a) = angle.sin_cos();
+        outer[i] = Vec3::new(outer_r * cos_a, outer_r * sin_a, 0.0);
+        inner[i] = Vec3::new(inner_r * cos_a, inner_r * sin_a, 0.0);
+        front[i] = Vec3::new(mid_r * cos_a, mid_r * sin_a, half_z);
+        back[i] = Vec3::new(mid_r * cos_a, mid_r * sin_a, -half_z);
+    }
+    for i in 0..8 {
+        let j = (i + 1) % 8;
+        push_tri(&mut mesh, outer[i], outer[j], front[j]);
+        push_tri(&mut mesh, outer[i], front[j], front[i]);
+        push_tri(&mut mesh, front[i], front[j], inner[j]);
+        push_tri(&mut mesh, front[i], inner[j], inner[i]);
+        push_tri(&mut mesh, inner[i], inner[j], back[j]);
+        push_tri(&mut mesh, inner[i], back[j], back[i]);
+        push_tri(&mut mesh, back[i], back[j], outer[j]);
+        push_tri(&mut mesh, back[i], outer[j], outer[i]);
+    }
+    mesh
+}
+
+fn celestial_environment() -> EnvironmentConfig {
+    EnvironmentConfig {
+        lights: vec![
+            SceneLight::directional([-0.35, -0.82, -0.45], [0.68, 0.82, 1.0], 2.3),
+            SceneLight::point([0.0, 0.15, 0.65], [0.22, 0.84, 1.0], 4.2, 4.6),
+            SceneLight::point([1.0, 1.0, 0.55], [1.0, 0.74, 0.20], 5.0, 4.8),
         ],
+        ambient_sky: [0.10, 0.20, 0.42],
+        ambient_ground: [0.025, 0.035, 0.08],
+        ambient_intensity: 0.50,
+        ibl_intensity: 0.65,
+        ibl_preset: IBL_SUNSET,
+        sky_mode: SkyMode::Backdrop,
+        sun_direction: [0.26, 0.15, -0.95],
+        bloom_intensity: 0.48,
+        bloom_threshold: 0.85,
+        bloom_radius: 0.92,
+        bloom_mip_levels: 5,
+        tonemap: TonemapMode::Aces,
+        exposure: 1.06,
+        vignette: 0.24,
+        saturation: 1.08,
+        contrast: 1.04,
+        ..EnvironmentConfig::default()
+    }
+}
+
+fn stage_materials() -> Vec<Material> {
+    vec![
+        // MAT_GUIDE: glowing celestial lane filaments
+        Material {
+            base_color: [0.10, 0.24, 0.46, 1.0],
+            metallic: 0.72,
+            roughness: 0.22,
+            emissive: [0.022, 0.075, 0.18],
+            ..Material::default()
+        },
+        // MAT_HORIZON: quieter cool sapphire-steel catch-plane rail at y = 0
+        Material {
+            base_color: [0.10, 0.24, 0.44, 1.0],
+            metallic: 0.78,
+            roughness: 0.22,
+            emissive: [0.025, 0.085, 0.18],
+            ..Material::default()
+        },
+        // MAT_NODE: 5 catch-horizon diamond nodes & upper spawn finials
+        Material {
+            base_color: [0.20, 0.62, 0.94, 1.0],
+            metallic: 0.58,
+            roughness: 0.16,
+            emissive: [0.10, 0.34, 0.64],
+            ..Material::default()
+        },
+        // MAT_BEACON: subtle horizontal catch halo ring beneath the bird
+        Material {
+            base_color: [0.18, 0.74, 0.96, 1.0],
+            metallic: 0.48,
+            roughness: 0.16,
+            emissive: [0.10, 0.46, 0.82],
+            ..Material::default()
+        },
+        // MAT_BODY: crisp pearl-silver metallic origami bird fuselage
+        Material {
+            base_color: [0.92, 0.96, 1.0, 1.0],
+            metallic: 0.44,
+            roughness: 0.22,
+            emissive: [0.04, 0.08, 0.15],
+            clearcoat: 0.55,
+            clearcoat_roughness: 0.14,
+            ..Material::default()
+        },
+        // MAT_WING: vibrant sapphire-cyan origami wings with crisp facet shading
+        Material {
+            base_color: [0.05, 0.66, 0.96, 1.0],
+            metallic: 0.38,
+            roughness: 0.19,
+            emissive: [0.06, 0.32, 0.58],
+            clearcoat: 0.45,
+            clearcoat_roughness: 0.14,
+            iridescence: 0.45,
+            ..Material::default()
+        },
+        // MAT_STAR: sculpted 8-point molten-gold stars preserving sharp origami facets
+        Material {
+            base_color: [1.0, 0.72, 0.18, 1.0],
+            metallic: 0.72,
+            roughness: 0.16,
+            emissive: [1.15, 0.62, 0.12],
+            ..Material::default()
+        },
+        // MAT_STAR_CORE: incandescent champagne-gold inner star heart
+        Material {
+            base_color: [1.0, 0.90, 0.56, 1.0],
+            metallic: 0.40,
+            roughness: 0.12,
+            emissive: [2.4, 1.55, 0.36],
+            ..Material::default()
+        },
+        // MAT_SPARK: incandescent catch sparks
+        Material {
+            base_color: [3.2, 2.0, 0.52, 1.0],
+            unlit: true,
+            ..Material::default()
+        },
+    ]
+}
+
+fn stage() -> Scene {
+    let mut scene = Scene {
+        geometries: vec![
+            octahedron_mesh(),
+            star_mesh(),
+            origami_wing_mesh(-1.0),
+            origami_wing_mesh(1.0),
+            octa_ring_mesh(),
+        ],
+        materials: stage_materials(),
         instances: Vec::with_capacity(SLOTS),
+        environment: celestial_environment(),
         ..Scene::default()
     };
+
+    // 5 vertical celestial lane rails (slots 0..5)
     for lane in -2_i16..=2 {
         scene.instances.push(Instance {
-            geometry: 0,
-            material: 0,
-            transform: Mat4::from_translation(Vec3::new(f32::from(lane), 1.9, -0.3))
-                * Mat4::from_scale(Vec3::new(0.024, 2.4, 0.024)),
+            geometry: GEOM_OCTA,
+            material: MAT_GUIDE,
+            transform: Mat4::from_translation(Vec3::new(f32::from(lane), 2.04, -0.3))
+                * Mat4::from_scale(Vec3::new(0.017, 2.52, 0.017)),
+        });
+    }
+    // Horizontal catch-horizon crystal bar at y = 0 (slot 5)
+    scene.instances.push(Instance {
+        geometry: GEOM_OCTA,
+        material: MAT_HORIZON,
+        transform: Mat4::from_translation(Vec3::new(0.0, 0.0, -0.29))
+            * Mat4::from_scale(Vec3::new(2.26, 0.014, 0.014)),
+    });
+    // 5 glowing catch-horizon diamond nodes at y = 0 (slots 6..11)
+    for lane in -2_i16..=2 {
+        scene.instances.push(Instance {
+            geometry: GEOM_OCTA,
+            material: MAT_NODE,
+            transform: Mat4::from_translation(Vec3::new(f32::from(lane), 0.0, -0.24))
+                * Mat4::from_scale(Vec3::new(0.088, 0.088, 0.055)),
+        });
+    }
+    // 5 upper star-gate finial crystals crowning each lane cleanly above row 4 (slots 11..16)
+    for lane in -2_i16..=2 {
+        scene.instances.push(Instance {
+            geometry: GEOM_OCTA,
+            material: MAT_NODE,
+            transform: Mat4::from_translation(Vec3::new(f32::from(lane), 4.58, -0.3))
+                * Mat4::from_scale(Vec3::new(0.068, 0.118, 0.055)),
         });
     }
     scene
@@ -304,6 +627,13 @@ impl Hoshi {
     #[must_use]
     pub fn lane(&self) -> i16 {
         self.lane
+    }
+
+    /// Bird's current smoothed horizontal position.
+    #[must_use]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = birdX))]
+    pub fn bird_x(&self) -> f32 {
+        self.x
     }
 }
 
