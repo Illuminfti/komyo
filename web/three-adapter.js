@@ -7,24 +7,33 @@
 
 const STRIDE = 12; // xyz, normal, uv, linear rgba
 
-function threeCompressedVkFormat(format, srgb) {
+function threeCompressedKtxpFormat(format, srgbHint) {
   switch (format) {
-    case 33776: case 33777: return srgb ? 134 : 133; // BC1 RGBA
-    case 33779: return srgb ? 138 : 137;             // BC3 RGBA
-    case 36492: return srgb ? 146 : 145;             // BC7 UNORM/SRGB
-    case 36493: return 146;                          // BC7 SRGB
-    case 37492: return srgb ? 148 : 147;             // ETC2 RGB8
-    case 37493: return 148;                          // ETC2 SRGB8
-    case 37496: return srgb ? 152 : 151;             // ETC2 RGBA8
-    case 37497: return 152;                          // ETC2 SRGB8_ALPHA8
-    case 37808: return srgb ? 158 : 157;             // ASTC 4x4
-    case 37840: return 158;                          // ASTC 4x4 SRGB
-    default: return 0;
+    case 33776: return { id: 2, srgb: srgbHint, hasAlpha: false }; // BC1 RGB
+    case 33777: return { id: 2, srgb: srgbHint, hasAlpha: true };  // BC1 RGBA
+    case 35916: return { id: 2, srgb: true, hasAlpha: false };     // BC1 SRGB
+    case 35917: return { id: 2, srgb: true, hasAlpha: true };      // BC1 SRGB_ALPHA
+    case 33779: return { id: 3, srgb: srgbHint, hasAlpha: true };  // BC3 RGBA
+    case 35919: return { id: 3, srgb: true, hasAlpha: true };      // BC3 SRGB_ALPHA
+    case 36492: return { id: 4, srgb: srgbHint, hasAlpha: true };  // BC7 UNORM/SRGB
+    case 36493: return { id: 4, srgb: true, hasAlpha: true };      // BC7 SRGB
+    case 37492: return { id: 5, srgb: srgbHint, hasAlpha: false }; // ETC2 RGB8
+    case 37493: return { id: 5, srgb: true, hasAlpha: false };     // ETC2 SRGB8
+    case 37496: return { id: 6, srgb: srgbHint, hasAlpha: true };  // ETC2 RGBA8
+    case 37497: return { id: 6, srgb: true, hasAlpha: true };      // ETC2 SRGB8_ALPHA8
+    case 37808: return { id: 7, srgb: srgbHint, hasAlpha: true };  // ASTC 4x4
+    case 37840: return { id: 7, srgb: true, hasAlpha: true };      // ASTC 4x4 SRGB
+    default: return null;
   }
 }
 
+function isKtxpBytes(bytes) {
+  return bytes && bytes.length >= 16 &&
+    bytes[0] === 0x4B && bytes[1] === 0x54 && bytes[2] === 0x58 && bytes[3] === 0x50;
+}
+
 function packCompressedTextureToKtx2(texture) {
-  if (texture.userData?.ktx2Bytes instanceof Uint8Array && texture.userData.ktx2Bytes.length >= 80) {
+  if (texture.userData?.ktx2Bytes instanceof Uint8Array && texture.userData.ktx2Bytes.length >= 16) {
     const img = texture.image || texture.mipmaps?.[0];
     const width = img?.width || 4;
     const height = img?.height || 4;
@@ -34,46 +43,41 @@ function packCompressedTextureToKtx2(texture) {
     ? texture.mipmaps
     : (texture.image?.data ? [texture.image] : null);
   if (!mips || mips.length === 0) return null;
-  const srgb = texture.colorSpace === 'srgb' || texture.encoding === 3001;
-  const vkFormat = threeCompressedVkFormat(texture.format, srgb);
-  if (!vkFormat) return null;
+  const srgbHint = texture.colorSpace === 'srgb' || texture.encoding === 3001;
+  const info = threeCompressedKtxpFormat(texture.format, srgbHint);
+  if (!info) return null;
   const width = mips[0].width;
   const height = mips[0].height;
   if (![width, height].every(n => Number.isInteger(n) && n > 0 && n <= 4096)) return null;
   const levelCount = Math.min(mips.length, 16);
-  const dfdOffset = 80 + levelCount * 24;
-  const dfdLen = 28;
-  let dataOff = (dfdOffset + dfdLen + 15) & ~15;
-  const offsets = [];
+  let totalSize = 16;
   for (let i = 0; i < levelCount; i++) {
     const d = mips[i].data;
     if (!(d instanceof Uint8Array || d instanceof Uint8ClampedArray)) return null;
-    dataOff = (dataOff + 15) & ~15;
-    offsets.push([dataOff, d.byteLength, d]);
-    dataOff += d.byteLength;
+    totalSize += 12 + d.byteLength;
   }
-  const out = new Uint8Array(dataOff);
+  // Pack into Komyo's zero-overhead KTXP pretranscoded binary container (supported by both pkg-core and full pkg).
+  const out = new Uint8Array(totalSize);
   const dv = new DataView(out.buffer);
-  out.set([0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A], 0);
-  dv.setUint32(12, vkFormat, true);
-  dv.setUint32(16, 1, true);
-  dv.setUint32(20, width, true);
-  dv.setUint32(24, height, true);
-  dv.setUint32(36, 1, true);
-  dv.setUint32(40, levelCount, true);
-  dv.setUint32(48, dfdOffset, true);
-  dv.setUint32(52, dfdLen, true);
+  out[0] = 0x4B; out[1] = 0x54; out[2] = 0x58; out[3] = 0x50; // "KTXP"
+  dv.setUint32(4, width, true);
+  dv.setUint32(8, height, true);
+  out[12] = info.id;
+  out[13] = (info.srgb ? 1 : 0) | (info.hasAlpha ? 2 : 0);
+  dv.setUint16(14, levelCount, true);
+  let pos = 16;
   for (let i = 0; i < levelCount; i++) {
-    const [off, len, d] = offsets[i];
-    const e = 80 + i * 24;
-    dv.setUint32(e, off, true);
-    dv.setUint32(e + 8, len, true);
-    dv.setUint32(e + 16, len, true);
-    out.set(d instanceof Uint8Array ? d : new Uint8Array(d.buffer, d.byteOffset, d.byteLength), off);
+    const m = mips[i];
+    const d = m.data;
+    const mw = Math.max(1, m.width | 0);
+    const mh = Math.max(1, m.height | 0);
+    dv.setUint32(pos, mw, true);
+    dv.setUint32(pos + 4, mh, true);
+    dv.setUint32(pos + 8, d.byteLength, true);
+    pos += 12;
+    out.set(d instanceof Uint8Array ? d : new Uint8Array(d.buffer, d.byteOffset, d.byteLength), pos);
+    pos += d.byteLength;
   }
-  dv.setUint32(dfdOffset, 28, true);
-  dv.setUint32(dfdOffset + 8, 2, true);
-  dv.setUint32(dfdOffset + 12, 0x00020001, true);
   return { width, height, ktx2: out };
 }
 
@@ -195,9 +199,171 @@ function pixels(texture) {
   if (texture.isCompressedTexture) {
     const packed = packCompressedTextureToKtx2(texture);
     if (packed) return packed;
+    const m0 = Array.isArray(texture.mipmaps) && texture.mipmaps.length > 0 ? texture.mipmaps[0] : texture.image;
+    if (texture.format === 1023 && m0?.data && Number.isInteger(m0.width) && Number.isInteger(m0.height) &&
+        m0.data.length === m0.width * m0.height * 4) {
+      const rgba = new Uint8Array(m0.data.length);
+      rgba.set(m0.data);
+      return { width: m0.width, height: m0.height, rgba, isHdrRgbm: false };
+    }
     throw Error('Unsupported compressed texture format; provide KTX2 or BC1/BC3/BC7/ETC2/ASTC mipmaps.');
   }
   return readImagePixels(texture.image, Boolean(texture.flipY));
+}
+
+let U8_TO_HALF_LUT = null;
+function getU8ToHalfLut() {
+  if (!U8_TO_HALF_LUT) {
+    U8_TO_HALF_LUT = new Uint16Array(256);
+    for (let i = 0; i < 256; i++) U8_TO_HALF_LUT[i] = float32ToFloat16(i / 255);
+  }
+  return U8_TO_HALF_LUT;
+}
+
+function isSrgbTexture(tex) {
+  return Boolean(tex && (tex.colorSpace === 'srgb' || tex.encoding === 3001));
+}
+
+function isLinearRawTexture(tex) {
+  if (!tex || !tex.isTexture || tex.isCubeTexture || tex.isData3DTexture || tex.isCompressedTexture) return false;
+  if (tex.isRenderTargetTexture || tex.userData?.komyoBinding) return false;
+  if (isSrgbTexture(tex)) return false;
+  return true;
+}
+
+function packRgba8ToHalf(width, height, rgba, samplerJson) {
+  const lut = getU8ToHalfLut();
+  const half = new Uint16Array(rgba.length);
+  for (let i = 0; i < rgba.length; i++) half[i] = lut[rgba[i]];
+  return {
+    width,
+    height,
+    format: 'rgba16f',
+    bytes: new Uint8Array(half.buffer),
+    samplerJson,
+  };
+}
+
+function flipRows(bytes, width, height, bytesPerPixel) {
+  const stride = width * bytesPerPixel;
+  const out = new Uint8Array(bytes.byteLength);
+  for (let y = 0; y < height; y++) {
+    out.set(bytes.subarray(y * stride, (y + 1) * stride), (height - y - 1) * stride);
+  }
+  return out;
+}
+
+function snapshotPmremEquirect(tex) {
+  if (!tex) return null;
+  if (tex.isCubeTexture) {
+    try {
+      const eq = cubeTextureToEquirect(tex, 256, 128);
+      return {
+        kind: 'rgba8',
+        width: eq.width,
+        height: eq.height,
+        rgba: eq.rgba,
+        isHdrRgbm: Boolean(eq.isHdrRgbm),
+      };
+    } catch {
+      return null;
+    }
+  }
+  if (tex.isDataTexture && tex.image?.data) {
+    const typed = packTypedDataTexture(tex);
+    if (typed && (typed.format === 'rgba16f' || typed.format === 'rgba32f')) {
+      const bpp = typed.format === 'rgba32f' ? 16 : 8;
+      // DataTexture with flipY=false puts nadir at row 0; HdrImage expects zenith at row 0.
+      const envBytes = flipRows(typed.bytes, typed.width, typed.height, bpp);
+      const rgbmImg = readImagePixels(tex.image, !tex.flipY);
+      return {
+        kind: typed.format,
+        width: typed.width,
+        height: typed.height,
+        bytes: envBytes,
+        rgba: rgbmImg.rgba,
+        isHdrRgbm: Boolean(rgbmImg.isHdrRgbm),
+      };
+    }
+  }
+  try {
+    const img = pixels(tex);
+    if (img.ktx2) return null;
+    const rgba = flipRows(img.rgba, img.width, img.height, 4);
+    return {
+      kind: 'rgba8',
+      width: img.width,
+      height: img.height,
+      rgba,
+      isHdrRgbm: Boolean(img.isHdrRgbm),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function cubeUvStripToEquirect(stripPixels, stripW, stripH, cubeSize, outW = 256, outH = 128) {
+  const isFloat = stripPixels instanceof Float32Array;
+  const bytes = new Uint8Array(outW * outH * 4 * 4);
+  const floats = new Float32Array(bytes.buffer);
+  const rgba = new Uint8Array(outW * outH * 4);
+  let maxVal = 0;
+  for (let py = 0; py < outH; py++) {
+    const theta = ((py + 0.5) / outH) * Math.PI;
+    const sinT = Math.sin(theta), cosT = Math.cos(theta);
+    for (let px = 0; px < outW; px++) {
+      const phi = ((px + 0.5) / outW - 0.5) * Math.PI * 2;
+      const dx = sinT * Math.cos(phi);
+      const dy = cosT;
+      const dz = sinT * Math.sin(phi);
+      const ax = Math.abs(dx), ay = Math.abs(dy), az = Math.abs(dz);
+      let face, u, v;
+      if (ax >= ay && ax >= az) {
+        if (dx > 0) { face = 0; u = dz / ax; v = dy / ax; }
+        else { face = 3; u = -dz / ax; v = dy / ax; }
+      } else if (ay >= ax && ay >= az) {
+        if (dy > 0) { face = 1; u = -dx / ay; v = -dz / ay; }
+        else { face = 4; u = -dx / ay; v = dz / ay; }
+      } else {
+        if (dz > 0) { face = 2; u = -dx / az; v = dy / az; }
+        else { face = 5; u = dx / az; v = dy / az; }
+      }
+      const fu = Math.max(0, Math.min(1, 0.5 * (u + 1))) * (cubeSize - 2) + 1;
+      const fv = Math.max(0, Math.min(1, 0.5 * (v + 1))) * (cubeSize - 2) + 1;
+      const col = face % 3;
+      const row = face > 2 ? 1 : 0;
+      const sx = Math.min(stripW - 1, Math.max(0, Math.floor(col * cubeSize + fu)));
+      const sy = Math.min(stripH - 1, Math.max(0, Math.floor(row * cubeSize + fv)));
+      const si = (sy * stripW + sx) * 4;
+      const di = (py * outW + px) * 4;
+      const r = isFloat ? stripPixels[si] : stripPixels[si] / 255;
+      const g = isFloat ? stripPixels[si + 1] : stripPixels[si + 1] / 255;
+      const b = isFloat ? stripPixels[si + 2] : stripPixels[si + 2] / 255;
+      const sr = Number.isFinite(r) && r > 0 ? r : 0;
+      const sg = Number.isFinite(g) && g > 0 ? g : 0;
+      const sb = Number.isFinite(b) && b > 0 ? b : 0;
+      floats[di] = sr;
+      floats[di + 1] = sg;
+      floats[di + 2] = sb;
+      floats[di + 3] = 1;
+      if (sr > maxVal) maxVal = sr;
+      if (sg > maxVal) maxVal = sg;
+      if (sb > maxVal) maxVal = sb;
+    }
+  }
+  const isHdrRgbm = maxVal > 1.01;
+  for (let p = 0; p < outW * outH; p++) {
+    const o = p * 4;
+    if (isHdrRgbm) {
+      encodeRgbmPixel(floats[o], floats[o + 1], floats[o + 2], rgba, o);
+    } else {
+      rgba[o] = Math.min(255, Math.round(floats[o] * 255));
+      rgba[o + 1] = Math.min(255, Math.round(floats[o + 1] * 255));
+      rgba[o + 2] = Math.min(255, Math.round(floats[o + 2] * 255));
+      rgba[o + 3] = 255;
+    }
+  }
+  return { kind: 'rgba32f', width: outW, height: outH, bytes, rgba, isHdrRgbm };
 }
 
 function cubeTextureToEquirect(cubeTex, outW = 256, outH = 128) {
@@ -417,18 +583,20 @@ function maps(description, warn, liveTextures) {
         const { width, height, rgba } = image;
         // The metallic/roughness slot multiplies both factors. Leave the absent
         // channel at one when only one of the source maps was supplied.
-        if (channel !== 'rgba') {
+        if (channel === 'roughness' || channel === 'metallic') {
           for (let i = channel === 'roughness' ? 2 : 1; i < rgba.length; i += 4) rgba[i] = 255;
         }
         const entry = textureEntry(width, height, tex);
         if (image.isHdrRgbm) entry.is_hdr_rgbm = true;
         const texture = pushImage(entry, rgba);
-        if (channel === 'rgba' && liveTextures && (isLiveDomTexture(tex) || isLiveDataTexture(tex))) {
+        const wantLinearHalf = channel === 'linear_raw' && width * height <= 1024 * 1024 && !image.isHdrRgbm;
+        if (liveTextures && ((channel === 'rgba' && (isLiveDomTexture(tex) || isLiveDataTexture(tex))) || wantLinearHalf)) {
           liveTextures.push({
             tex,
             texId: texture,
             lastVersion: tex.version ?? 0,
             isData: isLiveDataTexture(tex),
+            linearRaw: wantLinearHalf,
           });
         }
         variants.set(channel, uvTransform(tex, texture, warn));
@@ -568,9 +736,20 @@ function maps(description, warn, liveTextures) {
   function equirectTexture(tex) {
     if (!tex) return null;
     if (equirects.has(tex)) return equirects.get(tex);
+    const snap = tex.userData?._komyoPmremEquirectSnapshot || null;
+    if (snap && snap.rgba) {
+      const entry = { width: snap.width, height: snap.height, wrap_u: 'repeat', wrap_v: 'clamp_to_edge', filter: 'linear' };
+      if (snap.isHdrRgbm) entry.is_hdr_rgbm = true;
+      const texture = pushImage(entry, snap.rgba);
+      equirects.set(tex, texture);
+      return texture;
+    }
+    const pmremSrc = tex.userData?._komyoPmremSource?.kind === 'equirect'
+      ? tex.userData._komyoPmremSource.texture
+      : tex;
     let image;
     try {
-      image = tex.isCubeTexture ? cubeTextureToEquirect(tex) : pixels(tex);
+      image = pmremSrc.isCubeTexture ? cubeTextureToEquirect(pmremSrc) : pixels(pmremSrc);
       if (image.ktx2) throw Error('Equirectangular HDR environments require uncompressed image data.');
     }
     catch (error) {
@@ -933,56 +1112,271 @@ const STANDARD_VERTEX_ATTRS = new Set([
   'position', 'normal', 'uv', 'color', 'skinIndex', 'skinWeight', 'tangent',
 ]);
 
+function isInstancedAttr(a) {
+  if (!a) return false;
+  if (a.isInstancedBufferAttribute) return true;
+  if (a.isInterleavedBufferAttribute && a.data?.isInstancedInterleavedBuffer) return true;
+  return false;
+}
+
+function attrDivisor(a) {
+  if (!isInstancedAttr(a)) return 0;
+  const mpa = a.isInterleavedBufferAttribute ? a.data?.meshPerAttribute : a.meshPerAttribute;
+  return Math.max(1, Math.min(65535, Math.floor(mpa || 1)));
+}
+
+function attrVersion(a) {
+  if (!a) return 0;
+  return a.isInterleavedBufferAttribute ? (a.data?.version ?? a.version ?? 0) : (a.version ?? 0);
+}
+
+function attrCount(a) {
+  if (!a) return 0;
+  const c = a.isInterleavedBufferAttribute ? (a.data?.count ?? a.count) : a.count;
+  return Number.isInteger(c) && c > 0 ? c : 0;
+}
+
+function canReadAttr(a) {
+  if (!a || !attrCount(a)) return false;
+  if (typeof a.getX === 'function') return true;
+  if (a.isInterleavedBufferAttribute && a.data?.array) return true;
+  return Boolean(a.array);
+}
+
+function readAttrComp(a, idx, comp) {
+  if (comp === 0 && typeof a.getX === 'function') return a.getX(idx);
+  if (comp === 1 && typeof a.getY === 'function') return a.getY(idx);
+  if (comp === 2 && typeof a.getZ === 'function') return a.getZ(idx);
+  if (comp === 3 && typeof a.getW === 'function') return a.getW(idx);
+  if (a.isInterleavedBufferAttribute && a.data?.array) {
+    const stride = a.data.stride || (a.itemSize || 1);
+    return a.data.array[idx * stride + (a.offset || 0) + comp] ?? 0;
+  }
+  if (a.array) {
+    return a.array[idx * (a.itemSize || 1) + comp] ?? 0;
+  }
+  return 0;
+}
+
+function isInstancedGeometryMesh(mesh) {
+  return Boolean(mesh?.isMesh && !mesh.isInstancedMesh && mesh.geometry?.isInstancedBufferGeometry);
+}
+
+function resolveInstancedGeometryPool(geom, canGrow) {
+  let maxAttrCap = 0;
+  let minAttrCap = Infinity;
+  const attrs = geom?.attributes;
+  if (attrs) {
+    for (const name of Object.keys(attrs)) {
+      const a = attrs[name];
+      if (!isInstancedAttr(a)) continue;
+      const c = attrCount(a);
+      if (c <= 0) continue;
+      const cov = c * attrDivisor(a);
+      if (cov > maxAttrCap) maxAttrCap = cov;
+      if (cov < minAttrCap) minAttrCap = cov;
+    }
+  }
+  const raw = geom?.instanceCount;
+  const count = Number.isFinite(raw)
+    ? Math.max(0, Math.floor(raw))
+    : (Number.isFinite(minAttrCap) ? minAttrCap : 1);
+  const baseCap = maxAttrCap > 0 ? maxAttrCap : (canGrow ? 16 : Math.max(count, 1));
+  const cap = Math.min(250_000, Math.max(1, count, baseCap));
+  return { count: Math.min(count, cap), cap };
+}
+
+function resolveInstancedGeometryCount(geom, fallbackCap) {
+  const raw = geom?.instanceCount;
+  if (Number.isFinite(raw)) return Math.max(0, Math.floor(raw));
+  const attrs = geom?.attributes;
+  let minAttrCap = Infinity;
+  if (attrs) {
+    for (const name of Object.keys(attrs)) {
+      const a = attrs[name];
+      if (!isInstancedAttr(a)) continue;
+      const c = attrCount(a);
+      if (c > 0) minAttrCap = Math.min(minAttrCap, c * attrDivisor(a));
+    }
+  }
+  return Number.isFinite(minAttrCap) ? minAttrCap : fallbackCap;
+}
+
+function fillPackedSlotData(entry) {
+  const members = entry.members;
+  const count = entry.count;
+  const isInst = entry.isInstanced;
+  const src = entry.source;
+  if (!entry.data || entry.data.length !== count * 4) {
+    entry.data = new Float32Array(count * 4);
+  }
+  const data = entry.data;
+  data.fill(0);
+  for (let m = 0; m < members.length; m++) {
+    const mem = members[m];
+    const a = mem.attr;
+    const comp = mem.comp;
+    const dstCh = mem.dstCh;
+    const aCnt = attrCount(a);
+    for (let i = 0; i < count; i++) {
+      const j = isInst ? i : (src ? src[i] : i);
+      if (j < aCnt) {
+        const v = readAttrComp(a, j, comp);
+        data[i * 4 + dstCh] = Number.isFinite(v) ? v : 0;
+      }
+    }
+  }
+}
+
 function extractCustomAttrs(geom, sourceIndices, geomId, outEntries, warn) {
   const attrs = geom?.attributes;
   if (!attrs) return [];
-  const names = [];
-  let overflow = false;
   const vCount = sourceIndices.length;
+  const candidates = [];
   for (const name of Object.keys(attrs)) {
     if (STANDARD_VERTEX_ATTRS.has(name)) continue;
     if (!name || name.length > 64) continue;
     const a = attrs[name];
-    if (!a || typeof a.getX !== 'function' || !a.count) continue;
-    if (names.length >= 4) {
-      overflow = true;
-      continue;
+    if (!canReadAttr(a)) continue;
+    const isInstanced = isInstancedAttr(a);
+    const divisor = attrDivisor(a);
+    const itemSize = Math.min(4, Math.max(1, Math.floor(a.itemSize || 1)));
+    const count = isInstanced ? attrCount(a) : vCount;
+    if (count <= 0) continue;
+    candidates.push({ name, attr: a, isInstanced, divisor, itemSize, count });
+  }
+  if (candidates.length === 0) return [];
+
+  if (candidates.length <= 4) {
+    const names = [];
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const c = candidates[idx];
+      const slot = idx;
+      names.push(c.name);
+      const data = new Float32Array(c.count * 4);
+      for (let i = 0; i < c.count; i++) {
+        const j = c.isInstanced ? i : sourceIndices[i];
+        const o = i * 4;
+        const x = readAttrComp(c.attr, j, 0);
+        const y = c.itemSize >= 2 ? readAttrComp(c.attr, j, 1) : 0;
+        const z = c.itemSize >= 3 ? readAttrComp(c.attr, j, 2) : 0;
+        const w = c.itemSize >= 4 ? readAttrComp(c.attr, j, 3) : 0;
+        data[o] = Number.isFinite(x) ? x : 0;
+        data[o + 1] = Number.isFinite(y) ? y : 0;
+        data[o + 2] = Number.isFinite(z) ? z : 0;
+        data[o + 3] = Number.isFinite(w) ? w : 0;
+      }
+      outEntries.push({
+        geomId,
+        slot,
+        name: c.divisor > 0 ? `${c.name}@${c.divisor}` : c.name,
+        data,
+        divisor: c.divisor,
+        attr: c.attr,
+        lastVer: attrVersion(c.attr),
+        isInstanced: c.isInstanced,
+        source: c.isInstanced ? null : sourceIndices,
+        removed: false,
+      });
     }
-    const slot = names.length;
-    names.push(name);
-    const isInstanced = Boolean(a.isInstancedBufferAttribute);
-    const divisor = isInstanced ? Math.max(1, Math.min(65535, Math.floor(a.meshPerAttribute || 1))) : 0;
-    const itemSize = a.itemSize || 1;
-    const count = isInstanced ? a.count : vCount;
-    const data = new Float32Array(count * 4);
-    for (let i = 0; i < count; i++) {
-      const j = isInstanced ? i : sourceIndices[i];
-      const o = i * 4;
-      const x = a.getX(j);
-      const y = itemSize >= 2 ? a.getY(j) : 0;
-      const z = itemSize >= 3 ? a.getZ(j) : 0;
-      const w = itemSize >= 4 ? a.getW(j) : 0;
-      data[o] = Number.isFinite(x) ? x : 0;
-      data[o + 1] = Number.isFinite(y) ? y : 0;
-      data[o + 2] = Number.isFinite(z) ? z : 0;
-      data[o + 3] = Number.isFinite(w) ? w : 0;
+    return names;
+  }
+
+  // > 4 custom attributes (e.g. InstancedInterleavedBuffer SparkBatch with 5 attrs = 14 floats):
+  // pack scalar components across the 4 vec4 GPU custom attribute slots grouped by (isInstanced, divisor, count).
+  const CH = 'xyzw';
+  const bins = [];
+  const exprMap = new Map();
+  let overflow = false;
+  const order = candidates.slice().sort((a, b) => b.itemSize - a.itemSize);
+  for (let ci = 0; ci < order.length; ci++) {
+    const c = order[ci];
+    const placements = [];
+    let fit = true;
+    // Prefer placing the entire attribute contiguously in one compatible bin if possible.
+    let wholeBin = -1;
+    for (let bi = 0; bi < bins.length; bi++) {
+      const b = bins[bi];
+      if (b.isInstanced === c.isInstanced && b.divisor === c.divisor && b.count === c.count && b.used + c.itemSize <= 4) {
+        wholeBin = bi;
+        break;
+      }
     }
-    outEntries.push({
+    if (wholeBin < 0 && bins.length < 4) {
+      wholeBin = bins.length;
+      bins.push({ isInstanced: c.isInstanced, divisor: c.divisor, count: c.count, used: 0, members: [], names: [] });
+    }
+    if (wholeBin >= 0) {
+      const b = bins[wholeBin];
+      const startCh = b.used;
+      for (let comp = 0; comp < c.itemSize; comp++) {
+        const dstCh = startCh + comp;
+        b.members.push({ attr: c.attr, comp, dstCh, lastVer: attrVersion(c.attr) });
+        placements.push({ slot: wholeBin, ch: dstCh });
+      }
+      b.used += c.itemSize;
+      b.names.push(c.name);
+    } else {
+      // Split components across remaining free channels of compatible bins.
+      const avail = [];
+      for (let bi = 0; bi < bins.length; bi++) {
+        const b = bins[bi];
+        if (b.isInstanced === c.isInstanced && b.divisor === c.divisor && b.count === c.count) {
+          for (let ch = b.used; ch < 4; ch++) avail.push({ bi, ch });
+        }
+      }
+      if (avail.length < c.itemSize) {
+        fit = false;
+        overflow = true;
+      } else {
+        for (let comp = 0; comp < c.itemSize; comp++) {
+          const pick = avail[comp];
+          const b = bins[pick.bi];
+          b.members.push({ attr: c.attr, comp, dstCh: pick.ch, lastVer: attrVersion(c.attr) });
+          b.used = Math.max(b.used, pick.ch + 1);
+          if (!b.names.includes(c.name)) b.names.push(c.name);
+          placements.push({ slot: pick.bi, ch: pick.ch });
+        }
+      }
+    }
+    if (fit) {
+      const sameSlot = placements.every(p => p.slot === placements[0].slot);
+      let expr;
+      if (sameSlot) {
+        const swz = placements.map(p => CH[p.ch]).join('');
+        expr = swz === 'xyzw' ? `a_custom${placements[0].slot}` : `a_custom${placements[0].slot}.${swz}`;
+      } else {
+        const ctor = c.itemSize === 2 ? 'vec2' : (c.itemSize === 3 ? 'vec3' : 'vec4');
+        expr = `${ctor}(${placements.map(p => `a_custom${p.slot}.${CH[p.ch]}`).join(', ')})`;
+      }
+      exprMap.set(c.name, { expr, itemSize: c.itemSize });
+    }
+  }
+  const names = [];
+  for (let bi = 0; bi < bins.length; bi++) {
+    const b = bins[bi];
+    const slotName = b.names[0] || `packed_${bi}`;
+    names.push(slotName);
+    const entry = {
       geomId,
-      slot,
-      name: divisor > 0 ? `${name}@${divisor}` : name,
-      data,
-      divisor,
-      attr: a,
-      lastVer: a.version ?? 0,
-      isInstanced,
-      source: isInstanced ? null : sourceIndices,
+      slot: bi,
+      name: b.divisor > 0 ? `${slotName}@${b.divisor}` : slotName,
+      data: new Float32Array(b.count * 4),
+      divisor: b.divisor,
+      attr: null,
+      members: b.members,
+      count: b.count,
+      isInstanced: b.isInstanced,
+      source: b.isInstanced ? null : sourceIndices,
       removed: false,
-    });
+    };
+    fillPackedSlotData(entry);
+    outEntries.push(entry);
   }
   if (overflow) {
-    warn('At most 4 custom vertex/instance attributes are supported per geometry; extra attributes were ignored.');
+    warn('At most 16 scalar custom attribute components across 4 vec4 slots are supported per geometry; extra attributes were ignored.');
   }
+  names.exprMap = exprMap;
   return names;
 }
 
@@ -1286,7 +1680,7 @@ function extractShaderTextures(uniformsObj, images, registerTexture3D, warn, dec
         warn('Raw shader exceeded 16 texture bindings; extra textures were ignored.');
         continue;
       }
-      const ref = images.reference(val);
+      const ref = images.reference(val, isLinearRawTexture(val) ? 'linear_raw' : 'rgba');
       if (ref) {
         out[name] = { kind: 'scene2_d', index: ref.texture };
         count++;
@@ -1327,6 +1721,9 @@ const THREE_SHADER_CHUNKS = {
 #ifndef saturate
 #define saturate(a) clamp(a, 0.0, 1.0)
 #endif
+#ifndef whiteComplement
+#define whiteComplement(a) (1.0 - saturate(a))
+#endif
 float pow2(const in float x) { return x * x; }
 vec3 pow2(const in vec3 x) { return x * x; }
 float pow3(const in float x) { return x * x * x; }
@@ -1355,6 +1752,22 @@ struct ReflectedLight { vec3 directDiffuse; vec3 directSpecular; vec3 indirectDi
 struct GeometricContext { vec3 position; vec3 normal; vec3 viewDir; };
 vec3 transformDirection(in vec3 dir, in mat4 matrix) { return normalize((matrix * vec4(dir, 0.0)).xyz); }
 vec3 inverseTransformDirection(in vec3 dir, in mat4 matrix) { return normalize((vec4(dir, 0.0) * matrix).xyz); }
+mat3 transposeMat3(const in mat3 m) { return transpose(m); }
+bool isPerspectiveMatrix(mat4 m) { return m[2][3] == -1.0; }
+vec2 equirectUv(in vec3 dir) {
+  float u = atan(dir.z, dir.x) * RECIPROCAL_PI2 + 0.5;
+  float v = asin(clamp(dir.y, -1.0, 1.0)) * RECIPROCAL_PI + 0.5;
+  return vec2(u, v);
+}
+vec3 BRDF_Lambert(const in vec3 diffuseColor) { return RECIPROCAL_PI * diffuseColor; }
+vec3 F_Schlick(const in vec3 f0, const in float f90, const in float dotVH) {
+  float fresnel = exp2((-5.55473 * dotVH - 6.98316) * dotVH);
+  return f0 * (1.0 - fresnel) + (f90 * fresnel);
+}
+float F_Schlick(const in float f0, const in float f90, const in float dotVH) {
+  float fresnel = exp2((-5.55473 * dotVH - 6.98316) * dotVH);
+  return f0 * (1.0 - fresnel) + (f90 * fresnel);
+}
 `,
   packing: /* glsl */ `
 vec3 packNormalToRGB(const in vec3 normal) { return normalize(normal) * 0.5 + 0.5; }
@@ -1384,14 +1797,32 @@ float perspectiveDepthToViewZ(const in float depth, const in float near, const i
 }
 `,
   morphtarget_pars_vertex: '/* komyo: morph targets via #pragma komyo_morph */',
-  skinning_pars_vertex: '#ifndef KOMYO_SKIN_HELPERS\n#define KOMYO_SKIN_HELPERS\nconst mat4 bindMatrix = mat4(1.0);\nconst mat4 bindMatrixInverse = mat4(1.0);\nvec4 skinWeight;\nvec4 skinIndex;\nmat4 getBoneMatrix(const in float i) { return komyo_bone_mat(uint(max(i, 0.0))); }\nmat4 getBoneMatrix(const in int i) { return komyo_bone_mat(uint(max(i, 0))); }\nmat4 getBoneMatrix(const in uint i) { return komyo_bone_mat(i); }\n#endif',
+  skinning_pars_vertex: '#ifdef USE_SKINNING\n#ifndef KOMYO_SKIN_HELPERS\n#define KOMYO_SKIN_HELPERS\nconst mat4 bindMatrix = mat4(1.0);\nconst mat4 bindMatrixInverse = mat4(1.0);\nvec4 skinWeight;\nvec4 skinIndex;\nmat4 getBoneMatrix(const in float i) { return komyo_bone_mat(uint(max(i, 0.0))); }\nmat4 getBoneMatrix(const in int i) { return komyo_bone_mat(uint(max(i, 0))); }\nmat4 getBoneMatrix(const in uint i) { return komyo_bone_mat(i); }\n#endif\n#endif',
+  color_pars_vertex: '#ifdef USE_COLOR\n  out vec3 vColor;\n#endif',
+  color_vertex: '#ifdef USE_COLOR\n  vColor = color.rgb;\n#endif',
+  color_pars_fragment: '#ifdef USE_COLOR\n  in vec3 vColor;\n#endif',
+  map_pars_fragment: '#ifdef USE_MAP\n  uniform sampler2D map;\n#endif',
+  emissivemap_pars_fragment: '#ifdef USE_EMISSIVEMAP\n  uniform sampler2D emissiveMap;\n#endif',
+  alphatest_pars_fragment: '/* komyo: alphatest */',
+  aomap_pars_fragment: '/* komyo: aomap */',
+  aomap_fragment: '/* komyo: aomap */',
+  normal_pars_fragment: '#ifndef FLAT_SHADED\n  in vec3 vNormal;\n#endif',
+  dithering_pars_fragment: '/* komyo: dithering */',
+  logdepthbuf_pars_vertex: '/* komyo: logdepthbuf */',
+  logdepthbuf_vertex: '/* komyo: logdepthbuf */',
+  logdepthbuf_pars_fragment: '/* komyo: logdepthbuf */',
+  logdepthbuf_fragment: '/* komyo: logdepthbuf */',
+  clipping_planes_pars_vertex: '/* komyo: clipping */',
+  clipping_planes_vertex: '/* komyo: clipping */',
+  clipping_planes_pars_fragment: '/* komyo: clipping */',
   beginnormal_vertex: 'vec3 objectNormal = vec3(normal);\n#ifdef USE_INSTANCING\n  objectNormal = mat3(instanceMatrix) * objectNormal;\n#endif',
   morphnormal_vertex: '/* komyo: morph normals applied with position */',
-  skinbase_vertex: 'skinIndex = vec4(komyo_skin_index());\nskinWeight = komyo_skin_weight();\nmat4 boneMatX = getBoneMatrix(skinIndex.x);\nmat4 boneMatY = getBoneMatrix(skinIndex.y);\nmat4 boneMatZ = getBoneMatrix(skinIndex.z);\nmat4 boneMatW = getBoneMatrix(skinIndex.w);\nmat4 komyoSkinMat = komyo_skin_matrix();',
-  skinnormal_vertex: 'objectNormal = mat3(komyoSkinMat) * objectNormal;\nvec3 transformedNormal = normalize(normalMatrix * objectNormal);',
+  skinbase_vertex: '#ifdef USE_SKINNING\nskinIndex = vec4(komyo_skin_index());\nskinWeight = komyo_skin_weight();\nmat4 boneMatX = getBoneMatrix(skinIndex.x);\nmat4 boneMatY = getBoneMatrix(skinIndex.y);\nmat4 boneMatZ = getBoneMatrix(skinIndex.z);\nmat4 boneMatW = getBoneMatrix(skinIndex.w);\nmat4 komyoSkinMat = komyo_skin_matrix();\n#endif',
+  skinnormal_vertex: '#ifdef USE_SKINNING\nobjectNormal = mat3(komyoSkinMat) * objectNormal;\n#endif',
+  defaultnormal_vertex: 'vec3 transformedNormal = normalMatrix * objectNormal;',
   begin_vertex: 'vec3 transformed = vec3(position);',
-  morphtarget_vertex: '{ vec3 _kmN = normal; komyo_apply_morph(transformed, _kmN); }',
-  skinning_vertex: 'transformed = (komyo_skin_matrix() * vec4(transformed, 1.0)).xyz;',
+  morphtarget_vertex: '#ifdef USE_MORPHTARGETS\n{ vec3 _kmN = normal; komyo_apply_morph(transformed, _kmN); }\n#endif',
+  skinning_vertex: '#ifdef USE_SKINNING\ntransformed = (komyo_skin_matrix() * vec4(transformed, 1.0)).xyz;\n#endif',
   morphinstance_vertex: '/* komyo: morph instance */',
   uv_vertex: '#ifdef USE_UV\n  vUv = uv;\n  vMapUv = uv;\n#endif',
   project_vertex: 'vec4 mvPosition = vec4(transformed, 1.0);\n#ifdef USE_INSTANCING\n  mvPosition = instanceMatrix * mvPosition;\n#endif\nmvPosition = modelViewMatrix * mvPosition;\ngl_Position = projectionMatrix * mvPosition;',
@@ -1400,19 +1831,153 @@ float perspectiveDepthToViewZ(const in float depth, const in float near, const i
   fog_vertex: 'vFogDepth = length(mvPosition.xyz);',
   fog_pars_fragment: 'in float vFogDepth;\nuniform vec3 fogColor;\nuniform float fogNear;\nuniform float fogFar;\nuniform float fogDensity;',
   fog_fragment: '#ifdef USE_FOG\n  #ifdef FOG_EXP2\n    float fogFactor = 1.0 - exp(-fogDensity * fogDensity * vFogDepth * vFogDepth);\n  #else\n    float fogFactor = smoothstep(fogNear, max(fogFar, fogNear + 1e-4), vFogDepth);\n  #endif\n  gl_FragColor.rgb = mix(gl_FragColor.rgb, fogColor, clamp(fogFactor, 0.0, 1.0));\n#endif',
+  lights_pars_begin: /* glsl */ `
+#ifndef NUM_DIR_LIGHTS
+#define NUM_DIR_LIGHTS 1
+#endif
+#ifndef NUM_DIR_LIGHT_SHADOWS
+#define NUM_DIR_LIGHT_SHADOWS 0
+#endif
+#ifndef NUM_POINT_LIGHTS
+#define NUM_POINT_LIGHTS 0
+#endif
+#ifndef NUM_POINT_LIGHT_SHADOWS
+#define NUM_POINT_LIGHT_SHADOWS 0
+#endif
+#ifndef NUM_SPOT_LIGHTS
+#define NUM_SPOT_LIGHTS 0
+#endif
+#ifndef NUM_SPOT_LIGHT_COORDS
+#define NUM_SPOT_LIGHT_COORDS 0
+#endif
+#ifndef NUM_SPOT_LIGHT_SHADOWS
+#define NUM_SPOT_LIGHT_SHADOWS 0
+#endif
+#ifndef NUM_HEMI_LIGHTS
+#define NUM_HEMI_LIGHTS 1
+#endif
+#ifndef PHYSICALLY_CORRECT_LIGHTS
+#define PHYSICALLY_CORRECT_LIGHTS
+#endif
+struct DirectionalLight { vec3 direction; vec3 color; };
+struct HemisphereLight { vec3 direction; vec3 skyColor; vec3 groundColor; };
+struct PointLight { vec3 position; vec3 color; float distance; float decay; };
+struct SpotLight { vec3 position; vec3 direction; vec3 color; float distance; float decay; float coneCos; float penumbraCos; };
+vec3 ambientLightColor;
+DirectionalLight directionalLights[1];
+HemisphereLight hemisphereLights[1];
+bool receiveShadow;
+uniform vec4 u_komyo_key_dir;
+uniform vec4 u_komyo_key_col;
+void getDirectionalLightInfo(const in DirectionalLight dl, out IncidentLight directLight) {
+  directLight.color = dl.color;
+  directLight.direction = dl.direction;
+  directLight.visible = true;
+}
+vec3 getAmbientLightIrradiance(const in vec3 amb) { return amb * PI; }
+vec3 getHemisphereLightIrradiance(const in HemisphereLight hl, const in vec3 normal) {
+  float dotNL = dot(normal, hl.direction);
+  float w = 0.5 * dotNL + 0.5;
+  return mix(hl.groundColor, hl.skyColor, w) * PI;
+}
+void komyo_init_three_lights() {
+  vec3 sunW = u_komyo_key_dir.w > 0.5
+    ? normalize(u_komyo_key_dir.xyz)
+    : normalize(dot(u_sun.xyz, u_sun.xyz) > 1e-6 ? u_sun.xyz : u_sun_dir.xyz);
+  vec3 sunV = normalize((u_view * vec4(sunW, 0.0)).xyz + vec3(1e-6));
+  vec3 sunCol = u_komyo_key_col.w > 0.5 ? u_komyo_key_col.rgb : vec3(max(u_sun.w, 0.0));
+  directionalLights[0] = DirectionalLight(sunV, sunCol);
+  vec3 upV = normalize((u_view * vec4(0.0, 1.0, 0.0, 0.0)).xyz + vec3(1e-6));
+  hemisphereLights[0] = HemisphereLight(upV, max(u_ambient_sky.rgb, vec3(0.0)), max(u_ambient_gnd.rgb, vec3(0.0)));
+  ambientLightColor = vec3(0.0);
+  receiveShadow = true;
+}
+`,
+  lights_fragment_maps: '/* komyo: lights maps */',
   shadowmap_pars_vertex: '/* komyo: shadowmap via CSM */',
   shadowmap_vertex: '/* komyo: shadowmap worldpos */',
   shadowmap_pars_fragment: '/* komyo: #pragma komyo_shadow */',
   shadowmask_pars_fragment: 'float getShadowMask() { return komyo_shadow_factor(vKomyoWorldPos); }',
   envmap_common_pars_fragment: '/* komyo: #pragma komyo_ibl */\n#ifndef KOMYO_ENVMAP_INTENSITY\n#define KOMYO_ENVMAP_INTENSITY\nconst float envMapIntensity = 1.0;\n#endif\n#ifdef USE_ENVMAP\nuniform sampler2D envMap;\n#endif',
-  cube_uv_reflection_fragment: 'vec4 textureCubeUV(sampler2D envMap, vec3 sampleDir, float mipInt) { return vec4(komyo_sample_ibl(sampleDir, clamp(mipInt, 0.0, 1.0)), 1.0); }',
+  cube_uv_reflection_fragment: /* glsl */ `
+#if defined(ENVMAP_TYPE_CUBE_UV) && defined(CUBEUV_TEXEL_WIDTH)
+  #define cubeUV_minMipLevel 4.0
+  #define cubeUV_minTileSize 16.0
+  float getFace(vec3 direction) {
+    vec3 absDirection = abs(direction);
+    float face = -1.0;
+    if (absDirection.x > absDirection.z) {
+      if (absDirection.x > absDirection.y) face = direction.x > 0.0 ? 0.0 : 3.0;
+      else face = direction.y > 0.0 ? 1.0 : 4.0;
+    } else {
+      if (absDirection.z > absDirection.y) face = direction.z > 0.0 ? 2.0 : 5.0;
+      else face = direction.y > 0.0 ? 1.0 : 4.0;
+    }
+    return face;
+  }
+  vec2 getUV(vec3 direction, float face) {
+    vec2 uv;
+    if (face == 0.0) uv = vec2(direction.z, direction.y) / abs(direction.x);
+    else if (face == 1.0) uv = vec2(-direction.x, -direction.z) / abs(direction.y);
+    else if (face == 2.0) uv = vec2(-direction.x, direction.y) / abs(direction.z);
+    else if (face == 3.0) uv = vec2(-direction.z, direction.y) / abs(direction.x);
+    else if (face == 4.0) uv = vec2(-direction.x, direction.z) / abs(direction.y);
+    else uv = vec2(direction.x, direction.y) / abs(direction.z);
+    return 0.5 * (uv + 1.0);
+  }
+  vec3 bilinearCubeUV(sampler2D envMap, vec3 direction, float mipInt) {
+    float face = getFace(direction);
+    float filterInt = max(cubeUV_minMipLevel - mipInt, 0.0);
+    mipInt = max(mipInt, cubeUV_minMipLevel);
+    float faceSize = exp2(mipInt);
+    highp vec2 uv = getUV(direction, face) * (faceSize - 2.0) + 1.0;
+    if (face > 2.0) { uv.y += faceSize; face -= 3.0; }
+    uv.x += face * faceSize;
+    uv.x += filterInt * 3.0 * cubeUV_minTileSize;
+    uv.y += 4.0 * (exp2(CUBEUV_MAX_MIP) - faceSize);
+    uv.x *= CUBEUV_TEXEL_WIDTH;
+    uv.y *= CUBEUV_TEXEL_HEIGHT;
+    return textureGrad(envMap, uv, vec2(0.0), vec2(0.0)).rgb;
+  }
+  #define cubeUV_r0 1.0
+  #define cubeUV_m0 -2.0
+  #define cubeUV_r1 0.8
+  #define cubeUV_m1 -1.0
+  #define cubeUV_r4 0.4
+  #define cubeUV_m4 2.0
+  #define cubeUV_r5 0.305
+  #define cubeUV_m5 3.0
+  #define cubeUV_r6 0.21
+  #define cubeUV_m6 4.0
+  float roughnessToMip(float roughness) {
+    float mip = 0.0;
+    if (roughness >= cubeUV_r1) mip = (cubeUV_r0 - roughness) * (cubeUV_m1 - cubeUV_m0) / (cubeUV_r0 - cubeUV_r1) + cubeUV_m0;
+    else if (roughness >= cubeUV_r4) mip = (cubeUV_r1 - roughness) * (cubeUV_m4 - cubeUV_m1) / (cubeUV_r1 - cubeUV_r4) + cubeUV_m1;
+    else if (roughness >= cubeUV_r5) mip = (cubeUV_r4 - roughness) * (cubeUV_m5 - cubeUV_m4) / (cubeUV_r4 - cubeUV_r5) + cubeUV_m4;
+    else if (roughness >= cubeUV_r6) mip = (cubeUV_r5 - roughness) * (cubeUV_m6 - cubeUV_m5) / (cubeUV_r5 - cubeUV_r6) + cubeUV_m5;
+    else mip = -2.0 * log2(1.16 * roughness);
+    return mip;
+  }
+  vec4 textureCubeUV(sampler2D envMap, vec3 sampleDir, float roughness) {
+    float mip = clamp(roughnessToMip(roughness), cubeUV_m0, CUBEUV_MAX_MIP);
+    float mipF = fract(mip);
+    float mipInt = floor(mip);
+    vec3 color0 = bilinearCubeUV(envMap, sampleDir, mipInt);
+    if (mipF == 0.0) return vec4(color0, 1.0);
+    vec3 color1 = bilinearCubeUV(envMap, sampleDir, mipInt + 1.0);
+    return vec4(mix(color0, color1, mipF), 1.0);
+  }
+#else
+  vec4 textureCubeUV(sampler2D envMap, vec3 sampleDir, float mipInt) { return vec4(komyo_sample_ibl(sampleDir, clamp(mipInt, 0.0, 1.0)), 1.0); }
+#endif
+`,
   map_fragment: '#ifdef USE_MAP\n  vec4 sampledDiffuseColor = texture(map, vMapUv);\n  diffuseColor *= sampledDiffuseColor;\n#endif',
   color_fragment: '#ifdef USE_COLOR\n  diffuseColor *= vColor;\n#endif',
   alphatest_fragment: '#ifdef ALPHATEST\n  if (diffuseColor.a < float(ALPHATEST)) discard;\n#endif',
   roughnessmap_fragment: 'float roughnessFactor = roughness;',
   emissivemap_fragment: 'vec3 totalEmissiveRadiance = emissive;',
   normal_fragment_maps: '/* komyo: normal map */',
-  lights_fragment_end: '/* komyo: lights end */',
+  lights_fragment_end: '#if defined( RE_IndirectDiffuse )\n  RE_IndirectDiffuse( irradiance, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );\n#endif',
   clipping_planes_fragment: 'for (int _ci = 0; _ci < 4; _ci++) { if (_ci < int(u_clip_shadow.x + 0.5) && dot(vec4(vKomyoWorldPos, 1.0), u_clip_planes[_ci]) < 0.0) discard; }',
   opaque_fragment: 'gl_FragColor = vec4(outgoingLight, diffuseColor.a);',
   tonemapping_fragment: '#ifdef KOMYO_APPLY_TONEMAP\n  gl_FragColor.rgb = komyo_tonemap_rgb(gl_FragColor.rgb);\n#elif defined(KOMYO_DYNAMIC_TONEMAP)\n  if (u_options.z > 0.5) { gl_FragColor.rgb = komyo_tonemap_rgb(gl_FragColor.rgb); }\n#endif',
@@ -1425,14 +1990,19 @@ function expandThreeIncludes(src, isFragment, flags, depth = 0) {
   if (!src || depth > 4) return src || '';
   return src.replace(/^[ \t]*#include\s*<([A-Za-z0-9_]+)>[ \t]*$/gm, (_, name) => {
     if (name === 'shadowmap_pars_fragment' || name === 'shadowmask_pars_fragment') flags.needsShadow = true;
-    if (name === 'envmap_common_pars_fragment' || name === 'cube_uv_reflection_fragment') flags.needsIbl = true;
-    if (name === 'skinning_pars_vertex' || name === 'skinbase_vertex' || name === 'skinning_vertex') flags.needsSkin = true;
-    if (name === 'morphtarget_pars_vertex' || name === 'morphtarget_vertex') flags.needsMorph = true;
+    if (name === 'envmap_common_pars_fragment' || (name === 'cube_uv_reflection_fragment' && !flags.isPmremBlur)) flags.needsIbl = true;
+    if (name === 'lights_pars_begin') flags.needsThreeLights = true;
     if (name === 'shadowmask_pars_fragment' || name === 'clipping_planes_fragment') flags.needsWorldPosVarying = true;
     const chunk = THREE_SHADER_CHUNKS[name];
     if (chunk === undefined) return `/* komyo: omitted include <${name}> */`;
     return expandThreeIncludes(chunk, isFragment, flags, depth + 1);
   });
+}
+
+function stripUnrollPragmas(src) {
+  return src
+    .replace(/^[ \t]*#pragma\s+unroll_loop_(?:start|end)\b[^\n]*$/gm, '')
+    .replace(/\bUNROLLED_LOOP_INDEX\b/g, 'i');
 }
 
 function isNativeKomyoGlsl(vs, fs) {
@@ -1487,33 +2057,65 @@ export function translateThreeShaderToKomyo(vsSrc, fsSrc, opts = {}) {
     needsSkin: Boolean(opts.supportsSkinning),
     needsMorph: Boolean(opts.supportsMorph),
     needsWorldPosVarying: false,
+    needsThreeLights: false,
+    isPmremBlur: Boolean(opts.isPmremBlur),
   };
 
-  let vs = expandThreeIncludes(stripVersionAndLegacyExtensions(rawVs), false, flags);
-  let fs = expandThreeIncludes(stripVersionAndLegacyExtensions(rawFs), true, flags);
+  let vs = stripUnrollPragmas(expandThreeIncludes(stripVersionAndLegacyExtensions(rawVs), false, flags));
+  let fs = stripUnrollPragmas(expandThreeIncludes(stripVersionAndLegacyExtensions(rawFs), true, flags));
 
   const customAttrs = Array.isArray(opts.customAttrs) ? opts.customAttrs.slice(0, 4) : [];
+  const customAttrExprs = opts.customAttrExprs instanceof Map ? opts.customAttrExprs : null;
+  let usedPackedCustomAttr = false;
   const customAttrDecls = [];
   const customAttrInits = [];
   const instanceColorSlot = opts.instanceColorSlot ?? null;
   const isInstanced = Boolean(opts.isInstanced);
 
-  // Rewrite `attribute [prec] <type> <name>;` in VS (both line-start and inline single-line)
+  function glslCompCount(glslType) {
+    if (glslType === 'float' || glslType === 'int' || glslType === 'uint') return 1;
+    if (glslType === 'vec2' || glslType === 'ivec2' || glslType === 'uvec2') return 2;
+    if (glslType === 'vec3' || glslType === 'ivec3' || glslType === 'uvec3') return 3;
+    return 4;
+  }
+
+  function adaptPackedAttrExpr(packed, glslType) {
+    const want = glslCompCount(glslType);
+    const have = packed.itemSize || 4;
+    if (want === have) return packed.expr;
+    if (want < have) return `(${packed.expr})${swizzleForType(glslType)}`;
+    const pad = want - have;
+    const zeros = Array(pad).fill('0.0').join(', ');
+    return `${glslType}(${packed.expr}, ${zeros})`;
+  }
+
+  // Rewrite `attribute [prec] <type> <name1>[, <name2>, ...];` in VS (both line-start and inline single-line)
   vs = vs.replace(
-    /(^|[;\n{])([ \t]*)attribute\s+(?:(?:highp|mediump|lowp)\s+)?([A-Za-z0-9_]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g,
-    (_, lead, _ws, glslType, name) => {
-      if (THREE_BUILTIN_ATTRS.has(name)) return lead === ';' ? ';' : lead;
-      let slot = customAttrs.indexOf(name);
-      if (slot < 0 && customAttrs.length < 4) {
-        slot = customAttrs.length;
-        customAttrs.push(name);
+    /(^|[;\n{])([ \t]*)attribute\s+(?:(?:highp|mediump|lowp)\s+)?([A-Za-z0-9_]+)\s+([^;{}]+);/g,
+    (_, lead, _ws, glslType, namesList) => {
+      const names = namesList.split(',').map(s => s.trim()).filter(Boolean);
+      for (let ni = 0; ni < names.length; ni++) {
+        const name = names[ni];
+        if (!IDENT_RE.test(name) || THREE_BUILTIN_ATTRS.has(name)) continue;
+        const packed = customAttrExprs?.get(name);
+        if (packed) {
+          usedPackedCustomAttr = true;
+          customAttrDecls.push(`${glslType} ${name};`);
+          customAttrInits.push(`${name} = ${adaptPackedAttrExpr(packed, glslType)};`);
+          continue;
+        }
+        let slot = customAttrs.indexOf(name);
+        if (slot < 0 && customAttrs.length < 4) {
+          slot = customAttrs.length;
+          customAttrs.push(name);
+        }
+        if (slot >= 0 && slot < 4) {
+          customAttrDecls.push(`${glslType} ${name};`);
+          customAttrInits.push(`${name} = a_custom${slot}${swizzleForType(glslType)};`);
+        } else {
+          customAttrDecls.push(`${glslType} ${name};`);
+        }
       }
-      if (slot >= 0 && slot < 4) {
-        customAttrDecls.push(`${glslType} ${name};`);
-        customAttrInits.push(`${name} = a_custom${slot}${swizzleForType(glslType)};`);
-        return lead === ';' ? ';' : lead;
-      }
-      customAttrDecls.push(`${glslType} ${name};`);
       return lead === ';' ? ';' : lead;
     },
   );
@@ -1569,8 +2171,8 @@ export function translateThreeShaderToKomyo(vsSrc, fsSrc, opts = {}) {
   vs = vs.replace(/(^|[;\n{])[ \t]*precision\s+(?:highp|mediump|lowp)\s+(?:float|int)\s*;/g, '$1');
   fs = fs.replace(/(^|[;\n{])[ \t]*precision\s+(?:highp|mediump|lowp)\s+(?:float|int)\s*;/g, '$1');
 
-  // Auto-enable skinning helpers whenever the vertex shader directly reads skinIndex/skinWeight/getBoneMatrix
-  const usesSkinBuiltins = /\b(skinIndex|skinWeight|getBoneMatrix)\b/.test(vs);
+  // Auto-enable skinning helpers only when the vertex shader reads skin builtins outside #ifdef USE_SKINNING
+  const usesSkinBuiltins = /\b(skinIndex|skinWeight|getBoneMatrix)\b/.test(rawVs) && !/#ifdef\s+USE_SKINNING/.test(rawVs);
   if (usesSkinBuiltins) flags.needsSkin = true;
 
   // Build #define block from material.defines + auto flags
@@ -1669,7 +2271,7 @@ export function translateThreeShaderToKomyo(vsSrc, fsSrc, opts = {}) {
       '#pragma komyo_lights',
       flags.needsSkin ? '#pragma komyo_skin' : '',
       flags.needsMorph ? '#pragma komyo_morph' : '',
-      (customAttrs.length > 0 || instanceColorSlot !== null) ? '#pragma komyo_custom_attrs' : '',
+      (customAttrs.length > 0 || usedPackedCustomAttr || instanceColorSlot !== null) ? '#pragma komyo_custom_attrs' : '',
       usesInstMatrix ? 'uniform mat4 u_komyo_mesh_world;\nuniform mat4 u_komyo_mesh_world_inv;' : '',
       needsSkinFallbackHeader ? THREE_SHADER_CHUNKS.skinning_pars_vertex : '',
       'vec3 position; vec3 normal; vec2 uv; vec2 uv1; vec2 uv2; vec4 color;',
@@ -1758,7 +2360,10 @@ vec4 sRGBTransferOETF(in vec4 v) {
     fsOutDecls.trimEnd(),
   ].filter(Boolean).join('\n');
 
-  const fsInit = '  viewMatrix = u_view; cameraPosition = u_eye.xyz; isOrthographic = (u_proj[3][3] > 0.5);';
+  const fsInit = [
+    '  viewMatrix = u_view; cameraPosition = u_eye.xyz; isOrthographic = (u_proj[3][3] > 0.5);',
+    flags.needsThreeLights ? '  komyo_init_three_lights();' : '',
+  ].filter(Boolean).join('\n');
 
   return {
     glsl_vs: finalVs,
@@ -1851,6 +2456,8 @@ uniform float opacity;
 uniform float roughness;
 uniform float metalness;
 uniform vec3 emissive;
+uniform vec4 u_komyo_key_dir;
+uniform vec4 u_komyo_key_col;
 #ifdef USE_MAP
 uniform sampler2D map;
 #endif
@@ -1891,28 +2498,41 @@ void main() {
   #include <normal_fragment_maps>
   #include <emissivemap_fragment>
   vec3 V = normalize(vViewPosition + vec3(1e-5));
-  vec3 L_world = normalize(dot(u_sun.xyz, u_sun.xyz) > 1e-6 ? u_sun.xyz : u_sun_dir.xyz);
+  vec3 L_world = u_komyo_key_dir.w > 0.5
+    ? normalize(u_komyo_key_dir.xyz)
+    : normalize(dot(u_sun.xyz, u_sun.xyz) > 1e-6 ? u_sun.xyz : u_sun_dir.xyz);
   vec3 L = normalize((viewMatrix * vec4(L_world, 0.0)).xyz + vec3(1e-6));
+  vec3 sunCol = u_komyo_key_col.w > 0.5 ? u_komyo_key_col.rgb : vec3(max(u_sun.w, 1.0));
   vec3 normalWorld = normalize(transpose(mat3(viewMatrix)) * normal + vec3(1e-6));
   vec3 viewWorld = normalize(transpose(mat3(viewMatrix)) * V + vec3(1e-6));
   DirectionalLight directionalLights[1];
-  directionalLights[0] = DirectionalLight(L, vec3(max(u_sun.w, 1.0)));
+  directionalLights[0] = DirectionalLight(L, sunCol);
   float shadowVis = getShadowMask();
   ReflectedLight reflectedLight = ReflectedLight(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
   ${isMtoon ? `// -- MToon: lighting
   float nl = dot(normal, L) * 0.5 + 0.5;
-  reflectedLight.directDiffuse = diffuseColor.rgb * mix(0.45, 1.0, smoothstep(0.35, 0.65, nl) * shadowVis);
-  reflectedLight.indirectDiffuse = diffuseColor.rgb * komyo_sample_sh9(normalWorld) * 0.35;
+  reflectedLight.directDiffuse = diffuseColor.rgb * sunCol * RECIPROCAL_PI * mix(0.45, 1.0, smoothstep(0.35, 0.65, nl) * shadowVis);
+  vec3 hemi = mix(max(u_ambient_gnd.rgb, vec3(0.0)), max(u_ambient_sky.rgb, vec3(0.0)), normalWorld.y * 0.5 + 0.5);
+  reflectedLight.indirectDiffuse = diffuseColor.rgb * (hemi + komyo_sample_sh9(normalWorld) * 0.25);
   vec3 col = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;
   // -- MToon: rim lighting
   float rimMix = 0.0;
   vec3 rim = vec3(0.0);
   col += rimMix * rim;
   vec3 outgoingLight = col + totalEmissiveRadiance;` : `float nl = max(dot(normal, L), 0.0);
-  reflectedLight.directDiffuse = diffuseColor.rgb * (1.0 - metalnessFactor) * nl * shadowVis * max(u_sun.w, 1.0);
-  reflectedLight.indirectDiffuse = diffuseColor.rgb * (1.0 - metalnessFactor) * komyo_sample_sh9(normalWorld);
+  vec3 H = normalize(L + V);
+  float ndh = max(dot(normal, H), 0.0);
+  float r2 = max(roughnessFactor * roughnessFactor, 0.04);
+  float specPow = max(2.0 / (r2 * r2) - 2.0, 2.0);
+  float specNorm = (specPow + 2.0) * 0.125;
+  vec3 f0 = mix(vec3(0.04), diffuseColor.rgb, metalnessFactor);
+  vec3 F = F_Schlick(f0, 1.0, max(dot(H, V), 0.0));
+  reflectedLight.directDiffuse = diffuseColor.rgb * (1.0 - metalnessFactor) * RECIPROCAL_PI * nl * shadowVis * sunCol;
+  reflectedLight.directSpecular = F * specNorm * pow(ndh, specPow) * nl * shadowVis * sunCol * RECIPROCAL_PI;
+  vec3 hemi = mix(max(u_ambient_gnd.rgb, vec3(0.0)), max(u_ambient_sky.rgb, vec3(0.0)), normalWorld.y * 0.5 + 0.5);
+  reflectedLight.indirectDiffuse = diffuseColor.rgb * (1.0 - metalnessFactor) * (hemi + komyo_sample_sh9(normalWorld));
   vec3 R = reflect(-viewWorld, normalWorld);
-  reflectedLight.indirectSpecular = komyo_sample_ibl(R, roughnessFactor) * mix(vec3(0.04), diffuseColor.rgb, metalnessFactor);
+  reflectedLight.indirectSpecular = komyo_sample_ibl(R, roughnessFactor) * f0;
   vec3 outgoingLight = reflectedLight.directDiffuse + reflectedLight.directSpecular + reflectedLight.indirectDiffuse + reflectedLight.indirectSpecular + totalEmissiveRadiance;`}
   #include <lights_fragment_end>
   ${isMtoon ? 'gl_FragColor = vec4( col, diffuseColor.a );' : '#include <opaque_fragment>'}
@@ -1966,6 +2586,53 @@ function captureOnBeforeCompile(source, meshCtx) {
   }
 
   // Invoke source.onBeforeCompile ONCE (zero double side-effects!).
+  if (source.isShaderMaterial) {
+    const shaderObj = {
+      uniforms: { ...(source.uniforms || {}) },
+      vertexShader: typeof source.vertexShader === 'string' ? source.vertexShader : '',
+      fragmentShader: typeof source.fragmentShader === 'string' ? source.fragmentShader : '',
+    };
+    try {
+      source.onBeforeCompile(shaderObj, { capabilities: { isWebGL2: true } });
+    } catch {
+      return null;
+    }
+    const srcCombined = `${shaderObj.vertexShader}\n${shaderObj.fragmentShader}`;
+    const hasDef = name => new RegExp(`^\\s*#\\s*define\\s+${name}\\b`, 'm').test(srcCombined);
+    const defines = {};
+    if (source.defines && typeof source.defines === 'object') {
+      for (const [k, v] of Object.entries(source.defines)) {
+        if (!hasDef(k)) defines[k] = v;
+      }
+    }
+    if (source.map && !defines.USE_MAP && !hasDef('USE_MAP')) defines.USE_MAP = true;
+    if (source.normalMap && !defines.USE_NORMALMAP && !hasDef('USE_NORMALMAP')) {
+      defines.USE_NORMALMAP = true;
+      if (!defines.USE_NORMALMAP_TANGENTSPACE && !hasDef('USE_NORMALMAP_TANGENTSPACE')) {
+        defines.USE_NORMALMAP_TANGENTSPACE = true;
+      }
+    }
+    if (source.emissiveMap && !defines.USE_EMISSIVEMAP && !hasDef('USE_EMISSIVEMAP')) defines.USE_EMISSIVEMAP = true;
+    if (source.vertexColors && !defines.USE_COLOR && !hasDef('USE_COLOR')) defines.USE_COLOR = true;
+    if (source.alphaTest > 0 && !defines.ALPHATEST && !hasDef('ALPHATEST')) defines.ALPHATEST = source.alphaTest;
+    if (source.side === 2 && !defines.DOUBLE_SIDED && !hasDef('DOUBLE_SIDED')) defines.DOUBLE_SIDED = true;
+    const translated = translateThreeShaderToKomyo(shaderObj.vertexShader, shaderObj.fragmentShader, {
+      defines,
+      toneMapped: source.toneMapped !== false,
+      customAttrs: meshCtx?.customAttrs || [],
+      customAttrExprs: meshCtx?.customAttrExprs || null,
+      instanceColorSlot: meshCtx?.instanceColorSlot ?? null,
+      isInstanced: Boolean(meshCtx?.isInstanced),
+      supportsSkinning: Boolean(meshCtx?.supportsSkinning),
+      supportsMorph: Boolean(meshCtx?.supportsMorph),
+      needsShadow: Boolean(source.lights),
+      needsIbl: Boolean(source.lights),
+    });
+    return {
+      fullGlsl: translated,
+      uniforms: shaderObj.uniforms,
+    };
+  }
   const shaderFull = {
     uniforms: { ...fullUniforms },
     vertexShader: fullVsTpl,
@@ -2054,12 +2721,18 @@ function materials(description, images, warn, canPhysical, rawShaders, recyclePo
     const depthMat = meshCtx?.customDepthMaterial || source.customDepthMaterial || null;
     const hasKomyoHooks = Boolean(source.userData?.komyoHooks && typeof source.userData.komyoHooks === 'object');
     let obcCaptured = null;
-    if (!source.isShaderMaterial && !hasKomyoHooks && rawShaders && Object.hasOwn(source, 'onBeforeCompile')) {
-      if (obcCache.has(source)) {
-        obcCaptured = obcCache.get(source);
+    if (!hasKomyoHooks && rawShaders && Object.hasOwn(source, 'onBeforeCompile')) {
+      const obcKey = `${meshCtx?.supportsSkinning ? 'S' : ''}${meshCtx?.supportsMorph ? 'M' : ''}${meshCtx?.isInstanced ? 'I' : ''}`;
+      let byCtx = obcCache.get(source);
+      if (byCtx && byCtx.has(obcKey)) {
+        obcCaptured = byCtx.get(obcKey);
       } else {
         obcCaptured = captureOnBeforeCompile(source, meshCtx);
-        obcCache.set(source, obcCaptured);
+        if (!byCtx) {
+          byCtx = new Map();
+          obcCache.set(source, byCtx);
+        }
+        byCtx.set(obcKey, obcCaptured);
       }
     }
     const instColorSlot = meshCtx?.instanceColorSlot ?? null;
@@ -2584,6 +3257,8 @@ export function importThree(viewer, scene, options) {
   const canAddTex = typeof viewer.addTexture === 'function';
   const canAddDataTex = typeof viewer.addDataTexture === 'function';
   const canUpdateDataTex = typeof viewer.updateDataTexture === 'function';
+  const canUploadKtx2 = typeof viewer.uploadKtx2 === 'function';
+  const canUploadKtxp = typeof viewer.uploadPretranscodedKtx2 === 'function';
   const canMutateScene = typeof viewer.mutateScene === 'function';
   const canSetMaterial = typeof viewer.setMaterial === 'function';
   const canGpuSkin = typeof viewer.attachSkinnedMesh === 'function' && typeof viewer.setSkinMatrices === 'function';
@@ -2623,40 +3298,65 @@ export function importThree(viewer, scene, options) {
   const textures3dEntries = [];
   const tex3dRemap = new Map();
   const dynamicTex2dIds = new WeakMap();
+  const dynamicTex2dLinearIds = new WeakMap();
   const dynamicTex3dIds = new WeakMap();
   let uploaded = false;
   function uploadLiveTexture2D(tex, channel = 'rgba') {
     if (!tex || tex.isCubeTexture) return null;
-    if (channel === 'rgba' && dynamicTex2dIds.has(tex)) return dynamicTex2dIds.get(tex);
-    if (channel === 'rgba' && canAddDataTex) {
+    const cacheMap = channel === 'linear_raw' ? dynamicTex2dLinearIds : dynamicTex2dIds;
+    if ((channel === 'rgba' || channel === 'linear_raw') && cacheMap.has(tex)) {
+      return cacheMap.get(tex);
+    }
+    if ((channel === 'rgba' || channel === 'linear_raw') && canAddDataTex) {
       const typed = packTypedDataTexture(tex);
       if (typed) {
         try {
           const id = viewer.addDataTexture(typed.width, typed.height, typed.format, typed.bytes, typed.samplerJson);
-          dynamicTex2dIds.set(tex, id);
-          liveTextureEntries.push({ tex, texId: id, lastVersion: tex.version ?? 0, isData: true });
+          cacheMap.set(tex, id);
+          liveTextureEntries.push({ tex, texId: id, lastVersion: tex.version ?? 0, isData: true, linearRaw: false });
           return id;
         } catch {
           // Fall through to RGBA8 upload.
         }
       }
     }
-    if (!canAddTex) return null;
+    if (!canAddTex && !canUploadKtx2 && !canUploadKtxp) return null;
     try {
       const img = pixels(tex);
-      if (img.ktx2) return null;
+      if (img.ktx2) {
+        let id = null;
+        if (isKtxpBytes(img.ktx2) && canUploadKtxp) {
+          const sj = buildSamplerJson(tex);
+          id = sj ? viewer.uploadPretranscodedKtx2(img.ktx2, sj) : viewer.uploadPretranscodedKtx2(img.ktx2);
+        } else if (canUploadKtx2) {
+          id = viewer.uploadKtx2(img.ktx2);
+        }
+        if (id === null || id === undefined) return null;
+        if (channel === 'rgba' || channel === 'linear_raw') cacheMap.set(tex, id);
+        return id;
+      }
+      if (channel === 'linear_raw' && canAddDataTex && img.width * img.height <= 1024 * 1024 && !img.isHdrRgbm) {
+        const half = packRgba8ToHalf(img.width, img.height, img.rgba, buildSamplerJson(tex));
+        const id = viewer.addDataTexture(half.width, half.height, half.format, half.bytes, half.samplerJson);
+        cacheMap.set(tex, id);
+        if (isLiveDomTexture(tex) || isLiveDataTexture(tex)) {
+          liveTextureEntries.push({ tex, texId: id, lastVersion: tex.version ?? 0, isData: isLiveDataTexture(tex), linearRaw: true });
+        }
+        return id;
+      }
+      if (!canAddTex) return null;
       const rgba = img.rgba;
-      if (channel !== 'rgba') {
+      if (channel === 'roughness' || channel === 'metallic') {
         for (let i = channel === 'roughness' ? 2 : 1; i < rgba.length; i += 4) rgba[i] = 255;
       }
       const samplerJson = buildSamplerJson(tex);
       const id = samplerJson
         ? viewer.addTexture(img.width, img.height, rgba, samplerJson)
         : viewer.addTexture(img.width, img.height, rgba);
-      if (channel === 'rgba') {
-        dynamicTex2dIds.set(tex, id);
+      if (channel === 'rgba' || channel === 'linear_raw') {
+        cacheMap.set(tex, id);
         if (isLiveDomTexture(tex) || isLiveDataTexture(tex)) {
-          liveTextureEntries.push({ tex, texId: id, lastVersion: tex.version ?? 0, isData: isLiveDataTexture(tex) });
+          liveTextureEntries.push({ tex, texId: id, lastVersion: tex.version ?? 0, isData: isLiveDataTexture(tex), linearRaw: false });
         }
       }
       return id;
@@ -2696,11 +3396,13 @@ export function importThree(viewer, scene, options) {
       return null;
     }
     if (val.isTexture && !val.isCubeTexture) {
-      const existing = images.lookup(val);
+      const wantCh = isLinearRawTexture(val) ? 'linear_raw' : 'rgba';
+      const existing = images.lookup(val, wantCh);
       if (existing !== null) return { kind: 'scene2_d', index: existing };
-      if (dynamicTex2dIds.has(val)) return { kind: 'scene2_d', index: dynamicTex2dIds.get(val) };
+      const dynCache = wantCh === 'linear_raw' ? dynamicTex2dLinearIds : dynamicTex2dIds;
+      if (dynCache.has(val)) return { kind: 'scene2_d', index: dynCache.get(val) };
       if (uploaded) {
-        const id = uploadLiveTexture2D(val, 'rgba');
+        const id = uploadLiveTexture2D(val, wantCh);
         if (id !== null) return { kind: 'scene2_d', index: id };
       }
     }
@@ -2772,7 +3474,10 @@ export function importThree(viewer, scene, options) {
       const instColorSlot = meshCtx?.instanceColorSlot ?? null;
       const isInst = Boolean(meshCtx?.isInstanced);
       const instMesh = isInst ? (meshCtx?.instancedMesh || null) : null;
-      const cacheKey = `${instColorSlot !== null ? instColorSlot : ''}|${isInst ? (instMesh?.id ?? 'inst') : ''}`;
+      const exprMap = meshCtx?.customAttrExprs instanceof Map && meshCtx.customAttrExprs.size > 0
+        ? meshCtx.customAttrExprs : null;
+      const exprKey = exprMap ? Array.from(exprMap.entries()).map(([k, v]) => `${k}=${v.expr}`).join(',') : '';
+      const cacheKey = `${instColorSlot !== null ? instColorSlot : ''}|${isInst ? (instMesh?.id ?? 'inst') : ''}|${exprKey}`;
       let byVariant = rawShaderBySource.get(source);
       let entry = byVariant?.get(cacheKey) || null;
       if (entry) {
@@ -2803,6 +3508,7 @@ export function importThree(viewer, scene, options) {
           defines: source.defines,
           toneMapped: source.toneMapped !== false,
           customAttrs: meshCtx?.customAttrs || [],
+          customAttrExprs: meshCtx?.customAttrExprs || null,
           instanceColorSlot: instColorSlot,
           isInstanced: isInst,
           supportsSkinning: Boolean(meshCtx?.supportsSkinning),
@@ -2853,6 +3559,20 @@ export function importThree(viewer, scene, options) {
         isHookSynth ? hooksObj.fragment_pars : glslFs,
       );
       const uniforms = extractShaderUniforms(uniformsSrc, glslKinds, warn);
+      if (extractedLights.length > 0 && glslKinds && (glslKinds.has('u_komyo_key_dir') || glslKinds.has('u_komyo_key_col'))) {
+        const dl = extractedLights.find(l => l.kind === 'directional');
+        if (dl) {
+          if (glslKinds.has('u_komyo_key_dir')) {
+            uniforms.u_komyo_key_dir = { type: 'vec4', value: [-dl.direction[0], -dl.direction[1], -dl.direction[2], 1] };
+          }
+          if (glslKinds.has('u_komyo_key_col')) {
+            uniforms.u_komyo_key_col = {
+              type: 'vec4',
+              value: [dl.color[0] * dl.intensity, dl.color[1] * dl.intensity, dl.color[2] * dl.intensity, 1],
+            };
+          }
+        }
+      }
       const usesInstMatrix = Boolean(translatedMeta?.usesInstMatrix && instMesh);
       if (usesInstMatrix) {
         instMesh.updateWorldMatrix(true, false);
@@ -2939,6 +3659,7 @@ export function importThree(viewer, scene, options) {
   const material = materials(description, images, warn, canPhysical, rawShaders, matRecyclePool);
   const geometry = new Map(), parts = [];
   const geomCustomAttrNames = new Map();
+  const geomCustomAttrExprs = new Map();
   const customAttrEntries = [];
   const instanceLayerMasks = [];
   let hasCustomLayers = Boolean(
@@ -2962,6 +3683,7 @@ export function importThree(viewer, scene, options) {
   }
   const simpleMeshes = [], simpleOffsets = [];
   const instancedMeshes = [], instancedOffsets = [], instancedCounts = [], instancedCaps = [], instancedStarts = [];
+  const instancedIsGeom = [], instancedGeomIds = [], instancedMatIds = [], instancedVisRefs = [];
   const batchedMeshes = [];
   const gpuMorphEntries = [];
   const gpuSkinEntries = [];
@@ -3388,16 +4110,26 @@ export function importThree(viewer, scene, options) {
     }
     if (!mesh.isMesh) return;
     const g = mesh.geometry, attr = g.attributes;
-    const count = mesh.isInstancedMesh ? mesh.count : 1;
-    const instCap = mesh.isInstancedMesh
-      ? (canMutateScene ? Math.max(count, mesh.instanceMatrix?.count ?? count) : count)
-      : 1;
+    const isInstGeom = isInstancedGeometryMesh(mesh);
+    const isPoolMesh = Boolean(mesh.isInstancedMesh || isInstGeom);
+    let count, instCap;
+    if (mesh.isInstancedMesh) {
+      count = mesh.count;
+      instCap = canMutateScene ? Math.max(count, mesh.instanceMatrix?.count ?? count) : count;
+    } else if (isInstGeom) {
+      const pool = resolveInstancedGeometryPool(g, canMutateScene);
+      count = pool.count;
+      instCap = pool.cap;
+    } else {
+      count = 1;
+      instCap = 1;
+    }
     if (!attr.position || instCap === 0) return;
     if (!Number.isInteger(count) || count < 0 || (mesh.isInstancedMesh && count > mesh.instanceMatrix.count)) {
       throw Error('Invalid instance count.');
     }
     if (mesh.morphTexture) warn('Per-instance morph weights are ignored.');
-    const morphPosAttrs = (!mesh.isInstancedMesh && g.morphAttributes?.position?.length > 0) ? g.morphAttributes.position : null;
+    const morphPosAttrs = (!isPoolMesh && g.morphAttributes?.position?.length > 0) ? g.morphAttributes.position : null;
     const useGpuSkin = Boolean(
       canGpuSkin && mesh.isSkinnedMesh && mesh.skeleton?.bones?.length > 0 &&
       mesh.skeleton.bones.length <= 256 && attr.skinIndex && attr.skinWeight,
@@ -3436,11 +4168,13 @@ export function importThree(viewer, scene, options) {
         const part = primitive(mesh, start, length, colors, false, warn, m);
         const skinBufs = extractSkinBuffers(attr, part.source, mesh.skeleton.bones.length);
         const customAttrPayloads = [];
+        let skinCustomNames = [];
         if (canCustomAttr || canRawShader) {
-          extractCustomAttrs(g, part.source, -1, customAttrPayloads, warn);
+          skinCustomNames = extractCustomAttrs(g, part.source, -1, customAttrPayloads, warn);
         }
         const meshCtx = {
-          customAttrs: customAttrPayloads.map(a => a.name.split('@')[0]),
+          customAttrs: skinCustomNames.slice(),
+          customAttrExprs: skinCustomNames.exprMap || null,
           supportsSkinning: true,
           supportsMorph: Boolean(useGpuMorph),
           customDepthMaterial: mesh.customDepthMaterial || null,
@@ -3494,6 +4228,7 @@ export function importThree(viewer, scene, options) {
         if (canCustomAttr || canRawShader) {
           const customNames = extractCustomAttrs(g, part.source, gId, customAttrEntries, warn);
           geomCustomAttrNames.set(gId, customNames);
+          if (customNames.exprMap) geomCustomAttrExprs.set(gId, customNames.exprMap);
         }
         if (useGpuMorph) {
           gpuMorphEntries.push(packMorphData(mesh, part.source, attr, morphPosAttrs, gId));
@@ -3522,18 +4257,22 @@ export function importThree(viewer, scene, options) {
       if (description.instances.length + instCap > 1_000_000) throw Error('Too many instances.');
       const instStart = description.instances.length;
       const offset = instStart * 16;
-      if (mesh.isInstancedMesh) {
+      let instSlotIdx = null;
+      if (isPoolMesh) {
+        instSlotIdx = instancedMeshes.length;
         instancedMeshes.push(mesh);
         instancedOffsets.push(offset);
         instancedCounts.push(count);
         instancedCaps.push(instCap);
         instancedStarts.push(instStart);
+        instancedIsGeom.push(isInstGeom);
       } else {
         simpleMeshes.push(mesh);
         simpleOffsets.push(offset);
       }
       const id = variants.get(key);
       const existingCustomAttrs = (geomCustomAttrNames.get(id) || []).slice();
+      const existingCustomExprs = geomCustomAttrExprs.get(id) || null;
       let instanceColorSlot = null;
       if (mesh.isInstancedMesh && mesh.instanceColor && canCustomAttrEx && canRawShader && !m.isShaderMaterial && existingCustomAttrs.length < 4) {
         instanceColorSlot = existingCustomAttrs.length;
@@ -3562,6 +4301,7 @@ export function importThree(viewer, scene, options) {
       }
       const meshCtx = {
         customAttrs: existingCustomAttrs,
+        customAttrExprs: existingCustomExprs,
         isInstanced: Boolean(mesh.isInstancedMesh),
         instancedMesh: mesh.isInstancedMesh ? mesh : null,
         supportsSkinning: Boolean(mesh.isSkinnedMesh || (attr.skinIndex && attr.skinWeight)),
@@ -3572,9 +4312,13 @@ export function importThree(viewer, scene, options) {
       const shared = (mesh.instanceColor && instanceColorSlot === null)
         ? null
         : material(m, null, 0, meshCtx);
+      const effFrustumCulled = isInstGeom ? false : (mesh.frustumCulled !== false);
+      const instPushProxy = isInstGeom
+        ? { layers: mesh.layers, renderOrder: mesh.renderOrder, frustumCulled: false }
+        : mesh;
       for (let i = 0; i < instCap; i++) {
         const matId = shared ?? material(m, mesh.instanceColor, i, meshCtx);
-        pushInstance(id, matId, mesh);
+        pushInstance(id, matId, instPushProxy);
       }
       let visEntry = null;
       if (canInstanceState) {
@@ -3586,13 +4330,18 @@ export function importThree(viewer, scene, options) {
           lastVisible: initiallyVisible,
           layerMask: meshLayerMask,
           renderOrder: meshRenderOrder,
-          frustumCulled: mesh.frustumCulled !== false,
+          frustumCulled: effFrustumCulled,
           removed: false,
         };
         liveVisEntries.push(visEntry);
       }
+      if (isPoolMesh) {
+        instancedGeomIds.push(id);
+        instancedMatIds.push(shared ?? description.instances[instStart].material);
+        instancedVisRefs.push(visEntry);
+      }
       let matEntry = null;
-      if (canMutateScene && !mesh.isInstancedMesh && !grouped && !overrideMat) {
+      if (canMutateScene && !isPoolMesh && !grouped && !overrideMat) {
         matEntry = {
           mesh,
           instIndex: instStart,
@@ -3607,7 +4356,7 @@ export function importThree(viewer, scene, options) {
         rec = { ranges: [], skinEntries: [], removed: false };
         trackedMeshes.set(mesh, rec);
       }
-      rec.ranges.push({ instStart, count: instCap, visEntry, matEntry });
+      rec.ranges.push({ instStart, count: instCap, visEntry, matEntry, instSlotIdx });
     }
   });
 
@@ -3770,40 +4519,126 @@ export function importThree(viewer, scene, options) {
     for (let o = 0; o < buf.length; o += 16) sanitizeAffineMat4(buf, o);
   }
 
+  function growInstancedPool(k, neededCount) {
+    if (!canMutateScene || !instancedIsGeom[k]) return false;
+    const mesh = instancedMeshes[k];
+    const oldStart = instancedStartArr[k];
+    const oldCap = instancedCapArr[k];
+    const nextCap = Math.min(250_000, Math.max(neededCount, oldCap * 2, 16));
+    if (nextCap < neededCount) return false;
+    const geomId = instancedGeomIds[k];
+    const matId = instancedMatIds[k];
+    const vis = isEffectiveVisible(mesh);
+    const layerMask = mesh.layers && typeof mesh.layers.mask === 'number' ? (mesh.layers.mask >>> 0) : 0xffffffff;
+    const renderOrder = Number.isFinite(mesh.renderOrder) && Math.trunc(mesh.renderOrder) !== 0
+      ? clampI32(mesh.renderOrder)
+      : null;
+    mesh.updateWorldMatrix(true, false);
+    const xform = Array.from(mesh.matrixWorld.elements);
+    const ops = [];
+    for (let i = 0; i < oldCap; i++) ops.push({ op: 'remove_instance', index: oldStart + i });
+    for (let i = 0; i < nextCap; i++) {
+      ops.push({
+        op: 'add_instance',
+        geometry: geomId,
+        material: matId,
+        transform: xform,
+        state: {
+          visible: vis && (i < neededCount),
+          layer_mask: layerMask,
+          render_order: renderOrder,
+          frustum_culled: false,
+        },
+      });
+    }
+    const receipt = JSON.parse(viewer.mutateScene(JSON.stringify(ops)));
+    const newStart = receipt?.instance_ids?.[0];
+    if (!Number.isInteger(newStart)) return false;
+    description.instances.length = Math.max(description.instances.length, newStart + nextCap);
+    isFlatDirect = false;
+    isUnitQS = false;
+    growTransformBuffers(newStart + nextCap);
+    instancedStartArr[k] = newStart;
+    instancedOffsetArr[k] = newStart * 16;
+    instancedCapArr[k] = nextCap;
+    instancedCountArr[k] = neededCount;
+    const ve = instancedVisRefs[k];
+    if (ve) {
+      ve.instStart = newStart;
+      ve.count = nextCap;
+      ve.activeCount = neededCount;
+      ve.lastVisible = vis;
+    }
+    const rec = trackedMeshes.get(mesh);
+    if (rec) {
+      for (const r of rec.ranges) {
+        if (r.instSlotIdx === k) {
+          r.instStart = newStart;
+          r.count = nextCap;
+        }
+      }
+    }
+    return true;
+  }
+
   function writeInstanced() {
     for (let k = 0; k < instancedCount; k++) {
       if (instancedRemoved[k]) continue;
       const mesh = instancedMeshes[k];
-      const cap = instancedCapArr[k];
+      const isGeom = Boolean(instancedIsGeom[k]);
+      let cap = instancedCapArr[k];
       let count = instancedCountArr[k];
-      if (mesh.count !== count) {
-        if ((!canInstanceRangeVisible && !canMutateScene) || mesh.count < 0 || mesh.count > cap) {
-          throw Error('Instance count changed. Import the scene again.');
-        }
-        count = mesh.count;
-        instancedCountArr[k] = count;
-        const vis = isEffectiveVisible(mesh);
-        const effCount = vis ? count : 0;
-        if (canInstanceRangeVisible) {
-          viewer.setInstanceRangeVisible(instancedStartArr[k], effCount, cap);
+      const desired = isGeom ? resolveInstancedGeometryCount(mesh.geometry, cap) : mesh.count;
+      if (desired !== count) {
+        if (isGeom && desired > cap) {
+          if (!growInstancedPool(k, desired)) {
+            throw Error('Instance count changed. Import the scene again.');
+          }
+          cap = instancedCapArr[k];
+          count = instancedCountArr[k];
         } else {
-          viewer.mutateScene(JSON.stringify([{
-            op: 'set_instance_range_visible',
-            start: instancedStartArr[k],
-            count: cap,
-            active_count: effCount,
-          }]));
-        }
-        for (let vi = 0; vi < liveVisEntries.length; vi++) {
-          if (liveVisEntries[vi].mesh === mesh && liveVisEntries[vi].instStart === instancedStartArr[k]) {
-            liveVisEntries[vi].activeCount = count;
-            liveVisEntries[vi].lastVisible = vis;
+          if ((!canInstanceRangeVisible && !canMutateScene) || desired < 0 || desired > cap) {
+            throw Error('Instance count changed. Import the scene again.');
+          }
+          count = desired;
+          instancedCountArr[k] = count;
+          const vis = isEffectiveVisible(mesh);
+          const effCount = vis ? count : 0;
+          if (canInstanceRangeVisible) {
+            viewer.setInstanceRangeVisible(instancedStartArr[k], effCount, cap);
+          } else {
+            viewer.mutateScene(JSON.stringify([{
+              op: 'set_instance_range_visible',
+              start: instancedStartArr[k],
+              count: cap,
+              active_count: effCount,
+            }]));
+          }
+          for (let vi = 0; vi < liveVisEntries.length; vi++) {
+            if (liveVisEntries[vi].mesh === mesh && liveVisEntries[vi].instStart === instancedStartArr[k]) {
+              liveVisEntries[vi].activeCount = count;
+              liveVisEntries[vi].lastVisible = vis;
+            }
           }
         }
       }
       const base = instancedOffsetArr[k];
-      const src = mesh.instanceMatrix.array;
       const w = mesh.matrixWorld.elements;
+      if (isGeom) {
+        for (let i = 0; i < count; i++) {
+          copyMatrix(w, matrices, base + i * 16);
+        }
+        for (let i = count; i < cap; i++) {
+          const o = base + i * 16;
+          matrices[o] = 1; matrices[o + 1] = 0; matrices[o + 2] = 0; matrices[o + 3] = 0;
+          matrices[o + 4] = 0; matrices[o + 5] = 1; matrices[o + 6] = 0; matrices[o + 7] = 0;
+          matrices[o + 8] = 0; matrices[o + 9] = 0; matrices[o + 10] = 1; matrices[o + 11] = 0;
+          matrices[o + 12] = 0; matrices[o + 13] = 0; matrices[o + 14] = 0; matrices[o + 15] = 1;
+        }
+        for (let i = 0; i < count; i++) sanitizeAffineMat4(matrices, base + i * 16);
+        continue;
+      }
+      const src = mesh.instanceMatrix.array;
       if (isIdentityMatrix(w)) {
         matrices.set(src.subarray(0, count * 16), base);
       } else {
@@ -4287,31 +5122,50 @@ export function importThree(viewer, scene, options) {
     if ((canCustomAttr || canCustomAttrEx) && customAttrEntries.length > 0) {
       for (let k = 0; k < customAttrEntries.length; k++) {
         const e = customAttrEntries[k];
-        if (e.removed || e.geomId < 0 || !e.attr) continue;
-        const av = e.attr.version ?? 0;
+        if (e.removed || e.geomId < 0) continue;
+        if (Array.isArray(e.members) && e.members.length > 0) {
+          let dirtyMembers = false;
+          for (let m = 0; m < e.members.length; m++) {
+            const av = attrVersion(e.members[m].attr);
+            if (av !== e.members[m].lastVer) {
+              e.members[m].lastVer = av;
+              dirtyMembers = true;
+            }
+          }
+          if (!dirtyMembers) continue;
+          fillPackedSlotData(e);
+          if (e.divisor && canCustomAttrEx) {
+            viewer.setGeometryCustomAttrEx(e.geomId, e.slot, e.name, e.data, e.divisor);
+          } else if (canCustomAttr) {
+            viewer.setGeometryCustomAttr(e.geomId, e.slot, e.name, e.data);
+          }
+          continue;
+        }
+        if (!e.attr) continue;
+        const av = attrVersion(e.attr);
         if (av === e.lastVer) continue;
         e.lastVer = av;
         const a = e.attr;
         const itemSize = a.itemSize || 1;
-        const count = e.isInstanceColor ? e.cap : (e.isInstanced ? a.count : (e.source ? e.source.length : a.count));
+        const count = e.isInstanceColor ? e.cap : (e.isInstanced ? attrCount(a) : (e.source ? e.source.length : attrCount(a)));
         if (!e.data || e.data.length !== count * 4) e.data = new Float32Array(count * 4);
         const data = e.data;
         if (e.isInstanceColor) {
           for (let i = 0; i < count; i++) {
             const o = i * 4;
-            data[o] = a.getX(i);
-            data[o + 1] = a.getY(i);
-            data[o + 2] = a.getZ(i);
+            data[o] = readAttrComp(a, i, 0);
+            data[o + 1] = readAttrComp(a, i, 1);
+            data[o + 2] = readAttrComp(a, i, 2);
             data[o + 3] = 1;
           }
         } else {
           for (let i = 0; i < count; i++) {
             const j = e.isInstanced ? i : (e.source ? e.source[i] : i);
             const o = i * 4;
-            const x = a.getX(j);
-            const y = itemSize >= 2 ? a.getY(j) : 0;
-            const z = itemSize >= 3 ? a.getZ(j) : 0;
-            const w = itemSize >= 4 ? a.getW(j) : 0;
+            const x = readAttrComp(a, j, 0);
+            const y = itemSize >= 2 ? readAttrComp(a, j, 1) : 0;
+            const z = itemSize >= 3 ? readAttrComp(a, j, 2) : 0;
+            const w = itemSize >= 4 ? readAttrComp(a, j, 3) : 0;
             data[o] = Number.isFinite(x) ? x : 0;
             data[o + 1] = Number.isFinite(y) ? y : 0;
             data[o + 2] = Number.isFinite(z) ? z : 0;
@@ -4345,10 +5199,18 @@ export function importThree(viewer, scene, options) {
         const typed = canUpdateDataTex ? packTypedDataTexture(e.tex) : null;
         if (typed) {
           viewer.updateDataTexture(e.texId, typed.width, typed.height, typed.format, typed.bytes);
+        } else if (e.linearRaw && canUpdateDataTex) {
+          const px = readImagePixels(img, Boolean(e.tex.flipY));
+          const half = packRgba8ToHalf(px.width, px.height, px.rgba, null);
+          viewer.updateDataTexture(e.texId, half.width, half.height, half.format, half.bytes);
         } else if (canUpdateTex) {
           const px = readImagePixels(img, Boolean(e.tex.flipY));
           viewer.updateTexture(e.texId, px.width, px.height, px.rgba);
         }
+      } else if (e.linearRaw && canUpdateDataTex) {
+        const px = readImagePixels(img, Boolean(e.tex.flipY));
+        const half = packRgba8ToHalf(px.width, px.height, px.rgba, null);
+        viewer.updateDataTexture(e.texId, half.width, half.height, half.format, half.bytes);
       } else if (canUpdateTexSource) {
         viewer.updateTextureFromSource(e.texId, img);
       } else if (canUpdateTex) {
@@ -4427,6 +5289,7 @@ export function importThree(viewer, scene, options) {
           defines: entry.source.defines,
           toneMapped: entry.source.toneMapped !== false,
           customAttrs: entry.meshCtx?.customAttrs || [],
+          customAttrExprs: entry.meshCtx?.customAttrExprs || null,
           instanceColorSlot: entry.instColorSlot,
           isInstanced: entry.isInst,
           supportsSkinning: Boolean(entry.meshCtx?.supportsSkinning),
@@ -4437,6 +5300,7 @@ export function importThree(viewer, scene, options) {
         entry.glslKinds = parseGlslUniformKinds(translated.glsl_vs, translated.glsl_fs);
         entry.declaredSamplers = parseGlslSamplerNames(translated.glsl_vs, translated.glsl_fs);
         const nextU = extractShaderUniforms(uSrc, entry.glslKinds, warn);
+        applyKeyLightUniforms(nextU, entry.glslKinds);
         if (entry.instancedMesh) {
           const w = entry.instancedMesh.matrixWorld.elements;
           nextU.u_komyo_mesh_world = { type: 'mat4', value: packMat4Cols(w) };
@@ -4453,6 +5317,7 @@ export function importThree(viewer, scene, options) {
         continue;
       }
       const next = extractShaderUniforms(uSrc, entry.glslKinds, warn);
+      applyKeyLightUniforms(next, entry.glslKinds);
       if (entry.instancedMesh) {
         const w = entry.instancedMesh.matrixWorld.elements;
         next.u_komyo_mesh_world = { type: 'mat4', value: packMat4Cols(w) };
@@ -4489,10 +5354,23 @@ export function importThree(viewer, scene, options) {
   if (canUpdateDataTex && liveTextureEntries.length > 0) {
     for (let k = 0; k < liveTextureEntries.length; k++) {
       const e = liveTextureEntries[k];
-      if (!e.isData) continue;
-      const typed = packTypedDataTexture(e.tex);
-      if (typed) {
-        viewer.updateDataTexture(e.texId, typed.width, typed.height, typed.format, typed.bytes);
+      if (e.isData) {
+        const typed = packTypedDataTexture(e.tex);
+        if (typed) {
+          viewer.updateDataTexture(e.texId, typed.width, typed.height, typed.format, typed.bytes);
+          continue;
+        }
+      }
+      if (e.linearRaw) {
+        try {
+          const px = pixels(e.tex);
+          if (!px.ktx2 && !px.isHdrRgbm && px.width * px.height <= 1024 * 1024) {
+            const half = packRgba8ToHalf(px.width, px.height, px.rgba, null);
+            viewer.updateDataTexture(e.texId, half.width, half.height, half.format, half.bytes);
+          }
+        } catch {
+          // Keep RGBA8 fallback.
+        }
       }
     }
   }
@@ -4598,9 +5476,26 @@ export function importThree(viewer, scene, options) {
       }
     }
   }
+  function applyKeyLightUniforms(uniforms, glslKinds) {
+    if (!glslKinds || (!glslKinds.has('u_komyo_key_dir') && !glslKinds.has('u_komyo_key_col'))) return;
+    const dl = extractedLights.find(l => l.kind === 'directional');
+    if (dl) {
+      if (glslKinds.has('u_komyo_key_dir')) {
+        uniforms.u_komyo_key_dir = { type: 'vec4', value: [-dl.direction[0], -dl.direction[1], -dl.direction[2], 1] };
+      }
+      if (glslKinds.has('u_komyo_key_col')) {
+        uniforms.u_komyo_key_col = {
+          type: 'vec4',
+          value: [dl.color[0] * dl.intensity, dl.color[1] * dl.intensity, dl.color[2] * dl.intensity, 1],
+        };
+      }
+    }
+  }
   if (rawShaderEntries.length > 0 && canRawShader) {
     for (let k = 0; k < rawShaderEntries.length; k++) {
       const entry = rawShaderEntries[k];
+      applyKeyLightUniforms(entry.desc.uniforms, entry.glslKinds);
+      entry.lastUniformsJson = JSON.stringify(entry.desc.uniforms);
       viewer.setRawShader(entry.slot, JSON.stringify(entry.desc));
     }
   }
@@ -4894,15 +5789,25 @@ export function importThree(viewer, scene, options) {
       const total = g.index?.count ?? attr.position.count;
       const grouped = Array.isArray(mesh.material);
       const groups = grouped ? (g.groups || []) : [{ start: 0, count: total }];
-      const count = mesh.isInstancedMesh ? mesh.count : 1;
-      const instCap = mesh.isInstancedMesh
-        ? Math.max(count, mesh.instanceMatrix?.count ?? count)
-        : 1;
+      const isInstGeom = isInstancedGeometryMesh(mesh);
+      const isPoolMesh = Boolean(mesh.isInstancedMesh || isInstGeom);
+      let count, instCap;
+      if (mesh.isInstancedMesh) {
+        count = mesh.count;
+        instCap = Math.max(count, mesh.instanceMatrix?.count ?? count);
+      } else if (isInstGeom) {
+        const pool = resolveInstancedGeometryPool(g, true);
+        count = pool.count;
+        instCap = pool.cap;
+      } else {
+        count = 1;
+        instCap = 1;
+      }
       if (!groups.length || instCap <= 0) {
         trackedMeshes.set(mesh, { ranges: [], skinEntries: [], removed: false });
         continue;
       }
-      const morphPosAttrs = (!mesh.isInstancedMesh && g.morphAttributes?.position?.length > 0)
+      const morphPosAttrs = (!isPoolMesh && g.morphAttributes?.position?.length > 0)
         ? g.morphAttributes.position : null;
       const useGpuSkin = Boolean(mesh.isSkinnedMesh);
       const useGpuMorph = Boolean(canGpuMorph && morphPosAttrs && morphPosAttrs.length <= 256);
@@ -4929,11 +5834,13 @@ export function importThree(viewer, scene, options) {
           const part = primitive(mesh, start, length, colors, false, warn, m);
           const skinBufs = extractSkinBuffers(attr, part.source, mesh.skeleton.bones.length);
           const customAttrPayloads = [];
+          let skinCustomNames = [];
           if (canCustomAttr || canRawShader) {
-            extractCustomAttrs(g, part.source, -1, customAttrPayloads, warn);
+            skinCustomNames = extractCustomAttrs(g, part.source, -1, customAttrPayloads, warn);
           }
           const meshCtx = {
-            customAttrs: customAttrPayloads.map(a => a.name.split('@')[0]),
+            customAttrs: skinCustomNames.slice(),
+            customAttrExprs: skinCustomNames.exprMap || null,
             isInstanced: false,
             instancedMesh: null,
             supportsSkinning: true,
@@ -5039,9 +5946,12 @@ export function importThree(viewer, scene, options) {
         if (!Number.isInteger(geomId)) return false;
         const addedCustom = [];
         let customNames = [];
+        let customExprs = null;
         if (canCustomAttr || canRawShader) {
           customNames = extractCustomAttrs(g, part.source, geomId, addedCustom, warn);
           geomCustomAttrNames.set(geomId, customNames);
+          customExprs = customNames.exprMap || null;
+          if (customExprs) geomCustomAttrExprs.set(geomId, customExprs);
         }
         let instanceColorSlot = null;
         if (mesh.isInstancedMesh && mesh.instanceColor && canCustomAttrEx && canRawShader && !m.isShaderMaterial && customNames.length < 4) {
@@ -5088,6 +5998,7 @@ export function importThree(viewer, scene, options) {
         }
         const meshCtx = {
           customAttrs: customNames,
+          customAttrExprs: customExprs,
           isInstanced: Boolean(mesh.isInstancedMesh),
           instancedMesh: mesh.isInstancedMesh ? mesh : null,
           supportsSkinning: false,
@@ -5095,6 +6006,7 @@ export function importThree(viewer, scene, options) {
           customDepthMaterial: mesh.customDepthMaterial || null,
           instanceColorSlot,
         };
+        const effFrustumCulled = isInstGeom ? false : (mesh.frustumCulled !== false);
         const beforeRawLen = rawShaderEntries.length;
         const beforeMatLen = description.materials.length;
         const sharedMat = (mesh.isInstancedMesh && mesh.instanceColor && instanceColorSlot === null)
@@ -5122,7 +6034,7 @@ export function importThree(viewer, scene, options) {
               visible: vis && (i < count),
               layer_mask: meshLayerMask,
               render_order: meshRenderOrder,
-              frustum_culled: mesh.frustumCulled !== false,
+              frustum_culled: effFrustumCulled,
             },
           });
         }
@@ -5140,11 +6052,30 @@ export function importThree(viewer, scene, options) {
         isUnitQS = false;
         growTransformBuffers(instStart + instCap);
 
+        let visEntry = null;
+        if (canInstanceState) {
+          visEntry = {
+            mesh,
+            instStart,
+            count: instCap,
+            activeCount: count,
+            lastVisible: vis,
+            layerMask: meshLayerMask,
+            renderOrder: meshRenderOrder,
+            frustumCulled: effFrustumCulled,
+            removed: false,
+          };
+          liveVisEntries.push(visEntry);
+        }
         let instSlotIdx = null;
-        if (mesh.isInstancedMesh) {
+        if (isPoolMesh) {
           instSlotIdx = instancedCount;
           instancedMeshes.push(mesh);
           instancedRemoved.push(false);
+          instancedIsGeom.push(isInstGeom);
+          instancedGeomIds.push(geomId);
+          instancedMatIds.push(sharedMat ?? 0);
+          instancedVisRefs.push(visEntry);
           instancedCount = instancedMeshes.length;
           const nextOff = new Uint32Array(instancedCount);
           nextOff.set(instancedOffsetArr);
@@ -5204,23 +6135,8 @@ export function importThree(viewer, scene, options) {
           };
           dynamicGeomEntries.push(dynGeomEntry);
         }
-        let visEntry = null;
-        if (canInstanceState) {
-          visEntry = {
-            mesh,
-            instStart,
-            count: instCap,
-            activeCount: count,
-            lastVisible: vis,
-            layerMask: meshLayerMask,
-            renderOrder: meshRenderOrder,
-            frustumCulled: mesh.frustumCulled !== false,
-            removed: false,
-          };
-          liveVisEntries.push(visEntry);
-        }
         let matEntry = null;
-        if (!mesh.isInstancedMesh && !grouped) {
+        if (!isPoolMesh && !grouped) {
           matEntry = { mesh, instIndex: instStart, meshCtx, lastMaterial: m, removed: false };
           liveMatEntries.push(matEntry);
         }
@@ -5410,7 +6326,7 @@ function findFullscreenQuadMesh(scene, camera) {
   let found = null;
   let count = 0;
   if (scene.isMesh) {
-    if (scene.visible === false || scene.isSkinnedMesh || scene.isInstancedMesh || scene.isBatchedMesh) return null;
+    if (scene.visible === false || scene.isSkinnedMesh || scene.isInstancedMesh || scene.isBatchedMesh || scene.geometry?.isInstancedBufferGeometry) return null;
     found = scene;
     count = 1;
   } else {
@@ -5421,7 +6337,7 @@ function findFullscreenQuadMesh(scene, camera) {
     traverse(obj => {
       if (obj === scene || obj.isCamera) return;
       if (obj.isLight || obj.isSkinnedMesh || obj.isInstancedMesh || obj.isBatchedMesh ||
-          obj.isLine || obj.isSprite || obj.isPoints) {
+          obj.isLine || obj.isSprite || obj.isPoints || obj.geometry?.isInstancedBufferGeometry) {
         count = 999;
         return;
       }
@@ -5444,6 +6360,95 @@ function findFullscreenQuadMesh(scene, camera) {
   if (p && (Math.abs(p.x) > 1e-4 || Math.abs(p.y) > 1e-4 || Math.abs(p.z) > 1e-4)) return null;
   return found;
 }
+
+const PMREM_SHADER_NAMES = new Set(['EquirectangularToCubeUV', 'CubemapToCubeUV', 'SphericalGaussianBlur']);
+function isPmremShaderMaterial(mat) {
+  return Boolean(mat?.isShaderMaterial && PMREM_SHADER_NAMES.has(mat.name));
+}
+
+const PMREM_DIR_GLSL = /* glsl */ `
+in vec2 v_uv;
+uniform float u_komyo_pmrem_lod_size;
+vec3 vOutputDirection;
+vec3 komyo_pmrem_direction(vec2 vpUv, float sizeLod) {
+  float col = clamp(floor(vpUv.x * 3.0), 0.0, 2.0);
+  float row = clamp(floor(vpUv.y * 2.0), 0.0, 1.0);
+  float face = row * 3.0 + col;
+  vec2 localUv = vec2(vpUv.x * 3.0 - col, vpUv.y * 2.0 - row);
+  float texelSize = 1.0 / max(sizeLod - 2.0, 1.0);
+  vec2 uv = mix(vec2(-texelSize), vec2(1.0 + texelSize), localUv);
+  uv = 2.0 * uv - 1.0;
+  vec3 d = vec3(uv, 1.0);
+  if (face == 0.0) { d = d.zyx; }
+  else if (face == 1.0) { d = d.xzy; d.xz *= -1.0; }
+  else if (face == 2.0) { d.x *= -1.0; }
+  else if (face == 3.0) { d = d.zyx; d.xz *= -1.0; }
+  else if (face == 4.0) { d = d.xzy; d.xy *= -1.0; }
+  else { d.z *= -1.0; }
+  return d;
+}
+`;
+
+const PMREM_FULLSCREEN_VS = [
+  '#version 300 es',
+  'precision highp float;',
+  'out vec2 v_uv;',
+  'void main() {',
+  '  vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);',
+  '  v_uv = p * 0.5 + 0.5;',
+  '  gl_Position = vec4(p, 0.0, 1.0);',
+  '}',
+].join('\n') + '\n';
+
+const PMREM_CUBEMAP_6FACE_FS = (/* glsl */ `
+#version 300 es
+precision highp float;
+precision highp int;
+#pragma komyo_frame
+${PMREM_DIR_GLSL}
+uniform float flipEnvMap;
+uniform sampler2D u_cube_face0;
+uniform sampler2D u_cube_face1;
+uniform sampler2D u_cube_face2;
+uniform sampler2D u_cube_face3;
+uniform sampler2D u_cube_face4;
+uniform sampler2D u_cube_face5;
+out vec4 o_col;
+void main() {
+  vec3 vOutputDirection = komyo_pmrem_direction(v_uv, u_komyo_pmrem_lod_size);
+  vec3 dir = vec3(flipEnvMap * vOutputDirection.x, vOutputDirection.yz);
+  vec3 a = abs(dir);
+  vec2 uv;
+  if (a.x >= a.y && a.x >= a.z) {
+    if (dir.x > 0.0) { uv = 0.5 * (vec2(-dir.z, -dir.y) / a.x + 1.0); o_col = texture(u_cube_face0, vec2(uv.x, 1.0 - uv.y)); }
+    else { uv = 0.5 * (vec2(dir.z, -dir.y) / a.x + 1.0); o_col = texture(u_cube_face1, vec2(uv.x, 1.0 - uv.y)); }
+  } else if (a.y >= a.x && a.y >= a.z) {
+    if (dir.y > 0.0) { uv = 0.5 * (vec2(dir.x, dir.z) / a.y + 1.0); o_col = texture(u_cube_face2, vec2(uv.x, 1.0 - uv.y)); }
+    else { uv = 0.5 * (vec2(dir.x, -dir.z) / a.y + 1.0); o_col = texture(u_cube_face3, vec2(uv.x, 1.0 - uv.y)); }
+  } else {
+    if (dir.z > 0.0) { uv = 0.5 * (vec2(dir.x, -dir.y) / a.z + 1.0); o_col = texture(u_cube_face4, vec2(uv.x, 1.0 - uv.y)); }
+    else { uv = 0.5 * (vec2(-dir.x, -dir.y) / a.z + 1.0); o_col = texture(u_cube_face5, vec2(uv.x, 1.0 - uv.y)); }
+  }
+}
+`).trimStart();
+
+const PMREM_CUBEMAP_EQUIRECT_FS = (/* glsl */ `
+#version 300 es
+precision highp float;
+precision highp int;
+#pragma komyo_frame
+${PMREM_DIR_GLSL}
+uniform float flipEnvMap;
+uniform sampler2D u_cube_eq;
+out vec4 o_col;
+void main() {
+  vec3 vOutputDirection = komyo_pmrem_direction(v_uv, u_komyo_pmrem_lod_size);
+  vec3 dir = normalize(vec3(flipEnvMap * vOutputDirection.x, vOutputDirection.yz));
+  float u = atan(dir.z, dir.x) * 0.15915494309189535 + 0.5;
+  float v = 1.0 - (asin(clamp(dir.y, -1.0, 1.0)) * 0.3183098861837907 + 0.5);
+  o_col = vec4(texture(u_cube_eq, vec2(u, v)).rgb, 1.0);
+}
+`).trimStart();
 
 function sceneStructureSignature(scene) {
   let sig = '';
@@ -5531,12 +6536,15 @@ export class KomyoWebGLRenderer {
     this._rtIds = new WeakMap();
     this._ownedTargets = new Map();
     this._postQuadCache = new WeakMap();
+    this._pmremCache = new WeakMap();
     this._extraTexIds = new WeakMap();
     this._extraTexMeta = new WeakMap();
     this._extraTex3dIds = new WeakMap();
     this._propertiesMap = new WeakMap();
     this._nextAuxSlot = 1023;
     this._lastEnvJson = '';
+    this._dynEnvTex = null;
+    this._dynEnvTexId = null;
     this._screenViewport = null;
     this._rtViewport = null;
     this._screenScissor = null;
@@ -5545,6 +6553,7 @@ export class KomyoWebGLRenderer {
     this._rtScissorTest = false;
     this._viewBuf = new Float32Array(19);
     this._seconds = 0;
+    this.coordinateSystem = 2000;
     this.autoClear = true;
     this.autoClearColor = true;
     this.autoClearDepth = true;
@@ -5752,8 +6761,72 @@ export class KomyoWebGLRenderer {
 
   getActiveMipmapLevel() { return this._activeMipmapLevel; }
 
-  _ensureTargetId(rt) {
+  _ensureTargetId(rt, activeCubeFace = this._activeCubeFace) {
     if (!rt) return null;
+    if (rt.isWebGLCubeRenderTarget) {
+      if (typeof this.viewer.renderGraph !== 'function') return null;
+      const face = Math.max(0, Math.min(5, Number.isInteger(activeCubeFace) ? activeCubeFace : 0));
+      let rec = this._ownedTargets.get(rt);
+      if (rec && rec.isCube) {
+        if (rt.width > 0 && rt.height > 0 && typeof this.viewer.resizeRenderTarget === 'function' &&
+            (rt.__komyoW !== rt.width || rt.__komyoH !== rt.height)) {
+          for (let f = 0; f < 6; f++) {
+            if (rec.cubeIds[f] !== null) this.viewer.resizeRenderTarget(rec.cubeIds[f], rt.width, rt.height);
+          }
+          rt.__komyoW = rt.width;
+          rt.__komyoH = rt.height;
+        }
+        if (rec.cubeIds[face] !== null) return rec.cubeIds[face];
+      }
+      const format = rtFormatFromThree(rt);
+      const size = Math.max(1, Math.round(rt.width || rt.height || 128));
+      const desc = {
+        op: 'create_target',
+        width: size,
+        height: size,
+        format,
+        depth: rt.depthBuffer !== false,
+        stencil: Boolean(rt.stencilBuffer),
+        mipmaps: Boolean(rt.texture?.generateMipmaps && format !== 'rg32_float' && format !== 'rgba32_float'),
+        samples: Math.max(1, Math.min(4, Math.round(rt.samples || 1))),
+      };
+      const receipt = JSON.parse(this.viewer.renderGraph(JSON.stringify(desc)));
+      const id = receipt?.created_targets?.[0] ?? null;
+      if (id === null) return null;
+      if (!rec) {
+        const cubeIds = [null, null, null, null, null, null];
+        const onDispose = () => {
+          const owned = this._ownedTargets.get(rt);
+          if (!owned) return;
+          this._ownedTargets.delete(rt);
+          this._rtIds.delete(rt);
+          if (this._renderTarget === rt) this._renderTarget = null;
+          if (typeof this.viewer.renderGraph === 'function') {
+            for (let f = 0; f < 6; f++) {
+              if (owned.cubeIds[f] !== null) {
+                try {
+                  this.viewer.renderGraph(JSON.stringify({ op: 'destroy_target', id: owned.cubeIds[f] }));
+                } catch {
+                  // Viewer already freed or context lost.
+                }
+              }
+            }
+          }
+        };
+        if (typeof rt.addEventListener === 'function') rt.addEventListener('dispose', onDispose);
+        rec = { isCube: true, cubeIds, onDispose };
+        this._ownedTargets.set(rt, rec);
+        rt.__komyoW = size;
+        rt.__komyoH = size;
+        if (rt.texture) {
+          rt.texture.userData = rt.texture.userData || {};
+          rt.texture.userData._komyoCubeFaceRtIds = cubeIds;
+          rt.texture.userData._komyoCubeRt = rt;
+        }
+      }
+      rec.cubeIds[face] = id;
+      return id;
+    }
     if (this._rtIds.has(rt)) {
       const id = this._rtIds.get(rt);
       if (rt.width > 0 && rt.height > 0 && typeof this.viewer.resizeRenderTarget === 'function') {
@@ -5815,10 +6888,20 @@ export class KomyoWebGLRenderer {
     this._renderTarget = renderTarget || null;
     this._activeCubeFace = Number.isInteger(activeCubeFace) ? activeCubeFace : 0;
     this._activeMipmapLevel = Number.isInteger(activeMipmapLevel) ? activeMipmapLevel : 0;
-    this._rtViewport = null;
-    this._rtScissor = null;
-    this._rtScissorTest = false;
-    if (this._renderTarget) this._ensureTargetId(this._renderTarget);
+    if (this._renderTarget) {
+      const rt = this._renderTarget;
+      const v = rt.viewport;
+      const isFullVp = !v || (v.x === 0 && v.y === 0 && v.z === rt.width && v.w === rt.height);
+      this._rtViewport = isFullVp ? null : [v.x, v.y, v.z, v.w];
+      this._rtScissorTest = Boolean(rt.scissorTest);
+      const s = rt.scissor;
+      this._rtScissor = (this._rtScissorTest && s) ? [s.x, s.y, s.z, s.w] : null;
+      this._ensureTargetId(rt, this._activeCubeFace);
+    } else {
+      this._rtViewport = null;
+      this._rtScissor = null;
+      this._rtScissorTest = false;
+    }
   }
 
   _activeViewport() {
@@ -5914,16 +6997,37 @@ export class KomyoWebGLRenderer {
           }
         }
       }
-      if (typeof this.viewer.addTexture !== 'function') return null;
+      if (typeof this.viewer.addTexture !== 'function' && typeof this.viewer.uploadKtx2 !== 'function' &&
+          typeof this.viewer.uploadPretranscodedKtx2 !== 'function') return null;
       try {
         const px = pixels(tex);
-        if (px.ktx2) return null;
+        if (px.ktx2) {
+          let id = null;
+          if (isKtxpBytes(px.ktx2) && typeof this.viewer.uploadPretranscodedKtx2 === 'function') {
+            const sj = buildSamplerJson(tex);
+            id = sj ? this.viewer.uploadPretranscodedKtx2(px.ktx2, sj) : this.viewer.uploadPretranscodedKtx2(px.ktx2);
+          } else if (typeof this.viewer.uploadKtx2 === 'function') {
+            id = this.viewer.uploadKtx2(px.ktx2);
+          }
+          if (id === null || id === undefined) return null;
+          this._extraTexIds.set(tex, id);
+          return { kind: 'scene2_d', index: id };
+        }
         const samplerJson = buildSamplerJson(tex);
+        if (isLinearRawTexture(tex) && typeof this.viewer.addDataTexture === 'function' &&
+            px.width * px.height <= 1024 * 1024 && !px.isHdrRgbm) {
+          const half = packRgba8ToHalf(px.width, px.height, px.rgba, samplerJson);
+          const id = this.viewer.addDataTexture(half.width, half.height, half.format, half.bytes, half.samplerJson);
+          this._extraTexIds.set(tex, id);
+          this._extraTexMeta.set(tex, { lastVersion: tex.version ?? 0, isData: isLiveDataTexture(tex), linearRaw: true });
+          return { kind: 'scene2_d', index: id };
+        }
+        if (typeof this.viewer.addTexture !== 'function') return null;
         const id = samplerJson
           ? this.viewer.addTexture(px.width, px.height, px.rgba, samplerJson)
           : this.viewer.addTexture(px.width, px.height, px.rgba);
         this._extraTexIds.set(tex, id);
-        this._extraTexMeta.set(tex, { lastVersion: tex.version ?? 0, isData: isLiveDataTexture(tex) });
+        this._extraTexMeta.set(tex, { lastVersion: tex.version ?? 0, isData: isLiveDataTexture(tex), linearRaw: false });
         return { kind: 'scene2_d', index: id };
       } catch {
         return null;
@@ -5947,10 +7051,18 @@ export class KomyoWebGLRenderer {
       const typed = typeof this.viewer.updateDataTexture === 'function' ? packTypedDataTexture(tex) : null;
       if (typed) {
         this.viewer.updateDataTexture(id, typed.width, typed.height, typed.format, typed.bytes);
+      } else if (meta.linearRaw && typeof this.viewer.updateDataTexture === 'function') {
+        const px = readImagePixels(tex.image, Boolean(tex.flipY));
+        const half = packRgba8ToHalf(px.width, px.height, px.rgba, null);
+        this.viewer.updateDataTexture(id, half.width, half.height, half.format, half.bytes);
       } else if (typeof this.viewer.updateTexture === 'function') {
         const px = readImagePixels(tex.image, Boolean(tex.flipY));
         this.viewer.updateTexture(id, px.width, px.height, px.rgba);
       }
+    } else if (meta.linearRaw && typeof this.viewer.updateDataTexture === 'function') {
+      const px = readImagePixels(tex.image, Boolean(tex.flipY));
+      const half = packRgba8ToHalf(px.width, px.height, px.rgba, null);
+      this.viewer.updateDataTexture(id, half.width, half.height, half.format, half.bytes);
     } else if (typeof this.viewer.updateTextureFromSource === 'function') {
       this.viewer.updateTextureFromSource(id, tex.image);
     } else if (typeof this.viewer.updateTexture === 'function') {
@@ -6000,6 +7112,8 @@ export class KomyoWebGLRenderer {
     this._mountedScene = scene;
     this._mountedSig = sig;
     this._lastEnvJson = '';
+    this._dynEnvTex = null;
+    this._dynEnvTexId = null;
     // Clear cached extra texture IDs since viewer.upload() replaced scene textures.
     this._extraTexIds = new WeakMap();
     this._extraTexMeta = new WeakMap();
@@ -6008,9 +7122,90 @@ export class KomyoWebGLRenderer {
     return bridge;
   }
 
+  _uploadEnvEquirectSnapshot(snap) {
+    if (!snap) return null;
+    const samplerJson = JSON.stringify({ wrap_u: 'repeat', wrap_v: 'clamp_to_edge', filter: 'linear' });
+    if ((snap.kind === 'rgba16f' || snap.kind === 'rgba32f') && snap.bytes &&
+        typeof this.viewer.addDataTexture === 'function') {
+      try {
+        return this.viewer.addDataTexture(snap.width, snap.height, snap.kind, snap.bytes, samplerJson);
+      } catch {
+        // Fall back to RGBA8 upload.
+      }
+    }
+    if (snap.rgba && typeof this.viewer.addTexture === 'function') {
+      try {
+        return this.viewer.addTexture(snap.width, snap.height, snap.rgba, samplerJson);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  _resolveDynamicEnvTexId(envTex) {
+    if (!envTex) return null;
+    if (this._dynEnvTex === envTex && Number.isInteger(this._dynEnvTexId)) {
+      return this._dynEnvTexId;
+    }
+    let snap = envTex.userData?._komyoPmremEquirectSnapshot || null;
+    if (!snap && envTex.userData?._komyoPmremSource?.kind === 'cubeuv_rt') {
+      const src = envTex.userData._komyoPmremSource;
+      const cubeSize = Math.max(16, Math.round(src.cubeSize || ((src.rt?.height || 256) / 4)));
+      const stripW = 3 * cubeSize;
+      const stripH = 2 * cubeSize;
+      const buf = new Float32Array(stripW * stripH * 4);
+      this.readRenderTargetPixels(src.rt, 0, 0, stripW, stripH, buf);
+      snap = cubeUvStripToEquirect(buf, stripW, stripH, cubeSize, 256, 128);
+      envTex.userData._komyoPmremEquirectSnapshot = snap;
+    }
+    if (!snap && envTex.userData?._komyoCubeRt) {
+      const cubeRt = envTex.userData._komyoCubeRt;
+      const sz = Math.max(16, Math.round(cubeRt.width || 64));
+      const faces = [];
+      for (let f = 0; f < 6; f++) {
+        const data = new Uint8Array(sz * sz * 4);
+        this.readRenderTargetPixels(cubeRt, 0, 0, sz, sz, data, f);
+        faces.push({ width: sz, height: sz, data });
+      }
+      const eq = cubeTextureToEquirect({ isCubeTexture: true, images: faces }, 256, 128);
+      snap = { kind: 'rgba8', width: eq.width, height: eq.height, rgba: eq.rgba, isHdrRgbm: eq.isHdrRgbm };
+    }
+    if (!snap) {
+      const srcTex = envTex.userData?._komyoPmremSource?.kind === 'equirect'
+        ? envTex.userData._komyoPmremSource.texture
+        : envTex;
+      snap = snapshotPmremEquirect(srcTex);
+    }
+    const id = this._uploadEnvEquirectSnapshot(snap);
+    if (Number.isInteger(id)) {
+      this._dynEnvTex = envTex;
+      this._dynEnvTexId = id;
+      return id;
+    }
+    return null;
+  }
+
   _syncEnvironment(scene, bridge) {
     if (typeof this.viewer.setEnvironment !== 'function') return;
     const env = { ...(bridge?.baseEnv || {}) };
+    if (scene?.environment && (scene.environment.isTexture || scene.environment.isCubeTexture)) {
+      const envTex = scene.environment;
+      const snap = envTex.userData?._komyoPmremEquirectSnapshot || null;
+      const wantLinearUpgrade = Boolean(snap && (snap.kind === 'rgba16f' || snap.kind === 'rgba32f'));
+      if (env.hdr_env_texture === undefined || wantLinearUpgrade || this._dynEnvTex !== envTex) {
+        const dynId = this._resolveDynamicEnvTexId(envTex);
+        if (dynId !== null) {
+          env.hdr_env_texture = dynId;
+          env.hdr_env_intensity = clamp(scene.environmentIntensity ?? 1, 0, 10);
+          env.hdr_env_rotation = Number.isFinite(scene.environmentRotation?.y) ? scene.environmentRotation.y : 0;
+          env.pmrem_bake = true;
+        }
+      } else {
+        env.hdr_env_intensity = clamp(scene.environmentIntensity ?? 1, 0, 10);
+        env.hdr_env_rotation = Number.isFinite(scene.environmentRotation?.y) ? scene.environmentRotation.y : 0;
+      }
+    }
     if (scene?.background?.isColor) {
       env.sky_mode = 'solid';
       env.sky_color = [
@@ -6160,7 +7355,157 @@ export class KomyoWebGLRenderer {
     return true;
   }
 
+  _ensurePmremEntry(mat, cubeMode = '') {
+    const noopWarn = () => {};
+    let byMode = this._pmremCache.get(mat);
+    if (!byMode) {
+      byMode = new Map();
+      this._pmremCache.set(mat, byMode);
+    }
+    const defJson = JSON.stringify(mat.defines || null);
+    const key = `${cubeMode}|${defJson}`;
+    let entry = byMode.get(key);
+    if (!entry) {
+      const slot = this._allocAuxShaderSlot();
+      let glslVs = PMREM_FULLSCREEN_VS;
+      let glslFs;
+      if (mat.name === 'CubemapToCubeUV') {
+        glslFs = cubeMode === '6face' ? PMREM_CUBEMAP_6FACE_FS : PMREM_CUBEMAP_EQUIRECT_FS;
+      } else {
+        const fsBody = (mat.fragmentShader || '')
+          .replace(/^[ \t]*varying\s+vec3\s+vOutputDirection\s*;/gm, PMREM_DIR_GLSL)
+          .replace(/\bvoid\s+main\s*\(\s*(?:void)?\s*\)\s*\{/, m => `${m}\n  vOutputDirection = komyo_pmrem_direction(v_uv, u_komyo_pmrem_lod_size);\n`);
+        const translated = translateThreeShaderToKomyo(
+          'void main(){ gl_Position = vec4(position.xy, 0.0, 1.0); }',
+          fsBody,
+          {
+            defines: mat.defines,
+            forceFullscreenQuad: true,
+            toneMapped: false,
+            isPmremBlur: mat.name === 'SphericalGaussianBlur',
+          },
+        );
+        glslVs = PMREM_FULLSCREEN_VS;
+        glslFs = translated.glsl_fs;
+      }
+      const glslKinds = parseGlslUniformKinds(glslVs, glslFs);
+      const uniforms = extractShaderUniforms(mat.uniforms, glslKinds, noopWarn);
+      uniforms.u_komyo_pmrem_lod_size = { type: 'float', value: 256 };
+      this.viewer.setRawShader(slot, JSON.stringify({
+        name: `${mat.name}_${slot}`,
+        glsl_vs: glslVs,
+        glsl_fs: glslFs,
+        uniforms,
+        textures: {},
+        custom_attrs: [],
+        supports_skinning: false,
+        supports_morph: false,
+      }));
+      entry = { slot, glslKinds, lastUniformsJson: JSON.stringify(uniforms) };
+      byMode.set(key, entry);
+    }
+    return entry;
+  }
+
+  _renderPmremPass(mesh, rtId) {
+    if (typeof this.viewer.setRawShader !== 'function' || typeof this.viewer.renderGraph !== 'function') {
+      return false;
+    }
+    const mat = mesh.material;
+    const vp = this._scaledRect(this._activeViewport());
+    const rtW = this._renderTarget?.width || this._width;
+    const sizeLod = Math.max(4, Math.round((vp ? vp[2] : rtW) / 3));
+    const envVal = mat.uniforms?.envMap?.value || null;
+    const cubeFaceIds = envVal?.userData?._komyoCubeFaceRtIds || null;
+    const has6Faces = Boolean(Array.isArray(cubeFaceIds) && cubeFaceIds.length === 6 && cubeFaceIds.every(id => Number.isInteger(id)));
+    const cubeMode = mat.name === 'CubemapToCubeUV' ? (has6Faces ? '6face' : 'equirect') : '';
+    const entry = this._ensurePmremEntry(mat, cubeMode);
+
+    if (this._renderTarget?.texture) {
+      const ud = (this._renderTarget.texture.userData = this._renderTarget.texture.userData || {});
+      if (mat.name === 'EquirectangularToCubeUV' && envVal) {
+        ud._komyoPmremSource = { kind: 'equirect', texture: envVal };
+        const snap = snapshotPmremEquirect(envVal);
+        if (snap) ud._komyoPmremEquirectSnapshot = snap;
+      } else if (mat.name === 'CubemapToCubeUV' && envVal) {
+        if (has6Faces) {
+          ud._komyoPmremSource = { kind: 'cubeuv_rt', rt: this._renderTarget, cubeSize: sizeLod };
+        } else {
+          const snap = snapshotPmremEquirect(envVal);
+          if (snap) ud._komyoPmremEquirectSnapshot = snap;
+        }
+      } else if (mat.name === 'SphericalGaussianBlur' && !ud._komyoPmremSource && !ud._komyoPmremEquirectSnapshot) {
+        // Carry forward source metadata from ping-pong input, or mark as fromScene CubeUV RT.
+        const inUd = envVal?.userData;
+        if (inUd?._komyoPmremEquirectSnapshot) {
+          ud._komyoPmremEquirectSnapshot = inUd._komyoPmremEquirectSnapshot;
+        }
+        if (inUd?._komyoPmremSource) {
+          ud._komyoPmremSource = inUd._komyoPmremSource;
+        } else {
+          ud._komyoPmremSource = {
+            kind: 'cubeuv_rt',
+            rt: this._renderTarget,
+            cubeSize: Math.max(16, Math.round((this._renderTarget.height || 256) / 4)),
+          };
+        }
+      }
+    }
+
+    const uniforms = extractShaderUniforms(mat.uniforms, entry.glslKinds, () => {});
+    uniforms.u_komyo_pmrem_lod_size = { type: 'float', value: sizeLod };
+    const uJson = JSON.stringify(uniforms);
+    if (uJson !== entry.lastUniformsJson && typeof this.viewer.setRawShaderUniforms === 'function') {
+      entry.lastUniformsJson = uJson;
+      this.viewer.setRawShaderUniforms(entry.slot, uJson);
+    }
+
+    const textures = {};
+    if (mat.name === 'CubemapToCubeUV') {
+      if (has6Faces) {
+        for (let f = 0; f < 6; f++) textures[`u_cube_face${f}`] = { kind: 'render_target_color', index: cubeFaceIds[f] };
+      } else if (envVal) {
+        let eqId = this._extraTexIds.get(envVal);
+        if (eqId === undefined && typeof this.viewer.addTexture === 'function') {
+          const eq = cubeTextureToEquirect(envVal, 256, 128);
+          eqId = this.viewer.addTexture(eq.width, eq.height, eq.rgba, JSON.stringify({ wrap_u: 'repeat', wrap_v: 'clamp_to_edge', filter: 'linear' }));
+          this._extraTexIds.set(envVal, eqId);
+        }
+        if (Number.isInteger(eqId)) textures.u_cube_eq = { kind: 'scene2_d', index: eqId };
+      }
+    } else if (envVal) {
+      const binding = this._uploadExtraTexture(envVal);
+      if (binding) textures.envMap = typeof binding === 'string' ? { kind: binding } : binding;
+    }
+
+    const pass = {
+      op: 'blit_post_pass',
+      target: rtId,
+      shader_slot: entry.slot,
+      textures,
+      blend_mode: 'opaque',
+      clear_color: null,
+      output_srgb: false,
+    };
+    if (vp) pass.viewport = vp;
+    const sc = this._activeScissor();
+    if (sc) pass.scissor = this._scaledRect(sc);
+    this.viewer.renderGraph(JSON.stringify(pass));
+    return true;
+  }
+
   compile(scene, camera) {
+    if (!scene) return;
+    if (scene.isMesh) {
+      if (!scene.material) return;
+      if (isPmremShaderMaterial(scene.material)) {
+        if (typeof this.viewer.setRawShader === 'function') {
+          this._ensurePmremEntry(scene.material, scene.material.name === 'CubemapToCubeUV' ? '6face' : '');
+        }
+        return;
+      }
+      if (!scene.geometry) return;
+    }
     const quad = findFullscreenQuadMesh(scene, camera);
     if (quad) {
       if (typeof this.viewer.setRawShader === 'function') {
@@ -6190,7 +7535,32 @@ export class KomyoWebGLRenderer {
 
   render(scene, camera) {
     if (!scene || !camera) return;
-    const rtId = this._renderTarget ? this._ensureTargetId(this._renderTarget) : null;
+    const rtId = this._renderTarget ? this._ensureTargetId(this._renderTarget, this._activeCubeFace) : null;
+    if (scene.isMesh && isPmremShaderMaterial(scene.material)) {
+      if (this._renderPmremPass(scene, rtId)) {
+        this.info.render.frame++;
+        return;
+      }
+    }
+    if (scene.isMesh && scene.material?.name === 'PMREM.Background' && typeof this.viewer.renderGraph === 'function') {
+      const c = scene.material.color;
+      const pass = {
+        op: 'render_pass',
+        target: rtId,
+        clear_color: [Math.max(0, c?.r ?? 0), Math.max(0, c?.g ?? 0), Math.max(0, c?.b ?? 0), 1],
+        clear_depth: 1.0,
+        clear_stencil: null,
+        layer_mask: 0,
+        output_srgb: false,
+      };
+      const vp = this._scaledRect(this._activeViewport());
+      if (vp) pass.viewport = vp;
+      const sc = this._activeScissor();
+      if (sc) pass.scissor = this._scaledRect(sc);
+      this.viewer.renderGraph(JSON.stringify(pass));
+      this.info.render.frame++;
+      return;
+    }
     const postQuad = findFullscreenQuadMesh(scene, camera);
     if (postQuad && this._renderFullscreenPostPass(postQuad, rtId)) {
       this.info.render.frame++;
@@ -6296,8 +7666,8 @@ export class KomyoWebGLRenderer {
     }
   }
 
-  readRenderTargetPixels(renderTarget, x, y, width, height, buffer) {
-    const rtId = renderTarget ? this._ensureTargetId(renderTarget) : -1;
+  readRenderTargetPixels(renderTarget, x, y, width, height, buffer, activeCubeFaceIndex = 0) {
+    const rtId = renderTarget ? this._ensureTargetId(renderTarget, activeCubeFaceIndex) : -1;
     if (renderTarget && rtId === null) return;
     const rx = Math.max(0, Math.floor(x));
     const ry = Math.max(0, Math.floor(y));
@@ -6338,14 +7708,31 @@ export class KomyoWebGLRenderer {
     }
   }
 
+  async readRenderTargetPixelsAsync(renderTarget, x, y, width, height, buffer, activeCubeFaceIndex = 0) {
+    this.readRenderTargetPixels(renderTarget, x, y, width, height, buffer, activeCubeFaceIndex);
+    return buffer;
+  }
+
   dispose() {
     for (const [rt, rec] of this._ownedTargets) {
       if (typeof rt.removeEventListener === 'function') rt.removeEventListener('dispose', rec.onDispose);
       if (typeof this.viewer.renderGraph === 'function') {
-        try {
-          this.viewer.renderGraph(JSON.stringify({ op: 'destroy_target', id: rec.id }));
-        } catch {
-          // Ignore if already torn down.
+        if (rec.isCube && Array.isArray(rec.cubeIds)) {
+          for (let f = 0; f < 6; f++) {
+            if (rec.cubeIds[f] !== null) {
+              try {
+                this.viewer.renderGraph(JSON.stringify({ op: 'destroy_target', id: rec.cubeIds[f] }));
+              } catch {
+                // Ignore if already torn down.
+              }
+            }
+          }
+        } else {
+          try {
+            this.viewer.renderGraph(JSON.stringify({ op: 'destroy_target', id: rec.id }));
+          } catch {
+            // Ignore if already torn down.
+          }
         }
       }
     }
@@ -6354,6 +7741,8 @@ export class KomyoWebGLRenderer {
     this._renderTarget = null;
     this._mountedScene = null;
     this._mountedSig = '';
+    this._dynEnvTex = null;
+    this._dynEnvTexId = null;
     this.info.programs = [];
     if (typeof this.viewer.free === 'function') this.viewer.free();
   }

@@ -230,6 +230,7 @@ export interface TranslatedShader {
 export interface TranslateShaderOptions {
   defines?: Record<string, string | number | boolean | null | undefined>;
   customAttrs?: string[];
+  customAttrExprs?: Map<string, { expr: string; itemSize: number }> | null;
   instanceColorSlot?: number | null;
   isInstanced?: boolean;
   forceFullscreenQuad?: boolean;
@@ -240,6 +241,7 @@ export interface TranslateShaderOptions {
   supportsMorph?: boolean;
   needsShadow?: boolean;
   needsIbl?: boolean;
+  isPmremBlur?: boolean;
 }
 
 /** Translate Three.js GLSL 1.00 / `#include <...>` shader sources into Komyo GLSL ES 3.00. */
@@ -253,6 +255,7 @@ export function translateThreeShaderToKomyo(
 export class KomyoWebGLRenderer {
   readonly viewer: UploadTarget;
   domElement: HTMLCanvasElement | null;
+  coordinateSystem: number;
   autoClear: boolean;
   autoClearColor: boolean;
   autoClearDepth: boolean;
@@ -285,6 +288,7 @@ export class KomyoWebGLRenderer {
   capabilities: {
     isWebGL2: boolean;
     maxTextures: number;
+    maxSamples: number;
     maxAnisotropy: number;
     getMaxAnisotropy(): number;
   };
@@ -323,6 +327,7 @@ export class KomyoWebGLRenderer {
   compileAsync(scene: SceneRoot, camera: SourceCamera): Promise<SceneRoot>;
   render(scene: SceneRoot, camera: SourceCamera): void;
   copyTextureToTexture(srcTexture: unknown, dstTexture: unknown, srcRegion?: unknown, dstPosition?: unknown): void;
-  readRenderTargetPixels(renderTarget: unknown, x: number, y: number, width: number, height: number, buffer: ArrayLike<number> & { [index: number]: number }): void;
+  readRenderTargetPixels(renderTarget: unknown, x: number, y: number, width: number, height: number, buffer: ArrayLike<number> & { [index: number]: number }, activeCubeFaceIndex?: number): void;
+  readRenderTargetPixelsAsync<T extends ArrayLike<number> & { [index: number]: number }>(renderTarget: unknown, x: number, y: number, width: number, height: number, buffer: T, activeCubeFaceIndex?: number): Promise<T>;
   dispose(): void;
 }

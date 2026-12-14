@@ -1496,3 +1496,249 @@ test('Gacha Mirror Vault: incremental SkinnedMesh+morph swap, InstancedBufferAtt
   assert.equal(binaryReads[1].isF32, true);
   assert.equal(f32[0], 0.75);
 });
+
+test('InstancedBufferGeometry: dynamic instanceCount grow, meshPerAttribute=24, and 5-attr InstancedInterleavedBuffer packing', () => {
+  let uploadCount = 0;
+  let nextGeomId = 1, nextMatId = 1, nextInstId = 1;
+  const rawCalls = [];
+  const customAttrCalls = [];
+  const rangeVisCalls = [];
+  const mutations = [];
+  const viewer = {
+    upload(descJson) {
+      uploadCount++;
+      const d = JSON.parse(descJson);
+      nextGeomId = d.geometries.length;
+      nextMatId = d.materials.length;
+      nextInstId = d.instances.length;
+    },
+    setTransforms() {},
+    setEnvironment() {},
+    setActiveLayerMask() {},
+    setCameraViewProj() {},
+    setInstanceState() {},
+    setInstanceRangeVisible(start, active, total) { rangeVisCalls.push({ start, active, total }); },
+    setRawShader(slot, json) { rawCalls.push({ slot, desc: JSON.parse(json) }); },
+    setRawShaderUniforms() {},
+    setGeometryCustomAttr(g, s, n, d) { customAttrCalls.push({ g, s, n, data: new Float32Array(d), div: 0 }); },
+    setGeometryCustomAttrEx(g, s, n, d, div) { customAttrCalls.push({ g, s, n, data: new Float32Array(d), div }); },
+    mutateScene(opsJson) {
+      const ops = JSON.parse(opsJson);
+      mutations.push(ops);
+      const geometry_ids = [], material_ids = [], instance_ids = [];
+      for (const o of ops) {
+        if (o.op === 'add_geometry') geometry_ids.push(nextGeomId++);
+        if (o.op === 'add_material') material_ids.push(nextMatId++);
+        if (o.op === 'add_instance') instance_ids.push(nextInstId++);
+      }
+      return JSON.stringify({ geometry_ids, material_ids, instance_ids });
+    },
+    renderGraph() { return JSON.stringify({ passes_executed: 1 }); },
+  };
+
+  const renderer = new KomyoWebGLRenderer(viewer, { width: 256, height: 256 });
+  const scene = new T.Scene();
+  const cam = new T.PerspectiveCamera(50, 1, 0.1, 50);
+  cam.position.set(0, 0, 5);
+
+  // 1. LandingScars pattern: 0 instanced attrs, starts instanceCount=0, grows past initial 16 -> 24
+  const scarGeo = new T.InstancedBufferGeometry();
+  const plane = new T.PlaneGeometry(1, 1);
+  scarGeo.setIndex(plane.index);
+  scarGeo.setAttribute('position', plane.attributes.position);
+  scarGeo.instanceCount = 0;
+  const scarMat = new T.ShaderMaterial({
+    vertexShader: 'void main(){ gl_Position = projectionMatrix * modelViewMatrix * vec4(position + vec3(float(gl_InstanceID), 0.0, 0.0), 1.0); }',
+    fragmentShader: 'void main(){ gl_FragColor = vec4(1.0, 0.2, 0.4, 1.0); }',
+  });
+  scene.add(new T.Mesh(scarGeo, scarMat));
+
+  // 2. LandingDust pattern: meshPerAttribute = 24
+  const dustGeo = new T.InstancedBufferGeometry();
+  dustGeo.setIndex(plane.index);
+  dustGeo.setAttribute('position', plane.attributes.position);
+  dustGeo.setAttribute('origin', new T.InstancedBufferAttribute(new Float32Array(6 * 4), 4, false, 24));
+  dustGeo.setAttribute('born', new T.InstancedBufferAttribute(new Float32Array(6), 1, false, 24));
+  dustGeo.setAttribute('flight', new T.InstancedBufferAttribute(new Float32Array(144 * 4), 4, false, 1));
+  dustGeo.instanceCount = 0;
+  const dustMat = new T.ShaderMaterial({
+    vertexShader: 'attribute vec4 origin; attribute float born; attribute vec4 flight; void main(){ gl_Position = projectionMatrix * modelViewMatrix * vec4(position + origin.xyz + flight.xyz * born, 1.0); }',
+    fragmentShader: 'void main(){ gl_FragColor = vec4(0.9, 0.8, 0.7, 1.0); }',
+  });
+  scene.add(new T.Mesh(dustGeo, dustMat));
+
+  // 3. AnimeSlashRibbonPool SparkBatch pattern: InstancedInterleavedBuffer with 5 attributes (14 floats -> packed into 4 vec4 slots!)
+  const sparkGeo = new T.InstancedBufferGeometry();
+  sparkGeo.setIndex(plane.index);
+  sparkGeo.setAttribute('position', plane.attributes.position);
+  const stride = 14;
+  const sparkArr = new Float32Array(4 * stride);
+  // Instance 0: aOrigin=(1,2,3), aVector=(4,5,6), aLife=(7,8), aBrush=(9,10,11), aTint=(12,13,14)
+  for (let i = 0; i < 14; i++) sparkArr[i] = i + 1;
+  const iBuf = new T.InstancedInterleavedBuffer(sparkArr, stride, 1);
+  sparkGeo.setAttribute('aOrigin', new T.InterleavedBufferAttribute(iBuf, 3, 0));
+  sparkGeo.setAttribute('aVector', new T.InterleavedBufferAttribute(iBuf, 3, 3));
+  sparkGeo.setAttribute('aLife', new T.InterleavedBufferAttribute(iBuf, 2, 6));
+  sparkGeo.setAttribute('aBrush', new T.InterleavedBufferAttribute(iBuf, 3, 8));
+  sparkGeo.setAttribute('aTint', new T.InterleavedBufferAttribute(iBuf, 3, 11));
+  sparkGeo.instanceCount = 2;
+  const sparkMat = new T.ShaderMaterial({
+    vertexShader: [
+      'attribute vec3 aOrigin; attribute vec3 aVector; attribute vec2 aLife; attribute vec3 aBrush; attribute vec3 aTint;',
+      'varying vec3 vC;',
+      'void main(){ vC = aTint + aBrush + vec3(aLife, 0.0); gl_Position = projectionMatrix * modelViewMatrix * vec4(position + aOrigin + aVector, 1.0); }',
+    ].join('\n'),
+    fragmentShader: 'varying vec3 vC; void main(){ gl_FragColor = vec4(vC, 1.0); }',
+  });
+  scene.add(new T.Mesh(sparkGeo, sparkMat));
+
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 1);
+
+  // Verify meshPerAttribute=24 divisor reached setGeometryCustomAttrEx
+  assert.ok(customAttrCalls.some(c => c.n === 'origin@24' && c.div === 24));
+  assert.ok(customAttrCalls.some(c => c.n === 'born@24' && c.div === 24));
+  assert.ok(customAttrCalls.some(c => c.n === 'flight@1' && c.div === 1));
+
+  // Verify 5-attr InstancedInterleavedBuffer packed across 4 vec4 slots with split aLife unpacked as vec2(a_custom0.w, a_custom1.w)
+  const sparkShader = rawCalls[rawCalls.length - 1].desc;
+  assert.ok(sparkShader.glsl_vs.includes('#pragma komyo_custom_attrs'));
+  assert.ok(sparkShader.glsl_vs.includes('aLife = vec2(a_custom0.w, a_custom1.w);'), sparkShader.glsl_vs);
+  assert.ok(!sparkShader.glsl_vs.includes('#define USE_INSTANCING'), 'InstancedBufferGeometry mesh must NOT define USE_INSTANCING');
+  const sparkSlots = customAttrCalls.slice(-4);
+  assert.equal(sparkSlots.length, 4);
+  assert.deepEqual(Array.from(sparkSlots[0].data.slice(0, 4)), [1, 2, 3, 7]);
+  assert.deepEqual(Array.from(sparkSlots[1].data.slice(0, 4)), [4, 5, 6, 8]);
+  assert.deepEqual(Array.from(sparkSlots[2].data.slice(0, 3)), [9, 10, 11]);
+  assert.deepEqual(Array.from(sparkSlots[3].data.slice(0, 3)), [12, 13, 14]);
+
+  // Live mutate instanceCount (0 -> 6 -> 24 grow) and dirty InstancedInterleavedBuffer.needsUpdate
+  scarGeo.instanceCount = 6;
+  dustGeo.instanceCount = 72;
+  sparkArr[6] = 99;
+  iBuf.needsUpdate = true;
+  const beforeDirty = customAttrCalls.length;
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 1, 'instanceCount + interleaved dirty sync must NOT re-upload scene');
+  assert.ok(rangeVisCalls.some(r => r.active === 6 && r.total === 16));
+  assert.ok(rangeVisCalls.some(r => r.active === 72 && r.total === 144));
+  assert.ok(customAttrCalls.length > beforeDirty, 'dirty InstancedInterleavedBuffer must re-pack and re-upload');
+  assert.equal(customAttrCalls.find((c, i) => i >= beforeDirty && c.s === 0).data[3], 99);
+
+  // Grow scarGeo past initial pool capacity (16 -> 24) via mutateScene without re-uploading scene
+  scarGeo.instanceCount = 24;
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 1, 'growing InstancedBufferGeometry pool must NOT re-upload scene');
+  assert.ok(mutations.flat().some(o => o.op === 'add_instance'));
+});
+
+test('PMREMGenerator, CubeCamera, WebGLCubeRenderTarget, readRenderTargetPixelsAsync, MToon onBeforeCompile, and KTX2 fallback', async () => {
+  let uploadCount = 0;
+  let nextRtId = 10;
+  let nextTexId = 100;
+  const createdTargets = [];
+  const destroyedTargets = [];
+  const blitPasses = [];
+  const envCalls = [];
+  const dataTexCalls = [];
+  const ktx2Calls = [];
+  const rawCalls = [];
+  const viewer = {
+    upload() { uploadCount++; },
+    setTransforms() {},
+    setEnvironment(json) { envCalls.push(JSON.parse(json)); },
+    setActiveLayerMask() {},
+    setCameraViewProj() {},
+    setInstanceState() {},
+    setRawShader(slot, json) { rawCalls.push({ slot, desc: JSON.parse(json) }); },
+    setRawShaderUniforms() {},
+    addTexture() { return nextTexId++; },
+    addDataTexture(w, h, fmt, bytes) { dataTexCalls.push({ w, h, fmt, len: bytes.length }); return nextTexId++; },
+    updateDataTexture(id, w, h, fmt, bytes) { dataTexCalls.push({ id, w, h, fmt, len: bytes.length }); },
+    uploadKtx2(bytes) { ktx2Calls.push(bytes.length); return nextTexId++; },
+    readTargetPixels(targetId, att, x, y, w, h, isFloat, dst) {
+      dst[0] = isFloat ? 0.5 : 180;
+      return 0;
+    },
+    renderGraph(cmdJson) {
+      const cmd = JSON.parse(cmdJson);
+      if (cmd.op === 'create_target') {
+        const id = nextRtId++;
+        createdTargets.push({ id, ...cmd });
+        return JSON.stringify({ created_targets: [id] });
+      }
+      if (cmd.op === 'destroy_target') {
+        destroyedTargets.push(cmd.id);
+        return JSON.stringify({ passes_executed: 0 });
+      }
+      if (cmd.op === 'blit_post_pass') blitPasses.push(cmd);
+      return JSON.stringify({ passes_executed: 1 });
+    },
+  };
+
+  const renderer = new KomyoWebGLRenderer(viewer, { width: 256, height: 256 });
+  assert.equal(renderer.coordinateSystem, T.WebGLCoordinateSystem);
+
+  // 1. Unmodified THREE.PMREMGenerator.fromEquirectangular(HalfFloatType HDR DataTexture)
+  const pmrem = new T.PMREMGenerator(renderer);
+  pmrem.compileEquirectangularShader();
+  const hdrData = new Uint16Array(64 * 32 * 4);
+  for (let i = 0; i < hdrData.length; i += 4) {
+    hdrData[i] = T.DataUtils.toHalfFloat(2.5);
+    hdrData[i + 1] = T.DataUtils.toHalfFloat(1.2);
+    hdrData[i + 2] = T.DataUtils.toHalfFloat(0.6);
+    hdrData[i + 3] = T.DataUtils.toHalfFloat(1.0);
+  }
+  const hdrTex = new T.DataTexture(hdrData, 64, 32, T.RGBAFormat, T.HalfFloatType);
+  hdrTex.mapping = T.EquirectangularReflectionMapping;
+  hdrTex.needsUpdate = true;
+  const pmremRt = pmrem.fromEquirectangular(hdrTex);
+  hdrTex.dispose();
+  assert.equal(pmremRt.texture.mapping, T.CubeUVReflectionMapping);
+  assert.ok(blitPasses.length >= 3, 'PMREMGenerator must execute EquirectangularToCubeUV + SphericalGaussianBlur blit passes');
+  assert.ok(blitPasses.some(p => Array.isArray(p.viewport) && Array.isArray(p.scissor)), 'PMREMGenerator passes must forward rt.viewport + rt.scissor');
+  assert.equal(uploadCount, 0, 'PMREMGenerator must NEVER trigger scene upload');
+
+  // 2. Unmodified THREE.CubeCamera + WebGLCubeRenderTarget (6 faces created + disposed cleanly)
+  const scene = new T.Scene();
+  scene.environment = pmremRt.texture;
+  scene.add(new T.Mesh(new T.BoxGeometry(1, 1, 1), new T.MeshStandardMaterial({ color: 0xff4488 })));
+  const cubeRt = new T.WebGLCubeRenderTarget(32, { type: T.HalfFloatType });
+  const cubeCam = new T.CubeCamera(0.1, 100, cubeRt);
+  const beforeTargets = createdTargets.length;
+  cubeCam.update(renderer, scene);
+  assert.equal(createdTargets.length - beforeTargets, 6, 'CubeCamera.update must allocate 6 cube face targets');
+  assert.equal(uploadCount, 1, 'CubeCamera 6 faces must upload scene once');
+  assert.ok(envCalls.some(e => e.hdr_env_texture !== undefined && e.pmrem_bake === true), 'scene.environment PMREM texture must feed native hdr_env_texture + pmrem_bake');
+  assert.ok(dataTexCalls.some(d => d.fmt === 'rgba16f'), 'HDR HalfFloat PMREM source must upload as linear rgba16f');
+
+  const asyncBuf = new Uint8Array(4 * 4 * 4);
+  const ret = await renderer.readRenderTargetPixelsAsync(cubeRt, 0, 0, 4, 4, asyncBuf, 2);
+  assert.equal(ret, asyncBuf);
+  assert.equal(asyncBuf[0], 180);
+
+  cubeRt.dispose();
+  assert.equal(destroyedTargets.length, 6, 'disposing WebGLCubeRenderTarget must destroy all 6 face targets');
+  pmremRt.dispose();
+  pmrem.dispose();
+
+  // 3. ShaderMaterial with onBeforeCompile (MToonMaterial pattern) + RGBA CompressedTexture fallback
+  const mtoonLike = new T.ShaderMaterial({
+    lights: true,
+    uniforms: { map: { value: new T.CompressedTexture([{ data: new Uint8Array(16), width: 2, height: 2 }], 2, 2, T.RGBAFormat) } },
+    vertexShader: '#include <common>\n#include <beginnormal_vertex>\n#include <defaultnormal_vertex>\n#include <begin_vertex>\n#include <project_vertex>',
+    fragmentShader: '#include <common>\n#include <lights_pars_begin>\nuniform sampler2D map; void main(){ gl_FragColor = vec4(directionalLights[0].color + texture2D(map, vec2(0.5)).rgb, 1.0); }',
+  });
+  mtoonLike.onBeforeCompile = (sh) => {
+    sh.fragmentShader = '#define CUSTOM_MTOON_TAG 1\n' + sh.fragmentShader;
+  };
+  const s2 = new T.Scene();
+  s2.add(new T.Mesh(new T.BoxGeometry(1, 1, 1), mtoonLike));
+  const cam = new T.PerspectiveCamera(50, 1, 0.1, 50);
+  cam.position.set(0, 0, 5);
+  renderer.render(s2, cam);
+  const lastRaw = rawCalls[rawCalls.length - 1].desc;
+  assert.ok(lastRaw.glsl_fs.includes('#define CUSTOM_MTOON_TAG 1'), 'ShaderMaterial.onBeforeCompile must execute');
+  assert.ok(lastRaw.glsl_fs.includes('komyo_init_three_lights();'), '#include <lights_pars_begin> must wire Komyo lights');
+  assert.ok(lastRaw.textures.map?.kind === 'scene2_d', 'CompressedTexture RGBAFormat fallback must bind cleanly');
+});
