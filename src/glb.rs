@@ -8,6 +8,7 @@ mod data;
 mod humanoid;
 mod material;
 mod rig;
+mod vrm;
 
 pub use material::extract_glb_image_slices;
 #[cfg(target_arch = "wasm32")]
@@ -15,6 +16,10 @@ pub(crate) use material::peek_image_dimensions;
 pub(crate) use rig::Skinning;
 use rig::{Binding, Palette};
 pub use rig::{Rig, rigged_glb};
+pub use vrm::{
+    SpringBoneSolver, SpringChain, SpringCollider, SpringColliderShape, SpringJoint,
+    VrmFirstPersonAnnotation, VrmFirstPersonMode, VrmSpringBoneConfig,
+};
 
 #[cfg(test)]
 mod tests;
@@ -30,7 +35,8 @@ use serde::{
 };
 
 use crate::{
-    Geometry, Instance, MorphTarget, MorphTargetMesh, Scene, Texture, TextureSampler, Vertex,
+    Geometry, Instance, InstanceState, MorphTarget, MorphTargetData, MorphTargetMesh, Scene,
+    Texture, TextureSampler, Vertex,
 };
 use data::{Accessor, Buffer, Data, Elements, View};
 
@@ -48,6 +54,10 @@ const SUPPORTED: &[&str] = &[
     "KHR_texture_transform",
     "EXT_texture_webp",
     "KHR_mesh_quantization",
+    "VRMC_materials_mtoon",
+    "VRMC_springBone",
+    "VRMC_vrm",
+    "VRM",
 ];
 
 // A small JSON object such as an empty material can expand into hundreds
@@ -236,6 +246,7 @@ struct Importer<'a> {
     doc: &'a Document,
     data: Data<'a>,
     scene: Scene,
+    vrm: vrm::VrmMetadata,
     geometries: HashMap<(Attributes, Option<usize>, Option<usize>), usize>,
     rig: Rig,
     palette_normals: HashMap<usize, Vec<Mat3>>,
@@ -397,18 +408,15 @@ fn import_with_images(
             "unsupported required extension {name}"
         );
     }
-    let (front_yaw, humanoid) = std::mem::take(&mut doc.extensions).humanoid(doc.nodes.len())?;
+    let vrm = std::mem::take(&mut doc.extensions).extract_vrm(doc.nodes.len())?;
+    let front_yaw = vrm.front_yaw;
     ensure!(front_yaw.is_finite(), "invalid scene orientation");
     let mut scene = Scene {
         front_yaw,
         ..Scene::default()
     };
     for name in doc.extensions_used.iter().collect::<BTreeSet<_>>() {
-        if matches!(name.as_str(), "VRM" | "VRMC_vrm") {
-            scene.warnings.push(format!(
-                "{name} imports orientation and humanoid bindings only"
-            ));
-        } else if !SUPPORTED.contains(&name.as_str()) {
+        if !SUPPORTED.contains(&name.as_str()) {
             scene
                 .warnings
                 .push(format!("Ignored optional extension {name}"));
@@ -418,6 +426,7 @@ fn import_with_images(
         doc: &doc,
         data: Data::new(bin, &doc.buffers, &doc.buffer_views, &doc.accessors)?,
         scene,
+        vrm,
         geometries: HashMap::new(),
         rig: Rig::default(),
         palette_normals: HashMap::new(),
@@ -436,7 +445,7 @@ fn import_with_images(
         submitted_indices_left: 96_000_000,
         vertices_left: 2_000_000,
         indices_left: 12_000_000,
-        morph_deltas_left: 4_000_000,
+        morph_deltas_left: 16_000_000,
     };
     if doc.animations.is_some() {
         importer.warn("Animations are ignored. Using the default pose");
@@ -445,13 +454,21 @@ fn import_with_images(
     let Importer {
         scene,
         mut rig,
+        vrm,
         predecoded_sources,
         ..
     } = importer;
     PREDECODED_SOURCES.with(|slot| *slot.borrow_mut() = predecoded_sources);
     if retain_rig {
         rig.nodes = doc.nodes;
-        rig.humanoid = humanoid;
+        rig.humanoid = vrm.humanoid;
+        if !vrm.spring_bones.is_empty() {
+            let mut spring_bones = vrm.spring_bones;
+            if vrm.is_legacy {
+                vrm::expand_legacy_spring_chains(&mut spring_bones, &rig.nodes);
+            }
+            rig.set_spring_bones(spring_bones);
+        }
     }
     Ok((scene, rig))
 }
@@ -653,14 +670,15 @@ impl Importer<'_> {
                 slot.insert(palette);
                 self.palette_normals.insert(index, normals);
             }
-            let mesh = doc.meshes.get(mesh).context("invalid mesh index")?;
+            let mesh_idx = mesh;
+            let mesh = doc.meshes.get(mesh_idx).context("invalid mesh index")?;
             let initial_weights = if doc.nodes[id].weights.is_empty() {
                 mesh.weights.as_slice()
             } else {
                 doc.nodes[id].weights.as_slice()
             };
             for primitive in &mesh.primitives {
-                self.add(primitive, id, world, skin, initial_weights)
+                self.add(primitive, id, mesh_idx, world, skin, initial_weights)
                     .with_context(|| format!("node {id}"))?;
             }
         }
@@ -671,10 +689,44 @@ impl Importer<'_> {
         Ok(())
     }
 
+    fn add_morphed_geometry(
+        &mut self,
+        p: &Primitive,
+        skin: Option<usize>,
+        initial_weights: &[f32],
+    ) -> Result<usize> {
+        ensure!(self.scene.geometries.len() < 16_384, "too many geometries");
+        let (mut geometry, morph) = self.geometry(p, skin, initial_weights)?;
+        let id = self.scene.geometries.len();
+        let mut gpu_morph_data = None;
+        if let Some(mut morph_mesh) = morph {
+            morph_mesh.geometry = id;
+            if (1..=crate::MAX_MORPH_TARGETS).contains(&morph_mesh.targets.len()) {
+                gpu_morph_data = Some(build_gpu_morph_data(&morph_mesh, geometry.vertices.len()));
+            }
+            if morph_mesh.weights.iter().any(|&w| w.abs() > f32::EPSILON) {
+                let init = morph_mesh.weights.clone();
+                morph_mesh.apply_weights(&mut geometry, &init)?;
+                if p.attributes.normal.is_none() && morph_mesh.base_normals.is_empty() {
+                    for triangle in geometry.vertices.chunks_exact_mut(3) {
+                        flat_normal(triangle);
+                    }
+                }
+            }
+            self.scene.morph_targets.push(morph_mesh);
+        }
+        self.scene.geometries.push(geometry);
+        if let Some(data) = gpu_morph_data {
+            self.scene.set_morph_targets(id, data)?;
+        }
+        Ok(id)
+    }
+
     fn add(
         &mut self,
         p: &Primitive,
         node: usize,
+        mesh_idx: usize,
         world: Mat4,
         skin: Option<usize>,
         initial_weights: &[f32],
@@ -700,24 +752,7 @@ impl Importer<'_> {
                 id
             }
         } else {
-            ensure!(self.scene.geometries.len() < 16_384, "too many geometries");
-            let (mut geometry, morph) = self.geometry(p, skin, initial_weights)?;
-            let id = self.scene.geometries.len();
-            if let Some(mut morph_mesh) = morph {
-                morph_mesh.geometry = id;
-                if morph_mesh.weights.iter().any(|&w| w.abs() > f32::EPSILON) {
-                    let init = morph_mesh.weights.clone();
-                    morph_mesh.apply_weights(&mut geometry, &init)?;
-                    if p.attributes.normal.is_none() && morph_mesh.base_normals.is_empty() {
-                        for triangle in geometry.vertices.chunks_exact_mut(3) {
-                            flat_normal(triangle);
-                        }
-                    }
-                }
-                self.scene.morph_targets.push(morph_mesh);
-            }
-            self.scene.geometries.push(geometry);
-            id
+            self.add_morphed_geometry(p, skin, initial_weights)?
         };
         self.submitted_indices_left = self
             .submitted_indices_left
@@ -750,6 +785,17 @@ impl Importer<'_> {
             material,
             transform,
         });
+        if self.vrm.has_first_person_layers() {
+            let inst_idx = self.scene.instances.len() - 1;
+            let mode = self.vrm.first_person_mode_for(node, mesh_idx);
+            self.scene.set_instance_state(
+                inst_idx,
+                InstanceState {
+                    layer_mask: mode.layer_mask(),
+                    ..InstanceState::default()
+                },
+            )?;
+        }
         Ok(())
     }
 
@@ -958,6 +1004,40 @@ impl Importer<'_> {
             targets,
             weights,
         })
+    }
+}
+
+fn build_gpu_morph_data(morph_mesh: &MorphTargetMesh, vertex_count: usize) -> MorphTargetData {
+    let target_count = morph_mesh.targets.len();
+    let mut position_deltas = Vec::with_capacity(target_count.saturating_mul(vertex_count));
+    let has_normals = morph_mesh
+        .targets
+        .iter()
+        .any(|t| t.normals.len() == vertex_count);
+    let mut normal_deltas = if has_normals {
+        Vec::with_capacity(target_count.saturating_mul(vertex_count))
+    } else {
+        Vec::new()
+    };
+    for target in &morph_mesh.targets {
+        if target.positions.len() == vertex_count {
+            position_deltas.extend_from_slice(&target.positions);
+        } else {
+            position_deltas.resize(position_deltas.len() + vertex_count, [0.0; 3]);
+        }
+        if has_normals {
+            if target.normals.len() == vertex_count {
+                normal_deltas.extend_from_slice(&target.normals);
+            } else {
+                normal_deltas.resize(normal_deltas.len() + vertex_count, [0.0; 3]);
+            }
+        }
+    }
+    MorphTargetData {
+        target_count,
+        position_deltas,
+        normal_deltas,
+        weights: morph_mesh.weights.clone(),
     }
 }
 

@@ -1,8 +1,8 @@
 //! Combine independently posed characters and scenery into a single render pass.
 //! The world owns the data. A mounted world moves its buffers into the renderer.
 use crate::{
-    EnvironmentConfig, Instance, MAX_SCENE_LIGHTS, MorphTargetData, Rig, Scene, SceneLight,
-    Texture, TextureSampler, affine, from_glb,
+    EnvironmentConfig, Instance, InstanceState, MAX_SCENE_LIGHTS, MorphTargetData, Rig, Scene,
+    SceneLight, Texture, TextureSampler, affine, from_glb,
     glb::{Skinning, from_glb_with_images, rigged_glb_with_images},
     rigged_glb,
 };
@@ -87,6 +87,53 @@ impl Actor {
         self.apply_pose(scene, rotations, Skinning::Cpu)?;
         self.pose_state = PoseState::Clean;
         Ok(())
+    }
+
+    /// Advance VRM `SpringBone` secondary-motion physics for this actor by `dt` seconds.
+    ///
+    /// Flushes any pending deferred GPU pose first so spring chains observe the latest
+    /// animated parent transforms, steps the rig's Verlet solver, synchronizes staged
+    /// rotations, and marks the pose dirty so GPU palettes upload the spring-animated worlds.
+    ///
+    /// # Errors
+    /// Rejects mismatched geometry ranges or non-finite skin transforms.
+    pub fn step_spring_bones(&mut self, scene: &mut Scene, dt: f32) -> Result<bool> {
+        let Some(rig) = self.rig.as_mut() else {
+            return Ok(false);
+        };
+        if !rig.has_spring_bones() {
+            return Ok(false);
+        }
+        ensure!(
+            self.instances.end <= scene.instances.len(),
+            "rig instance count mismatch"
+        );
+        if self.pose_state == PoseState::DeferredDirty {
+            rig.eval_committed_worlds(&self.staged_rotations);
+            self.pose_state = PoseState::EagerDirty;
+        }
+        let geometries = scene
+            .geometries
+            .get_mut(self.geometry.clone())
+            .context("rig geometry mismatch")?;
+        let changed = rig.step_spring_bones(dt, &mut self.local, geometries)?;
+        if !changed {
+            return Ok(false);
+        }
+        let updated_rotations = rig.current_rotations();
+        if self.staged_rotations.len() == updated_rotations.len() {
+            self.staged_rotations.copy_from_slice(updated_rotations);
+        } else {
+            self.staged_rotations.clear();
+            self.staged_rotations.extend_from_slice(updated_rotations);
+        }
+        self.pose_state = PoseState::EagerDirty;
+        if rig.has_rigid_draws() {
+            self.all_local_identity = self.local.iter().all(|i| i.transform == Mat4::IDENTITY);
+            let matrix = self.root * self.facing;
+            self.write_placement(scene, matrix);
+        }
+        Ok(true)
     }
 
     /// Apply morph target weights to all morph target meshes belonging to this actor
@@ -406,6 +453,10 @@ impl World {
                 material: local.material + m,
                 transform: base * local.transform,
             }));
+        if !src.instance_states.is_empty() {
+            dst.instance_states.resize(first, InstanceState::default());
+            dst.instance_states.extend(src.instance_states);
+        }
         dst.geometries.extend(src.geometries);
         dst.materials.extend(src.materials);
         if !src.texture_samplers.is_empty() {
@@ -599,6 +650,17 @@ impl World {
             .get_mut(id)
             .context("unknown actor")?
             .pose(&mut self.scene, rotations)
+    }
+
+    /// Advance VRM `SpringBone` secondary-motion physics for actor `id` by `dt` seconds.
+    ///
+    /// # Errors
+    /// Rejects unknown actors or invalid rig state.
+    pub fn step_spring_bones(&mut self, id: usize, dt: f32) -> Result<bool> {
+        self.actors
+            .get_mut(id)
+            .context("unknown actor")?
+            .step_spring_bones(&mut self.scene, dt)
     }
 
     /// Consume the world for a still render. Discards live rig bindings.

@@ -192,6 +192,32 @@ const GLSL_PRAGMA_CUSTOM_ATTRS: &str = r"layout(location = 13) in vec4 a_custom0
 layout(location = 14) in vec4 a_custom1;
 layout(location = 15) in vec4 a_custom2;";
 
+/// Sparse GPU morph target helper injected for `#pragma komyo_morph` (supports up to 256 targets,
+/// 32 active simultaneous blendshapes packed into `u_morph_pairs[16]`).
+const GLSL_PRAGMA_MORPH_ON: &str = r"uniform highp sampler2D u_morph_tex;
+uniform vec4 u_morph_pairs[16];
+uniform ivec4 u_morph_info;
+void komyo_apply_morph(inout vec3 pos, inout vec3 norm) {
+    int vcount = u_morph_info.x;
+    int active_n = u_morph_info.y;
+    int has_norm = u_morph_info.z;
+    int stride = has_norm > 0 ? 2 : 1;
+    for (int p = 0; p < 32; p++) {
+        if (p >= active_n) { break; }
+        vec4 pair = u_morph_pairs[p >> 1];
+        int tid = int((p & 1) == 0 ? pair.x : pair.z);
+        float w = (p & 1) == 0 ? pair.y : pair.w;
+        int idx = (tid * vcount + gl_VertexID) * stride;
+        pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
+        if (has_norm > 0) {
+            int nidx = idx + 1;
+            norm += texelFetch(u_morph_tex, ivec2(nidx & 1023, nidx >> 10), 0).xyz * w;
+        }
+    }
+}";
+
+const GLSL_PRAGMA_MORPH_OFF: &str = r"void komyo_apply_morph(inout vec3 pos, inout vec3 norm) {}";
+
 impl RawShaderDesc {
     /// Validate shader source presence, uniform finiteness, texture binding count,
     /// and custom attribute bounds.
@@ -282,6 +308,13 @@ impl RawShaderDesc {
     /// preserving raw `#version 300 es` headers untouched.
     #[must_use]
     pub fn preprocess_glsl_vs(&self, skinned: bool) -> String {
+        self.preprocess_glsl_vs_with_morph(skinned, self.supports_morph)
+    }
+
+    /// Expand optional `#pragma komyo_*` directives in the vertex shader with explicit
+    /// skinning and sparse GPU morph target toggles.
+    #[must_use]
+    pub fn preprocess_glsl_vs_with_morph(&self, skinned: bool, morphed: bool) -> String {
         let mut out = self
             .glsl_vs
             .replace("#pragma komyo_frame", GLSL_PRAGMA_FRAME_VS);
@@ -292,6 +325,14 @@ impl RawShaderDesc {
                 GLSL_PRAGMA_SKIN_ON
             } else {
                 GLSL_PRAGMA_SKIN_OFF
+            },
+        );
+        out = out.replace(
+            "#pragma komyo_morph",
+            if morphed {
+                GLSL_PRAGMA_MORPH_ON
+            } else {
+                GLSL_PRAGMA_MORPH_OFF
             },
         );
         out = out.replace("#pragma komyo_custom_attrs", GLSL_PRAGMA_CUSTOM_ATTRS);

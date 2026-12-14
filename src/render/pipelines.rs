@@ -146,9 +146,12 @@ impl Kind {
             (ParticleAlpha | ParticleAdditive, _) => "vs_particle",
             (Line, _) => "vs_line",
             (Sprite, _) => "vs_sprite",
-            (MorphSolid | MorphBlend | MorphWboit, _) => "vs_morph",
-            (MorphShadow, _) => "vs_morph_shadow",
-            (MorphShadowOpaque, _) => "vs_morph_shadow_opaque",
+            (MorphSolid | MorphBlend | MorphWboit, true) => "vs_skin_morph",
+            (MorphSolid | MorphBlend | MorphWboit, false) => "vs_morph",
+            (MorphShadow, true) => "vs_skin_morph_shadow",
+            (MorphShadow, false) => "vs_morph_shadow",
+            (MorphShadowOpaque, true) => "vs_skin_morph_shadow_opaque",
+            (MorphShadowOpaque, false) => "vs_morph_shadow_opaque",
             (MegaSolid, _) => "vs_mega",
             (MegaShadow, _) => "vs_mega_shadow",
             (MegaShadowOpaque, _) => "vs_mega_shadow_opaque",
@@ -1458,10 +1461,8 @@ impl Pipelines {
             let group = match kind {
                 ShadowOpaque => &self.shadow_opaque,
                 Shadow => &self.shadow,
-                MorphShadowOpaque | MorphShadow | MorphSolid | MorphBlend | MorphWboit => {
-                    &self.morph_main
-                }
-                MegaShadowOpaque | MegaShadow | MegaSolid => &self.mega_main,
+                _ if kind.is_morph() => &self.morph_main,
+                _ if kind.is_mega() => &self.mega_main,
                 _ if kind.projected() => &self.projected,
                 _ => &self.main,
             };
@@ -1481,10 +1482,8 @@ impl Pipelines {
         let group = match kind {
             ShadowOpaque => &self.shadow_opaque,
             Shadow => &self.shadow,
-            MorphShadowOpaque | MorphShadow | MorphSolid | MorphBlend | MorphWboit => {
-                &self.morph_main
-            }
-            MegaShadowOpaque | MegaShadow | MegaSolid => &self.mega_main,
+            _ if kind.is_morph() => &self.morph_main,
+            _ if kind.is_mega() => &self.mega_main,
             _ if kind.projected() => &self.projected,
             _ => &self.main,
         };
@@ -1901,7 +1900,6 @@ fn pipeline_with_state(
         Post | Ldr | BloomExtract | BloomDown | BloomUp | WboitCompose
     );
     let mega = kind.is_mega();
-    let _morph = kind.is_morph();
     let vertex = gpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x4];
     let pos_only = [vertex[0]];
     let textured = [vertex[0], vertex[2]];

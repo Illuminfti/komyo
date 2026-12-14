@@ -1147,6 +1147,10 @@ export function importThree(viewer, scene, options) {
   const canCustomAttr = typeof viewer.setGeometryCustomAttr === 'function';
   const canLayerMask = typeof viewer.setActiveLayerMask === 'function';
   const canInstanceState = typeof viewer.setInstanceState === 'function';
+  const canUpdateGeomVerts = typeof viewer.updateGeometryVertices === 'function';
+  const canMutateScene = typeof viewer.mutateScene === 'function';
+  const canGpuSkin = typeof viewer.attachSkinnedMesh === 'function' && typeof viewer.setSkinMatrices === 'function';
+  const includeHidden = Boolean(options && !options.isCamera && options.includeHidden);
   let activeCamera = options?.isCamera ? options : (options?.camera?.isCamera ? options.camera : null);
   const description = { geometries: [], materials: [], textures: [], instances: [] };
   const images = maps(description, warn);
@@ -1246,9 +1250,13 @@ export function importThree(viewer, scene, options) {
     description.instances.push(inst);
   }
   const simpleMeshes = [], simpleOffsets = [];
-  const instancedMeshes = [], instancedOffsets = [], instancedCounts = [];
+  const instancedMeshes = [], instancedOffsets = [], instancedCounts = [], instancedCaps = [], instancedStarts = [];
   const batchedMeshes = [];
   const gpuMorphEntries = [];
+  const gpuSkinEntries = [];
+  const dynamicGeomEntries = [];
+  const liveVisEntries = [];
+  const liveMatEntries = [];
   const poseMeshes = [], poseSources = [], poseStarts = [];
   const lineObjects = [], spriteEntries = [], pointsEntries = [];
   const extractedLights = [];
@@ -1258,6 +1266,151 @@ export function importThree(viewer, scene, options) {
   let bgConfig = null;
   let hdrEnvConfig = null;
   let numFloats = 0, numIndices = 0;
+
+  function isEffectiveVisible(obj) {
+    let cur = obj;
+    while (cur) {
+      if (cur.visible === false) return false;
+      if (cur === scene) break;
+      cur = cur.parent;
+    }
+    return true;
+  }
+  function pushInstanceState(idx, visible, layerMask, renderOrder) {
+    if (!canInstanceState) return;
+    const mask = layerMask ?? 0xffffffff;
+    const order = renderOrder ?? null;
+    if (viewer.setInstanceState.length === 2) {
+      viewer.setInstanceState(idx, JSON.stringify({
+        visible: Boolean(visible),
+        layer_mask: mask,
+        render_order: order,
+      }));
+    } else {
+      viewer.setInstanceState(idx, Boolean(visible), mask, order);
+    }
+  }
+  function packMorphData(mesh, partSource, attr, morphPosAttrs, geomId) {
+    const targetCount = morphPosAttrs.length;
+    const vCount = partSource.length;
+    const rel = Boolean(mesh.geometry.morphTargetsRelative);
+    const basePos = attr.position;
+    const baseNorm = attr.normal;
+    const posDeltas = new Float32Array(targetCount * vCount * 3);
+    const morphNormAttrs = mesh.geometry.morphAttributes?.normal?.length === targetCount && baseNorm
+      ? mesh.geometry.morphAttributes.normal
+      : null;
+    const normalDeltas = morphNormAttrs ? new Float32Array(targetCount * vCount * 3) : new Float32Array(0);
+    for (let t = 0; t < targetCount; t++) {
+      const mp = morphPosAttrs[t];
+      const mn = morphNormAttrs ? morphNormAttrs[t] : null;
+      const tOff = t * vCount * 3;
+      for (let vi = 0; vi < vCount; vi++) {
+        const srcIdx = partSource[vi];
+        const o = tOff + vi * 3;
+        posDeltas[o] = mp.getX(srcIdx) - (rel ? 0 : basePos.getX(srcIdx));
+        posDeltas[o + 1] = mp.getY(srcIdx) - (rel ? 0 : basePos.getY(srcIdx));
+        posDeltas[o + 2] = mp.getZ(srcIdx) - (rel ? 0 : basePos.getZ(srcIdx));
+        if (mn) {
+          normalDeltas[o] = mn.getX(srcIdx) - (rel ? 0 : baseNorm.getX(srcIdx));
+          normalDeltas[o + 1] = mn.getY(srcIdx) - (rel ? 0 : baseNorm.getY(srcIdx));
+          normalDeltas[o + 2] = mn.getZ(srcIdx) - (rel ? 0 : baseNorm.getZ(srcIdx));
+        }
+      }
+    }
+    return {
+      mesh,
+      geomId,
+      targetCount,
+      posDeltas,
+      normalDeltas,
+      weights: new Float32Array(targetCount),
+    };
+  }
+  function extractSkinBuffers(attr, partSource, jointCount) {
+    const vCount = partSource.length;
+    const joints = new Uint16Array(vCount * 4);
+    const weights = new Float32Array(vCount * 4);
+    const si = attr.skinIndex, sw = attr.skinWeight;
+    const maxJoint = Math.max(0, jointCount - 1);
+    for (let i = 0; i < vCount; i++) {
+      const s = partSource[i];
+      const o = i * 4;
+      joints[o] = Math.min(maxJoint, Math.max(0, Math.trunc(si.getX(s))));
+      joints[o + 1] = Math.min(maxJoint, Math.max(0, Math.trunc(si.getY(s))));
+      joints[o + 2] = Math.min(maxJoint, Math.max(0, Math.trunc(si.getZ(s))));
+      joints[o + 3] = Math.min(maxJoint, Math.max(0, Math.trunc(si.getW(s))));
+      weights[o] = Math.max(0, sw.getX(s));
+      weights[o + 1] = Math.max(0, sw.getY(s));
+      weights[o + 2] = Math.max(0, sw.getZ(s));
+      weights[o + 3] = Math.max(0, sw.getW(s));
+    }
+    return { joints, weights };
+  }
+  function mulMat4(a, b, out, outOff) {
+    const a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3];
+    const a4 = a[4], a5 = a[5], a6 = a[6], a7 = a[7];
+    const a8 = a[8], a9 = a[9], a10 = a[10], a11 = a[11];
+    const a12 = a[12], a13 = a[13], a14 = a[14], a15 = a[15];
+    const b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3];
+    const b4 = b[4], b5 = b[5], b6 = b[6], b7 = b[7];
+    const b8 = b[8], b9 = b[9], b10 = b[10], b11 = b[11];
+    const b12 = b[12], b13 = b[13], b14 = b[14], b15 = b[15];
+    out[outOff] = a0 * b0 + a4 * b1 + a8 * b2 + a12 * b3;
+    out[outOff + 1] = a1 * b0 + a5 * b1 + a9 * b2 + a13 * b3;
+    out[outOff + 2] = a2 * b0 + a6 * b1 + a10 * b2 + a14 * b3;
+    out[outOff + 3] = a3 * b0 + a7 * b1 + a11 * b2 + a15 * b3;
+    out[outOff + 4] = a0 * b4 + a4 * b5 + a8 * b6 + a12 * b7;
+    out[outOff + 5] = a1 * b4 + a5 * b5 + a9 * b6 + a13 * b7;
+    out[outOff + 6] = a2 * b4 + a6 * b5 + a10 * b6 + a14 * b7;
+    out[outOff + 7] = a3 * b4 + a7 * b5 + a11 * b6 + a15 * b7;
+    out[outOff + 8] = a0 * b8 + a4 * b9 + a8 * b10 + a12 * b11;
+    out[outOff + 9] = a1 * b8 + a5 * b9 + a9 * b10 + a13 * b11;
+    out[outOff + 10] = a2 * b8 + a6 * b9 + a10 * b10 + a14 * b11;
+    out[outOff + 11] = a3 * b8 + a7 * b9 + a11 * b10 + a15 * b11;
+    out[outOff + 12] = a0 * b12 + a4 * b13 + a8 * b14 + a12 * b15;
+    out[outOff + 13] = a1 * b12 + a5 * b13 + a9 * b14 + a13 * b15;
+    out[outOff + 14] = a2 * b12 + a6 * b13 + a10 * b14 + a14 * b15;
+    out[outOff + 15] = a3 * b12 + a7 * b13 + a11 * b14 + a15 * b15;
+  }
+  const skinTmpA = new Float32Array(16);
+  const skinTmpB = new Float32Array(16);
+  function computeBonePalette(mesh, outBuf) {
+    const skel = mesh.skeleton;
+    if (typeof skel.update === 'function') skel.update();
+    const bones = skel.bones;
+    const invs = skel.boneInverses;
+    const attached = mesh.bindMode !== 'detached';
+    const bm = mesh.bindMatrix?.elements;
+    const bmi = mesh.bindMatrixInverse?.elements;
+    const hasBind = Boolean(bm && !isIdentityMatrix(bm));
+    const hasBindInv = Boolean(attached && bmi && !isIdentityMatrix(bmi));
+    const n = bones.length;
+    for (let i = 0; i < n; i++) {
+      const bone = bones[i];
+      if (bone) bone.updateWorldMatrix(true, false);
+      const bw = bone?.matrixWorld?.elements;
+      const bi = invs?.[i]?.elements;
+      const dst = i * 16;
+      if (bw && bi) {
+        if (!hasBind && !hasBindInv) {
+          mulMat4(bw, bi, outBuf, dst);
+        } else {
+          mulMat4(bw, bi, skinTmpA, 0);
+          if (hasBind) {
+            mulMat4(skinTmpA, bm, skinTmpB, 0);
+            if (hasBindInv) mulMat4(bmi, skinTmpB, outBuf, dst);
+            else outBuf.set(skinTmpB, dst);
+          } else {
+            mulMat4(bmi, skinTmpA, outBuf, dst);
+          }
+        }
+      } else {
+        outBuf.fill(0, dst, dst + 16);
+        outBuf[dst] = 1; outBuf[dst + 5] = 1; outBuf[dst + 10] = 1; outBuf[dst + 15] = 1;
+      }
+    }
+  }
   if (!canEnv) {
     if (scene.fog || scene.background || scene.environment || scene.overrideMaterial) {
       warn('Scene background, environment, fog and override material are ignored.');
@@ -1314,7 +1467,10 @@ export function importThree(viewer, scene, options) {
     }
   }
 
-  scene.traverseVisible(mesh => {
+  const traverseFn = (includeHidden && typeof scene.traverse === 'function')
+    ? cb => scene.traverse(cb)
+    : cb => scene.traverseVisible(cb);
+  traverseFn(mesh => {
     if (mesh.isCamera) {
       if (!activeCamera) {
         activeCamera = mesh;
@@ -1516,15 +1672,25 @@ export function importThree(viewer, scene, options) {
     if (!mesh.isMesh) return;
     const g = mesh.geometry, attr = g.attributes;
     const count = mesh.isInstancedMesh ? mesh.count : 1;
-    if (!attr.position || count === 0) return;
+    const instCap = mesh.isInstancedMesh
+      ? (canMutateScene ? Math.max(count, mesh.instanceMatrix?.count ?? count) : count)
+      : 1;
+    if (!attr.position || instCap === 0) return;
     if (!Number.isInteger(count) || count < 0 || (mesh.isInstancedMesh && count > mesh.instanceMatrix.count)) {
       throw Error('Invalid instance count.');
     }
     if (mesh.morphTexture) warn('Per-instance morph weights are ignored.');
     const morphPosAttrs = (!mesh.isInstancedMesh && g.morphAttributes?.position?.length > 0) ? g.morphAttributes.position : null;
-    const useGpuMorph = Boolean(canGpuMorph && !mesh.isSkinnedMesh && morphPosAttrs && morphPosAttrs.length <= 8);
-    const animated = mesh.isSkinnedMesh || Boolean(morphPosAttrs && !useGpuMorph);
-    const owner = (animated || useGpuMorph) ? mesh : g;
+    const useGpuSkin = Boolean(
+      canGpuSkin && mesh.isSkinnedMesh && mesh.skeleton?.bones?.length > 0 &&
+      mesh.skeleton.bones.length <= 256 && attr.skinIndex && attr.skinWeight,
+    );
+    const useGpuMorph = Boolean(
+      canGpuMorph && morphPosAttrs && morphPosAttrs.length <= 256 &&
+      (!mesh.isSkinnedMesh || useGpuSkin),
+    );
+    const animated = (mesh.isSkinnedMesh && !useGpuSkin) || Boolean(morphPosAttrs && !useGpuMorph);
+    const owner = (animated || useGpuMorph || useGpuSkin) ? mesh : g;
     if (!geometry.has(owner)) geometry.set(owner, new Map());
     const variants = geometry.get(owner);
     const total = g.index?.count ?? attr.position.count;
@@ -1533,6 +1699,11 @@ export function importThree(viewer, scene, options) {
     const grouped = !overrideMat && Array.isArray(mesh.material);
     const groups = grouped ? g.groups : [{ start: 0, count: total }];
     if (!groups.length) warn('Multi-material mesh has no draw groups and was skipped.');
+    const initiallyVisible = isEffectiveVisible(mesh);
+    const meshLayerMask = mesh.layers && typeof mesh.layers.mask === 'number' ? (mesh.layers.mask >>> 0) : 0xffffffff;
+    const meshRenderOrder = Number.isFinite(mesh.renderOrder) && Math.trunc(mesh.renderOrder) !== 0
+      ? clampI32(mesh.renderOrder)
+      : null;
     for (const group of groups) {
       const m = overrideMat || (grouped ? mesh.material[group.materialIndex] : mesh.material);
       if (!m || m.visible === false) continue;
@@ -1543,6 +1714,42 @@ export function importThree(viewer, scene, options) {
       if (!Number.isSafeInteger(start) || !Number.isSafeInteger(length)) throw Error('Invalid draw range.');
       const colors = m.vertexColors ? attr.color : null;
       const key = [start, length, !!colors].join('/');
+      if (useGpuSkin) {
+        const part = primitive(mesh, start, length, colors, false, warn);
+        const skinBufs = extractSkinBuffers(attr, part.source, mesh.skeleton.bones.length);
+        const meshCtx = {
+          customAttrs: [],
+          supportsSkinning: true,
+          supportsMorph: Boolean(useGpuMorph),
+          customDepthMaterial: mesh.customDepthMaterial || null,
+        };
+        const matId = material(m, null, 0, meshCtx);
+        const customAttrPayloads = [];
+        if (canCustomAttr || canRawShader) {
+          extractCustomAttrs(g, part.source, -1, customAttrPayloads, warn);
+          meshCtx.customAttrs = customAttrPayloads.map(a => a.name);
+        }
+        const pendingMorph = useGpuMorph ? packMorphData(mesh, part.source, attr, morphPosAttrs, -1) : null;
+        gpuSkinEntries.push({
+          mesh,
+          part,
+          joints: skinBufs.joints,
+          weights: skinBufs.weights,
+          jointCount: mesh.skeleton.bones.length,
+          matId,
+          layerMask: meshLayerMask,
+          renderOrder: meshRenderOrder,
+          initiallyVisible,
+          customAttrPayloads,
+          pendingMorph,
+          boneBuf: new Float32Array(mesh.skeleton.bones.length * 16),
+          skinId: -1,
+          geomId: -1,
+          instId: -1,
+          lastVisible: initiallyVisible,
+        });
+        continue;
+      }
       if (!variants.has(key)) {
         const part = primitive(mesh, start, length, colors, animated, warn);
         if (animated) {
@@ -1562,47 +1769,30 @@ export function importThree(viewer, scene, options) {
           geomCustomAttrNames.set(gId, customNames);
         }
         if (useGpuMorph) {
-          const targetCount = morphPosAttrs.length;
-          const vCount = part.source.length;
-          const rel = Boolean(g.morphTargetsRelative);
-          const basePos = attr.position;
-          const baseNorm = attr.normal;
-          const posDeltas = new Float32Array(targetCount * vCount * 3);
-          const morphNormAttrs = g.morphAttributes?.normal?.length === targetCount && baseNorm ? g.morphAttributes.normal : null;
-          const normalDeltas = morphNormAttrs ? new Float32Array(targetCount * vCount * 3) : new Float32Array(0);
-          for (let t = 0; t < targetCount; t++) {
-            const mp = morphPosAttrs[t];
-            const mn = morphNormAttrs ? morphNormAttrs[t] : null;
-            const tOff = t * vCount * 3;
-            for (let vi = 0; vi < vCount; vi++) {
-              const srcIdx = part.source[vi];
-              const o = tOff + vi * 3;
-              posDeltas[o] = mp.getX(srcIdx) - (rel ? 0 : basePos.getX(srcIdx));
-              posDeltas[o + 1] = mp.getY(srcIdx) - (rel ? 0 : basePos.getY(srcIdx));
-              posDeltas[o + 2] = mp.getZ(srcIdx) - (rel ? 0 : basePos.getZ(srcIdx));
-              if (mn) {
-                normalDeltas[o] = mn.getX(srcIdx) - (rel ? 0 : baseNorm.getX(srcIdx));
-                normalDeltas[o + 1] = mn.getY(srcIdx) - (rel ? 0 : baseNorm.getY(srcIdx));
-                normalDeltas[o + 2] = mn.getZ(srcIdx) - (rel ? 0 : baseNorm.getZ(srcIdx));
-              }
-            }
-          }
-          gpuMorphEntries.push({
-            mesh,
+          gpuMorphEntries.push(packMorphData(mesh, part.source, attr, morphPosAttrs, gId));
+        } else if (canUpdateGeomVerts && !animated) {
+          dynamicGeomEntries.push({
             geomId: gId,
-            targetCount,
-            posDeltas,
-            normalDeltas,
-            weights: new Float32Array(targetCount),
+            source: part.source,
+            colors,
+            posAttr: attr.position,
+            normAttr: attr.normal || null,
+            uvAttr: attr.uv || null,
+            lastPosVer: attr.position.version ?? 0,
+            lastNormVer: attr.normal?.version ?? 0,
+            scratch: null,
           });
         }
       }
-      if (description.instances.length + count > 1_000_000) throw Error('Too many instances.');
-      const offset = description.instances.length * 16;
+      if (description.instances.length + instCap > 1_000_000) throw Error('Too many instances.');
+      const instStart = description.instances.length;
+      const offset = instStart * 16;
       if (mesh.isInstancedMesh) {
         instancedMeshes.push(mesh);
         instancedOffsets.push(offset);
         instancedCounts.push(count);
+        instancedCaps.push(instCap);
+        instancedStarts.push(instStart);
       } else {
         simpleMeshes.push(mesh);
         simpleOffsets.push(offset);
@@ -1615,9 +1805,28 @@ export function importThree(viewer, scene, options) {
         customDepthMaterial: mesh.customDepthMaterial || null,
       };
       const shared = mesh.instanceColor ? null : material(m, null, 0, meshCtx);
-      for (let i = 0; i < count; i++) {
+      for (let i = 0; i < instCap; i++) {
         const matId = shared ?? material(m, mesh.instanceColor, i, meshCtx);
         pushInstance(id, matId, mesh);
+      }
+      if (canInstanceState) {
+        liveVisEntries.push({
+          mesh,
+          instStart,
+          count: instCap,
+          activeCount: count,
+          lastVisible: initiallyVisible,
+          layerMask: meshLayerMask,
+          renderOrder: meshRenderOrder,
+        });
+      }
+      if (canMutateScene && !mesh.isInstancedMesh && !grouped && !overrideMat) {
+        liveMatEntries.push({
+          mesh,
+          instIndex: instStart,
+          meshCtx,
+          lastMaterial: m,
+        });
       }
     }
   });
@@ -1631,8 +1840,9 @@ export function importThree(viewer, scene, options) {
     }
   }
   const hasOverlays = lineObjects.length > 0 || spriteEntries.length > 0 || pointsEntries.length > 0;
+  const hasHolderOnly = !description.instances.length && (hasOverlays || gpuSkinEntries.length > 0);
   if (!description.instances.length) {
-    if (!hasOverlays) throw Error('No visible triangles in the scene.');
+    if (!hasHolderOnly) throw Error('No visible triangles in the scene.');
     const holderVerts = new Float32Array([
       0, -1e6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
       1e-4, -1e6, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0,
@@ -1659,6 +1869,7 @@ export function importThree(viewer, scene, options) {
     j += part.indices.length;
   }
   const matrices = new Float32Array(description.instances.length * 16);
+  let syncMatrices = matrices;
   if (simpleMeshes.length === 0 && instancedMeshes.length === 0 && batchedMeshes.length === 0 && description.instances.length === 1) {
     matrices[0] = 1; matrices[5] = 1; matrices[10] = 1; matrices[15] = 1;
   }
@@ -1670,6 +1881,8 @@ export function importThree(viewer, scene, options) {
   const simpleOffsetArr = Uint32Array.from(simpleOffsets);
   const instancedOffsetArr = Uint32Array.from(instancedOffsets);
   const instancedCountArr = Uint32Array.from(instancedCounts);
+  const instancedCapArr = Uint32Array.from(instancedCaps);
+  const instancedStartArr = Uint32Array.from(instancedStarts);
   const posePoint = poseCount > 0 ? poseMeshes[0].position.clone() : null;
 
   // Track unique ancestor-to-mesh nodes in parent-before-child order so static
@@ -1707,7 +1920,8 @@ export function importThree(viewer, scene, options) {
       if (k > 0 && nodeParents[k] >= 0) hasChild[nodeParents[k]] = 1;
     }
     if (instancedCount === 0 && batchedCount === 0 && gpuMorphCount === 0 &&
-        rawShaderEntries.length === 0 && !(canLayerMask && activeCamera) &&
+        gpuSkinEntries.length === 0 && rawShaderEntries.length === 0 &&
+        !(canLayerMask && activeCamera) && !includeHidden &&
         !hasOverlays && simpleCount === nodeCount - 1 && hasPrivateQuat) {
       isFlatDirect = true;
       for (let i = 0; i < simpleCount; i++) {
@@ -1754,8 +1968,26 @@ export function importThree(viewer, scene, options) {
   function writeInstanced() {
     for (let k = 0; k < instancedCount; k++) {
       const mesh = instancedMeshes[k];
-      const count = instancedCountArr[k];
-      if (mesh.count !== count) throw Error('Instance count changed. Import the scene again.');
+      const cap = instancedCapArr[k];
+      let count = instancedCountArr[k];
+      if (mesh.count !== count) {
+        if (!canMutateScene || mesh.count < 0 || mesh.count > cap) {
+          throw Error('Instance count changed. Import the scene again.');
+        }
+        count = mesh.count;
+        instancedCountArr[k] = count;
+        viewer.mutateScene(JSON.stringify([{
+          op: 'set_instance_range_visible',
+          start: instancedStartArr[k],
+          count: cap,
+          active_count: count,
+        }]));
+        for (let vi = 0; vi < liveVisEntries.length; vi++) {
+          if (liveVisEntries[vi].mesh === mesh && liveVisEntries[vi].instStart === instancedStartArr[k]) {
+            liveVisEntries[vi].activeCount = count;
+          }
+        }
+      }
       const base = instancedOffsetArr[k];
       const src = mesh.instanceMatrix.array;
       const w = mesh.matrixWorld.elements;
@@ -2072,9 +2304,9 @@ export function importThree(viewer, scene, options) {
     }
   }
   function syncGpuMorphs(force = false) {
-    if (gpuMorphCount === 0) return;
-    for (let k = 0; k < gpuMorphCount; k++) {
+    for (let k = 0; k < gpuMorphEntries.length; k++) {
       const entry = gpuMorphEntries[k];
+      if (entry.geomId < 0) continue;
       const inf = entry.mesh.morphTargetInfluences;
       let changed = force;
       for (let t = 0; t < entry.targetCount; t++) {
@@ -2088,6 +2320,96 @@ export function importThree(viewer, scene, options) {
         viewer.setMorphWeights(entry.geomId, entry.weights);
       }
     }
+  }
+  function syncGpuSkins() {
+    if (gpuSkinEntries.length === 0) return;
+    for (let k = 0; k < gpuSkinEntries.length; k++) {
+      const entry = gpuSkinEntries[k];
+      if (entry.skinId < 0) continue;
+      entry.mesh.updateWorldMatrix(true, false);
+      computeBonePalette(entry.mesh, entry.boneBuf);
+      viewer.setSkinMatrices(entry.skinId, entry.boneBuf);
+      if (entry.instId >= 0 && (entry.instId + 1) * 16 <= syncMatrices.length) {
+        if (entry.mesh.bindMode === 'detached') {
+          const dst = entry.instId * 16;
+          syncMatrices.fill(0, dst, dst + 16);
+          syncMatrices[dst] = 1; syncMatrices[dst + 5] = 1; syncMatrices[dst + 10] = 1; syncMatrices[dst + 15] = 1;
+        } else {
+          copyMatrix(entry.mesh.matrixWorld.elements, syncMatrices, entry.instId * 16);
+        }
+      }
+      const vis = isEffectiveVisible(entry.mesh);
+      if (vis !== entry.lastVisible) {
+        entry.lastVisible = vis;
+        pushInstanceState(entry.instId, vis, entry.layerMask, entry.renderOrder);
+      }
+    }
+  }
+  function syncDynamicGeometries() {
+    if (!canUpdateGeomVerts || dynamicGeomEntries.length === 0) return;
+    for (let k = 0; k < dynamicGeomEntries.length; k++) {
+      const e = dynamicGeomEntries[k];
+      const pv = e.posAttr.version ?? 0;
+      const nv = e.normAttr ? (e.normAttr.version ?? 0) : 0;
+      if (pv === e.lastPosVer && nv === e.lastNormVer) continue;
+      e.lastPosVer = pv;
+      e.lastNormVer = nv;
+      const src = e.source;
+      const needed = src.length * STRIDE;
+      if (!e.scratch || e.scratch.length !== needed) e.scratch = new Float32Array(needed);
+      const buf = e.scratch;
+      const pos = e.posAttr, norm = e.normAttr, uv = e.uvAttr, col = e.colors;
+      for (let i = 0; i < src.length; i++) {
+        const j = src[i], o = i * STRIDE;
+        buf[o] = pos.getX(j);
+        buf[o + 1] = pos.getY(j);
+        buf[o + 2] = pos.getZ(j);
+        if (norm) {
+          buf[o + 3] = norm.getX(j);
+          buf[o + 4] = norm.getY(j);
+          buf[o + 5] = norm.getZ(j);
+        } else {
+          buf[o + 3] = 0; buf[o + 4] = 1; buf[o + 5] = 0;
+        }
+        buf[o + 6] = uv?.getX(j) ?? 0;
+        buf[o + 7] = uv?.getY(j) ?? 0;
+        buf[o + 8] = col?.getX(j) ?? 1;
+        buf[o + 9] = col?.getY(j) ?? 1;
+        buf[o + 10] = col?.getZ(j) ?? 1;
+        buf[o + 11] = col?.itemSize === 4 ? col.getW(j) : 1;
+      }
+      viewer.updateGeometryVertices(e.geomId, buf, 0);
+    }
+  }
+  function syncLiveVisibility() {
+    if (!canInstanceState || liveVisEntries.length === 0) return;
+    for (let k = 0; k < liveVisEntries.length; k++) {
+      const e = liveVisEntries[k];
+      const vis = isEffectiveVisible(e.mesh);
+      if (vis === e.lastVisible) continue;
+      e.lastVisible = vis;
+      const limit = vis ? e.activeCount : e.count;
+      for (let i = 0; i < limit; i++) {
+        pushInstanceState(e.instStart + i, vis, e.layerMask, e.renderOrder);
+      }
+    }
+  }
+  function syncLiveMaterials() {
+    if (!canMutateScene || liveMatEntries.length === 0) return;
+    const ops = [];
+    for (let k = 0; k < liveMatEntries.length; k++) {
+      const e = liveMatEntries[k];
+      const cur = e.mesh.material;
+      if (!cur || cur === e.lastMaterial) continue;
+      e.lastMaterial = cur;
+      const beforeLen = description.materials.length;
+      const matId = material(cur, null, 0, e.meshCtx);
+      if (description.materials.length > beforeLen) {
+        ops.push({ op: 'add_material', material: description.materials[matId] });
+      }
+      ops.push({ op: 'set_instance_material', index: e.instIndex, material: matId });
+    }
+    if (ops.length > 0) viewer.mutateScene(JSON.stringify(ops));
   }
   function syncRawShaderUniforms() {
     if (!canRawShaderUniforms || rawShaderEntries.length === 0) return;
@@ -2113,23 +2435,71 @@ export function importThree(viewer, scene, options) {
     }
   }
   viewer.upload(JSON.stringify(description), vertices, indices, images.pack(), matrices);
+  if (hasHolderOnly && canInstanceState) {
+    pushInstanceState(0, false, 0, null);
+  }
   if (canInstanceState) {
     for (let i = 0; i < description.instances.length; i++) {
       const inst = description.instances[i];
       if (inst.layer_mask !== undefined || inst.render_order !== undefined) {
-        const layerMask = inst.layer_mask ?? 0xffffffff;
-        const renderOrder = inst.render_order ?? null;
-        if (viewer.setInstanceState.length === 2) {
-          viewer.setInstanceState(i, JSON.stringify({
-            visible: true,
-            layer_mask: layerMask,
-            render_order: renderOrder,
-          }));
-        } else {
-          viewer.setInstanceState(i, true, layerMask, renderOrder);
+        pushInstanceState(i, true, inst.layer_mask, inst.render_order);
+      }
+    }
+    for (let k = 0; k < liveVisEntries.length; k++) {
+      const e = liveVisEntries[k];
+      if (!e.lastVisible) {
+        for (let i = 0; i < e.count; i++) {
+          pushInstanceState(e.instStart + i, false, e.layerMask, e.renderOrder);
+        }
+      } else if (e.activeCount < e.count) {
+        for (let i = e.activeCount; i < e.count; i++) {
+          pushInstanceState(e.instStart + i, false, e.layerMask, e.renderOrder);
         }
       }
     }
+  }
+  if (gpuSkinEntries.length > 0 && canGpuSkin) {
+    scene.updateMatrixWorld(true);
+    for (let k = 0; k < gpuSkinEntries.length; k++) {
+      const e = gpuSkinEntries[k];
+      const xform = e.mesh.bindMode === 'detached'
+        ? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+        : Array.from(e.mesh.matrixWorld.elements);
+      const spec = {
+        material: e.matId,
+        joint_count: e.jointCount,
+        transform: xform,
+        state: {
+          visible: e.initiallyVisible,
+          layer_mask: e.layerMask,
+          render_order: e.renderOrder,
+        },
+      };
+      const receipt = JSON.parse(viewer.attachSkinnedMesh(
+        JSON.stringify(spec),
+        e.part.vertices,
+        e.part.indices,
+        e.joints,
+        e.weights,
+      ));
+      e.geomId = receipt.geometry_id;
+      e.instId = receipt.instance_id;
+      e.skinId = receipt.skin_id;
+      if (canCustomAttr && e.customAttrPayloads.length > 0) {
+        for (let a = 0; a < e.customAttrPayloads.length; a++) {
+          const ca = e.customAttrPayloads[a];
+          viewer.setGeometryCustomAttr(e.geomId, ca.slot, ca.name, ca.data);
+        }
+      }
+      if (e.pendingMorph) {
+        e.pendingMorph.geomId = e.geomId;
+        gpuMorphEntries.push(e.pendingMorph);
+      }
+    }
+    const maxInst = gpuSkinEntries.reduce((m, e) => Math.max(m, e.instId), description.instances.length - 1);
+    syncMatrices = new Float32Array((maxInst + 1) * 16);
+    syncMatrices.set(matrices, 0);
+    syncGpuSkins();
   }
   if (textures3dEntries.length > 0 && canTexture3D) {
     const remap = new Map();
@@ -2164,10 +2534,12 @@ export function importThree(viewer, scene, options) {
       viewer.setRawShader(entry.slot, JSON.stringify(entry.desc));
     }
   }
-  if (gpuMorphCount > 0) {
-    for (let k = 0; k < gpuMorphCount; k++) {
+  if (gpuMorphEntries.length > 0) {
+    for (let k = 0; k < gpuMorphEntries.length; k++) {
       const entry = gpuMorphEntries[k];
-      viewer.setMorphTargets(entry.geomId, entry.targetCount, entry.posDeltas, entry.normalDeltas);
+      if (entry.geomId >= 0) {
+        viewer.setMorphTargets(entry.geomId, entry.targetCount, entry.posDeltas, entry.normalDeltas);
+      }
     }
     syncGpuMorphs(true);
   }
@@ -2188,15 +2560,27 @@ export function importThree(viewer, scene, options) {
   syncCameraLayer(null);
   function syncGeneral(cameraOverride) {
     update();
-    viewer.setTransforms(matrices);
+    if (gpuSkinEntries.length > 0) {
+      syncMatrices.set(matrices, 0);
+      syncGpuSkins();
+      viewer.setTransforms(syncMatrices);
+    } else if (description.instances.length > 0) {
+      viewer.setTransforms(matrices);
+    }
     if (poseCount > 0) viewer.setVertices(vertices);
-    if (gpuMorphCount > 0) syncGpuMorphs(false);
+    if (gpuMorphEntries.length > 0) syncGpuMorphs(false);
+    if (dynamicGeomEntries.length > 0) syncDynamicGeometries();
+    if (liveVisEntries.length > 0) syncLiveVisibility();
+    if (liveMatEntries.length > 0) syncLiveMaterials();
     if (rawShaderEntries.length > 0) syncRawShaderUniforms();
     if (hasOverlays) syncOverlays();
     syncCameraLayer(cameraOverride);
   }
   function syncFlat(cameraOverride) {
     if (cameraOverride) syncCameraLayer(cameraOverride);
+    if (dynamicGeomEntries.length > 0) syncDynamicGeometries();
+    if (liveVisEntries.length > 0) syncLiveVisibility();
+    if (liveMatEntries.length > 0) syncLiveMaterials();
     if (scene.parent === null && !hadParent && scene.matrixAutoUpdate &&
         !scene.matrixWorldNeedsUpdate && scene.matrixWorldAutoUpdate && identity[0] === 1) {
       const p = scene.position, q = scene.quaternion, s = scene.scale;

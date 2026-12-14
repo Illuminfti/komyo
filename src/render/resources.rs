@@ -1,8 +1,9 @@
 use super::plan::Pose;
 use crate::{
-    CullMode, EnvironmentConfig, Geometry, MAX_CLIP_PLANES, MAX_SCENE_LIGHTS, Material,
-    MorphTargetData, SamplerFilter, SamplerWrap, Scene, TILE_GRID_X, TILE_GRID_Y, Texture,
-    Texture3D, Texture3DFormat, TextureRef, TextureSampler, Vertex, build_tile_light_grid,
+    CullMode, EnvironmentConfig, Geometry, MAX_CLIP_PLANES, MAX_SCENE_LIGHTS, MORPH_PAIR_VEC4S,
+    Material, MorphTargetData, SamplerFilter, SamplerWrap, Scene, TILE_GRID_X, TILE_GRID_Y,
+    Texture, Texture3D, Texture3DFormat, TextureRef, TextureSampler, Vertex, build_tile_light_grid,
+    pack_sparse_morph_weights,
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -1165,6 +1166,19 @@ impl Surfaces {
         self.sprite_groups.push(None);
     }
 
+    pub fn push_material(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        layout: &MaterialLayout,
+        textures: &[Texture],
+        texture_samplers: &[TextureSampler],
+        material: &Material,
+    ) {
+        let group = self.make(d, q, layout, textures, texture_samplers, material);
+        self.groups.push(group);
+    }
+
     pub fn install_probe_linear_texture(
         &mut self,
         index: usize,
@@ -1459,9 +1473,8 @@ pub(super) fn skin_layout(d: &Device) -> BindGroupLayout {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct MorphParams {
-    pub weights0: [f32; 4],
-    pub weights1: [f32; 4],
-    pub meta: [u32; 4],
+    pub pairs: [[f32; 4]; MORPH_PAIR_VEC4S],
+    pub counts: [u32; 4],
 }
 
 impl MorphParams {
@@ -1471,18 +1484,14 @@ impl MorphParams {
         target_count: usize,
         has_normals: bool,
     ) -> Self {
-        let mut w = [0.0_f32; 8];
-        for (dst, &src) in w.iter_mut().zip(weights.iter().take(8)) {
-            *dst = src;
-        }
+        let (pairs, active_count) = pack_sparse_morph_weights(weights, target_count);
         Self {
-            weights0: [w[0], w[1], w[2], w[3]],
-            weights1: [w[4], w[5], w[6], w[7]],
-            meta: [
+            pairs,
+            counts: [
                 u32::try_from(vertex_count).unwrap_or(0),
-                u32::try_from(target_count).unwrap_or(0),
+                active_count,
                 u32::from(has_normals),
-                0,
+                u32::try_from(target_count).unwrap_or(0),
             ],
         }
     }
@@ -1502,14 +1511,23 @@ impl MorphGpu {
         morph_layout: &BindGroupLayout,
         data: &MorphTargetData,
         vertex_count: usize,
+        new_to_old: Option<&[usize]>,
     ) -> Self {
-        let has_normals = !data.normal_deltas.is_empty();
+        let permuted;
+        let src = if let Some(map) = new_to_old {
+            permuted = data.reordered(map, vertex_count);
+            &permuted
+        } else {
+            data
+        };
+        let out_vertex_count = new_to_old.map_or(vertex_count, <[usize]>::len);
+        let has_normals = !src.normal_deltas.is_empty();
         let mut packed: Vec<[f32; 4]> =
-            Vec::with_capacity(data.position_deltas.len() + data.normal_deltas.len() + 1);
-        for &dp in &data.position_deltas {
+            Vec::with_capacity(src.position_deltas.len() + src.normal_deltas.len() + 1);
+        for &dp in &src.position_deltas {
             packed.push([dp[0], dp[1], dp[2], 0.0]);
         }
-        for &dn in &data.normal_deltas {
+        for &dn in &src.normal_deltas {
             packed.push([dn[0], dn[1], dn[2], 0.0]);
         }
         if packed.is_empty() {
@@ -1520,8 +1538,12 @@ impl MorphGpu {
             contents: bytemuck::cast_slice(&packed),
             usage: BufferUsages::STORAGE,
         });
-        let init_params =
-            MorphParams::new(&data.weights, vertex_count, data.target_count, has_normals);
+        let init_params = MorphParams::new(
+            &src.weights,
+            out_vertex_count,
+            src.target_count,
+            has_normals,
+        );
         let params = d.create_buffer_init(&util::BufferInitDescriptor {
             label: Some("morph params"),
             contents: bytemuck::bytes_of(&init_params),
@@ -1535,8 +1557,8 @@ impl MorphGpu {
         Self {
             params,
             group,
-            vertex_count,
-            target_count: data.target_count,
+            vertex_count: out_vertex_count,
+            target_count: src.target_count,
             has_normals,
         }
     }
@@ -1753,6 +1775,20 @@ impl BatchArena {
         self.covered_material.get(mat).copied().unwrap_or(false)
     }
 
+    pub fn covers_geometry(&self, scene: &Scene, geom_idx: usize) -> bool {
+        self.batches.iter().any(|b| {
+            b.instances
+                .iter()
+                .any(|&inst_idx| scene.instances[inst_idx].geometry == geom_idx)
+        })
+    }
+
+    pub fn clear(&mut self) {
+        self.batches.clear();
+        self.covered_material.fill(false);
+        self.poses_dirty = false;
+    }
+
     pub fn sync_poses(&mut self, q: &Queue, scene: &Scene) {
         if !self.poses_dirty || self.batches.is_empty() {
             return;
@@ -1821,7 +1857,7 @@ fn uniform_block_layouts_are_16_byte_aligned() {
     assert_eq!(size_of::<LightCluster>(), 15_360);
     assert_eq!(size_of::<EnvBlock>(), 816);
     assert_eq!(size_of::<SurfaceParams>(), 368);
-    assert_eq!(size_of::<MorphParams>(), 48);
+    assert_eq!(size_of::<MorphParams>(), 272);
     assert_eq!(size_of::<MegaVertex>(), 52);
     assert_eq!(size_of::<LightCluster>() % 16, 0);
     assert_eq!(size_of::<EnvBlock>() % 16, 0);
@@ -1891,4 +1927,17 @@ fn surface_params_packs_mtoon_and_cull_blend_flags() {
     assert_eq!(f32_to_f16(-2.0), 0xc000);
     assert_eq!(f32_to_f16(0.5), 0x3800);
     assert_eq!(f32_to_f16(1.5), 0x3e00);
+}
+
+#[test]
+fn morph_params_packs_256_sparse_targets() {
+    let mut weights = vec![0.0_f32; 65];
+    weights[0] = 0.25;
+    weights[64] = 0.75;
+    let params = MorphParams::new(&weights, 128, 65, true);
+    assert_eq!(params.counts, [128, 2, 1, 65]);
+    assert_eq!(
+        params.pairs[0].map(f32::to_bits),
+        [0.0_f32, 0.25, 64.0, 0.75].map(f32::to_bits)
+    );
 }

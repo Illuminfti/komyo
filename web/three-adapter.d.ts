@@ -124,26 +124,36 @@ export interface UploadTarget {
   setRawShaderUniforms?(slot: number, json: string): void;
   uploadTexture3D?(width: number, height: number, depth: number, format: Texture3DFormat, data: Uint8Array): number;
   setGeometryCustomAttr?(geomIndex: number, slot: number, name: string, data: Float32Array): void;
-}
-
-export interface SceneRoot {
-  traverseVisible(callback: (object: unknown) => void): void;
-  updateMatrixWorld(force?: boolean): void;
+  updateGeometryVertices?(geomId: number, vertices: Float32Array, vertexOffset: number): void;
+  mutateScene?(opsJson: string): string;
+  attachSkinnedMesh?(specJson: string, vertices: Float32Array, indices: Uint32Array, joints: Uint16Array, weights: Float32Array): string;
+  setSkinMatrices?(skinId: number, matrices: Float32Array): void;
+  stepSpringBones?(actorId: number, dt: number): boolean;
 }
 
 export interface ImportOptions {
   camera?: SourceCamera;
+  /** Retain initially hidden meshes in the scene graph (with `visible: false`) so `sync()` can toggle them live in O(1). */
+  includeHidden?: boolean;
 }
 
 export interface SceneBridge {
   readonly warnings: readonly string[];
-  /** Update transforms, CPU-baked vertex poses, live raw shader uniforms and camera layer mask.
-   * Reimport after structural, visibility, material or instance count changes. */
+  /** Update transforms, live visibility, InstancedMesh.count, streaming dynamic vertex buffers,
+   * GPU skin bone palettes, 256-target sparse GPU morph weights, live raw shader uniforms,
+   * material hot-swaps, and camera layer masks in O(1) without full scene re-import. */
   sync(camera?: SourceCamera): void;
 }
 
-/** Upload a static snapshot of visible triangle meshes, retaining source object
- * references for subsequent sync calls. Drop the bridge to release those references. */
+export interface SceneRoot {
+  traverseVisible(callback: (object: unknown) => void): void;
+  traverse?(callback: (object: unknown) => void): void;
+  updateMatrixWorld(force?: boolean): void;
+}
+
+/** Upload a retained scene graph of triangle meshes, retaining live handles for O(1) sync updates
+ * (transforms, visibility, InstancedMesh.count, dynamic vertex sub-uploads, GPU skinning + 256 morphs,
+ * raw shader uniforms, and material swaps). Drop the bridge to release source references. */
 export function importThree(viewer: UploadTarget, scene: SceneRoot, options?: ImportOptions | SourceCamera): SceneBridge;
 
 export interface SourceCamera {

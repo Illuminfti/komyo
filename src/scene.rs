@@ -13,7 +13,22 @@ pub const MAX_CLIP_PLANES: usize = 4;
 pub const MAX_CUSTOM_SHADERS: u32 = 128;
 
 /// Maximum number of GPU morph targets per geometry in [`MorphTargetData`].
-pub const MAX_MORPH_TARGETS: usize = 8;
+pub const MAX_MORPH_TARGETS: usize = 256;
+
+/// Maximum simultaneously active non-zero GPU morph targets packed into vertex uniforms per draw.
+pub const MAX_ACTIVE_MORPH_TARGETS: usize = 32;
+
+/// Number of `vec4` uniform slots storing sparse `(target_idx, weight)` pairs (`2` pairs per `vec4`).
+pub const MORPH_PAIR_VEC4S: usize = MAX_ACTIVE_MORPH_TARGETS / 2;
+
+/// Standard render layer bit for stylized/VRM characters (`1 << 11`), matching Bunny Brawl `CHAR_LAYER`.
+pub const CHAR_LAYER: u32 = 1 << 11;
+
+/// Standard render layer bit for VRM `firstPersonOnly` meshes (`1 << 12`).
+pub const FIRST_PERSON_LAYER: u32 = 1 << 12;
+
+/// Standard render layer bit for VRM `thirdPersonOnly` meshes such as headless-FP heads (`1 << 13`).
+pub const THIRD_PERSON_LAYER: u32 = 1 << 13;
 
 /// Horizontal tile count for screen-space light culling in [`TileLightGrid`].
 pub const TILE_GRID_X: usize = 16;
@@ -1332,6 +1347,177 @@ impl MorphTargetData {
         }
         (pos, norm)
     }
+
+    /// Pack up to [`MAX_ACTIVE_MORPH_TARGETS`] non-zero `(target_idx, weight)` pairs
+    /// (sorted by `|weight|` descending when more than 32 targets are simultaneously active)
+    /// into [`MORPH_PAIR_VEC4S`] `vec4` uniform slots (`[idx0, w0, idx1, w1]`).
+    #[must_use]
+    pub fn pack_sparse_active(&self) -> ([[f32; 4]; MORPH_PAIR_VEC4S], u32) {
+        pack_sparse_morph_weights(&self.weights, self.target_count)
+    }
+
+    /// Return a copy of this morph delta table whose per-vertex rows are permuted by
+    /// `new_to_old` (`out[t * n + new_v] = self[t * vertex_count + new_to_old[new_v]]`),
+    /// matching post-transform vertex-cache reordering on GPU skinned meshes.
+    #[must_use]
+    pub fn reordered(&self, new_to_old: &[usize], vertex_count: usize) -> Self {
+        let out_verts = new_to_old.len();
+        let tc = self.target_count;
+        let mut position_deltas = Vec::with_capacity(tc.saturating_mul(out_verts));
+        for t in 0..tc {
+            let base = t * vertex_count;
+            for &old in new_to_old {
+                position_deltas.push(
+                    self.position_deltas
+                        .get(base + old)
+                        .copied()
+                        .unwrap_or([0.0; 3]),
+                );
+            }
+        }
+        let normal_deltas = if self.normal_deltas.is_empty() {
+            Vec::new()
+        } else {
+            let mut out = Vec::with_capacity(tc.saturating_mul(out_verts));
+            for t in 0..tc {
+                let base = t * vertex_count;
+                for &old in new_to_old {
+                    out.push(
+                        self.normal_deltas
+                            .get(base + old)
+                            .copied()
+                            .unwrap_or([0.0; 3]),
+                    );
+                }
+            }
+            out
+        };
+        Self {
+            target_count: tc,
+            position_deltas,
+            normal_deltas,
+            weights: self.weights.clone(),
+        }
+    }
+}
+
+/// Pack up to [`MAX_ACTIVE_MORPH_TARGETS`] active non-zero `(target_idx, weight)` pairs
+/// into [`MORPH_PAIR_VEC4S`] `vec4` uniform slots (`[idx0, w0, idx1, w1]`).
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn pack_sparse_morph_weights(
+    weights: &[f32],
+    target_count: usize,
+) -> ([[f32; 4]; MORPH_PAIR_VEC4S], u32) {
+    let limit = weights.len().min(target_count).min(MAX_MORPH_TARGETS);
+    let mut active: Vec<(usize, f32)> = weights[..limit]
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, w)| w.is_finite() && w.abs() > 1e-5)
+        .collect();
+    if active.len() > MAX_ACTIVE_MORPH_TARGETS {
+        active.sort_unstable_by(|a, b| b.1.abs().total_cmp(&a.1.abs()).then_with(|| a.0.cmp(&b.0)));
+        active.truncate(MAX_ACTIVE_MORPH_TARGETS);
+    }
+    let mut pairs = [[0.0_f32; 4]; MORPH_PAIR_VEC4S];
+    for (slot, &(t_idx, weight)) in active.iter().enumerate() {
+        let v4 = slot >> 1;
+        let lane = (slot & 1) << 1;
+        pairs[v4][lane] = t_idx as f32;
+        pairs[v4][lane + 1] = weight;
+    }
+    let count = u32::try_from(active.len()).unwrap_or(0);
+    (pairs, count)
+}
+
+/// One live O(1) structural mutation applied to a resident [`Scene`] without full re-import.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum SceneMutation {
+    AddMaterial {
+        material: Box<Material>,
+    },
+    AddGeometry {
+        vertices: Vec<f32>,
+        indices: Vec<u32>,
+    },
+    AddInstance {
+        geometry: usize,
+        material: usize,
+        #[serde(default = "default_identity_mat4")]
+        transform: [f32; 16],
+        #[serde(default)]
+        state: Option<InstanceState>,
+    },
+    RemoveInstance {
+        index: usize,
+    },
+    SetInstanceMaterial {
+        index: usize,
+        material: usize,
+    },
+    SetInstanceVisible {
+        index: usize,
+        visible: bool,
+    },
+    SetInstanceState {
+        index: usize,
+        state: InstanceState,
+    },
+    /// Toggle an `InstancedMesh` subrange `[start .. start + count]` so only the first
+    /// `active_count` instances draw while keeping `[active_count .. count]` hidden in O(1).
+    SetInstanceRangeVisible {
+        start: usize,
+        count: usize,
+        active_count: usize,
+    },
+}
+
+fn default_identity_mat4() -> [f32; 16] {
+    Mat4::IDENTITY.to_cols_array()
+}
+
+/// Handles allocated during one [`SceneMutation`] batch.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationReceipt {
+    pub geometry_ids: Vec<usize>,
+    pub material_ids: Vec<usize>,
+    pub instance_ids: Vec<usize>,
+}
+
+/// Descriptor for attaching a live GPU-skinned mesh onto either an existing actor skeleton
+/// (`actor_id: Some(..)`) or a standalone live bone palette (`actor_id: None`, driven via
+/// `setSkinMatrices(skin_id, matrices)`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SidecarSkinSpec {
+    /// Material index in `scene.materials` for the attached instance.
+    pub material: usize,
+    /// Optional parent actor whose live skeleton drives this sidecar mesh.
+    pub actor_id: Option<usize>,
+    /// Optional source skin index within `actor_id`'s [`crate::Rig`] (defaults to `0`).
+    pub skin_id: Option<usize>,
+    /// Optional per-joint skeleton node indices in `actor_id`'s [`crate::Rig`] when binding
+    /// custom sidecar joints directly to rig nodes (paired with `inverse_bind_matrices`).
+    pub joint_nodes: Vec<usize>,
+    /// Optional flattened column-major inverse bind matrices (`16 * joint_nodes.len()` floats).
+    pub inverse_bind_matrices: Vec<f32>,
+    /// Joint count for standalone GPU skinning when `actor_id` is `None` (`1..=256`).
+    pub joint_count: Option<usize>,
+    /// World transform of the newly created instance (defaults to identity).
+    pub transform: Option<[f32; 16]>,
+    /// Optional initial visibility, render layer bitmask, and render order.
+    pub state: Option<InstanceState>,
+}
+
+/// Handles returned by `attachSkinnedMesh`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarSkinReceipt {
+    pub geometry_id: usize,
+    pub instance_id: usize,
+    /// Standalone GPU skin handle (`Some(id)` for standalone skins; `None` when bound to an actor).
+    pub skin_id: Option<usize>,
 }
 
 /// Screen-space `16x12` tile light culling bitmask grid supporting up to [`MAX_SCENE_LIGHTS`] lights.
@@ -2282,6 +2468,66 @@ impl Scene {
         self.gpu_morph_targets
             .get(geom_idx)
             .and_then(Option::as_ref)
+    }
+
+    /// Sub-update vertices `[vertex_offset .. vertex_offset + count]` of `self.geometries[geom_idx]`
+    /// in place (for streaming 120 Hz cloth/ribbons) and return the refreshed local [`Bounds`].
+    ///
+    /// # Errors
+    /// Rejects out-of-range geometry indices, invalid stride, out-of-bounds vertex ranges, or non-finite values.
+    pub(crate) fn update_geometry_vertices(
+        &mut self,
+        geom_idx: usize,
+        values: &[f32],
+        vertex_offset: usize,
+    ) -> Result<Bounds> {
+        let geom = self
+            .geometries
+            .get_mut(geom_idx)
+            .ok_or_else(|| anyhow::anyhow!("unknown geometry index"))?;
+        let slice: &[Vertex] = bytemuck::try_cast_slice(values)
+            .map_err(|_| anyhow::anyhow!("invalid vertex layout"))?;
+        ensure!(
+            values.iter().all(|v| v.is_finite()),
+            "non-finite vertex data"
+        );
+        let end = vertex_offset
+            .checked_add(slice.len())
+            .ok_or_else(|| anyhow::anyhow!("vertex offset overflow"))?;
+        ensure!(
+            end <= geom.vertices.len(),
+            "vertex sub-upload exceeds geometry vertex count"
+        );
+        geom.vertices[vertex_offset..end].copy_from_slice(slice);
+        Ok(geom.bounds())
+    }
+
+    /// Toggle visibility across an instanced range `[start .. start + count]` so `[start .. start + active_count]`
+    /// are visible and `[start + active_count .. start + count]` are hidden in O(1).
+    ///
+    /// # Errors
+    /// Rejects out-of-bounds ranges or `active_count > count`.
+    pub fn set_instance_range_visible(
+        &mut self,
+        start: usize,
+        count: usize,
+        active_count: usize,
+    ) -> Result<()> {
+        let end = start
+            .checked_add(count)
+            .ok_or_else(|| anyhow::anyhow!("instance range overflow"))?;
+        ensure!(
+            end <= self.instances.len() && active_count <= count,
+            "invalid instance visibility range"
+        );
+        if self.instance_states.len() < self.instances.len() {
+            self.instance_states
+                .resize(self.instances.len(), InstanceState::default());
+        }
+        for i in 0..count {
+            self.instance_states[start + i].visible = i < active_count;
+        }
+        Ok(())
     }
 
     /// The local AABBs are transformed using the absolute linear transform,

@@ -317,7 +317,9 @@ fn gpu_eligibility_requires_smooth_weighted_geometry_and_bounded_palettes() {
     for count in [256, 257] {
         doc["skins"][0] = json!({"joints":vec![1; count]});
         let (_, rig) = super::rigged_glb(&pack(doc.clone(), bin.clone())).unwrap();
-        assert_eq!(rig.gpu_compatible(), count == 256);
+        // Compact active joint check: only joint 0 has weight > 0, so even a 257-joint
+        // VRM skeleton with <= 256 active joints per skin runs natively on GPU.
+        assert!(rig.gpu_compatible());
     }
 }
 

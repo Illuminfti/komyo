@@ -175,7 +175,7 @@ try {
   if (mode === 'webgl2') await page.addInitScript(() => { delete Navigator.prototype.gpu; });
   await page.goto(origin + '/');
   const warnings = await page.evaluate(setup);
-  assert.ok(warnings.some(w => w.includes('normals')), 'Missing animated normals warning');
+  assert.deepEqual(warnings, [], 'Unexpected import warnings for GPU-skinned scene');
   assert.ok(!warnings.some(w => w.includes('texture')), 'Texture import failed');
   const samples = {};
   for (const stage of ['initial', 'instance', 'parent', 'bone', 'material']) {

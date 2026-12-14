@@ -29,12 +29,13 @@ use crate::world::Actor;
 use crate::{
     Armillary, BlendFactor, BlendMode, BlendOp, Bounds, CompiledKslMaterial, CompiledKslPost,
     CullMode, CustomBlend, CustomVertexAttr, DepthFunc, EnvironmentConfig, FogMode, Geometry,
-    HdrImage, IblPrefilter, InstanceState, LightKind, LineVertex, MAX_CLIP_PLANES,
-    MAX_CUSTOM_SHADERS, MAX_CUSTOM_VERTEX_ATTRS, MAX_MORPH_TARGETS, MAX_RAW_SHADERS,
-    MAX_SCENE_LIGHTS, Material, MorphTargetData, RawShaderDesc, Rig, SamplerFilter, SamplerWrap,
-    Scene, SceneLight, SplatCloud, SplatGpuInstance, SplatInfo, SpriteInstance, Texture, Texture3D,
-    Texture3DFormat, TextureBindingSource, TextureSampler, UniformValue, Vertex,
-    build_tile_light_grid_into,
+    HdrImage, IblPrefilter, Instance, InstanceState, LightKind, LineVertex, MAX_CLIP_PLANES,
+    MAX_CUSTOM_SHADERS, MAX_CUSTOM_VERTEX_ATTRS, MAX_RAW_SHADERS, MAX_SCENE_LIGHTS,
+    MORPH_PAIR_VEC4S, Material, MorphTargetData, MutationReceipt, RawShaderDesc, Rig,
+    SamplerFilter, SamplerWrap, Scene, SceneLight, SceneMutation, SidecarSkinReceipt,
+    SidecarSkinSpec, SplatCloud, SplatGpuInstance, SplatInfo, SpriteInstance, Texture, Texture3D,
+    Texture3DFormat, TextureBindingSource, TextureSampler, UniformValue, Vertex, affine,
+    build_tile_light_grid_into, pack_sparse_morph_weights,
 };
 
 const GL_TILE_GRID_X: usize = 24;
@@ -708,7 +709,7 @@ struct GlProgram {
     hemi_sign: Option<WebGlUniformLocation>,
     splat_view: Option<WebGlUniformLocation>,
     splat_proj: Option<WebGlUniformLocation>,
-    morph_weights: Option<WebGlUniformLocation>,
+    morph_pairs: Option<WebGlUniformLocation>,
     morph_info: Option<WebGlUniformLocation>,
 }
 
@@ -1158,7 +1159,9 @@ fn link_program_sources(
         hemi_sign: gl.get_uniform_location(&program, "u_hemi_sign"),
         splat_view: gl.get_uniform_location(&program, "u_splat_view"),
         splat_proj: gl.get_uniform_location(&program, "u_splat_proj"),
-        morph_weights: gl.get_uniform_location(&program, "u_morph_weights"),
+        morph_pairs: gl
+            .get_uniform_location(&program, "u_morph_pairs")
+            .or_else(|| gl.get_uniform_location(&program, "u_morph_pairs[0]")),
         morph_info: gl.get_uniform_location(&program, "u_morph_info"),
         handle: program,
     })
@@ -1371,14 +1374,14 @@ fn bind_custom_vertex_attrs(gl: &GL, vbos: &[Option<WebGlBuffer>; MAX_CUSTOM_VER
 fn upload_custom_attr_buffer(
     gl: &GL,
     data: &[[f32; 4]],
-    reorder: Option<&[u32]>,
+    reorder: Option<&[usize]>,
 ) -> Result<WebGlBuffer> {
     if let Some(map) = reorder
         && !map.is_empty()
     {
         let mut reordered = Vec::with_capacity(map.len());
         for &old_idx in map {
-            reordered.push(data[old_idx as usize]);
+            reordered.push(data[old_idx]);
         }
         return create_buffer_data(
             gl,
@@ -2147,6 +2150,21 @@ impl GlSkinPalette {
         })
     }
 
+    fn new_with_count(gl: &GL, joint_count: usize, state: &mut GlState) -> Result<Self> {
+        let bone_tex = create_bone_texture(gl, joint_count, state)?;
+        let bone_f32 = Float32Array::new_with_length(usize_u32(joint_count.max(1) * 16));
+        Ok(Self {
+            entries: Vec::new(),
+            bone_tex,
+            bone_tex_tag: state.alloc_tag(),
+            bone_f32,
+            skin_ubo: None,
+            skin_matrices: vec![Mat4::IDENTITY; joint_count],
+            skin_dirty: true,
+            bone_tex_contents: BoneTexContents::Empty,
+        })
+    }
+
     fn destroy(&self, gl: &GL) {
         gl.delete_texture(Some(&self.bone_tex));
         if let Some((ubo, _)) = &self.skin_ubo {
@@ -2175,21 +2193,81 @@ impl GlActorSkin {
     }
 }
 
-struct GlSkinStream {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlSkinSource {
+    Actor {
+        actor: usize,
+        palette: usize,
+    },
+    Sidecar {
+        #[allow(dead_code)]
+        actor: usize,
+        sidecar: usize,
+    },
+    Standalone {
+        skin_id: usize,
+    },
+}
+
+struct GlSidecarSkin {
     actor: usize,
-    palette: usize,
-    local_geom: usize,
+    geom_idx: usize,
+    instance_idx: usize,
+    follow_actor: bool,
+    binds: Vec<(usize, Mat4)>,
+    packed_vbo: WebGlBuffer,
+    palette: GlSkinPalette,
+}
+
+impl GlSidecarSkin {
+    fn refresh_from_actor(&mut self, actor: &Actor) {
+        if let Some(rig) = actor.rig.as_ref() {
+            for (&(node_idx, inv_bind), dst) in
+                self.binds.iter().zip(self.palette.skin_matrices.iter_mut())
+            {
+                let world = rig.committed_world(node_idx).unwrap_or(Mat4::IDENTITY);
+                *dst = world * inv_bind;
+            }
+            self.palette.skin_dirty = true;
+            self.palette.bone_tex_contents = BoneTexContents::Empty;
+        }
+    }
+
+    fn destroy(&self, gl: &GL) {
+        gl.delete_buffer(Some(&self.packed_vbo));
+        self.palette.destroy(gl);
+    }
+}
+
+struct StandaloneGlSkin {
+    geom_idx: usize,
+    packed_vbo: WebGlBuffer,
+    palette: GlSkinPalette,
+}
+
+impl StandaloneGlSkin {
+    fn destroy(&self, gl: &GL) {
+        gl.delete_buffer(Some(&self.packed_vbo));
+        self.palette.destroy(gl);
+    }
+}
+
+struct GlSkinStream {
+    source: GlSkinSource,
+    local_geom: Option<usize>,
     start_byte_offset: i32,
     vert_byte_offset: i32,
     max_bones: u8,
     extents: Vec<(u8, Bounds)>,
     opt_indices: Vec<u32>,
-    new_to_old: Vec<u32>,
+    new_to_old: Option<Vec<usize>>,
 }
 
 #[derive(Default)]
 struct GlSkins {
     actors: Vec<Option<GlActorSkin>>,
+    sidecars: Vec<GlSidecarSkin>,
+    standalone: Vec<StandaloneGlSkin>,
     streams: Vec<Option<GlSkinStream>>,
     projected_geoms: Vec<bool>,
     bytes: usize,
@@ -2270,7 +2348,7 @@ impl GlSkins {
                 let start_byte_offset = usize_i32(packed_indices.len()) * index_bytes;
 
                 let mut max_bones = 1u8;
-                let (opt_indices, new_to_old_u32) = if optimize_cache {
+                let (opt_indices, new_to_old_opt) = if optimize_cache {
                     let mut opt_indices =
                         optimize_skinned_vertex_cache(orig_indices, influences, rest.len());
                     let new_to_old = optimize_vertex_fetch(&mut opt_indices, rest.len());
@@ -2281,11 +2359,7 @@ impl GlSkins {
                         packed_verts.push(packed);
                     }
                     packed_indices.extend(opt_indices.iter().map(|&i| i + vert_base));
-                    let map_u32: Vec<u32> = new_to_old
-                        .into_iter()
-                        .map(|idx| u32::try_from(idx).expect("vertex index fits in u32"))
-                        .collect();
-                    (opt_indices, map_u32)
+                    (opt_indices, Some(new_to_old))
                 } else {
                     for (v, inf) in rest.iter().zip(influences.iter()) {
                         let (packed, active) = pack_skin_vertex(v, inf, remap);
@@ -2293,7 +2367,7 @@ impl GlSkins {
                         packed_verts.push(packed);
                     }
                     packed_indices.extend(orig_indices.iter().map(|&i| i + vert_base));
-                    (Vec::new(), Vec::new())
+                    (Vec::new(), None)
                 };
 
                 let mesh = &mut meshes[geom_index];
@@ -2309,15 +2383,17 @@ impl GlSkins {
                 );
                 if let Some(slot) = this.streams.get_mut(geom_index) {
                     *slot = Some(GlSkinStream {
-                        actor: actor_id,
-                        palette: palette_idx,
-                        local_geom,
+                        source: GlSkinSource::Actor {
+                            actor: actor_id,
+                            palette: palette_idx,
+                        },
+                        local_geom: Some(local_geom),
                         start_byte_offset,
                         vert_byte_offset,
                         max_bones,
                         extents,
                         opt_indices,
-                        new_to_old: new_to_old_u32,
+                        new_to_old: new_to_old_opt,
                     });
                 }
                 this.projected_geoms[geom_index] = mesh.white;
@@ -2358,8 +2434,10 @@ impl GlSkins {
                 palette.bone_tex_contents = BoneTexContents::Empty;
             }
             for geom_index in actor.geometry.clone() {
-                if let Some(stream) = this.streams.get(geom_index).and_then(Option::as_ref) {
-                    let mats = &palettes[stream.palette].skin_matrices;
+                if let Some(stream) = this.streams.get(geom_index).and_then(Option::as_ref)
+                    && let GlSkinSource::Actor { palette, .. } = stream.source
+                {
+                    let mats = &palettes[palette].skin_matrices;
                     plan.update_bound(geom_index, animated_bounds(&stream.extents, mats));
                 }
             }
@@ -2381,14 +2459,124 @@ impl GlSkins {
         self.actors.get(actor_id).is_some_and(Option::is_some)
     }
 
-    fn refresh_bounds_for_actor(&self, actor: &Actor, actor_id: usize, plan: &mut Plan) {
+    fn new_to_old(&self, geom_idx: usize) -> Option<&[usize]> {
+        self.streams
+            .get(geom_idx)
+            .and_then(Option::as_ref)
+            .and_then(|s| s.new_to_old.as_deref())
+    }
+
+    fn ensure_geometry_len(&mut self, len: usize) {
+        if self.streams.len() < len {
+            self.streams.resize_with(len, || None);
+        }
+        if self.projected_geoms.len() < len {
+            self.projected_geoms.resize(len, false);
+        }
+    }
+
+    fn packed_vbo_for(&self, source: GlSkinSource) -> &WebGlBuffer {
+        match source {
+            GlSkinSource::Actor { actor, .. } => {
+                &self.actors[actor]
+                    .as_ref()
+                    .expect("mounted GPU actor")
+                    .packed_vbo
+            }
+            GlSkinSource::Sidecar { sidecar, .. } => &self.sidecars[sidecar].packed_vbo,
+            GlSkinSource::Standalone { skin_id } => &self.standalone[skin_id].packed_vbo,
+        }
+    }
+
+    fn palette_mut(&mut self, source: GlSkinSource) -> &mut GlSkinPalette {
+        match source {
+            GlSkinSource::Actor { actor, palette } => {
+                &mut self.actors[actor]
+                    .as_mut()
+                    .expect("mounted GPU actor")
+                    .palettes[palette]
+            }
+            GlSkinSource::Sidecar { sidecar, .. } => &mut self.sidecars[sidecar].palette,
+            GlSkinSource::Standalone { skin_id } => &mut self.standalone[skin_id].palette,
+        }
+    }
+
+    fn palette_matrices(&self, source: GlSkinSource) -> &[Mat4] {
+        match source {
+            GlSkinSource::Actor { actor, palette } => {
+                &self.actors[actor]
+                    .as_ref()
+                    .expect("mounted GPU actor")
+                    .palettes[palette]
+                    .skin_matrices
+            }
+            GlSkinSource::Sidecar { sidecar, .. } => &self.sidecars[sidecar].palette.skin_matrices,
+            GlSkinSource::Standalone { skin_id } => &self.standalone[skin_id].palette.skin_matrices,
+        }
+    }
+
+    fn refresh_bounds_for_actor(
+        &self,
+        actor: &Actor,
+        actor_id: usize,
+        morphs: &[Option<GlMorphTarget>],
+        plan: &mut Plan,
+    ) {
         let Some(Some(actor_skin)) = self.actors.get(actor_id) else {
             return;
         };
         for geom_index in actor.geometry.clone() {
+            if let Some(stream) = self.streams.get(geom_index).and_then(Option::as_ref)
+                && let GlSkinSource::Actor { palette, .. } = stream.source
+            {
+                let mats = &actor_skin.palettes[palette].skin_matrices;
+                let base = animated_bounds(&stream.extents, mats);
+                let morph = morphs.get(geom_index).and_then(Option::as_ref);
+                plan.update_bound(geom_index, inflate_bound_for_morph(base, morph));
+            }
+        }
+    }
+
+    fn refresh_sidecars_for_actor(
+        &mut self,
+        actor: &Actor,
+        actor_id: usize,
+        morphs: &[Option<GlMorphTarget>],
+        plan: &mut Plan,
+    ) {
+        for sidecar in &mut self.sidecars {
+            if sidecar.actor != actor_id {
+                continue;
+            }
+            sidecar.refresh_from_actor(actor);
+            let geom_index = sidecar.geom_idx;
             if let Some(stream) = self.streams.get(geom_index).and_then(Option::as_ref) {
-                let mats = &actor_skin.palettes[stream.palette].skin_matrices;
-                plan.update_bound(geom_index, animated_bounds(&stream.extents, mats));
+                let base = animated_bounds(&stream.extents, &sidecar.palette.skin_matrices);
+                let morph = morphs.get(geom_index).and_then(Option::as_ref);
+                plan.update_bound(geom_index, inflate_bound_for_morph(base, morph));
+            }
+        }
+    }
+
+    fn refresh_sidecar_and_standalone_bounds(
+        &self,
+        morphs: &[Option<GlMorphTarget>],
+        plan: &mut Plan,
+    ) {
+        for sidecar in &self.sidecars {
+            let geom_index = sidecar.geom_idx;
+            if let Some(stream) = self.streams.get(geom_index).and_then(Option::as_ref) {
+                let base = animated_bounds(&stream.extents, &sidecar.palette.skin_matrices);
+                let morph = morphs.get(geom_index).and_then(Option::as_ref);
+                plan.update_bound(geom_index, inflate_bound_for_morph(base, morph));
+            }
+        }
+        for skin in &self.standalone {
+            let geom_index = skin.geom_idx;
+            if let Some(stream) = self.streams.get(geom_index).and_then(Option::as_ref) {
+                let base = animated_bounds(&stream.extents, &skin.palette.skin_matrices);
+                let morph = morphs.get(geom_index).and_then(Option::as_ref);
+                plan.update_bound(geom_index, inflate_bound_for_morph(base, morph));
             }
         }
     }
@@ -2396,6 +2584,12 @@ impl GlSkins {
     fn destroy(&self, gl: &GL) {
         for actor in self.actors.iter().flatten() {
             actor.destroy(gl);
+        }
+        for sidecar in &self.sidecars {
+            sidecar.destroy(gl);
+        }
+        for skin in &self.standalone {
+            skin.destroy(gl);
         }
     }
 }
@@ -3363,9 +3557,11 @@ struct GlMorphTarget {
     tex: WebGlTexture,
     tex_tag: u64,
     vert_count: i32,
-    target_count: i32,
+    target_count: usize,
     has_normals: i32,
-    weights: [f32; MAX_MORPH_TARGETS],
+    weights: Vec<f32>,
+    active_pairs: [[f32; 4]; MORPH_PAIR_VEC4S],
+    active_count: i32,
     max_delta_radius: f32,
 }
 
@@ -3374,14 +3570,24 @@ impl GlMorphTarget {
         gl: &GL,
         vert_count: usize,
         data: &MorphTargetData,
+        new_to_old: Option<&[usize]>,
         max_texture_size: u32,
         state: &mut GlState,
     ) -> Result<Self> {
-        let has_normals = !data.normal_deltas.is_empty();
+        let owned;
+        let (src_data, eff_vert_count) = if let Some(map) = new_to_old
+            && !map.is_empty()
+        {
+            owned = data.reordered(map, vert_count);
+            (&owned, map.len())
+        } else {
+            (data, vert_count)
+        };
+        let has_normals = !src_data.normal_deltas.is_empty();
         let stride = if has_normals { 2 } else { 1 };
-        let total_texels = data
+        let total_texels = src_data
             .target_count
-            .checked_mul(vert_count)
+            .checked_mul(eff_vert_count)
             .and_then(|n| n.checked_mul(stride))
             .context("morph delta texture size overflow")?;
         let rows = total_texels.div_ceil(MORPH_TEX_WIDTH).max(1);
@@ -3391,17 +3597,17 @@ impl GlMorphTarget {
         );
         let mut packed = vec![0.0_f32; MORPH_TEX_WIDTH * rows * 4];
         let mut max_delta_radius = 0.0_f32;
-        for t in 0..data.target_count {
-            for v in 0..vert_count {
-                let src = t * vert_count + v;
-                let dp = data.position_deltas[src];
+        for t in 0..src_data.target_count {
+            for v in 0..eff_vert_count {
+                let src = t * eff_vert_count + v;
+                let dp = src_data.position_deltas[src];
                 max_delta_radius = max_delta_radius.max(Vec3::from_array(dp).length());
                 let dst = src * stride * 4;
                 packed[dst] = dp[0];
                 packed[dst + 1] = dp[1];
                 packed[dst + 2] = dp[2];
                 if has_normals {
-                    let dn = data.normal_deltas[src];
+                    let dn = src_data.normal_deltas[src];
                     let ndst = dst + 4;
                     packed[ndst] = dn[0];
                     packed[ndst + 1] = dn[1];
@@ -3433,22 +3639,55 @@ impl GlMorphTarget {
             gl.delete_texture(Some(&tex));
             return Err(anyhow!("morph target texture upload failed: {err:?}"));
         }
-        let mut weights = [0.0_f32; MAX_MORPH_TARGETS];
-        let copy_n = data.weights.len().min(MAX_MORPH_TARGETS);
-        weights[..copy_n].copy_from_slice(&data.weights[..copy_n]);
+        let mut weights = vec![0.0_f32; src_data.target_count];
+        let copy_n = src_data.weights.len().min(src_data.target_count);
+        weights[..copy_n].copy_from_slice(&src_data.weights[..copy_n]);
+        let (active_pairs, active_count) =
+            pack_sparse_morph_weights(&weights, src_data.target_count);
         Ok(Self {
             tex,
             tex_tag,
-            vert_count: usize_i32(vert_count),
-            target_count: usize_i32(data.target_count),
+            vert_count: usize_i32(eff_vert_count),
+            target_count: src_data.target_count,
             has_normals: i32::from(has_normals),
             weights,
+            active_pairs,
+            active_count: gl_i32(active_count),
             max_delta_radius,
         })
     }
 
+    fn set_weights(&mut self, weights: &[f32]) {
+        self.weights.fill(0.0);
+        let copy_n = weights.len().min(self.target_count);
+        self.weights[..copy_n].copy_from_slice(&weights[..copy_n]);
+        let (active_pairs, active_count) =
+            pack_sparse_morph_weights(&self.weights, self.target_count);
+        self.active_pairs = active_pairs;
+        self.active_count = gl_i32(active_count);
+    }
+
+    const fn stride(&self) -> i32 {
+        if self.has_normals > 0 { 2 } else { 1 }
+    }
+
     fn destroy(&self, gl: &GL) {
         gl.delete_texture(Some(&self.tex));
+    }
+}
+
+fn inflate_bound_for_morph(base: Bounds, morph: Option<&GlMorphTarget>) -> Bounds {
+    let Some(m) = morph else {
+        return base;
+    };
+    let sum_abs: f32 = m.weights.iter().map(|w| w.abs()).sum();
+    if sum_abs > 1e-6 && m.max_delta_radius > 0.0 {
+        Bounds {
+            center: base.center,
+            half: base.half + Vec3::splat(sum_abs * m.max_delta_radius),
+        }
+    } else {
+        base
     }
 }
 
@@ -3682,7 +3921,7 @@ struct GlRawProgram {
     u_time: Option<WebGlUniformLocation>,
     u_bone_tex: Option<WebGlUniformLocation>,
     u_morph_tex: Option<WebGlUniformLocation>,
-    u_morph_weights: Option<WebGlUniformLocation>,
+    u_morph_pairs: Option<WebGlUniformLocation>,
     u_morph_info: Option<WebGlUniformLocation>,
 }
 
@@ -3737,7 +3976,7 @@ impl GlRawProgram {
             u_time: None,
             u_bone_tex: None,
             u_morph_tex: None,
-            u_morph_weights: None,
+            u_morph_pairs: None,
             u_morph_info: None,
         };
         if !defer_check {
@@ -3828,7 +4067,7 @@ impl GlRawProgram {
         self.u_time = gl.get_uniform_location(&self.handle, "u_time");
         self.u_bone_tex = gl.get_uniform_location(&self.handle, "u_bone_tex");
         self.u_morph_tex = gl.get_uniform_location(&self.handle, "u_morph_tex");
-        self.u_morph_weights = gl.get_uniform_location(&self.handle, "u_morph_weights");
+        self.u_morph_pairs = lookup_raw_uniform_loc(gl, &self.handle, "u_morph_pairs");
         self.u_morph_info = gl.get_uniform_location(&self.handle, "u_morph_info");
         self.uniform_locs.clear();
         for name in desc.uniforms.keys().chain(desc.textures.keys()) {
@@ -3896,44 +4135,55 @@ fn upload_uniform_value(gl: &GL, loc: &WebGlUniformLocation, val: &UniformValue)
 struct GlRawShader {
     desc: RawShaderDesc,
     hash: u64,
-    prog: GlRawProgram,
-    skin_prog: Option<GlRawProgram>,
+    variants: [Option<GlRawProgram>; 4],
 }
 
 impl GlRawShader {
+    const fn variant_index(skinned: bool, morphed: bool) -> usize {
+        (if skinned { 2 } else { 0 }) | (if morphed { 1 } else { 0 })
+    }
+
     fn new(gl: &GL, desc: RawShaderDesc, defer_check: bool, state: &mut GlState) -> Result<Self> {
         let hash = desc.source_hash();
-        let vs_src = desc.preprocess_glsl_vs(false);
+        let vs_src = desc.preprocess_glsl_vs_with_morph(false, false);
         let fs_src = desc.preprocess_glsl_fs();
         let prog = GlRawProgram::start(gl, &vs_src, &fs_src, &desc, defer_check, state)?;
         Ok(Self {
             desc,
             hash,
-            prog,
-            skin_prog: None,
+            variants: [Some(prog), None, None, None],
         })
     }
 
-    fn ensure_skin_program(
+    fn ensure_variant(
         &mut self,
         gl: &GL,
+        skinned: bool,
+        morphed: bool,
         defer_check: bool,
         state: &mut GlState,
     ) -> Result<bool> {
-        if self.skin_prog.is_some() {
+        let idx = Self::variant_index(skinned, morphed);
+        if self.variants[idx].is_some() {
             return Ok(false);
         }
-        let vs_src = self.desc.preprocess_glsl_vs(true);
+        let vs_src = self.desc.preprocess_glsl_vs_with_morph(skinned, morphed);
         let fs_src = self.desc.preprocess_glsl_fs();
-        let skin = GlRawProgram::start(gl, &vs_src, &fs_src, &self.desc, defer_check, state)?;
-        self.skin_prog = Some(skin);
+        let prog = GlRawProgram::start(gl, &vs_src, &fs_src, &self.desc, defer_check, state)?;
+        self.variants[idx] = Some(prog);
         Ok(true)
     }
 
+    fn has_active_program(&self, active: Option<ActiveProgram>) -> bool {
+        self.variants
+            .iter()
+            .flatten()
+            .any(|prog| active == Some(ActiveProgram::Raw(prog.tag)))
+    }
+
     fn destroy(&self, gl: &GL) {
-        self.prog.destroy(gl);
-        if let Some(skin) = &self.skin_prog {
-            skin.destroy(gl);
+        for prog in self.variants.iter().flatten() {
+            prog.destroy(gl);
         }
     }
 }
@@ -4221,7 +4471,9 @@ struct Resident {
     textures_3d: Vec<(WebGlTexture, u64)>,
     surfaces: GlSurfaces,
     poses_vbo: Option<WebGlBuffer>,
+    poses_cap: usize,
     models_vbo: Option<WebGlBuffer>,
+    models_cap: usize,
     instance_stream: InstanceStream,
     models_vbo_synced_world: bool,
     plan: Plan,
@@ -4277,22 +4529,16 @@ impl Resident {
                     gl,
                     geometry.vertices.len(),
                     mdata,
+                    None,
                     max_texture_size,
                     state,
                 ) {
                     Ok(gpu_morph) => {
-                        let sum_abs: f32 = gpu_morph.weights.iter().map(|w| w.abs()).sum();
-                        if sum_abs > 1e-6 && gpu_morph.max_delta_radius > 0.0 {
-                            let base_b = geometry.bounds();
-                            plan.update_bound(
-                                geom_idx,
-                                Bounds {
-                                    center: base_b.center,
-                                    half: base_b.half
-                                        + Vec3::splat(sum_abs * gpu_morph.max_delta_radius),
-                                },
-                            );
-                        }
+                        let base_b = geometry.bounds();
+                        plan.update_bound(
+                            geom_idx,
+                            inflate_bound_for_morph(base_b, Some(&gpu_morph)),
+                        );
                         morphs[geom_idx] = Some(gpu_morph);
                     }
                     Err(err) => {
@@ -4413,7 +4659,9 @@ impl Resident {
             textures_3d,
             surfaces,
             poses_vbo: None,
+            poses_cap: 0,
             models_vbo: None,
+            models_cap: 0,
             instance_stream: InstanceStream::Poses,
             models_vbo_synced_world: false,
             plan,
@@ -4568,7 +4816,8 @@ fn choose_unlit_draw(
         );
     }
     let plain = mesh.white && material.emissive.iter().all(|&x| x == 0.0);
-    let shared_root = skinned && !independent;
+    let can_project = matches!(stream.map(|s| s.source), Some(GlSkinSource::Actor { .. }));
+    let shared_root = can_project && !independent;
     let cull_mode = material.effective_cull_mode();
     let can_cull_or_two_sided = cull_mode == CullMode::None || front;
 
@@ -4807,18 +5056,89 @@ fn detect_software_gl(gl: &GL) -> bool {
     })
 }
 
-fn upload_instance_stream(gl: &GL, c: &mut Resident, direct_raw: bool) -> Result<()> {
-    if direct_raw {
-        if c.models_vbo.is_none() {
-            let bytes = c.scene.instances.len().max(1) * size_of::<Mat4>();
-            c.models_vbo = Some(create_buffer_sized(
-                gl,
+fn ensure_models_vbo_cap(
+    gl: &GL,
+    c: &mut Resident,
+    needed: usize,
+    state: &mut GlState,
+) -> Result<()> {
+    let needed = needed.max(1);
+    if let Some(vbo) = &c.models_vbo {
+        if needed > c.models_cap {
+            let new_cap = needed.next_power_of_two().max(16);
+            state.unbind_vao(gl);
+            for mesh in &mut c.meshes {
+                mesh.drop_vaos(gl);
+            }
+            gl.bind_buffer(GL::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_data_with_i32(
                 GL::ARRAY_BUFFER,
-                bytes,
+                usize_i32(new_cap * size_of::<Mat4>()),
                 GL::DYNAMIC_DRAW,
-            )?);
+            );
+            c.models_cap = new_cap;
+            c.models_vbo_synced_world = false;
         }
+    } else {
+        let bytes = needed * size_of::<Mat4>();
+        c.models_vbo = Some(create_buffer_sized(
+            gl,
+            GL::ARRAY_BUFFER,
+            bytes,
+            GL::DYNAMIC_DRAW,
+        )?);
+        c.models_cap = needed;
+        c.models_vbo_synced_world = false;
+    }
+    Ok(())
+}
+
+fn ensure_poses_vbo_cap(
+    gl: &GL,
+    c: &mut Resident,
+    needed: usize,
+    state: &mut GlState,
+) -> Result<()> {
+    let needed = needed.max(1);
+    if let Some(vbo) = &c.poses_vbo {
+        if needed > c.poses_cap {
+            let new_cap = needed.next_power_of_two().max(16);
+            state.unbind_vao(gl);
+            for mesh in &mut c.meshes {
+                mesh.drop_vaos(gl);
+            }
+            gl.bind_buffer(GL::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_data_with_i32(
+                GL::ARRAY_BUFFER,
+                usize_i32(new_cap * size_of::<Pose>()),
+                GL::DYNAMIC_DRAW,
+            );
+            c.poses_cap = new_cap;
+        }
+    } else {
+        let bytes = needed * size_of::<Pose>();
+        c.poses_vbo = Some(create_buffer_sized(
+            gl,
+            GL::ARRAY_BUFFER,
+            bytes,
+            GL::DYNAMIC_DRAW,
+        )?);
+        c.poses_cap = needed;
+    }
+    Ok(())
+}
+
+fn upload_instance_stream(
+    gl: &GL,
+    c: &mut Resident,
+    direct_raw: bool,
+    state: &mut GlState,
+) -> Result<()> {
+    if direct_raw {
+        let needed = c.plan.single_models.len().max(c.scene.instances.len());
+        ensure_models_vbo_cap(gl, c, needed, state)?;
         if !c.models_vbo_synced_world
+            && !c.plan.single_models.is_empty()
             && let Some(vbo) = &c.models_vbo
         {
             gl.bind_buffer(GL::ARRAY_BUFFER, Some(vbo));
@@ -4831,16 +5151,11 @@ fn upload_instance_stream(gl: &GL, c: &mut Resident, direct_raw: bool) -> Result
         }
         c.instance_stream = InstanceStream::WorldModels;
     } else if c.plan.use_compact_models() {
-        if c.models_vbo.is_none() {
-            let bytes = c.scene.instances.len().max(1) * size_of::<Mat4>();
-            c.models_vbo = Some(create_buffer_sized(
-                gl,
-                GL::ARRAY_BUFFER,
-                bytes,
-                GL::DYNAMIC_DRAW,
-            )?);
-        }
-        if let Some(vbo) = &c.models_vbo {
+        let needed = c.plan.unlit_models.len().max(c.scene.instances.len());
+        ensure_models_vbo_cap(gl, c, needed, state)?;
+        if !c.plan.unlit_models.is_empty()
+            && let Some(vbo) = &c.models_vbo
+        {
             gl.bind_buffer(GL::ARRAY_BUFFER, Some(vbo));
             gl.buffer_sub_data_with_i32_and_u8_array(
                 GL::ARRAY_BUFFER,
@@ -4851,16 +5166,11 @@ fn upload_instance_stream(gl: &GL, c: &mut Resident, direct_raw: bool) -> Result
         c.models_vbo_synced_world = false;
         c.instance_stream = InstanceStream::MvpModels;
     } else if c.plan.need_poses {
-        if c.poses_vbo.is_none() {
-            let bytes = c.scene.instances.len().max(1) * size_of::<Pose>();
-            c.poses_vbo = Some(create_buffer_sized(
-                gl,
-                GL::ARRAY_BUFFER,
-                bytes,
-                GL::DYNAMIC_DRAW,
-            )?);
-        }
-        if let Some(vbo) = &c.poses_vbo {
+        let needed = c.plan.poses.len().max(c.scene.instances.len());
+        ensure_poses_vbo_cap(gl, c, needed, state)?;
+        if !c.plan.poses.is_empty()
+            && let Some(vbo) = &c.poses_vbo
+        {
             gl.bind_buffer(GL::ARRAY_BUFFER, Some(vbo));
             gl.buffer_sub_data_with_i32_and_u8_array(
                 GL::ARRAY_BUFFER,
@@ -5546,26 +5856,16 @@ impl WebGl2Renderer {
             existing.desc.name = desc.name;
             existing.desc.uniforms = desc.uniforms;
             existing.desc.textures = desc.textures;
-            if matches!(existing.prog.state, GlRawProgramState::Ready) {
-                for name in existing
-                    .desc
-                    .uniforms
-                    .keys()
-                    .chain(existing.desc.textures.keys())
-                {
-                    existing.prog.ensure_uniform_loc(&self.gl, name);
-                }
-            }
-            if let Some(skin) = existing.skin_prog.as_mut()
-                && matches!(skin.state, GlRawProgramState::Ready)
-            {
-                for name in existing
-                    .desc
-                    .uniforms
-                    .keys()
-                    .chain(existing.desc.textures.keys())
-                {
-                    skin.ensure_uniform_loc(&self.gl, name);
+            for prog in existing.variants.iter_mut().flatten() {
+                if matches!(prog.state, GlRawProgramState::Ready) {
+                    for name in existing
+                        .desc
+                        .uniforms
+                        .keys()
+                        .chain(existing.desc.textures.keys())
+                    {
+                        prog.ensure_uniform_loc(&self.gl, name);
+                    }
                 }
             }
             self.content.previous = None;
@@ -5573,12 +5873,7 @@ impl WebGl2Renderer {
         }
         let built = GlRawShader::new(&self.gl, desc, self.has_parallel_compile, &mut self.state)?;
         if let Some(old) = self.raw_shaders[slot].replace(built) {
-            if self.state.program == Some(ActiveProgram::Raw(old.prog.tag))
-                || old
-                    .skin_prog
-                    .as_ref()
-                    .is_some_and(|sp| self.state.program == Some(ActiveProgram::Raw(sp.tag)))
-            {
+            if old.has_active_program(self.state.program) {
                 self.state.program = None;
             }
             old.destroy(&self.gl);
@@ -5608,13 +5903,10 @@ impl WebGl2Renderer {
             .as_mut()
             .context("raw shader slot is empty")?;
         for (name, val) in uniforms {
-            if matches!(raw.prog.state, GlRawProgramState::Ready) {
-                raw.prog.ensure_uniform_loc(&self.gl, &name);
-            }
-            if let Some(skin) = raw.skin_prog.as_mut()
-                && matches!(skin.state, GlRawProgramState::Ready)
-            {
-                skin.ensure_uniform_loc(&self.gl, &name);
+            for prog in raw.variants.iter_mut().flatten() {
+                if matches!(prog.state, GlRawProgramState::Ready) {
+                    prog.ensure_uniform_loc(&self.gl, &name);
+                }
             }
             raw.desc.uniforms.insert(name, val);
         }
@@ -5629,12 +5921,7 @@ impl WebGl2Renderer {
             && let Some(old) = entry.take()
         {
             self.active_raw_shaders = self.active_raw_shaders.saturating_sub(1);
-            if self.state.program == Some(ActiveProgram::Raw(old.prog.tag))
-                || old
-                    .skin_prog
-                    .as_ref()
-                    .is_some_and(|sp| self.state.program == Some(ActiveProgram::Raw(sp.tag)))
-            {
+            if old.has_active_program(self.state.program) {
                 self.state.program = None;
             }
             old.destroy(&self.gl);
@@ -5642,25 +5929,51 @@ impl WebGl2Renderer {
         }
     }
 
-    /// Pre-compile skinned variants of all registered raw shaders (non-blocking under
+    /// Pre-compile skinned/morphed variants of all registered raw shaders (non-blocking under
     /// `KHR_parallel_shader_compile`) and warm core built-in programs for the active scene.
     /// Returns the number of shader programs compiled or started.
     #[allow(dead_code)]
     pub fn prewarm_shaders(&mut self) -> Result<u32> {
         let mut warmed = 0u32;
         for raw in self.raw_shaders.iter_mut().flatten() {
-            if raw.prog.is_pending() {
-                let _ = raw.prog.finalize_if_ready(&self.gl, &raw.desc)?;
-            }
             if raw.desc.supports_skinning
-                && raw.ensure_skin_program(&self.gl, self.has_parallel_compile, &mut self.state)?
+                && raw.ensure_variant(
+                    &self.gl,
+                    true,
+                    false,
+                    self.has_parallel_compile,
+                    &mut self.state,
+                )?
             {
                 warmed = warmed.saturating_add(1);
             }
-            if let Some(skin) = raw.skin_prog.as_mut()
-                && skin.is_pending()
+            if raw.desc.supports_morph
+                && raw.ensure_variant(
+                    &self.gl,
+                    false,
+                    true,
+                    self.has_parallel_compile,
+                    &mut self.state,
+                )?
             {
-                let _ = skin.finalize_if_ready(&self.gl, &raw.desc)?;
+                warmed = warmed.saturating_add(1);
+            }
+            if raw.desc.supports_skinning
+                && raw.desc.supports_morph
+                && raw.ensure_variant(
+                    &self.gl,
+                    true,
+                    true,
+                    self.has_parallel_compile,
+                    &mut self.state,
+                )?
+            {
+                warmed = warmed.saturating_add(1);
+            }
+            for prog in raw.variants.iter_mut().flatten() {
+                if prog.is_pending() {
+                    let _ = prog.finalize_if_ready(&self.gl, &raw.desc)?;
+                }
             }
         }
         let finish_kind = if self.needs_finish_pro() {
@@ -5686,6 +5999,7 @@ impl WebGl2Renderer {
             .iter()
             .any(|m| m.unlit && m.raw_shader.is_none() && m.custom_shader.is_none());
         let has_skin = self.content.skins.streams.iter().any(Option::is_some);
+        let has_morph = self.content.has_gpu_morphs();
         let mut needed: Vec<ProgramKind> = Vec::new();
         if has_lit {
             needed.push(ProgramKind::Lit);
@@ -5694,11 +6008,18 @@ impl WebGl2Renderer {
                 needed.push(ProgramKind::SkinLit);
                 needed.push(ProgramKind::SkinShadowOpaque);
             }
+            if has_skin && has_morph {
+                needed.push(ProgramKind::SkinMorphLit);
+                needed.push(ProgramKind::SkinMorphShadowOpaque);
+            }
         }
         if has_unlit {
             needed.push(ProgramKind::Color);
             if has_skin {
                 needed.push(ProgramKind::SkinColor);
+            }
+            if has_skin && has_morph {
+                needed.push(ProgramKind::SkinMorphColor);
             }
         }
         for kind in needed {
@@ -5720,16 +6041,12 @@ impl WebGl2Renderer {
         }
         let mut pending = 0u32;
         for raw in self.raw_shaders.iter_mut().flatten() {
-            if raw.prog.is_pending()
-                && matches!(raw.prog.finalize_if_ready(&self.gl, &raw.desc), Ok(false))
-            {
-                pending = pending.saturating_add(1);
-            }
-            if let Some(skin) = raw.skin_prog.as_mut()
-                && skin.is_pending()
-                && matches!(skin.finalize_if_ready(&self.gl, &raw.desc), Ok(false))
-            {
-                pending = pending.saturating_add(1);
+            for prog in raw.variants.iter_mut().flatten() {
+                if prog.is_pending()
+                    && matches!(prog.finalize_if_ready(&self.gl, &raw.desc), Ok(false))
+                {
+                    pending = pending.saturating_add(1);
+                }
             }
         }
         pending
@@ -5758,12 +6075,7 @@ impl WebGl2Renderer {
                 .rebuild_mega_batches(&self.gl, self.max_texture_size, &mut self.state)?;
         }
         let reorder = if self.content.meshes[geom_idx].reordered {
-            self.content
-                .skins
-                .streams
-                .get(geom_idx)
-                .and_then(Option::as_ref)
-                .map(|s| s.new_to_old.as_slice())
+            self.content.skins.new_to_old(geom_idx)
         } else {
             None
         };
@@ -5782,7 +6094,7 @@ impl WebGl2Renderer {
                 {
                     let mut reordered = Vec::with_capacity(map.len());
                     for &old_idx in map {
-                        reordered.push(data[old_idx as usize]);
+                        reordered.push(data[old_idx]);
                     }
                     self.gl.buffer_sub_data_with_i32_and_u8_array(
                         GL::ARRAY_BUFFER,
@@ -5917,10 +6229,14 @@ impl WebGl2Renderer {
     }
 
     /// Upload resident GPU morph target delta data for `geom_idx` (`0..geometries.len()`).
+    ///
+    /// # Errors
+    /// Rejects invalid geometry indices, invalid morph buffers, or GPU texture allocation failures.
     #[allow(dead_code)]
     pub fn set_morph_targets(&mut self, geom_idx: usize, data: MorphTargetData) -> Result<()> {
         self.content.scene.set_morph_targets(geom_idx, data)?;
         let vert_count = self.content.scene.geometries[geom_idx].vertices.len();
+        let new_to_old = self.content.skins.new_to_old(geom_idx);
         let mdata = self
             .content
             .scene
@@ -5930,28 +6246,38 @@ impl WebGl2Renderer {
             &self.gl,
             vert_count,
             mdata,
+            new_to_old,
             self.max_texture_size,
             &mut self.state,
         )?;
-        let sum_abs: f32 = gpu_morph.weights.iter().map(|w| w.abs()).sum();
-        let max_r = gpu_morph.max_delta_radius;
         if self.content.morphs.len() <= geom_idx {
             self.content
                 .morphs
                 .resize_with(self.content.scene.geometries.len(), || None);
         }
+        if let Some(proj) = self.content.skins.projected_geoms.get_mut(geom_idx) {
+            *proj = false;
+        }
+        let base_b = if let Some(stream) = self
+            .content
+            .skins
+            .streams
+            .get(geom_idx)
+            .and_then(Option::as_ref)
+        {
+            animated_bounds(
+                &stream.extents,
+                self.content.skins.palette_matrices(stream.source),
+            )
+        } else {
+            self.content.scene.geometries[geom_idx].bounds()
+        };
+        let inflated = inflate_bound_for_morph(base_b, Some(&gpu_morph));
         if let Some(old) = self.content.morphs[geom_idx].replace(gpu_morph) {
             self.state.unbind_texture_tag(&self.gl, old.tex_tag);
             old.destroy(&self.gl);
         }
-        let base_b = self.content.scene.geometries[geom_idx].bounds();
-        self.content.plan.update_bound(
-            geom_idx,
-            Bounds {
-                center: base_b.center,
-                half: base_b.half + Vec3::splat(sum_abs * max_r),
-            },
-        );
+        self.content.plan.update_bound(geom_idx, inflated);
         let in_mega = self.content.mega_batches.iter().any(|mb| {
             mb.instances
                 .iter()
@@ -6442,7 +6768,7 @@ impl WebGl2Renderer {
             bmp.close();
         }
         let mut replacement = built?;
-        let skins = match GlSkins::new(
+        let mut skins = match GlSkins::new(
             &self.gl,
             &actors,
             &mut replacement.meshes,
@@ -6457,6 +6783,43 @@ impl WebGl2Renderer {
                 return Err(err);
             }
         };
+        for geom_idx in 0..replacement.scene.geometries.len() {
+            if let Some(map) = skins.new_to_old(geom_idx)
+                && let Some(mdata) = replacement.scene.morph_targets_for(geom_idx)
+            {
+                let vert_count = replacement.scene.geometries[geom_idx].vertices.len();
+                match GlMorphTarget::new(
+                    &self.gl,
+                    vert_count,
+                    mdata,
+                    Some(map),
+                    self.max_texture_size,
+                    &mut self.state,
+                ) {
+                    Ok(reordered_morph) => {
+                        if let Some(old) = replacement.morphs[geom_idx].replace(reordered_morph) {
+                            self.state.unbind_texture_tag(&self.gl, old.tex_tag);
+                            old.destroy(&self.gl);
+                        }
+                    }
+                    Err(err) => {
+                        skins.destroy(&self.gl);
+                        replacement.destroy(&self.gl);
+                        return Err(err);
+                    }
+                }
+            }
+            if replacement.morphs[geom_idx].is_some()
+                && let Some(stream) = skins.streams.get(geom_idx).and_then(Option::as_ref)
+            {
+                let base = animated_bounds(&stream.extents, skins.palette_matrices(stream.source));
+                let inflated = inflate_bound_for_morph(base, replacement.morphs[geom_idx].as_ref());
+                replacement.plan.update_bound(geom_idx, inflated);
+                if let Some(proj) = skins.projected_geoms.get_mut(geom_idx) {
+                    *proj = false;
+                }
+            }
+        }
         replacement.actors = actors;
         replacement.skins = skins;
         let old = std::mem::replace(&mut self.content, replacement);
@@ -6482,6 +6845,15 @@ impl WebGl2Renderer {
             .get_mut(id)
             .context("unknown actor")?
             .place(&mut c.scene, root)?;
+        let placement = c.actors[id].placement();
+        for sidecar in &c.skins.sidecars {
+            if sidecar.actor == id
+                && sidecar.follow_actor
+                && let Some(inst) = c.scene.instances.get_mut(sidecar.instance_idx)
+            {
+                inst.transform = placement;
+            }
+        }
         c.plan.refresh_bounds_fast(&c.scene);
         c.models_vbo_synced_world = false;
         c.previous = None;
@@ -6498,7 +6870,10 @@ impl WebGl2Renderer {
             return Ok(());
         }
         actor.pose(&mut c.scene, rotations)?;
+        c.skins
+            .refresh_sidecars_for_actor(&c.actors[id], id, &c.morphs, &mut c.plan);
         c.previous = None;
+        let actor = &c.actors[id];
         let offset = actor.geometry.start;
         for local_geom in actor
             .rig
@@ -6517,7 +6892,9 @@ impl WebGl2Renderer {
                 );
             }
             c.meshes[index].has_normals = all_have_normals(&mesh_data.vertices);
-            c.plan.update_bound(index, mesh_data.bounds());
+            let morph = c.morphs.get(index).and_then(Option::as_ref);
+            c.plan
+                .update_bound(index, inflate_bound_for_morph(mesh_data.bounds(), morph));
         }
         Ok(())
     }
@@ -6568,21 +6945,15 @@ impl WebGl2Renderer {
         c.models_vbo_synced_world = false;
         for (actor_id, actor) in c.actors.iter().enumerate() {
             c.skins
-                .refresh_bounds_for_actor(actor, actor_id, &mut c.plan);
+                .refresh_bounds_for_actor(actor, actor_id, &c.morphs, &mut c.plan);
         }
+        c.skins
+            .refresh_sidecar_and_standalone_bounds(&c.morphs, &mut c.plan);
         for (geom_idx, morph) in c.morphs.iter().enumerate() {
-            if let Some(m) = morph {
-                let sum_abs: f32 = m.weights.iter().map(|w| w.abs()).sum();
-                if sum_abs > 1e-6 && m.max_delta_radius > 0.0 {
-                    let base_b = c.scene.geometries[geom_idx].bounds();
-                    c.plan.update_bound(
-                        geom_idx,
-                        Bounds {
-                            center: base_b.center,
-                            half: base_b.half + Vec3::splat(sum_abs * m.max_delta_radius),
-                        },
-                    );
-                }
+            if morph.is_some() && c.skins.streams.get(geom_idx).is_none_or(Option::is_none) {
+                let base_b = c.scene.geometries[geom_idx].bounds();
+                c.plan
+                    .update_bound(geom_idx, inflate_bound_for_morph(base_b, morph.as_ref()));
             }
         }
         c.rebuild_mega_batches(&self.gl, self.max_texture_size, &mut self.state)?;
@@ -6798,6 +7169,9 @@ impl WebGl2Renderer {
     }
 
     /// Update GPU morph target weights for `geom_idx` in O(1) without vertex buffer re-upload.
+    ///
+    /// # Errors
+    /// Rejects non-finite weights or geometries without GPU morph targets.
     #[allow(dead_code)]
     pub fn set_geometry_morph_weights(&mut self, geom_idx: usize, weights: &[f32]) -> Result<()> {
         ensure!(
@@ -6811,19 +7185,23 @@ impl WebGl2Renderer {
         let morph = self.content.morphs[geom_idx]
             .as_mut()
             .expect("GPU morph target initialized");
-        morph.weights.fill(0.0);
-        let copy_n = weights.len().min(MAX_MORPH_TARGETS);
-        morph.weights[..copy_n].copy_from_slice(&weights[..copy_n]);
-        let sum_abs: f32 = morph.weights.iter().map(|w| w.abs()).sum();
-        let max_r = morph.max_delta_radius;
-        let base_b = self.content.scene.geometries[geom_idx].bounds();
-        self.content.plan.update_bound(
-            geom_idx,
-            Bounds {
-                center: base_b.center,
-                half: base_b.half + Vec3::splat(sum_abs * max_r),
-            },
-        );
+        morph.set_weights(weights);
+        let base_b = if let Some(stream) = self
+            .content
+            .skins
+            .streams
+            .get(geom_idx)
+            .and_then(Option::as_ref)
+        {
+            animated_bounds(
+                &stream.extents,
+                self.content.skins.palette_matrices(stream.source),
+            )
+        } else {
+            self.content.scene.geometries[geom_idx].bounds()
+        };
+        let inflated = inflate_bound_for_morph(base_b, self.content.morphs[geom_idx].as_ref());
+        self.content.plan.update_bound(geom_idx, inflated);
         self.content.previous = None;
         Ok(())
     }
@@ -6836,7 +7214,11 @@ impl WebGl2Renderer {
         let actor = c.actors.get_mut(id).context("unknown actor")?;
         let touched = actor.set_morph_weights(&mut c.scene, weights)?;
         for geom in touched {
-            self.upload_geometry_after_cpu_edit(geom)?;
+            if self.content.morphs.get(geom).is_some_and(Option::is_some) {
+                self.set_geometry_morph_weights(geom, weights)?;
+            } else {
+                self.upload_geometry_after_cpu_edit(geom)?;
+            }
         }
         Ok(())
     }
@@ -6919,6 +7301,675 @@ impl WebGl2Renderer {
         Ok(())
     }
 
+    fn clear_mega_batches(&mut self) {
+        let c = &mut self.content;
+        if !c.mega_batches.is_empty() || c.plan.has_mega_groups() {
+            self.state.unbind_vao(&self.gl);
+            for old in c.mega_batches.drain(..) {
+                self.state.unbind_texture_tag(&self.gl, old.mat_tex_tag);
+                old.destroy(&self.gl);
+            }
+            c.instance_mega_map.clear();
+            if c.plan.has_mega_groups() {
+                let exclude_all = vec![true; c.scene.geometries.len()];
+                c.plan.enable_mega_batching(&c.scene, &exclude_all, 4096);
+            }
+        }
+    }
+
+    /// Sub-upload a contiguous slice of vertices into `scene.geometries[geom_idx]` starting at
+    /// `vertex_offset` in O(1) without reallocating GPU buffers or disturbing skinning streams.
+    ///
+    /// # Errors
+    /// Rejects out-of-range geometry indices, invalid float layout, out-of-bounds vertex ranges,
+    /// non-finite values, or GPU buffer allocation failures.
+    #[allow(dead_code)]
+    pub fn update_geometry_vertices(
+        &mut self,
+        geom_idx: usize,
+        values: &[f32],
+        vertex_offset: usize,
+    ) -> Result<()> {
+        let new_bounds =
+            self.content
+                .scene
+                .update_geometry_vertices(geom_idx, values, vertex_offset)?;
+        let in_mega = self.content.mega_batches.iter().any(|mb| {
+            mb.instances
+                .iter()
+                .any(|&i| self.content.scene.instances[i].geometry == geom_idx)
+        });
+        if in_mega {
+            self.clear_mega_batches();
+        }
+        let c = &mut self.content;
+        let geometry = &c.scene.geometries[geom_idx];
+        let mesh = &mut c.meshes[geom_idx];
+        mesh.white = all_white(&geometry.vertices);
+        mesh.has_normals = all_have_normals(&geometry.vertices);
+        if !mesh.white
+            && let Some(slot) = c.skins.projected_geoms.get_mut(geom_idx)
+        {
+            *slot = false;
+        }
+        if mesh.vbo.is_some() {
+            if mesh.reordered {
+                self.state.unbind_vao(&self.gl);
+                mesh.drop_vaos(&self.gl);
+                let vbo = mesh.vbo.as_ref().expect("mesh vbo initialized");
+                self.gl.bind_buffer(GL::ARRAY_BUFFER, Some(vbo));
+                self.gl.buffer_sub_data_with_i32_and_u8_array(
+                    GL::ARRAY_BUFFER,
+                    0,
+                    bytemuck::cast_slice(&geometry.vertices),
+                );
+                let ibo = if let Some(existing) = mesh.solid_ibo.take() {
+                    existing
+                } else {
+                    self.gl
+                        .create_buffer()
+                        .context("failed to allocate solid index buffer")?
+                };
+                mesh.index_type =
+                    upload_index_data(&self.gl, &ibo, &geometry.indices, geometry.vertices.len());
+                mesh.solid_ibo = Some(ibo);
+                if let Some(wire) = mesh.wire_ibo.take() {
+                    self.gl.delete_buffer(Some(&wire));
+                }
+                if let Some(attrs) = c.scene.geometry_custom_attrs.get(geom_idx) {
+                    for (slot, attr) in attrs.iter().take(MAX_CUSTOM_VERTEX_ATTRS).enumerate() {
+                        if let Some(buf) = &mesh.custom_attr_vbos[slot] {
+                            self.gl.bind_buffer(GL::ARRAY_BUFFER, Some(buf));
+                            self.gl.buffer_sub_data_with_i32_and_u8_array(
+                                GL::ARRAY_BUFFER,
+                                0,
+                                bytemuck::cast_slice(&attr.data),
+                            );
+                        }
+                    }
+                }
+                mesh.reordered = false;
+            } else if !values.is_empty() {
+                let byte_offset = usize_i32(
+                    vertex_offset
+                        .checked_mul(size_of::<Vertex>())
+                        .context("vertex byte offset overflow")?,
+                );
+                let vbo = mesh.vbo.as_ref().expect("mesh vbo initialized");
+                self.gl.bind_buffer(GL::ARRAY_BUFFER, Some(vbo));
+                self.gl.buffer_sub_data_with_i32_and_u8_array(
+                    GL::ARRAY_BUFFER,
+                    byte_offset,
+                    bytemuck::cast_slice(values),
+                );
+            }
+        }
+        let morph = c.morphs.get(geom_idx).and_then(Option::as_ref);
+        c.plan
+            .update_bound(geom_idx, inflate_bound_for_morph(new_bounds, morph));
+        c.previous = None;
+        Ok(())
+    }
+
+    /// Execute a batch of live O(1) structural [`SceneMutation`] operations without reloading
+    /// the scene or disturbing unrelated resident buffers and skins.
+    ///
+    /// # Errors
+    /// Rejects invalid materials, geometries, transforms, instance references, or GPU allocation
+    /// failures.
+    #[allow(dead_code, clippy::too_many_lines)]
+    pub fn mutate_scene(&mut self, ops: Vec<SceneMutation>) -> Result<MutationReceipt> {
+        let mut receipt = MutationReceipt::default();
+        if ops.is_empty() {
+            return Ok(receipt);
+        }
+        self.content
+            .plan
+            .sync_single_models_to_scene(&mut self.content.scene);
+        for op in ops {
+            match op {
+                SceneMutation::AddMaterial { material } => {
+                    material.validate(self.content.scene.textures.len())?;
+                    let c = &mut self.content;
+                    let gl_mat = c.surfaces.build_material(
+                        &self.gl,
+                        &c.scene,
+                        &material,
+                        &[],
+                        &mut self.state,
+                    )?;
+                    let mat_id = c.scene.materials.len();
+                    c.scene.materials.push(*material);
+                    c.surfaces.materials.push(gl_mat);
+                    receipt.material_ids.push(mat_id);
+                }
+                SceneMutation::AddGeometry { vertices, indices } => {
+                    let verts_slice: &[Vertex] = bytemuck::try_cast_slice(&vertices)
+                        .map_err(|_| anyhow!("invalid vertex layout"))?;
+                    ensure!(
+                        !verts_slice.is_empty() && verts_slice.len() <= 2_000_000,
+                        "invalid vertex count"
+                    );
+                    ensure!(vertices.iter().all(|v| v.is_finite()), "non-finite vertex");
+                    ensure!(
+                        !indices.is_empty()
+                            && indices.len() <= 9_000_000
+                            && indices.len().is_multiple_of(3),
+                        "invalid triangle count"
+                    );
+                    ensure!(
+                        indices.iter().all(|&i| (i as usize) < verts_slice.len()),
+                        "index outside geometry"
+                    );
+                    let geometry = Geometry {
+                        vertices: verts_slice.to_vec(),
+                        indices,
+                    };
+                    let bounds = geometry.bounds();
+                    let mesh = GlMesh::new(&self.gl, &geometry, None, true, &mut self.state)?;
+                    let c = &mut self.content;
+                    let geom_id = c.scene.geometries.len();
+                    c.scene.geometries.push(geometry);
+                    c.meshes.push(mesh);
+                    c.morphs.resize_with(geom_id + 1, || None);
+                    c.skins.ensure_geometry_len(geom_id + 1);
+                    c.plan.push_geometry_bound(bounds);
+                    receipt.geometry_ids.push(geom_id);
+                }
+                SceneMutation::AddInstance {
+                    geometry,
+                    material,
+                    transform,
+                    state,
+                } => {
+                    ensure!(
+                        self.content.scene.instances.len() < 1_000_000,
+                        "too many instances"
+                    );
+                    ensure!(
+                        geometry < self.content.scene.geometries.len()
+                            && material < self.content.scene.materials.len(),
+                        "invalid instance reference"
+                    );
+                    let mat = Mat4::from_cols_array(&transform);
+                    ensure!(affine(mat), "singular or invalid transform");
+                    self.clear_mega_batches();
+                    let c = &mut self.content;
+                    let inst_id = c.scene.instances.len();
+                    c.scene.instances.push(Instance {
+                        geometry,
+                        material,
+                        transform: mat,
+                    });
+                    if let Some(inst_state) = state {
+                        c.scene.set_instance_state(inst_id, inst_state)?;
+                    } else if !c.scene.instance_states.is_empty() {
+                        c.scene
+                            .instance_states
+                            .resize(c.scene.instances.len(), InstanceState::default());
+                    }
+                    c.plan.add_instance(&c.scene, inst_id);
+                    if c.skins.streams.get(geometry).is_some_and(Option::is_some) {
+                        c.skins.independent = true;
+                        if let Some(slot) = c.skins.projected_geoms.get_mut(geometry) {
+                            *slot = false;
+                        }
+                    }
+                    c.models_vbo_synced_world = false;
+                    receipt.instance_ids.push(inst_id);
+                }
+                SceneMutation::RemoveInstance { index } => {
+                    ensure!(
+                        index < self.content.scene.instances.len(),
+                        "unknown instance index"
+                    );
+                    self.clear_mega_batches();
+                    let mut cur = self.content.scene.instance_state(index);
+                    cur.visible = false;
+                    self.content.scene.set_instance_state(index, cur)?;
+                    self.content.plan.disable_fast_paths();
+                    self.content.models_vbo_synced_world = false;
+                }
+                SceneMutation::SetInstanceMaterial { index, material } => {
+                    ensure!(
+                        index < self.content.scene.instances.len(),
+                        "unknown instance index"
+                    );
+                    ensure!(
+                        material < self.content.scene.materials.len(),
+                        "material out of range"
+                    );
+                    self.clear_mega_batches();
+                    self.content.scene.instances[index].material = material;
+                    self.content
+                        .plan
+                        .reclassify_instance(&self.content.scene, index);
+                    self.content.models_vbo_synced_world = false;
+                }
+                SceneMutation::SetInstanceVisible { index, visible } => {
+                    ensure!(
+                        index < self.content.scene.instances.len(),
+                        "unknown instance index"
+                    );
+                    self.clear_mega_batches();
+                    let mut cur = self.content.scene.instance_state(index);
+                    cur.visible = visible;
+                    self.content.scene.set_instance_state(index, cur)?;
+                    self.content.plan.disable_fast_paths();
+                    self.content.models_vbo_synced_world = false;
+                }
+                SceneMutation::SetInstanceState { index, state } => {
+                    ensure!(
+                        index < self.content.scene.instances.len(),
+                        "unknown instance index"
+                    );
+                    let old = self.content.scene.instance_state(index);
+                    self.clear_mega_batches();
+                    self.content.scene.set_instance_state(index, state)?;
+                    if old.render_order == state.render_order {
+                        self.content.plan.disable_fast_paths();
+                    } else {
+                        self.content
+                            .plan
+                            .reclassify_instance(&self.content.scene, index);
+                    }
+                    self.content.models_vbo_synced_world = false;
+                }
+                SceneMutation::SetInstanceRangeVisible {
+                    start,
+                    count,
+                    active_count,
+                } => {
+                    self.content
+                        .scene
+                        .set_instance_range_visible(start, count, active_count)?;
+                    self.clear_mega_batches();
+                    self.content.plan.disable_fast_paths();
+                    self.content.models_vbo_synced_world = false;
+                }
+            }
+        }
+        self.content.previous = None;
+        Ok(receipt)
+    }
+
+    /// Attach a runtime GPU-skinned mesh onto either an existing actor skeleton
+    /// (`spec.actor_id: Some(..)`) or a standalone live bone palette (`spec.actor_id: None`,
+    /// updated via [`Self::set_skin_matrices`]).
+    ///
+    /// # Errors
+    /// Rejects invalid geometry/skin buffers, out-of-range material/actor/node/joint indices,
+    /// non-affine transforms, or GPU buffer allocation failures.
+    #[allow(dead_code, clippy::too_many_lines)]
+    pub fn attach_skinned_mesh(
+        &mut self,
+        spec: SidecarSkinSpec,
+        vertices: &[f32],
+        indices: &[u32],
+        joints: &[u16],
+        weights: &[f32],
+    ) -> Result<SidecarSkinReceipt> {
+        let SidecarSkinSpec {
+            material,
+            actor_id,
+            skin_id,
+            joint_nodes,
+            inverse_bind_matrices,
+            joint_count,
+            transform,
+            state,
+        } = spec;
+
+        let verts: &[Vertex] =
+            bytemuck::try_cast_slice(vertices).map_err(|_| anyhow!("invalid vertex layout"))?;
+        ensure!(
+            !verts.is_empty() && verts.len() <= 2_000_000,
+            "invalid vertex count"
+        );
+        ensure!(vertices.iter().all(|v| v.is_finite()), "non-finite vertex");
+        ensure!(
+            !indices.is_empty() && indices.len() <= 9_000_000 && indices.len().is_multiple_of(3),
+            "invalid triangle count"
+        );
+        ensure!(
+            indices.iter().all(|&i| (i as usize) < verts.len()),
+            "index outside geometry"
+        );
+        let expected_jv = verts
+            .len()
+            .checked_mul(4)
+            .context("skin attribute length overflow")?;
+        ensure!(
+            joints.len() == expected_jv,
+            "joints length must be 4 * vertex_count"
+        );
+        ensure!(
+            weights.len() == expected_jv,
+            "weights length must be 4 * vertex_count"
+        );
+        ensure!(
+            weights.iter().all(|&w| w.is_finite() && w >= 0.0),
+            "invalid skin weight"
+        );
+        ensure!(
+            material < self.content.scene.materials.len(),
+            "material out of range"
+        );
+        ensure!(
+            self.content.scene.instances.len() < 1_000_000,
+            "too many instances"
+        );
+        let explicit_transform = if let Some(raw) = transform {
+            let m = Mat4::from_cols_array(&raw);
+            ensure!(affine(m), "singular or invalid transform");
+            Some(m)
+        } else {
+            None
+        };
+
+        let sidecar_binds: Option<(usize, Vec<(usize, Mat4)>)> = if let Some(aid) = actor_id {
+            let actor = self.content.actors.get(aid).context("unknown actor")?;
+            let rig = actor.rig.as_ref().context("actor has no rig")?;
+            let binds = if joint_nodes.is_empty() {
+                let src_skin = skin_id.unwrap_or(0);
+                ensure!(src_skin < rig.skin_count(), "actor skin_id out of range");
+                let mut out = Vec::new();
+                while let Some(pair) = rig.skin_joint_bind(src_skin, out.len()) {
+                    out.push(pair);
+                }
+                ensure!(!out.is_empty(), "actor skin has no joints");
+                if !inverse_bind_matrices.is_empty() {
+                    let parsed = parse_inv_bind_matrices(&inverse_bind_matrices, out.len())?;
+                    for (pair, inv) in out.iter_mut().zip(parsed) {
+                        pair.1 = inv;
+                    }
+                }
+                out
+            } else {
+                ensure!(
+                    (1..=Rig::GPU_MAX_JOINTS).contains(&joint_nodes.len()),
+                    "sidecar joint_nodes count must be in 1..={}",
+                    Rig::GPU_MAX_JOINTS
+                );
+                let node_count = rig.node_count();
+                for &node_idx in &joint_nodes {
+                    ensure!(
+                        node_idx < node_count && rig.committed_world(node_idx).is_some(),
+                        "sidecar joint node out of range"
+                    );
+                }
+                let inv_binds = if inverse_bind_matrices.is_empty() {
+                    vec![Mat4::IDENTITY; joint_nodes.len()]
+                } else {
+                    parse_inv_bind_matrices(&inverse_bind_matrices, joint_nodes.len())?
+                };
+                joint_nodes.into_iter().zip(inv_binds).collect()
+            };
+            Some((aid, binds))
+        } else {
+            None
+        };
+
+        let mut influences = Vec::with_capacity(verts.len());
+        for (j, w) in joints.chunks_exact(4).zip(weights.chunks_exact(4)) {
+            let sum = w[0] + w[1] + w[2] + w[3];
+            ensure!(sum.is_finite(), "skin weight sum overflow");
+            influences.push(crate::motion::Influence {
+                joints: [j[0], j[1], j[2], j[3]],
+                weights: [w[0], w[1], w[2], w[3]],
+            });
+        }
+
+        let (sidecar_binds, palette_len, remap) = if let Some((aid, full_binds)) = sidecar_binds {
+            let max_joint = full_binds.len();
+            ensure!(
+                joints.iter().all(|&j| usize::from(j) < max_joint),
+                "joint index outside sidecar skin palette"
+            );
+            let (compact_binds, remap) = compact_sidecar_binds(full_binds, &influences)?;
+            let len = compact_binds.len();
+            (Some((aid, compact_binds)), len, remap)
+        } else {
+            let jc = joint_count.context("standalone skin requires joint_count")?;
+            ensure!(
+                (1..=Rig::GPU_MAX_JOINTS).contains(&jc),
+                "standalone skin joint_count must be in 1..={}",
+                Rig::GPU_MAX_JOINTS
+            );
+            ensure!(
+                joints.iter().all(|&j| usize::from(j) < jc),
+                "joint index outside standalone skin palette"
+            );
+            let remap: Vec<u8> = (0..jc)
+                .map(|i| u8::try_from(i).expect("validated joint count fits in u8"))
+                .collect();
+            (None, jc, remap)
+        };
+
+        let mut packed_verts = Vec::with_capacity(verts.len());
+        let mut max_bones = 1u8;
+        for (vert, inf) in verts.iter().zip(&influences) {
+            let (packed, active) = pack_skin_vertex(vert, inf, &remap);
+            max_bones = max_bones.max(active);
+            packed_verts.push(packed);
+        }
+
+        let geometry = Geometry {
+            vertices: verts.to_vec(),
+            indices: indices.to_vec(),
+        };
+        let base_bounds = geometry.bounds();
+        let mut extents = joint_bounds_compact(verts, &influences, &remap, palette_len);
+        if extents.is_empty() {
+            extents.push((0, base_bounds));
+        }
+
+        self.state.unbind_vao(&self.gl);
+        let packed_vbo = create_buffer_data(
+            &self.gl,
+            GL::ARRAY_BUFFER,
+            bytemuck::cast_slice(&packed_verts),
+            GL::STATIC_DRAW,
+        )?;
+        let palette = match GlSkinPalette::new_with_count(&self.gl, palette_len, &mut self.state) {
+            Ok(pal) => pal,
+            Err(err) => {
+                self.gl.delete_buffer(Some(&packed_vbo));
+                return Err(err);
+            }
+        };
+        let mesh = match GlMesh::new(&self.gl, &geometry, None, true, &mut self.state) {
+            Ok(m) => m,
+            Err(err) => {
+                palette.destroy(&self.gl);
+                self.gl.delete_buffer(Some(&packed_vbo));
+                return Err(err);
+            }
+        };
+
+        self.content
+            .plan
+            .sync_single_models_to_scene(&mut self.content.scene);
+        self.clear_mega_batches();
+        let c = &mut self.content;
+
+        let geom_id = c.scene.geometries.len();
+        c.scene.geometries.push(geometry);
+        c.meshes.push(mesh);
+        c.morphs.resize_with(geom_id + 1, || None);
+        c.skins.ensure_geometry_len(geom_id + 1);
+        c.plan.push_geometry_bound(base_bounds);
+
+        let (inst_transform, follow_actor) = match (explicit_transform, &sidecar_binds) {
+            (Some(m), _) => (m, false),
+            (None, Some((aid, _))) => (c.actors[*aid].placement(), true),
+            (None, None) => (Mat4::IDENTITY, false),
+        };
+        let inst_id = c.scene.instances.len();
+        c.scene.instances.push(Instance {
+            geometry: geom_id,
+            material,
+            transform: inst_transform,
+        });
+        if let Some(inst_state) = state {
+            c.scene.set_instance_state(inst_id, inst_state)?;
+        } else if !c.scene.instance_states.is_empty() {
+            c.scene
+                .instance_states
+                .resize(c.scene.instances.len(), InstanceState::default());
+        }
+        c.plan.add_instance(&c.scene, inst_id);
+        c.models_vbo_synced_world = false;
+
+        let receipt_skin_id = if let Some((aid, binds)) = sidecar_binds {
+            Self::flush_actor_pose(c, aid);
+            let mut sidecar = GlSidecarSkin {
+                actor: aid,
+                geom_idx: geom_id,
+                instance_idx: inst_id,
+                follow_actor,
+                binds,
+                packed_vbo,
+                palette,
+            };
+            sidecar.refresh_from_actor(&c.actors[aid]);
+            let anim_bounds = animated_bounds(&extents, &sidecar.palette.skin_matrices);
+            c.plan.update_bound(geom_id, anim_bounds);
+            let sidecar_idx = c.skins.sidecars.len();
+            c.skins.bytes += palette_len * size_of::<Mat4>();
+            c.skins.sidecars.push(sidecar);
+            c.skins.streams[geom_id] = Some(GlSkinStream {
+                source: GlSkinSource::Sidecar {
+                    actor: aid,
+                    sidecar: sidecar_idx,
+                },
+                local_geom: None,
+                start_byte_offset: 0,
+                vert_byte_offset: 0,
+                max_bones,
+                extents,
+                opt_indices: Vec::new(),
+                new_to_old: None,
+            });
+            None
+        } else {
+            let standalone_id = c.skins.standalone.len();
+            c.skins.bytes += palette_len * size_of::<Mat4>();
+            c.skins.standalone.push(StandaloneGlSkin {
+                geom_idx: geom_id,
+                packed_vbo,
+                palette,
+            });
+            c.skins.streams[geom_id] = Some(GlSkinStream {
+                source: GlSkinSource::Standalone {
+                    skin_id: standalone_id,
+                },
+                local_geom: None,
+                start_byte_offset: 0,
+                vert_byte_offset: 0,
+                max_bones,
+                extents,
+                opt_indices: Vec::new(),
+                new_to_old: None,
+            });
+            Some(standalone_id)
+        };
+
+        c.previous = None;
+        Ok(SidecarSkinReceipt {
+            geometry_id: geom_id,
+            instance_id: inst_id,
+            skin_id: receipt_skin_id,
+        })
+    }
+
+    /// Update the live bone matrix palette for a standalone GPU skin created by
+    /// [`Self::attach_skinned_mesh`] (`actor_id: None`).
+    ///
+    /// # Errors
+    /// Rejects unknown standalone skin IDs, mismatched matrix lengths, or non-finite values.
+    #[allow(dead_code)]
+    pub fn set_skin_matrices(&mut self, skin_id: usize, matrices: &[f32]) -> Result<()> {
+        let c = &mut self.content;
+        let geom_idx = {
+            let skin = c
+                .skins
+                .standalone
+                .get_mut(skin_id)
+                .context("unknown standalone skin")?;
+            let count = skin.palette.skin_matrices.len();
+            ensure!(matrices.len() == count * 16, "invalid skin matrix count");
+            ensure!(
+                matrices.iter().all(|v| v.is_finite()),
+                "non-finite skin matrix"
+            );
+            let raw_mats: &[[f32; 16]] = bytemuck::cast_slice(matrices);
+            for (dst, raw) in skin.palette.skin_matrices.iter_mut().zip(raw_mats) {
+                *dst = Mat4::from_cols_array(raw);
+            }
+            skin.palette.skin_dirty = true;
+            skin.palette.bone_tex_contents = BoneTexContents::Empty;
+            skin.geom_idx
+        };
+        if let Some(stream) = c.skins.streams.get(geom_idx).and_then(Option::as_ref) {
+            let mats = &c.skins.standalone[skin_id].palette.skin_matrices;
+            let base = animated_bounds(&stream.extents, mats);
+            let morph = c.morphs.get(geom_idx).and_then(Option::as_ref);
+            c.plan
+                .update_bound(geom_idx, inflate_bound_for_morph(base, morph));
+        }
+        c.previous = None;
+        Ok(())
+    }
+
+    /// Advance `VRM` spring-bone physics chains on `actors[actor_id]` by `dt` seconds and refresh
+    /// actor and sidecar GPU skin palettes when bones move.
+    ///
+    /// # Errors
+    /// Rejects unknown actor indices, invalid time steps, or spring-bone evaluation errors.
+    #[allow(dead_code)]
+    pub fn step_spring_bones(&mut self, actor_id: usize, dt: f32) -> Result<bool> {
+        let c = &mut self.content;
+        ensure!(actor_id < c.actors.len(), "unknown actor");
+        c.plan.sync_single_models_to_scene(&mut c.scene);
+        Self::flush_actor_pose(c, actor_id);
+        let moved = c.actors[actor_id].step_spring_bones(&mut c.scene, dt)?;
+        if moved {
+            let actor = &c.actors[actor_id];
+            if let Some(Some(actor_skin)) = c.skins.actors.get_mut(actor_id) {
+                for palette in &mut actor_skin.palettes {
+                    actor.write_skin_palette(&palette.entries, &mut palette.skin_matrices);
+                    palette.skin_dirty = true;
+                    palette.bone_tex_contents = BoneTexContents::Empty;
+                }
+                c.skins
+                    .refresh_bounds_for_actor(actor, actor_id, &c.morphs, &mut c.plan);
+            } else if let Some(rig) = actor.rig.as_ref() {
+                let offset = actor.geometry.start;
+                for local_geom in rig.skinned_geometries() {
+                    let index = local_geom + offset;
+                    let mesh_data = &c.scene.geometries[index];
+                    if let Some(vbo) = &c.meshes[index].vbo {
+                        self.gl.bind_buffer(GL::ARRAY_BUFFER, Some(vbo));
+                        self.gl.buffer_sub_data_with_i32_and_u8_array(
+                            GL::ARRAY_BUFFER,
+                            0,
+                            bytemuck::cast_slice(&mesh_data.vertices),
+                        );
+                    }
+                    c.meshes[index].has_normals = all_have_normals(&mesh_data.vertices);
+                    let morph = c.morphs.get(index).and_then(Option::as_ref);
+                    c.plan
+                        .update_bound(index, inflate_bound_for_morph(mesh_data.bounds(), morph));
+                }
+            }
+            c.skins
+                .refresh_sidecars_for_actor(actor, actor_id, &c.morphs, &mut c.plan);
+            c.previous = None;
+        }
+        Ok(moved)
+    }
+
     #[allow(dead_code, clippy::cast_precision_loss)]
     fn render_offscreen_view(
         &mut self,
@@ -6956,7 +8007,7 @@ impl WebGl2Renderer {
         c.plan.sync_single_models_to_scene(&mut c.scene);
         c.plan
             .collect_compact_mvp(&c.scene, wgpu_vp, gl_vp, eye, &[], true);
-        upload_instance_stream(&self.gl, c, false)?;
+        upload_instance_stream(&self.gl, c, false, &mut self.state)?;
         self.update_tile_grid_texture(wgpu_vp, eye)?;
         if self.content.plan.has_lit || self.content.scene.materials.iter().any(|m| !m.unlit) {
             self.ensure_shadow_targets()?;
@@ -7517,6 +8568,24 @@ impl WebGl2Renderer {
         Ok(())
     }
 
+    fn flush_actor_pose(c: &mut Resident, actor_id: usize) {
+        if let Some(actor) = c.actors.get_mut(actor_id)
+            && actor.flush_pose_gpu(&mut c.scene)
+        {
+            if let Some(Some(actor_skin)) = c.skins.actors.get_mut(actor_id) {
+                for palette in &mut actor_skin.palettes {
+                    actor.write_skin_palette(&palette.entries, &mut palette.skin_matrices);
+                    palette.skin_dirty = true;
+                    palette.bone_tex_contents = BoneTexContents::Empty;
+                }
+                c.skins
+                    .refresh_bounds_for_actor(actor, actor_id, &c.morphs, &mut c.plan);
+            }
+            c.skins
+                .refresh_sidecars_for_actor(actor, actor_id, &c.morphs, &mut c.plan);
+        }
+    }
+
     fn update_frame_state(
         &mut self,
         camera: Camera,
@@ -7525,18 +8594,8 @@ impl WebGl2Renderer {
         gl_vp: Mat4,
     ) -> Result<()> {
         let c = &mut self.content;
-        for (actor_id, actor) in c.actors.iter_mut().enumerate() {
-            if actor.flush_pose_gpu(&mut c.scene)
-                && let Some(Some(actor_skin)) = c.skins.actors.get_mut(actor_id)
-            {
-                for palette in &mut actor_skin.palettes {
-                    actor.write_skin_palette(&palette.entries, &mut palette.skin_matrices);
-                    palette.skin_dirty = true;
-                    palette.bone_tex_contents = BoneTexContents::Empty;
-                }
-                c.skins
-                    .refresh_bounds_for_actor(actor, actor_id, &mut c.plan);
-            }
+        for actor_id in 0..c.actors.len() {
+            Self::flush_actor_pose(c, actor_id);
         }
 
         let mut gl_frame = frame;
@@ -7587,8 +8646,23 @@ impl WebGl2Renderer {
                 false
             };
 
-        upload_instance_stream(&self.gl, c, direct_raw)?;
+        upload_instance_stream(&self.gl, c, direct_raw, &mut self.state)?;
         c.previous = Some(frame);
+        Ok(())
+    }
+
+    fn bind_skin_ubo_for_geom(&mut self, geom: usize) -> Result<()> {
+        if let Some(source) = self
+            .content
+            .skins
+            .streams
+            .get(geom)
+            .and_then(Option::as_ref)
+            .map(|s| s.source)
+        {
+            let palette = self.content.skins.palette_mut(source);
+            bind_skin_palette_ubo(&self.gl, palette, &mut self.state)?;
+        }
         Ok(())
     }
 
@@ -7597,16 +8671,19 @@ impl WebGl2Renderer {
             self.state
                 .bind_texture(&self.gl, UNIT_MORPH, morph.tex_tag, Some(&morph.tex));
             if let Some(prog) = self.programs[kind as usize].as_ref() {
-                if let Some(loc) = prog.morph_weights.as_ref() {
-                    self.gl.uniform1fv_with_f32_array(Some(loc), &morph.weights);
+                if let Some(loc) = prog.morph_pairs.as_ref() {
+                    self.gl.uniform4fv_with_f32_array(
+                        Some(loc),
+                        bytemuck::cast_slice(&morph.active_pairs),
+                    );
                 }
                 if let Some(loc) = prog.morph_info.as_ref() {
                     self.gl.uniform4i(
                         Some(loc),
                         morph.vert_count,
-                        morph.target_count,
+                        morph.active_count,
                         morph.has_normals,
-                        0,
+                        morph.stride(),
                     );
                 }
             }
@@ -7638,7 +8715,7 @@ impl WebGl2Renderer {
                 .streams
                 .get(geom)
                 .is_some_and(Option::is_some);
-            let morphed = !skinned && self.content.morphs.get(geom).is_some_and(Option::is_some);
+            let morphed = self.content.morphs.get(geom).is_some_and(Option::is_some);
             if let Some(slot) = custom_depth_slot {
                 self.draw_raw_shader(
                     slot,
@@ -7654,8 +8731,10 @@ impl WebGl2Renderer {
                 continue;
             }
             let program = match (skinned, morphed, alpha_cutout) {
-                (true, _, false) => ProgramKind::SkinShadowOpaque,
-                (true, _, true) => ProgramKind::SkinShadowAlpha,
+                (true, true, false) => ProgramKind::SkinMorphShadowOpaque,
+                (true, true, true) => ProgramKind::SkinMorphShadowAlpha,
+                (true, false, false) => ProgramKind::SkinShadowOpaque,
+                (true, false, true) => ProgramKind::SkinShadowAlpha,
                 (false, true, false) => ProgramKind::MorphShadowOpaque,
                 (false, true, true) => ProgramKind::MorphShadowAlpha,
                 (false, false, false) => ProgramKind::ShadowOpaque,
@@ -7677,21 +8756,8 @@ impl WebGl2Renderer {
                 self.state.bind_texture(&self.gl, UNIT_BASE, tag, Some(tex));
             }
 
-            if let Some(stream) = self
-                .content
-                .skins
-                .streams
-                .get(geom)
-                .and_then(Option::as_ref)
-            {
-                let actor_id = stream.actor;
-                let pal_idx = stream.palette;
-                bind_skin_ubo(
-                    &self.gl,
-                    &mut self.content.skins.actors[actor_id],
-                    pal_idx,
-                    &mut self.state,
-                )?;
+            if skinned {
+                self.bind_skin_ubo_for_geom(geom)?;
             }
 
             self.draw_non_projected_mesh(geom, range_start, instances, false, false)?;
@@ -7867,14 +8933,12 @@ impl WebGl2Renderer {
                     .streams
                     .get(geom)
                     .is_some_and(Option::is_some);
-                let morphed =
-                    !skinned && self.content.morphs.get(geom).is_some_and(Option::is_some);
-                let program = if skinned {
-                    ProgramKind::SkinPointShadow
-                } else if morphed {
-                    ProgramKind::MorphPointShadow
-                } else {
-                    ProgramKind::PointShadow
+                let morphed = self.content.morphs.get(geom).is_some_and(Option::is_some);
+                let program = match (skinned, morphed) {
+                    (true, true) => ProgramKind::SkinMorphPointShadow,
+                    (true, false) => ProgramKind::SkinPointShadow,
+                    (false, true) => ProgramKind::MorphPointShadow,
+                    (false, false) => ProgramKind::PointShadow,
                 };
                 use_program(&self.gl, &mut self.programs, &mut self.state, program)?;
                 if let Some(loc) = self.programs[program as usize]
@@ -7886,21 +8950,8 @@ impl WebGl2Renderer {
                 if morphed {
                     self.bind_morph_uniforms(geom, program);
                 }
-                if let Some(stream) = self
-                    .content
-                    .skins
-                    .streams
-                    .get(geom)
-                    .and_then(Option::as_ref)
-                {
-                    let actor_id = stream.actor;
-                    let pal_idx = stream.palette;
-                    bind_skin_ubo(
-                        &self.gl,
-                        &mut self.content.skins.actors[actor_id],
-                        pal_idx,
-                        &mut self.state,
-                    )?;
+                if skinned {
+                    self.bind_skin_ubo_for_geom(geom)?;
                 }
                 self.draw_non_projected_mesh(geom, range_start, instances, false, false)?;
             }
@@ -8871,14 +9922,11 @@ impl WebGl2Renderer {
         self.state.set_polygon_offset_params(&self.gl, poly_offset);
     }
 
-    fn upload_raw_skin_bone_tex(
+    fn upload_raw_skin_palette_bone_tex(
         gl: &GL,
-        actor_skin: &mut Option<GlActorSkin>,
-        pal_idx: usize,
+        palette: &mut GlSkinPalette,
         state: &mut GlState,
     ) -> Result<()> {
-        let skin = actor_skin.as_mut().expect("mounted GPU actor");
-        let palette = &mut skin.palettes[pal_idx];
         state.bind_texture(
             gl,
             UNIT_RAW_BONES,
@@ -8886,7 +9934,7 @@ impl WebGl2Renderer {
             Some(&palette.bone_tex),
         );
         if palette.bone_tex_contents != BoneTexContents::RawSkin {
-            let count = palette.entries.len();
+            let count = palette.skin_matrices.len();
             palette
                 .bone_f32
                 .copy_from(bytemuck::cast_slice(&palette.skin_matrices));
@@ -8926,24 +9974,18 @@ impl WebGl2Renderer {
             use_morph,
             u_bone_tex_loc,
             u_morph_tex_loc,
-            u_morph_weights_loc,
+            u_morph_pairs_loc,
             u_morph_info_loc,
         ) = {
             let raw = self.raw_shaders[slot]
                 .as_mut()
                 .expect("raw shader slot active");
             let use_skin = skinned && raw.desc.supports_skinning;
-            let use_morph = morphed && !skinned && raw.desc.supports_morph;
-            if use_skin {
-                raw.ensure_skin_program(&self.gl, false, &mut self.state)?;
-            }
-            let prog = if use_skin {
-                raw.skin_prog
-                    .as_mut()
-                    .expect("raw skinned program initialized")
-            } else {
-                &mut raw.prog
-            };
+            let use_morph = morphed && raw.desc.supports_morph;
+            raw.ensure_variant(&self.gl, use_skin, use_morph, false, &mut self.state)?;
+            let prog = raw.variants[GlRawShader::variant_index(use_skin, use_morph)]
+                .as_mut()
+                .expect("raw shader variant initialized");
             prog.finalize_blocking(&self.gl, &raw.desc)?;
             let active = ActiveProgram::Raw(prog.tag);
             if self.state.program != Some(active) {
@@ -9057,33 +10099,23 @@ impl WebGl2Renderer {
                 use_morph,
                 prog.u_bone_tex.clone(),
                 prog.u_morph_tex.clone(),
-                prog.u_morph_weights.clone(),
+                prog.u_morph_pairs.clone(),
                 prog.u_morph_info.clone(),
             )
         };
 
         if use_skin
-            && let Some(stream) = self
+            && let Some(source) = self
                 .content
                 .skins
                 .streams
                 .get(geom)
                 .and_then(Option::as_ref)
+                .map(|s| s.source)
         {
-            let actor_id = stream.actor;
-            let pal_idx = stream.palette;
-            bind_skin_ubo(
-                &self.gl,
-                &mut self.content.skins.actors[actor_id],
-                pal_idx,
-                &mut self.state,
-            )?;
-            Self::upload_raw_skin_bone_tex(
-                &self.gl,
-                &mut self.content.skins.actors[actor_id],
-                pal_idx,
-                &mut self.state,
-            )?;
+            let palette = self.content.skins.palette_mut(source);
+            bind_skin_palette_ubo(&self.gl, palette, &mut self.state)?;
+            Self::upload_raw_skin_palette_bone_tex(&self.gl, palette, &mut self.state)?;
             if let Some(loc) = u_bone_tex_loc.as_ref() {
                 self.gl.uniform1i(Some(loc), gl_i32(UNIT_RAW_BONES));
             }
@@ -9094,16 +10126,19 @@ impl WebGl2Renderer {
             if let Some(loc) = u_morph_tex_loc.as_ref() {
                 self.gl.uniform1i(Some(loc), gl_i32(UNIT_MORPH));
             }
-            if let Some(loc) = u_morph_weights_loc.as_ref() {
-                self.gl.uniform1fv_with_f32_array(Some(loc), &morph.weights);
+            if let Some(loc) = u_morph_pairs_loc.as_ref() {
+                self.gl.uniform4fv_with_f32_array(
+                    Some(loc),
+                    bytemuck::cast_slice(&morph.active_pairs),
+                );
             }
             if let Some(loc) = u_morph_info_loc.as_ref() {
                 self.gl.uniform4i(
                     Some(loc),
                     morph.vert_count,
-                    morph.target_count,
+                    morph.active_count,
                     morph.has_normals,
-                    0,
+                    morph.stride(),
                 );
             }
         }
@@ -9133,7 +10168,7 @@ impl WebGl2Renderer {
             .streams
             .get(geom)
             .is_some_and(Option::is_some);
-        let morphed = !skinned && self.content.morphs.get(geom).is_some_and(Option::is_some);
+        let morphed = self.content.morphs.get(geom).is_some_and(Option::is_some);
 
         let raw_slot = if camera.wireframe || self.active_raw_shaders == 0 {
             None
@@ -9184,29 +10219,42 @@ impl WebGl2Renderer {
                 DrawChoice::new(ProgramKind::Lit, flags),
                 refraction_active,
             );
-            if let Some(stream) = self
-                .content
-                .skins
-                .streams
-                .get(geom)
-                .and_then(Option::as_ref)
-            {
-                let actor_id = stream.actor;
-                let pal_idx = stream.palette;
-                bind_skin_ubo(
-                    &self.gl,
-                    &mut self.content.skins.actors[actor_id],
-                    pal_idx,
-                    &mut self.state,
-                )?;
+            if skinned {
+                self.bind_skin_ubo_for_geom(geom)?;
             }
             return self.draw_non_projected_mesh(geom, range_start, instances, false, false);
         }
 
         if morphed && !camera.wireframe {
             let is_lit = camera.light == 3 || !self.content.scene.materials[mat_idx].unlit;
-            let (program, flags) = match (is_lit, wboit) {
-                (true, false) => (
+            let (program, flags) = match (skinned, is_lit, wboit) {
+                (true, true, false) => (
+                    ProgramKind::SkinMorphLit,
+                    DRAW_MAT_UBO
+                        | DRAW_BASE_TEX
+                        | DRAW_FULL_MAPS
+                        | DRAW_SHADOW_MAP
+                        | DRAW_ENV_REFRACT
+                        | DRAW_LIGHTS_TEX,
+                ),
+                (true, true, true) => (
+                    ProgramKind::SkinMorphWboit,
+                    DRAW_MAT_UBO
+                        | DRAW_BASE_TEX
+                        | DRAW_FULL_MAPS
+                        | DRAW_SHADOW_MAP
+                        | DRAW_ENV_REFRACT
+                        | DRAW_LIGHTS_TEX,
+                ),
+                (true, false, false) => (
+                    ProgramKind::SkinMorphColor,
+                    DRAW_MAT_UBO | DRAW_BASE_TEX | DRAW_FULL_MAPS,
+                ),
+                (true, false, true) => (
+                    ProgramKind::SkinMorphWboitColor,
+                    DRAW_MAT_UBO | DRAW_BASE_TEX | DRAW_FULL_MAPS,
+                ),
+                (false, true, false) => (
                     ProgramKind::MorphLit,
                     DRAW_MAT_UBO
                         | DRAW_BASE_TEX
@@ -9215,7 +10263,7 @@ impl WebGl2Renderer {
                         | DRAW_ENV_REFRACT
                         | DRAW_LIGHTS_TEX,
                 ),
-                (true, true) => (
+                (false, true, true) => (
                     ProgramKind::WboitMorphLit,
                     DRAW_MAT_UBO
                         | DRAW_BASE_TEX
@@ -9224,11 +10272,11 @@ impl WebGl2Renderer {
                         | DRAW_ENV_REFRACT
                         | DRAW_LIGHTS_TEX,
                 ),
-                (false, false) => (
+                (false, false, false) => (
                     ProgramKind::MorphColor,
                     DRAW_MAT_UBO | DRAW_BASE_TEX | DRAW_FULL_MAPS,
                 ),
-                (false, true) => (
+                (false, false, true) => (
                     ProgramKind::WboitMorphColor,
                     DRAW_MAT_UBO | DRAW_BASE_TEX | DRAW_FULL_MAPS,
                 ),
@@ -9237,6 +10285,9 @@ impl WebGl2Renderer {
             self.bind_morph_uniforms(geom, program);
             self.apply_material_pipeline_state(mat_idx, range_start, instances, front, wboit);
             self.bind_draw_resources(mat_idx, DrawChoice::new(program, flags), refraction_active);
+            if skinned {
+                self.bind_skin_ubo_for_geom(geom)?;
+            }
             return self.draw_non_projected_mesh(geom, range_start, instances, false, false);
         }
 
@@ -9273,21 +10324,8 @@ impl WebGl2Renderer {
             use_program(&self.gl, &mut self.programs, &mut self.state, program)?;
             self.apply_material_pipeline_state(mat_idx, range_start, instances, front, true);
             self.bind_draw_resources(mat_idx, DrawChoice::new(program, flags), refraction_active);
-            if let Some(stream) = self
-                .content
-                .skins
-                .streams
-                .get(geom)
-                .and_then(Option::as_ref)
-            {
-                let actor_id = stream.actor;
-                let pal_idx = stream.palette;
-                bind_skin_ubo(
-                    &self.gl,
-                    &mut self.content.skins.actors[actor_id],
-                    pal_idx,
-                    &mut self.state,
-                )?;
+            if skinned {
+                self.bind_skin_ubo_for_geom(geom)?;
             }
             return self.draw_non_projected_mesh(geom, range_start, instances, false, false);
         }
@@ -9349,19 +10387,14 @@ impl WebGl2Renderer {
             .get(geom)
             .and_then(Option::as_ref)
         {
-            let actor_id = stream.actor;
-            let pal_idx = stream.palette;
-            let start_byte = stream.start_byte_offset;
-            if choice.has(DRAW_PROJECTED) {
+            if choice.has(DRAW_PROJECTED)
+                && let GlSkinSource::Actor { actor, palette } = stream.source
+            {
+                let start_byte = stream.start_byte_offset;
                 return self
-                    .draw_projected_skin(actor_id, pal_idx, geom, start_byte, instances, gl_vp);
+                    .draw_projected_skin(actor, palette, geom, start_byte, instances, gl_vp);
             }
-            bind_skin_ubo(
-                &self.gl,
-                &mut self.content.skins.actors[actor_id],
-                pal_idx,
-                &mut self.state,
-            )?;
+            self.bind_skin_ubo_for_geom(geom)?;
         }
 
         self.draw_non_projected_mesh(
@@ -9444,19 +10477,21 @@ impl WebGl2Renderer {
         let mesh = &mut c.meshes[geom];
         if mesh.vbo.is_none() || mesh.solid_ibo.is_none() {
             self.state.unbind_vao(&self.gl);
-            if let Some(stream) = c.skins.streams.get_mut(geom).and_then(Option::as_mut) {
-                let rig = c.actors[stream.actor]
-                    .rig
-                    .as_ref()
-                    .expect("mounted GPU actor rig");
+            if let Some(stream) = c.skins.streams.get(geom).and_then(Option::as_ref)
+                && let GlSkinSource::Actor { actor, .. } = stream.source
+                && let Some(local_geom) = stream.local_geom
+            {
+                let rig = c.actors[actor].rig.as_ref().expect("mounted GPU actor rig");
                 let (_, _, rest, _) = rig
                     .gpu_bindings()
-                    .find(|&(local, _, _, _)| local == stream.local_geom)
+                    .find(|&(local, _, _, _)| local == local_geom)
                     .expect("skin binding exists for geometry");
-                if mesh.reordered {
+                if mesh.reordered
+                    && let Some(map) = stream.new_to_old.as_deref()
+                {
                     let mut reordered_rest = Vec::with_capacity(rest.len());
-                    for &old_idx in &stream.new_to_old {
-                        reordered_rest.push(rest[old_idx as usize]);
+                    for &old_idx in map {
+                        reordered_rest.push(rest[old_idx]);
                     }
                     mesh.vbo = Some(create_buffer_data(
                         &self.gl,
@@ -9508,11 +10543,7 @@ impl WebGl2Renderer {
             }
             if let Some(attrs) = c.scene.geometry_custom_attrs.get(geom) {
                 let reorder = if mesh.reordered {
-                    c.skins
-                        .streams
-                        .get(geom)
-                        .and_then(Option::as_ref)
-                        .map(|s| s.new_to_old.as_slice())
+                    c.skins.new_to_old(geom)
                 } else {
                     None
                 };
@@ -9565,10 +10596,10 @@ impl WebGl2Renderer {
             .get(geom)
             .and_then(Option::as_ref)
             .map(|stream| {
-                let actor_skin = c.skins.actors[stream.actor]
-                    .as_ref()
-                    .expect("mounted GPU actor");
-                (&actor_skin.packed_vbo, stream.vert_byte_offset)
+                (
+                    c.skins.packed_vbo_for(stream.source),
+                    stream.vert_byte_offset,
+                )
             });
 
         let custom_vbos = &mesh.custom_attr_vbos;
@@ -9674,14 +10705,63 @@ fn bind_or_create_vao(
     Ok(())
 }
 
-fn bind_skin_ubo(
-    gl: &GL,
-    actor_skin: &mut Option<GlActorSkin>,
-    pal_idx: usize,
-    state: &mut GlState,
-) -> Result<()> {
-    let skin = actor_skin.as_mut().expect("mounted GPU actor");
-    let palette = &mut skin.palettes[pal_idx];
+fn parse_inv_bind_matrices(floats: &[f32], expected_count: usize) -> Result<Vec<Mat4>> {
+    ensure!(
+        floats.len() == expected_count * 16,
+        "inverse_bind_matrices length mismatch"
+    );
+    ensure!(
+        floats.iter().all(|v| v.is_finite()),
+        "non-finite inverse bind matrix"
+    );
+    let raw: &[[f32; 16]] = bytemuck::cast_slice(floats);
+    let mut out = Vec::with_capacity(expected_count);
+    for cols in raw {
+        let m = Mat4::from_cols_array(cols);
+        ensure!(m.row(3) == glam::Vec4::W, "non-affine inverse bind matrix");
+        out.push(m);
+    }
+    Ok(out)
+}
+
+type CompactGlSidecarBinds = (Vec<(usize, Mat4)>, Vec<u8>);
+
+fn compact_sidecar_binds(
+    full_binds: Vec<(usize, Mat4)>,
+    influences: &[crate::motion::Influence],
+) -> Result<CompactGlSidecarBinds> {
+    if full_binds.len() <= Rig::GPU_MAX_JOINTS {
+        let remap: Vec<u8> = (0..full_binds.len())
+            .map(|i| u8::try_from(i).expect("validated joint count fits in u8"))
+            .collect();
+        return Ok((full_binds, remap));
+    }
+    let mut used = vec![false; full_binds.len()];
+    for inf in influences {
+        for (j, w) in inf.joints.into_iter().zip(inf.weights) {
+            if w > 0.0 {
+                used[usize::from(j)] = true;
+            }
+        }
+    }
+    let first_bind = full_binds[0];
+    let mut compact = Vec::new();
+    let mut remap = vec![0u8; full_binds.len()];
+    for (orig_idx, bind) in full_binds.into_iter().enumerate() {
+        if used[orig_idx] {
+            let slot = u8::try_from(compact.len())
+                .map_err(|_| anyhow!("sidecar active joints exceed {}", Rig::GPU_MAX_JOINTS))?;
+            remap[orig_idx] = slot;
+            compact.push(bind);
+        }
+    }
+    if compact.is_empty() {
+        compact.push(first_bind);
+    }
+    Ok((compact, remap))
+}
+
+fn bind_skin_palette_ubo(gl: &GL, palette: &mut GlSkinPalette, state: &mut GlState) -> Result<()> {
     if palette.skin_ubo.is_none() {
         let ubo_bytes = Rig::GPU_MAX_JOINTS * size_of::<Mat4>();
         let ubo = create_buffer_sized(gl, GL::UNIFORM_BUFFER, ubo_bytes, GL::DYNAMIC_DRAW)?;

@@ -181,6 +181,8 @@ struct Extensions {
     volume: Option<Volume>,
     #[serde(rename = "KHR_materials_anisotropy")]
     anisotropy: Option<Anisotropy>,
+    #[serde(rename = "VRMC_materials_mtoon")]
+    mtoon: Option<MToonExt>,
 }
 
 #[derive(Deserialize)]
@@ -243,6 +245,22 @@ struct Anisotropy {
     anisotropy_rotation: Option<f32>,
 }
 
+#[allow(clippy::struct_field_names)]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct MToonExt {
+    shade_color_factor: Option<[f32; 3]>,
+    shading_shift_factor: Option<f32>,
+    shading_toony_factor: Option<f32>,
+    parametric_rim_color_factor: Option<[f32; 3]>,
+    parametric_rim_fresnel_power_factor: Option<f32>,
+    parametric_rim_lift_factor: Option<f32>,
+    matcap_factor: Option<[f32; 3]>,
+    outline_width_factor: Option<f32>,
+    outline_color_factor: Option<[f32; 3]>,
+    gi_equalization_factor: Option<f32>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Description {
@@ -264,6 +282,22 @@ fn clamp_ext_roughness(val: f32) -> f32 {
     } else {
         val
     }
+}
+
+fn clamp_finite(val: f32, min: f32, max: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        val
+    }
+}
+
+fn clamp_non_neg(val: f32) -> f32 {
+    if val.is_finite() { val.max(0.0) } else { val }
+}
+
+fn clamp_non_neg_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    rgb.map(clamp_non_neg)
 }
 
 fn apply_pbr_extensions(material: &mut Material, ext: &Extensions) {
@@ -302,6 +336,35 @@ fn apply_pbr_extensions(material: &mut Material, ext: &Extensions) {
     if let Some(aniso) = &ext.anisotropy {
         material.anisotropy = aniso.anisotropy_strength.unwrap_or(0.0);
         material.anisotropy_rotation = aniso.anisotropy_rotation.unwrap_or(0.0);
+    }
+    if let Some(mt) = &ext.mtoon {
+        let def = crate::MToonParams::default();
+        material.mtoon = Some(crate::MToonParams {
+            shade_color: clamp_non_neg_rgb(mt.shade_color_factor.unwrap_or(def.shade_color)),
+            shading_shift: clamp_finite(
+                mt.shading_shift_factor.unwrap_or(def.shading_shift),
+                -1.0,
+                1.0,
+            ),
+            shading_toony: clamp_finite(
+                mt.shading_toony_factor.unwrap_or(def.shading_toony),
+                0.0,
+                1.0,
+            ),
+            rim_color: clamp_non_neg_rgb(mt.parametric_rim_color_factor.unwrap_or(def.rim_color)),
+            rim_fresnel_power: clamp_non_neg(
+                mt.parametric_rim_fresnel_power_factor
+                    .unwrap_or(def.rim_fresnel_power),
+            ),
+            rim_lift: mt.parametric_rim_lift_factor.unwrap_or(def.rim_lift),
+            matcap_factor: clamp_non_neg_rgb(mt.matcap_factor.unwrap_or(def.matcap_factor)),
+            outline_width: clamp_non_neg(mt.outline_width_factor.unwrap_or(def.outline_width)),
+            outline_color: clamp_non_neg_rgb(mt.outline_color_factor.unwrap_or(def.outline_color)),
+        });
+        if let Some(gi) = mt.gi_equalization_factor {
+            material.stylized_param = clamp_finite(gi, 0.0, 1.0);
+        }
+        material.unlit = false;
     }
 }
 
@@ -390,6 +453,17 @@ impl Importer<'_> {
             ..Material::default()
         };
         apply_pbr_extensions(&mut material, &desc.extensions);
+        if material.mtoon.is_none()
+            && let Some(mat_idx) = index
+            && let Some(legacy) = self.vrm.find_legacy_material(mat_idx, &desc.name)
+            && let Some(mtoon) = legacy.mtoon
+        {
+            material.mtoon = Some(mtoon);
+            if let Some(gi) = legacy.gi_equalization {
+                material.stylized_param = gi;
+            }
+            material.unlit = false;
+        }
         material.validate(self.scene.textures.len())?;
         let id = self.scene.materials.len();
         self.scene.materials.push(material);

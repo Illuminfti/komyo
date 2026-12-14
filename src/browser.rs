@@ -2,8 +2,8 @@ use crate::{
     CustomVertexAttr, EnvironmentConfig, Geometry, Instance, InstanceState, LineVertex,
     MAX_CLIP_PLANES, MAX_CUSTOM_SHADERS, MAX_CUSTOM_VERTEX_ATTRS, MAX_MORPH_TARGETS,
     MAX_RAW_SHADERS, Material, MorphTargetData, RawShaderDesc, SamplerFilter, SamplerWrap, Scene,
-    SpriteInstance, Texture, Texture3D, Texture3DFormat, TextureSampler, UniformValue, Vertex,
-    World,
+    SceneMutation, SidecarSkinSpec, SpriteInstance, Texture, Texture3D, Texture3DFormat,
+    TextureSampler, UniformValue, Vertex, World,
     bvh::SceneBvh,
     from_glb, from_streams,
     hdr::{HdrImage, PMREM_MIPS, decode_exr_hdr, decode_rgbe_hdr, generate_studio_hdr},
@@ -984,6 +984,100 @@ impl Viewer {
             self.bvh_tlas_dirty = true;
         }
         Ok(())
+    }
+    /// Update a subrange of vertices on one geometry in O(1) (for streaming 120 Hz cloth/ribbons)
+    /// without reallocating buffers or invalidating GPU skins.
+    #[wasm_bindgen(js_name=updateGeometryVertices)]
+    pub fn update_geometry_vertices(
+        &mut self,
+        geom_id: u32,
+        vertices: &js_sys::Float32Array,
+        vertex_offset: u32,
+    ) -> Result<(), JsValue> {
+        let data = copy_f32(&mut self.scratch_f32, vertices);
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu
+                .update_geometry_vertices(geom_id as usize, data, vertex_offset as usize)
+                .map_err(error)?,
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu
+                .update_geometry_vertices(geom_id as usize, data, vertex_offset as usize)
+                .map_err(error)?,
+        }
+        self.bvh = None;
+        self.bvh_tlas_dirty = false;
+        Ok(())
+    }
+    /// Apply a batch of O(1) live scene mutations (`add_geometry`, `add_material`, `add_instance`,
+    /// `remove_instance`, `set_instance_material`, `set_instance_visible`, `set_instance_state`,
+    /// `set_instance_range_visible`) and return JSON `MutationReceipt`.
+    #[wasm_bindgen(js_name=mutateScene)]
+    pub fn mutate_scene(&mut self, ops_json: &str) -> Result<String, JsValue> {
+        let ops: Vec<SceneMutation> = serde_json::from_str(ops_json).map_err(error)?;
+        let receipt = match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.mutate_scene(ops).map_err(error)?,
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.mutate_scene(ops).map_err(error)?,
+        };
+        self.bvh = None;
+        self.bvh_tlas_dirty = false;
+        serde_json::to_string(&receipt).map_err(error)
+    }
+    /// Attach a runtime GPU-skinned mesh onto an existing actor's live skeleton (`actor_id: Some(..)`)
+    /// or allocate a standalone GPU skin palette (`actor_id: None`, driven via `setSkinMatrices`).
+    #[wasm_bindgen(js_name=attachSkinnedMesh)]
+    pub fn attach_skinned_mesh(
+        &mut self,
+        spec_json: &str,
+        vertices: &js_sys::Float32Array,
+        indices: &js_sys::Uint32Array,
+        joints: &js_sys::Uint16Array,
+        weights: &js_sys::Float32Array,
+    ) -> Result<String, JsValue> {
+        let spec: SidecarSkinSpec = serde_json::from_str(spec_json).map_err(error)?;
+        let v = vertices.to_vec();
+        let idx = indices.to_vec();
+        let j = joints.to_vec();
+        let w = weights.to_vec();
+        let receipt = match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu
+                .attach_skinned_mesh(spec, &v, &idx, &j, &w)
+                .map_err(error)?,
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu
+                .attach_skinned_mesh(spec, &v, &idx, &j, &w)
+                .map_err(error)?,
+        };
+        self.bvh = None;
+        self.bvh_tlas_dirty = false;
+        serde_json::to_string(&receipt).map_err(error)
+    }
+    /// Upload live column-major bone matrices (`16 * joint_count` floats) for a standalone GPU skin.
+    #[wasm_bindgen(js_name=setSkinMatrices)]
+    pub fn set_skin_matrices(
+        &mut self,
+        skin_id: u32,
+        matrices: &js_sys::Float32Array,
+    ) -> Result<(), JsValue> {
+        let data = copy_f32(&mut self.scratch_f32, matrices);
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => {
+                gpu.set_skin_matrices(skin_id as usize, data).map_err(error)
+            }
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.set_skin_matrices(skin_id as usize, data).map_err(error),
+        }
+    }
+    /// Step VRM `VRMC_springBone` secondary-motion physics on `actor_id` by `dt` seconds.
+    #[wasm_bindgen(js_name=stepSpringBones)]
+    pub fn step_spring_bones(&mut self, actor_id: u32, dt: f32) -> Result<bool, JsValue> {
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => {
+                gpu.step_spring_bones(actor_id as usize, dt).map_err(error)
+            }
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.step_spring_bones(actor_id as usize, dt).map_err(error),
+        }
     }
     #[wasm_bindgen(js_name=setVertices)]
     pub fn set_vertices(&mut self, vertices: &js_sys::Float32Array) -> Result<(), JsValue> {

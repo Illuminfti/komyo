@@ -78,6 +78,13 @@ pub(super) enum ProgramKind {
     WboitSkinColor = 64,
     WboitMorphColor = 65,
     WboitComposite = 66,
+    SkinMorphLit = 67,
+    SkinMorphColor = 68,
+    SkinMorphShadowOpaque = 69,
+    SkinMorphShadowAlpha = 70,
+    SkinMorphWboit = 71,
+    SkinMorphWboitColor = 72,
+    SkinMorphPointShadow = 73,
 }
 
 fn inject_after_version(src: &str, prefix: &str) -> String {
@@ -115,7 +122,58 @@ pub(super) fn build_ksl_post_source(compiled: &CompiledKslPost) -> String {
 }
 
 impl ProgramKind {
-    pub const COUNT: usize = 67;
+    pub const COUNT: usize = 74;
+
+    #[must_use]
+    #[allow(dead_code)]
+    pub const fn needs_joint_block(self) -> bool {
+        matches!(
+            self,
+            Self::SkinOpaque
+                | Self::SkinCutout
+                | Self::SkinOpaqueMvp
+                | Self::SkinCutoutMvp
+                | Self::SkinColor
+                | Self::SkinLit
+                | Self::SkinLitSimple
+                | Self::SkinLitSimpleTex
+                | Self::SkinWire
+                | Self::SkinShadowOpaque
+                | Self::SkinShadowAlpha
+                | Self::SkinPointShadow
+                | Self::WboitSkinLit
+                | Self::WboitSkinColor
+                | Self::SkinMorphLit
+                | Self::SkinMorphColor
+                | Self::SkinMorphShadowOpaque
+                | Self::SkinMorphShadowAlpha
+                | Self::SkinMorphWboit
+                | Self::SkinMorphWboitColor
+                | Self::SkinMorphPointShadow
+        )
+    }
+
+    #[must_use]
+    #[allow(dead_code)]
+    pub const fn needs_morph(self) -> bool {
+        matches!(
+            self,
+            Self::MorphLit
+                | Self::MorphColor
+                | Self::MorphShadowOpaque
+                | Self::MorphShadowAlpha
+                | Self::MorphPointShadow
+                | Self::WboitMorphLit
+                | Self::WboitMorphColor
+                | Self::SkinMorphLit
+                | Self::SkinMorphColor
+                | Self::SkinMorphShadowOpaque
+                | Self::SkinMorphShadowAlpha
+                | Self::SkinMorphWboit
+                | Self::SkinMorphWboitColor
+                | Self::SkinMorphPointShadow
+        )
+    }
 
     #[allow(clippy::too_many_lines)]
     pub fn sources(self) -> (Cow<'static, str>, Cow<'static, str>) {
@@ -299,6 +357,28 @@ impl ProgramKind {
             Self::WboitComposite => (
                 Cow::Borrowed(VS_FULLSCREEN),
                 Cow::Borrowed(FS_WBOIT_COMPOSITE),
+            ),
+            Self::SkinMorphLit => (Cow::Borrowed(VS_SKIN_MORPH), Cow::Borrowed(FS_MAIN)),
+            Self::SkinMorphColor => (Cow::Borrowed(VS_SKIN_MORPH_COLOR), Cow::Borrowed(FS_COLOR)),
+            Self::SkinMorphShadowOpaque => (
+                Cow::Borrowed(VS_SKIN_MORPH_SHADOW_OPAQUE),
+                Cow::Borrowed(FS_SHADOW_OPAQUE),
+            ),
+            Self::SkinMorphShadowAlpha => (
+                Cow::Borrowed(VS_SKIN_MORPH_SHADOW_ALPHA),
+                Cow::Borrowed(FS_SHADOW_ALPHA),
+            ),
+            Self::SkinMorphWboit => (
+                Cow::Borrowed(VS_SKIN_MORPH),
+                Cow::Owned(inject_after_version(FS_MAIN, "#define KOMYO_WBOIT 1\n")),
+            ),
+            Self::SkinMorphWboitColor => (
+                Cow::Borrowed(VS_SKIN_MORPH_COLOR),
+                Cow::Owned(inject_after_version(FS_COLOR, "#define KOMYO_WBOIT 1\n")),
+            ),
+            Self::SkinMorphPointShadow => (
+                Cow::Borrowed(VS_SKIN_MORPH_POINT_SHADOW),
+                Cow::Borrowed(FS_POINT_SHADOW),
             ),
         }
     }
@@ -4667,7 +4747,8 @@ void main() {
 }
 ";
 
-// GPU Morph Targets vertex shaders (resident RGBA32F delta texture indexed by gl_VertexID).
+// GPU Morph Targets vertex shaders (resident RGBA32F delta texture indexed by gl_VertexID,
+// up to 256 targets with up to 32 simultaneously active sparse (target_idx, weight) pairs).
 const VS_MORPH_LIT: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -4679,7 +4760,7 @@ layout(std140) uniform FrameBlock {
     vec4 u_options;
 };
 uniform highp sampler2D u_morph_tex;
-uniform float u_morph_weights[8];
+uniform vec4 u_morph_pairs[16];
 uniform ivec4 u_morph_info;
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_normal;
@@ -4701,19 +4782,19 @@ void main() {
     vec3 pos = a_pos;
     vec3 norm = a_normal;
     int vcount = u_morph_info.x;
-    int tcount = u_morph_info.y;
+    int active_n = u_morph_info.y;
     int has_norm = u_morph_info.z;
-    int stride = has_norm > 0 ? 2 : 1;
-    for (int t = 0; t < 8; t++) {
-        if (t >= tcount) { break; }
-        float w = u_morph_weights[t];
-        if (abs(w) > 1e-6) {
-            int idx = (t * vcount + gl_VertexID) * stride;
-            pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
-            if (has_norm > 0) {
-                int nidx = idx + 1;
-                norm += texelFetch(u_morph_tex, ivec2(nidx & 1023, nidx >> 10), 0).xyz * w;
-            }
+    int stride = u_morph_info.w;
+    for (int p = 0; p < 32; p++) {
+        if (p >= active_n) { break; }
+        vec4 pair = u_morph_pairs[p >> 1];
+        int tid = int((p & 1) == 0 ? pair.x : pair.z);
+        float w = (p & 1) == 0 ? pair.y : pair.w;
+        int idx = (tid * vcount + gl_VertexID) * stride;
+        pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
+        if (has_norm > 0) {
+            int nidx = idx + 1;
+            norm += texelFetch(u_morph_tex, ivec2(nidx & 1023, nidx >> 10), 0).xyz * w;
         }
     }
     mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
@@ -4738,7 +4819,7 @@ layout(std140) uniform FrameBlock {
     vec4 u_options;
 };
 uniform highp sampler2D u_morph_tex;
-uniform float u_morph_weights[8];
+uniform vec4 u_morph_pairs[16];
 uniform ivec4 u_morph_info;
 layout(location = 0) in vec3 a_pos;
 layout(location = 2) in vec2 a_uv;
@@ -4754,15 +4835,15 @@ out float v_handed;
 void main() {
     vec3 pos = a_pos;
     int vcount = u_morph_info.x;
-    int tcount = u_morph_info.y;
-    int stride = u_morph_info.z > 0 ? 2 : 1;
-    for (int t = 0; t < 8; t++) {
-        if (t >= tcount) { break; }
-        float w = u_morph_weights[t];
-        if (abs(w) > 1e-6) {
-            int idx = (t * vcount + gl_VertexID) * stride;
-            pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
-        }
+    int active_n = u_morph_info.y;
+    int stride = u_morph_info.w;
+    for (int p = 0; p < 32; p++) {
+        if (p >= active_n) { break; }
+        vec4 pair = u_morph_pairs[p >> 1];
+        int tid = int((p & 1) == 0 ? pair.x : pair.z);
+        float w = (p & 1) == 0 ? pair.y : pair.w;
+        int idx = (tid * vcount + gl_VertexID) * stride;
+        pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
     }
     mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
     vec4 p = model * vec4(pos, 1.0);
@@ -4785,7 +4866,7 @@ layout(std140) uniform FrameBlock {
     vec4 u_options;
 };
 uniform highp sampler2D u_morph_tex;
-uniform float u_morph_weights[8];
+uniform vec4 u_morph_pairs[16];
 uniform ivec4 u_morph_info;
 layout(location = 0) in vec3 a_pos;
 layout(location = 4) in vec4 a_m0;
@@ -4795,15 +4876,15 @@ layout(location = 7) in vec4 a_m3;
 void main() {
     vec3 pos = a_pos;
     int vcount = u_morph_info.x;
-    int tcount = u_morph_info.y;
-    int stride = u_morph_info.z > 0 ? 2 : 1;
-    for (int t = 0; t < 8; t++) {
-        if (t >= tcount) { break; }
-        float w = u_morph_weights[t];
-        if (abs(w) > 1e-6) {
-            int idx = (t * vcount + gl_VertexID) * stride;
-            pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
-        }
+    int active_n = u_morph_info.y;
+    int stride = u_morph_info.w;
+    for (int p = 0; p < 32; p++) {
+        if (p >= active_n) { break; }
+        vec4 pair = u_morph_pairs[p >> 1];
+        int tid = int((p & 1) == 0 ? pair.x : pair.z);
+        float w = (p & 1) == 0 ? pair.y : pair.w;
+        int idx = (tid * vcount + gl_VertexID) * stride;
+        pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
     }
     vec4 clip = u_light_vp * (mat4(a_m0, a_m1, a_m2, a_m3) * vec4(pos, 1.0));
     clip.z = clip.z * 2.0 - clip.w;
@@ -4839,7 +4920,7 @@ layout(std140) uniform MaterialBlock {
     vec4 u_custom_p1;
 };
 uniform highp sampler2D u_morph_tex;
-uniform float u_morph_weights[8];
+uniform vec4 u_morph_pairs[16];
 uniform ivec4 u_morph_info;
 layout(location = 0) in vec3 a_pos;
 layout(location = 2) in vec2 a_uv;
@@ -4854,17 +4935,306 @@ out float v_alpha;
 void main() {
     vec3 pos = a_pos;
     int vcount = u_morph_info.x;
-    int tcount = u_morph_info.y;
-    int stride = u_morph_info.z > 0 ? 2 : 1;
-    for (int t = 0; t < 8; t++) {
-        if (t >= tcount) { break; }
-        float w = u_morph_weights[t];
-        if (abs(w) > 1e-6) {
-            int idx = (t * vcount + gl_VertexID) * stride;
-            pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
-        }
+    int active_n = u_morph_info.y;
+    int stride = u_morph_info.w;
+    for (int p = 0; p < 32; p++) {
+        if (p >= active_n) { break; }
+        vec4 pair = u_morph_pairs[p >> 1];
+        int tid = int((p & 1) == 0 ? pair.x : pair.z);
+        float w = (p & 1) == 0 ? pair.y : pair.w;
+        int idx = (tid * vcount + gl_VertexID) * stride;
+        pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
     }
     vec4 wp = mat4(a_m0, a_m1, a_m2, a_m3) * vec4(pos, 1.0);
+    vec4 clip = u_light_vp * wp;
+    clip.z = clip.z * 2.0 - clip.w;
+    gl_Position = clip;
+    v_world = wp.xyz;
+    vec3 q = vec3(a_uv, 1.0);
+    v_uv = vec2(dot(u_uv_rows[0].xyz, q), dot(u_uv_rows[1].xyz, q));
+    v_alpha = u_base.a * a_color.a;
+}
+";
+
+// Simultaneous GPU Skinning + 256 Sparse GPU Morph Targets vertex shaders.
+const VS_SKIN_MORPH: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+layout(std140) uniform JointBlock {
+    mat4 u_joints[256];
+};
+uniform highp sampler2D u_morph_tex;
+uniform vec4 u_morph_pairs[16];
+uniform ivec4 u_morph_info;
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec4 a_color;
+layout(location = 4) in vec4 a_m0;
+layout(location = 5) in vec4 a_m1;
+layout(location = 6) in vec4 a_m2;
+layout(location = 7) in vec4 a_m3;
+layout(location = 8) in vec4 a_nx;
+layout(location = 9) in vec4 a_ny;
+layout(location = 10) in vec4 a_nz;
+layout(location = 11) in uvec4 a_joints;
+layout(location = 12) in vec4 a_weights;
+out vec3 v_world;
+out vec3 v_normal;
+out vec2 v_uv;
+out vec4 v_color;
+out float v_handed;
+vec3 safe_unit(vec3 v) { return v * inversesqrt(max(1e-22, dot(v, v))); }
+void main() {
+    vec3 pos = a_pos;
+    vec3 norm = a_normal;
+    int vcount = u_morph_info.x;
+    int active_n = u_morph_info.y;
+    int has_norm = u_morph_info.z;
+    int stride = u_morph_info.w;
+    for (int p = 0; p < 32; p++) {
+        if (p >= active_n) { break; }
+        vec4 pair = u_morph_pairs[p >> 1];
+        int tid = int((p & 1) == 0 ? pair.x : pair.z);
+        float w = (p & 1) == 0 ? pair.y : pair.w;
+        int idx = (tid * vcount + gl_VertexID) * stride;
+        pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
+        if (has_norm > 0) {
+            int nidx = idx + 1;
+            norm += texelFetch(u_morph_tex, ivec2(nidx & 1023, nidx >> 10), 0).xyz * w;
+        }
+    }
+    if (has_norm > 0) {
+        norm = dot(norm, norm) > 1e-12 ? safe_unit(norm) : a_normal;
+    }
+
+    mat4 m = u_joints[int(a_joints.x)];
+    if (a_weights.y > 0.0) {
+        m = m * a_weights.x + u_joints[int(a_joints.y)] * a_weights.y;
+        if (a_weights.z > 0.0) {
+            m += u_joints[int(a_joints.z)] * a_weights.z;
+            if (a_weights.w > 0.0) {
+                m += u_joints[int(a_joints.w)] * a_weights.w;
+            }
+        }
+    }
+    vec3 posed_p = (m * vec4(pos, 1.0)).xyz;
+    vec3 sizes = max(max(abs(m[0].xyz), abs(m[1].xyz)), abs(m[2].xyz));
+    float scale = max(max(sizes.x, sizes.y), sizes.z);
+    float divisor = scale > 0.0 ? scale : 1.0;
+    vec3 a = m[0].xyz / divisor;
+    vec3 b = m[1].xyz / divisor;
+    vec3 c = m[2].xyz / divisor;
+    mat3 cof = mat3(cross(b, c), cross(c, a), cross(a, b));
+    float det = dot(a, cof[0]);
+    vec3 n = det != 0.0 ? (cof * norm) * sign(det) : mat3(a, b, c) * norm;
+    float mag = max(max(abs(n.x), abs(n.y)), abs(n.z));
+    vec3 posed_n = mag > 0.0 ? safe_unit(n / mag) : norm;
+
+    mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
+    vec4 wp = model * vec4(posed_p, 1.0);
+    gl_Position = u_vp * wp;
+    v_world = wp.xyz;
+    v_normal = mat3(a_nx.xyz, a_ny.xyz, a_nz.xyz) * posed_n;
+    v_uv = a_uv;
+    v_color = a_color;
+    v_handed = sign(dot(cross(a_m0.xyz, a_m1.xyz), a_m2.xyz));
+}
+";
+
+const VS_SKIN_MORPH_COLOR: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+layout(std140) uniform JointBlock {
+    mat4 u_joints[256];
+};
+uniform highp sampler2D u_morph_tex;
+uniform vec4 u_morph_pairs[16];
+uniform ivec4 u_morph_info;
+layout(location = 0) in vec3 a_pos;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec4 a_color;
+layout(location = 4) in vec4 a_m0;
+layout(location = 5) in vec4 a_m1;
+layout(location = 6) in vec4 a_m2;
+layout(location = 7) in vec4 a_m3;
+layout(location = 11) in uvec4 a_joints;
+layout(location = 12) in vec4 a_weights;
+out vec3 v_world;
+out vec2 v_uv;
+out vec4 v_color;
+out float v_handed;
+void main() {
+    vec3 pos = a_pos;
+    int vcount = u_morph_info.x;
+    int active_n = u_morph_info.y;
+    int stride = u_morph_info.w;
+    for (int p = 0; p < 32; p++) {
+        if (p >= active_n) { break; }
+        vec4 pair = u_morph_pairs[p >> 1];
+        int tid = int((p & 1) == 0 ? pair.x : pair.z);
+        float w = (p & 1) == 0 ? pair.y : pair.w;
+        int idx = (tid * vcount + gl_VertexID) * stride;
+        pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
+    }
+    vec4 p4 = vec4(pos, 1.0);
+    vec3 posed = (u_joints[int(a_joints.x)] * p4).xyz;
+    if (a_weights.y > 0.0) {
+        posed = posed * a_weights.x + (u_joints[int(a_joints.y)] * p4).xyz * a_weights.y;
+        if (a_weights.z > 0.0) {
+            posed += (u_joints[int(a_joints.z)] * p4).xyz * a_weights.z;
+            if (a_weights.w > 0.0) {
+                posed += (u_joints[int(a_joints.w)] * p4).xyz * a_weights.w;
+            }
+        }
+    }
+    mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
+    vec4 wp = model * vec4(posed, 1.0);
+    gl_Position = u_vp * wp;
+    v_world = wp.xyz;
+    v_uv = a_uv;
+    v_color = a_color;
+    v_handed = sign(dot(cross(a_m0.xyz, a_m1.xyz), a_m2.xyz));
+}
+";
+
+const VS_SKIN_MORPH_SHADOW_OPAQUE: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+layout(std140) uniform JointBlock {
+    mat4 u_joints[256];
+};
+uniform highp sampler2D u_morph_tex;
+uniform vec4 u_morph_pairs[16];
+uniform ivec4 u_morph_info;
+layout(location = 0) in vec3 a_pos;
+layout(location = 4) in vec4 a_m0;
+layout(location = 5) in vec4 a_m1;
+layout(location = 6) in vec4 a_m2;
+layout(location = 7) in vec4 a_m3;
+layout(location = 11) in uvec4 a_joints;
+layout(location = 12) in vec4 a_weights;
+void main() {
+    vec3 pos = a_pos;
+    int vcount = u_morph_info.x;
+    int active_n = u_morph_info.y;
+    int stride = u_morph_info.w;
+    for (int p = 0; p < 32; p++) {
+        if (p >= active_n) { break; }
+        vec4 pair = u_morph_pairs[p >> 1];
+        int tid = int((p & 1) == 0 ? pair.x : pair.z);
+        float w = (p & 1) == 0 ? pair.y : pair.w;
+        int idx = (tid * vcount + gl_VertexID) * stride;
+        pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
+    }
+    vec4 p4 = vec4(pos, 1.0);
+    vec3 posed = (u_joints[int(a_joints.x)] * p4).xyz;
+    if (a_weights.y > 0.0) {
+        posed = posed * a_weights.x + (u_joints[int(a_joints.y)] * p4).xyz * a_weights.y;
+        if (a_weights.z > 0.0) {
+            posed += (u_joints[int(a_joints.z)] * p4).xyz * a_weights.z;
+            if (a_weights.w > 0.0) {
+                posed += (u_joints[int(a_joints.w)] * p4).xyz * a_weights.w;
+            }
+        }
+    }
+    vec4 clip = u_light_vp * (mat4(a_m0, a_m1, a_m2, a_m3) * vec4(posed, 1.0));
+    clip.z = clip.z * 2.0 - clip.w;
+    gl_Position = clip;
+}
+";
+
+const VS_SKIN_MORPH_SHADOW_ALPHA: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform FrameBlock {
+    mat4 u_vp;
+    mat4 u_light_vp;
+    vec4 u_eye;
+    vec4 u_sun;
+    vec4 u_options;
+};
+layout(std140) uniform MaterialBlock {
+    vec4 u_base;
+    vec4 u_emission;
+    vec4 u_options_m;
+    vec4 u_flags;
+    vec4 u_uv_rows[8];
+    vec4 u_phys0;
+    vec4 u_phys1;
+    vec4 u_phys2;
+    vec4 u_occ_uv[2];
+    vec4 u_phys3;
+    vec4 u_phys4;
+    vec4 u_phys5;
+    vec4 u_stylized;
+    vec4 u_custom_p0;
+    vec4 u_custom_p1;
+};
+layout(std140) uniform JointBlock {
+    mat4 u_joints[256];
+};
+uniform highp sampler2D u_morph_tex;
+uniform vec4 u_morph_pairs[16];
+uniform ivec4 u_morph_info;
+layout(location = 0) in vec3 a_pos;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec4 a_color;
+layout(location = 4) in vec4 a_m0;
+layout(location = 5) in vec4 a_m1;
+layout(location = 6) in vec4 a_m2;
+layout(location = 7) in vec4 a_m3;
+layout(location = 11) in uvec4 a_joints;
+layout(location = 12) in vec4 a_weights;
+out vec3 v_world;
+out vec2 v_uv;
+out float v_alpha;
+void main() {
+    vec3 pos = a_pos;
+    int vcount = u_morph_info.x;
+    int active_n = u_morph_info.y;
+    int stride = u_morph_info.w;
+    for (int p = 0; p < 32; p++) {
+        if (p >= active_n) { break; }
+        vec4 pair = u_morph_pairs[p >> 1];
+        int tid = int((p & 1) == 0 ? pair.x : pair.z);
+        float w = (p & 1) == 0 ? pair.y : pair.w;
+        int idx = (tid * vcount + gl_VertexID) * stride;
+        pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
+    }
+    vec4 p4 = vec4(pos, 1.0);
+    vec3 posed = (u_joints[int(a_joints.x)] * p4).xyz;
+    if (a_weights.y > 0.0) {
+        posed = posed * a_weights.x + (u_joints[int(a_joints.y)] * p4).xyz * a_weights.y;
+        if (a_weights.z > 0.0) {
+            posed += (u_joints[int(a_joints.z)] * p4).xyz * a_weights.z;
+            if (a_weights.w > 0.0) {
+                posed += (u_joints[int(a_joints.w)] * p4).xyz * a_weights.w;
+            }
+        }
+    }
+    vec4 wp = mat4(a_m0, a_m1, a_m2, a_m3) * vec4(posed, 1.0);
     vec4 clip = u_light_vp * wp;
     clip.z = clip.z * 2.0 - clip.w;
     gl_Position = clip;
@@ -5066,7 +5436,7 @@ layout(std140) uniform LightsBlock {
     vec4 u_sh9[9];
 };
 uniform highp sampler2D u_morph_tex;
-uniform float u_morph_weights[8];
+uniform vec4 u_morph_pairs[16];
 uniform ivec4 u_morph_info;
 uniform float u_hemi_sign;
 layout(location = 0) in vec3 a_pos;
@@ -5080,17 +5450,97 @@ out float v_hemi_z;
 void main() {
     vec3 pos = a_pos;
     int vcount = u_morph_info.x;
-    int tcount = u_morph_info.y;
-    int stride = u_morph_info.z > 0 ? 2 : 1;
-    for (int t = 0; t < 8; t++) {
-        if (t >= tcount) { break; }
-        float w = u_morph_weights[t];
-        if (abs(w) > 1e-6) {
-            int idx = (t * vcount + gl_VertexID) * stride;
-            pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
-        }
+    int active_n = u_morph_info.y;
+    int stride = u_morph_info.w;
+    for (int p = 0; p < 32; p++) {
+        if (p >= active_n) { break; }
+        vec4 pair = u_morph_pairs[p >> 1];
+        int tid = int((p & 1) == 0 ? pair.x : pair.z);
+        float w = (p & 1) == 0 ? pair.y : pair.w;
+        int idx = (tid * vcount + gl_VertexID) * stride;
+        pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
     }
     vec3 wp = (mat4(a_m0, a_m1, a_m2, a_m3) * vec4(pos, 1.0)).xyz;
+    vec3 rel = wp - u_point_shadow_pos.xyz;
+    vec3 p = vec3(rel.x, rel.y, rel.z * u_hemi_sign);
+    float len = length(p);
+    vec3 dir = p / max(len, 1e-5);
+    float denom = dir.z + 1.0;
+    vec2 para = denom > 0.05 ? (dir.xy / denom) : (normalize(dir.xy + vec2(1e-5, 0.0)) * 20.0);
+    float depth01 = clamp(len / max(u_point_shadow_cfg.x, 0.5), 0.0, 1.0);
+    gl_Position = vec4(para * 0.98, depth01 * 2.0 - 1.0, 1.0);
+    v_world = wp;
+    v_rel = rel;
+    v_hemi_z = p.z;
+}
+";
+
+const VS_SKIN_MORPH_POINT_SHADOW: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform JointBlock {
+    mat4 u_joints[256];
+};
+layout(std140) uniform LightsBlock {
+    vec4 u_light_meta;
+    vec4 u_ambient_sky;
+    vec4 u_ambient_gnd;
+    vec4 u_fog_color;
+    vec4 u_fog_params;
+    vec4 u_sky_color;
+    vec4 u_sun_dir;
+    vec4 u_post_params;
+    vec4 u_post_extra;
+    vec4 u_ssao_dof;
+    vec4 u_grade_dof;
+    vec4 u_hdr_env_params;
+    vec4 u_clip_planes[4];
+    vec4 u_clip_shadow;
+    vec4 u_point_shadow_pos;
+    vec4 u_point_shadow_cfg;
+    vec4 u_csm_splits;
+    mat4 u_csm_vp[3];
+    vec4 u_sh9[9];
+};
+uniform highp sampler2D u_morph_tex;
+uniform vec4 u_morph_pairs[16];
+uniform ivec4 u_morph_info;
+uniform float u_hemi_sign;
+layout(location = 0) in vec3 a_pos;
+layout(location = 4) in vec4 a_m0;
+layout(location = 5) in vec4 a_m1;
+layout(location = 6) in vec4 a_m2;
+layout(location = 7) in vec4 a_m3;
+layout(location = 11) in uvec4 a_joints;
+layout(location = 12) in vec4 a_weights;
+out vec3 v_world;
+out vec3 v_rel;
+out float v_hemi_z;
+void main() {
+    vec3 pos = a_pos;
+    int vcount = u_morph_info.x;
+    int active_n = u_morph_info.y;
+    int stride = u_morph_info.w;
+    for (int p = 0; p < 32; p++) {
+        if (p >= active_n) { break; }
+        vec4 pair = u_morph_pairs[p >> 1];
+        int tid = int((p & 1) == 0 ? pair.x : pair.z);
+        float w = (p & 1) == 0 ? pair.y : pair.w;
+        int idx = (tid * vcount + gl_VertexID) * stride;
+        pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
+    }
+    vec4 p4 = vec4(pos, 1.0);
+    vec3 posed = (u_joints[int(a_joints.x)] * p4).xyz;
+    if (a_weights.y > 0.0) {
+        posed = posed * a_weights.x + (u_joints[int(a_joints.y)] * p4).xyz * a_weights.y;
+        if (a_weights.z > 0.0) {
+            posed += (u_joints[int(a_joints.z)] * p4).xyz * a_weights.z;
+            if (a_weights.w > 0.0) {
+                posed += (u_joints[int(a_joints.w)] * p4).xyz * a_weights.w;
+            }
+        }
+    }
+    vec3 wp = (mat4(a_m0, a_m1, a_m2, a_m3) * vec4(posed, 1.0)).xyz;
     vec3 rel = wp - u_point_shadow_pos.xyz;
     vec3 p = vec3(rel.x, rel.y, rel.z * u_hemi_sign);
     float len = length(p);

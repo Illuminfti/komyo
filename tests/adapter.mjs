@@ -612,3 +612,104 @@ test('maps VRM userData.vrmMaterialProperties and MToon material fields into rec
     outline_color: [0, 0, 0],
   });
 });
+
+test('routes 65-blendshape SkinnedMesh to GPU skinning + GPU morph targets with zero CPU baking', () => {
+  const attached = [];
+  const skinCalls = [];
+  const morphTargets = [];
+  const morphWeights = [];
+  let cpuVertexCalls = 0;
+  const target = {
+    upload(json, vertices, indices, rgba, matrices) {
+      this.scene = JSON.parse(json);
+      this.matrices = matrices.slice();
+    },
+    setTransforms(matrices) { this.matrices = matrices.slice(); },
+    setVertices() { cpuVertexCalls++; },
+    setInstanceState() {},
+    attachSkinnedMesh(specJson, verts, idx, joints, weights) {
+      const id = attached.length;
+      attached.push({ spec: JSON.parse(specJson), verts, idx, joints, weights });
+      return JSON.stringify({ geometry_id: 10 + id, instance_id: 1 + id, skin_id: id });
+    },
+    setSkinMatrices(skinId, mats) { skinCalls.push({ skinId, len: mats.length, tx: mats[12] }); },
+    setMorphTargets(geomId, count, posDeltas, normDeltas) {
+      morphTargets.push({ geomId, count, posLen: posDeltas.length, normLen: normDeltas.length });
+    },
+    setMorphWeights(geomId, w) { morphWeights.push({ geomId, w64: w[64] }); },
+  };
+  const geom = new T.PlaneGeometry(1, 1);
+  const vCount = geom.attributes.position.count;
+  geom.setAttribute('skinIndex', new T.Uint16BufferAttribute(new Uint16Array(vCount * 4), 4));
+  const wArr = new Float32Array(vCount * 4);
+  for (let i = 0; i < vCount; i++) wArr[i * 4] = 1;
+  geom.setAttribute('skinWeight', new T.Float32BufferAttribute(wArr, 4));
+  geom.morphAttributes.position = [];
+  for (let t = 0; t < 65; t++) {
+    const arr = new Float32Array(vCount * 3);
+    if (t === 64) for (let i = 0; i < vCount; i++) arr[i * 3] = 2.5;
+    geom.morphAttributes.position.push(new T.BufferAttribute(arr, 3));
+  }
+  const mesh = new T.SkinnedMesh(geom, new T.MeshBasicMaterial({ color: 0x00ff88 }));
+  const bone = new T.Bone();
+  const skel = new T.Skeleton([bone]);
+  mesh.add(bone);
+  mesh.bind(skel);
+  const scene = new T.Scene();
+  scene.add(mesh);
+
+  const bridge = importThree(target, scene);
+  assert.equal(attached.length, 1);
+  assert.equal(morphTargets.length, 1);
+  assert.equal(morphTargets[0].count, 65);
+  assert.equal(morphTargets[0].geomId, 10);
+  assert.equal(cpuVertexCalls, 0);
+
+  bone.position.x = 3.25;
+  mesh.morphTargetInfluences[64] = 0.75;
+  bridge.sync();
+  assert.equal(cpuVertexCalls, 0);
+  assert.ok(Math.abs(skinCalls.at(-1).tx - 3.25) < 1e-5);
+  assert.equal(morphWeights.at(-1).w64, 0.75);
+});
+
+test('live sync mutates visibility, InstancedMesh.count, dynamic cloth vertices, and material swaps in O(1)', () => {
+  const states = [];
+  const mutations = [];
+  const subUploads = [];
+  const target = {
+    upload(json, vertices, indices, rgba, matrices) {
+      this.scene = JSON.parse(json);
+      this.matrices = matrices.slice();
+    },
+    setTransforms(matrices) { this.matrices = matrices.slice(); },
+    setVertices() {},
+    setInstanceState(index, json) { states.push({ index, state: JSON.parse(json) }); },
+    mutateScene(opsJson) { mutations.push(...JSON.parse(opsJson)); return '{}'; },
+    updateGeometryVertices(geomId, verts, off) { subUploads.push({ geomId, x0: verts[0], off }); },
+  };
+  const scene = new T.Scene();
+  const clothGeom = new T.PlaneGeometry(1, 1);
+  const matA = new T.MeshBasicMaterial({ color: 0xff0000 });
+  const matB = new T.MeshBasicMaterial({ color: 0x00ff00 });
+  const cloth = new T.Mesh(clothGeom, matA);
+  const inst = new T.InstancedMesh(new T.BoxGeometry(1, 1, 1), matA, 4);
+  inst.count = 2;
+  scene.add(cloth, inst);
+
+  const bridge = importThree(target, scene);
+  assert.equal(target.scene.instances.length, 5);
+
+  cloth.visible = false;
+  clothGeom.attributes.position.setX(0, 4.5);
+  clothGeom.attributes.position.needsUpdate = true;
+  cloth.material = matB;
+  inst.count = 3;
+  bridge.sync();
+
+  assert.ok(states.some(s => s.index === 0 && s.state.visible === false));
+  assert.ok(subUploads.length === 1 && Math.abs(subUploads[0].x0 - 4.5) < 1e-5);
+  assert.ok(mutations.some(op => op.op === 'set_instance_range_visible' && op.active_count === 3));
+  assert.ok(mutations.some(op => op.op === 'add_material'));
+  assert.ok(mutations.some(op => op.op === 'set_instance_material' && op.index === 0));
+});

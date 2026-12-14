@@ -1436,28 +1436,22 @@ fn posed(v: In, w: Weights) -> In {
 
 // GPU Morph Targets (@group(3) bindings 0, 1; only bound by morph pipelines).
 struct MorphParams {
-    weights0: vec4f,
-    weights1: vec4f,
+    pairs: array<vec4f, 16>,
     counts: vec4<u32>,
 }
 @group(3) @binding(0) var<storage, read> morph_deltas: array<vec4f>;
 @group(3) @binding(1) var<uniform> morph_params: MorphParams;
 
-fn get_morph_weight(t: u32) -> f32 {
-    if t < 4u {
-        return morph_params.weights0[t];
-    }
-    return morph_params.weights1[t - 4u];
-}
-
 fn morph_pos_only(p_in: vec3f, vid: u32) -> vec3f {
     let vcount = morph_params.counts.x;
-    let tcount = min(morph_params.counts.y, 8u);
+    let active_n = min(morph_params.counts.y, 32u);
     var pos = p_in;
-    for (var t = 0u; t < tcount; t++) {
-        let w = get_morph_weight(t);
+    for (var p = 0u; p < active_n; p++) {
+        let pair = morph_params.pairs[p >> 1u];
+        let tid = u32(select(pair.z, pair.x, (p & 1u) == 0u));
+        let w = select(pair.w, pair.y, (p & 1u) == 0u);
         if abs(w) > 1e-6 {
-            pos += morph_deltas[t * vcount + vid].xyz * w;
+            pos += morph_deltas[tid * vcount + vid].xyz * w;
         }
     }
     return pos;
@@ -1466,15 +1460,17 @@ fn morph_pos_only(p_in: vec3f, vid: u32) -> vec3f {
 fn apply_morph(v_in: In, vid: u32) -> In {
     var v = v_in;
     let vcount = morph_params.counts.x;
-    let tcount = min(morph_params.counts.y, 8u);
+    let active_n = min(morph_params.counts.y, 32u);
     let has_n = morph_params.counts.z != 0u;
-    let n_base = tcount * vcount;
+    let n_base = morph_params.counts.w * vcount;
     var pos = v.p;
     var nrm = v.n;
-    for (var t = 0u; t < tcount; t++) {
-        let w = get_morph_weight(t);
+    for (var p = 0u; p < active_n; p++) {
+        let pair = morph_params.pairs[p >> 1u];
+        let tid = u32(select(pair.z, pair.x, (p & 1u) == 0u));
+        let w = select(pair.w, pair.y, (p & 1u) == 0u);
         if abs(w) > 1e-6 {
-            let idx = t * vcount + vid;
+            let idx = tid * vcount + vid;
             pos += morph_deltas[idx].xyz * w;
             if has_n {
                 nrm += morph_deltas[n_base + idx].xyz * w;
@@ -1496,6 +1492,15 @@ fn apply_morph(v_in: In, vid: u32) -> In {
 }
 @vertex fn vs_morph_shadow_opaque(@builtin(vertex_index) vid: u32, v: ShadowOpaqueIn) -> @builtin(position) vec4f {
     return shadow_opaque(v, morph_pos_only(v.p, vid));
+}
+@vertex fn vs_skin_morph(@builtin(vertex_index) vid: u32, v: In, w: Weights) -> Out {
+    return vertex(posed(apply_morph(v, vid), w), frame.vp);
+}
+@vertex fn vs_skin_morph_shadow(@builtin(vertex_index) vid: u32, v: ColorIn, w: Weights) -> ShadowOut {
+    return shadow_vertex(v, skin_point(morph_pos_only(v.p, vid), w));
+}
+@vertex fn vs_skin_morph_shadow_opaque(@builtin(vertex_index) vid: u32, v: ShadowOpaqueIn, w: Weights) -> @builtin(position) vec4f {
+    return shadow_opaque(v, skin_point(morph_pos_only(v.p, vid), w));
 }
 
 // Mega-Buffer Batching (@group(3) binding 2; only bound by mega-batch pipelines).

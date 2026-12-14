@@ -1,5 +1,10 @@
-//! Decode the two humanoid bone tables without changing authored transforms.
+//! Decode VRM 0.x (`VRM`) and VRM 1.0 (`VRMC_vrm`, `VRMC_springBone`) top-level
+//! extensions without changing authored transforms.
 use super::bounded;
+use super::vrm::{
+    RawVrm0FirstPerson, RawVrm0MaterialProperty, RawVrm0SecondaryAnimation, RawVrm1FirstPerson,
+    RawVrm1SpringBone, VrmMetadata,
+};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -10,63 +15,126 @@ pub(super) struct Extensions {
     legacy: Option<Legacy>,
     #[serde(rename = "VRMC_vrm")]
     modern: Option<Modern>,
+    #[serde(rename = "VRMC_springBone")]
+    spring_bone: Option<RawVrm1SpringBone>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct Legacy {
-    humanoid: LegacySkeleton,
+    humanoid: Option<LegacySkeleton>,
+    secondary_animation: Option<RawVrm0SecondaryAnimation>,
+    first_person: Option<RawVrm0FirstPerson>,
+    #[serde(deserialize_with = "bounded::<_, _, 8192>")]
+    material_properties: Vec<RawVrm0MaterialProperty>,
 }
-#[derive(Deserialize)]
+
+#[derive(Default, Deserialize)]
 struct LegacySkeleton {
-    #[serde(rename = "humanBones", deserialize_with = "bounded::<_, _, 256>")]
+    #[serde(
+        default,
+        rename = "humanBones",
+        deserialize_with = "bounded::<_, _, 256>"
+    )]
     bones: Vec<NamedBone>,
 }
+
 #[derive(Deserialize)]
 struct NamedBone {
     bone: String,
     node: usize,
 }
-#[derive(Deserialize)]
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct Modern {
-    humanoid: ModernSkeleton,
+    humanoid: Option<ModernSkeleton>,
+    first_person: Option<RawVrm1FirstPerson>,
 }
-#[derive(Deserialize)]
+
+#[derive(Default, Deserialize)]
 struct ModernSkeleton {
-    #[serde(rename = "humanBones")]
+    #[serde(default, rename = "humanBones")]
     bones: BTreeMap<String, Bone>,
 }
+
 #[derive(Deserialize)]
 struct Bone {
     node: usize,
 }
 
+fn insert_humanoid_bone(
+    table: &mut BTreeMap<String, usize>,
+    name: String,
+    node: usize,
+    nodes: usize,
+) -> Result<()> {
+    ensure!(
+        node < nodes && !name.is_empty() && name.len() <= 128,
+        "invalid humanoid bone"
+    );
+    ensure!(
+        table.insert(name, node).is_none(),
+        "duplicate humanoid bone"
+    );
+    Ok(())
+}
+
 impl Extensions {
-    pub fn humanoid(self, nodes: usize) -> Result<(f32, BTreeMap<String, usize>)> {
-        let mut table = BTreeMap::new();
-        let mut insert = |name: String, node: usize| -> Result<()> {
-            ensure!(
-                node < nodes && !name.is_empty() && name.len() <= 128,
-                "invalid humanoid bone"
-            );
-            ensure!(
-                table.insert(name, node).is_none(),
-                "duplicate humanoid bone"
-            );
-            Ok(())
-        };
-        let mut yaw = 0.;
+    /// Extract validated VRM 1.0 or VRM 0.x metadata (orientation, humanoid table,
+    /// `SpringBone` chains, `firstPerson` annotations, and legacy `MToon` properties).
+    pub fn extract_vrm(self, nodes: usize) -> Result<VrmMetadata> {
+        let mut meta = VrmMetadata::default();
+
         if let Some(v) = self.modern {
-            ensure!(v.humanoid.bones.len() <= 256, "too many humanoid bones");
-            for (bone, reference) in v.humanoid.bones {
-                insert(bone, reference.node)?;
+            meta.is_vrm = true;
+            meta.is_legacy = false;
+            if let Some(humanoid) = v.humanoid {
+                ensure!(humanoid.bones.len() <= 256, "too many humanoid bones");
+                for (bone, reference) in humanoid.bones {
+                    insert_humanoid_bone(&mut meta.humanoid, bone, reference.node, nodes)?;
+                }
+            }
+            if let Some(fp) = v.first_person {
+                meta.first_person = fp.into_annotations(nodes)?;
             }
         } else if let Some(v) = self.legacy {
-            yaw = std::f32::consts::PI;
-            for named in v.humanoid.bones {
-                insert(named.bone, named.node)?;
+            meta.is_vrm = true;
+            meta.is_legacy = true;
+            meta.front_yaw = std::f32::consts::PI;
+            if let Some(humanoid) = v.humanoid {
+                for named in humanoid.bones {
+                    insert_humanoid_bone(&mut meta.humanoid, named.bone, named.node, nodes)?;
+                }
+            }
+            if let Some(fp) = v.first_person {
+                let (by_node, by_mesh) = fp.into_annotations(nodes)?;
+                meta.first_person = by_node;
+                meta.first_person_meshes = by_mesh;
+            }
+            if let Some(sec) = v.secondary_animation {
+                meta.spring_bones = sec.into_config(nodes)?;
+            }
+            if !v.material_properties.is_empty() {
+                let mut legacy_mats = Vec::with_capacity(v.material_properties.len());
+                for prop in v.material_properties {
+                    legacy_mats.push(prop.into_legacy_material()?);
+                }
+                meta.legacy_materials = legacy_mats;
             }
         }
-        Ok((yaw, table))
+
+        if let Some(sb) = self.spring_bone {
+            meta.spring_bones = sb.into_config(nodes)?;
+        }
+
+        Ok(meta)
+    }
+
+    #[allow(dead_code)]
+    pub fn humanoid(self, nodes: usize) -> Result<(f32, BTreeMap<String, usize>)> {
+        let meta = self.extract_vrm(nodes)?;
+        Ok((meta.front_yaw, meta.humanoid))
     }
 }
 #[cfg(test)]

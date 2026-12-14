@@ -7,8 +7,10 @@ mod scene;
 pub use scene::*;
 mod glb;
 pub use glb::{
-    Rig, extract_glb_image_slices, from_glb, from_glb_with_images, from_glb_with_pose,
-    from_glb_with_texture_limit, rigged_glb, rigged_glb_with_images,
+    Rig, SpringBoneSolver, SpringChain, SpringCollider, SpringColliderShape, SpringJoint,
+    VrmFirstPersonAnnotation, VrmFirstPersonMode, VrmSpringBoneConfig, extract_glb_image_slices,
+    from_glb, from_glb_with_images, from_glb_with_pose, from_glb_with_texture_limit, rigged_glb,
+    rigged_glb_with_images,
 };
 mod showcase;
 pub use showcase::{Armillary, showcase, showcase_with_motion};

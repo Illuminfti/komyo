@@ -1,0 +1,2212 @@
+//! VRM 1.0 (`VRMC_vrm`, `VRMC_springBone`) and VRM 0.x (`VRM`) metadata decoding
+//! plus a pure-Rust Verlet secondary-motion `SpringBoneSolver`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use anyhow::{Context, Result, bail, ensure};
+use glam::{Mat4, Quat, Vec3};
+use serde::{Deserialize, Serialize};
+
+use super::{Node, bounded};
+use crate::{CHAR_LAYER, FIRST_PERSON_LAYER, MToonParams, THIRD_PERSON_LAYER};
+
+const MAX_SUBSTEP_DT: f32 = 1.0 / 15.0;
+const LEAF_TAIL_LENGTH: f32 = 0.07;
+
+/// Collision primitive attached to a skeleton node for VRM `SpringBone` simulation.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SpringColliderShape {
+    Sphere {
+        offset: [f32; 3],
+        radius: f32,
+    },
+    Capsule {
+        offset: [f32; 3],
+        tail: [f32; 3],
+        radius: f32,
+    },
+}
+
+/// One `SpringBone` collider bound to a `glTF` node transform.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpringCollider {
+    pub node: usize,
+    pub shape: SpringColliderShape,
+}
+
+/// Per-joint physical parameters along a VRM `SpringBone` chain.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpringJoint {
+    pub node: usize,
+    pub hit_radius: f32,
+    pub stiffness: f32,
+    pub gravity_power: f32,
+    pub gravity_dir: [f32; 3],
+    pub drag_force: f32,
+}
+
+/// One ordered chain of `SpringBone` joints sharing collider references and an optional center frame.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpringChain {
+    pub name: String,
+    pub joints: Vec<SpringJoint>,
+    pub collider_indices: Vec<usize>,
+    pub center: Option<usize>,
+}
+
+/// Complete VRM `SpringBone` configuration extracted from VRM 1.0 or VRM 0.x.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VrmSpringBoneConfig {
+    pub colliders: Vec<SpringCollider>,
+    pub chains: Vec<SpringChain>,
+}
+
+impl VrmSpringBoneConfig {
+    /// Returns `true` when there are no spring chains configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.chains.is_empty()
+    }
+}
+
+/// VRM first-person mesh visibility annotation mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VrmFirstPersonMode {
+    #[default]
+    #[serde(alias = "Auto")]
+    Auto,
+    #[serde(alias = "Both")]
+    Both,
+    #[serde(alias = "ThirdPersonOnly")]
+    ThirdPersonOnly,
+    #[serde(alias = "FirstPersonOnly")]
+    FirstPersonOnly,
+}
+
+impl VrmFirstPersonMode {
+    /// Convert this first-person mode into Komyo render layer bits.
+    #[must_use]
+    pub const fn layer_mask(self) -> u32 {
+        match self {
+            Self::ThirdPersonOnly => CHAR_LAYER | THIRD_PERSON_LAYER,
+            Self::FirstPersonOnly => CHAR_LAYER | FIRST_PERSON_LAYER,
+            Self::Auto | Self::Both => CHAR_LAYER | FIRST_PERSON_LAYER | THIRD_PERSON_LAYER,
+        }
+    }
+}
+
+/// Node-indexed VRM `firstPerson` mesh visibility annotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VrmFirstPersonAnnotation {
+    pub node: usize,
+    pub mode: VrmFirstPersonMode,
+}
+
+/// Parsed VRM 0.x `VRM.materialProperties` entry for `MToon` material overrides.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VrmLegacyMaterial {
+    pub name: String,
+    pub mtoon: Option<MToonParams>,
+    pub gi_equalization: Option<f32>,
+}
+
+/// Complete VRM 1.0 or VRM 0.x metadata extracted from top-level `glTF` extensions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VrmMetadata {
+    pub front_yaw: f32,
+    pub is_vrm: bool,
+    pub is_legacy: bool,
+    pub humanoid: BTreeMap<String, usize>,
+    pub spring_bones: VrmSpringBoneConfig,
+    pub first_person: Vec<VrmFirstPersonAnnotation>,
+    pub first_person_meshes: Vec<(usize, VrmFirstPersonMode)>,
+    pub legacy_materials: Vec<VrmLegacyMaterial>,
+}
+
+impl VrmMetadata {
+    /// Look up a legacy VRM 0.x `materialProperties` entry by material index or name.
+    #[must_use]
+    pub(super) fn find_legacy_material(
+        &self,
+        index: usize,
+        name: &str,
+    ) -> Option<&VrmLegacyMaterial> {
+        if let Some(entry) = self.legacy_materials.get(index)
+            && (name.is_empty() || entry.name.is_empty() || entry.name == name)
+        {
+            return Some(entry);
+        }
+        if !name.is_empty()
+            && let Some(entry) = self.legacy_materials.iter().find(|item| item.name == name)
+        {
+            return Some(entry);
+        }
+        self.legacy_materials.get(index)
+    }
+
+    /// Resolve the effective [`VrmFirstPersonMode`] for a renderable `(node, mesh)` pair.
+    #[must_use]
+    pub(super) fn first_person_mode_for(&self, node: usize, mesh: usize) -> VrmFirstPersonMode {
+        if let Some(ann) = self
+            .first_person
+            .iter()
+            .rev()
+            .find(|item| item.node == node)
+        {
+            return ann.mode;
+        }
+        if let Some(&(_, mode)) = self
+            .first_person_meshes
+            .iter()
+            .rev()
+            .find(|&&(mesh_idx, _)| mesh_idx == mesh)
+        {
+            return mode;
+        }
+        VrmFirstPersonMode::Auto
+    }
+
+    /// Returns `true` when imported instances should carry VRM character/first-person layers.
+    #[must_use]
+    pub(super) fn has_first_person_layers(&self) -> bool {
+        self.is_vrm || !self.first_person.is_empty() || !self.first_person_meshes.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct JointState {
+    joint: SpringJoint,
+    tail_node: Option<usize>,
+    rest_local_dir: Vec3,
+    bone_length: f32,
+    prev_tail: Vec3,
+    curr_tail: Vec3,
+}
+
+#[derive(Clone, Debug)]
+struct ChainState {
+    center: Option<usize>,
+    collider_indices: Vec<usize>,
+    joints: Vec<JointState>,
+}
+
+/// Verlet secondary-motion physics solver for VRM 1.0 `VRMC_springBone` and
+/// VRM 0.x `VRM.secondaryAnimation` chains.
+#[derive(Clone, Debug)]
+pub struct SpringBoneSolver {
+    config: VrmSpringBoneConfig,
+    chains: Vec<ChainState>,
+    affected_descendants: Vec<usize>,
+}
+
+#[inline]
+fn safe_quat_normalize(q: Quat) -> Quat {
+    let len_sq = q.length_squared();
+    if len_sq.is_finite() && len_sq > 1e-12 {
+        q / len_sq.sqrt()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+#[inline]
+fn rotation_arc(from: Vec3, to: Vec3) -> Quat {
+    let dot = from.dot(to).clamp(-1.0, 1.0);
+    if dot > 0.999_999 {
+        return Quat::IDENTITY;
+    }
+    if dot < -0.999_999 {
+        let ortho = if from.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        let axis = from.cross(ortho).try_normalize().unwrap_or(Vec3::Z);
+        return Quat::from_axis_angle(axis, std::f32::consts::PI);
+    }
+    let cross = from.cross(to);
+    safe_quat_normalize(Quat::from_xyzw(cross.x, cross.y, cross.z, 1.0 + dot))
+}
+
+fn node_depth(node_idx: usize, node_parents: &[Option<usize>]) -> usize {
+    let limit = node_parents.len();
+    let mut depth = 0usize;
+    let mut cur = node_idx;
+    while depth < limit {
+        match node_parents.get(cur).copied().flatten() {
+            Some(parent) => {
+                cur = parent;
+                depth += 1;
+            }
+            None => break,
+        }
+    }
+    depth
+}
+
+fn collect_affected_descendants(
+    chains: &[ChainState],
+    node_parents: &[Option<usize>],
+) -> Vec<usize> {
+    let node_count = node_parents.len();
+    if node_count == 0 {
+        return Vec::new();
+    }
+    let mut simulated_heads = vec![false; node_count];
+    for chain in chains {
+        for state in &chain.joints {
+            if state.joint.node < node_count {
+                simulated_heads[state.joint.node] = true;
+            }
+        }
+    }
+
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); node_count];
+    for (idx, &parent) in node_parents.iter().enumerate() {
+        if let Some(p) = parent
+            && p < node_count
+        {
+            children[p].push(idx);
+        }
+    }
+
+    let mut visited = vec![false; node_count];
+    let mut stack = Vec::new();
+    for (idx, &is_head) in simulated_heads.iter().enumerate() {
+        if is_head {
+            visited[idx] = true;
+            stack.push(idx);
+        }
+    }
+
+    let mut descendants = Vec::new();
+    while let Some(cur) = stack.pop() {
+        for &child in &children[cur] {
+            if !visited[child] {
+                visited[child] = true;
+                descendants.push(child);
+                stack.push(child);
+            }
+        }
+    }
+
+    descendants.sort_unstable_by_key(|&idx| (node_depth(idx, node_parents), idx));
+    descendants
+}
+
+fn resolve_collider_push(
+    collider: &SpringCollider,
+    node_worlds: &[Mat4],
+    head_pos: Vec3,
+    hit_radius: f32,
+    tail: Vec3,
+) -> Option<Vec3> {
+    let col_world = *node_worlds.get(collider.node)?;
+    if !col_world.is_finite() {
+        return None;
+    }
+    let raw_scale = col_world
+        .x_axis
+        .truncate()
+        .length()
+        .max(col_world.y_axis.truncate().length())
+        .max(col_world.z_axis.truncate().length());
+    let col_scale = if raw_scale.is_finite() && raw_scale > 1e-6 {
+        raw_scale
+    } else {
+        1.0
+    };
+
+    let (closest, radius) = match collider.shape {
+        SpringColliderShape::Sphere { offset, radius } => {
+            (col_world.transform_point3(Vec3::from_array(offset)), radius)
+        }
+        SpringColliderShape::Capsule {
+            offset,
+            tail: cap_tail,
+            radius,
+        } => {
+            let start = col_world.transform_point3(Vec3::from_array(offset));
+            let end = col_world.transform_point3(Vec3::from_array(cap_tail));
+            let seg = end - start;
+            let seg_len_sq = seg.length_squared();
+            let point = if seg_len_sq.is_finite() && seg_len_sq > 1e-12 {
+                let param = ((tail - start).dot(seg) / seg_len_sq).clamp(0.0, 1.0);
+                start + seg * param
+            } else {
+                start
+            };
+            (point, radius)
+        }
+    };
+
+    let min_dist = radius.max(0.0) * col_scale + hit_radius.max(0.0);
+    if !min_dist.is_finite() || min_dist <= 0.0 || !closest.is_finite() {
+        return None;
+    }
+
+    let diff = tail - closest;
+    let dist_sq = diff.length_squared();
+    if dist_sq < min_dist * min_dist {
+        let push_dir = if dist_sq > 1e-12 {
+            diff / dist_sq.sqrt()
+        } else {
+            (head_pos - closest).try_normalize().unwrap_or(Vec3::Y)
+        };
+        let pushed = closest + push_dir * min_dist;
+        if pushed.is_finite() {
+            return Some(pushed);
+        }
+    }
+    None
+}
+
+#[inline]
+fn current_or_rest_rotation(
+    node_idx: usize,
+    local_rotations: &[f32],
+    rest_rotations: &[Quat],
+) -> Quat {
+    local_rotations
+        .get(4 * node_idx..4 * node_idx + 4)
+        .map_or_else(
+            || {
+                rest_rotations
+                    .get(node_idx)
+                    .copied()
+                    .map_or(Quat::IDENTITY, safe_quat_normalize)
+            },
+            |slice| safe_quat_normalize(Quat::from_slice(slice)),
+        )
+}
+
+fn update_descendant_worlds(
+    descendants: &[usize],
+    node_worlds: &mut [Mat4],
+    local_rotations: &[f32],
+    node_parents: &[Option<usize>],
+    rest_translations: &[Vec3],
+    rest_rotations: &[Quat],
+    rest_scales: &[Vec3],
+) {
+    for &node_idx in descendants {
+        let Some(parent_idx) = node_parents.get(node_idx).copied().flatten() else {
+            continue;
+        };
+        let Some(&parent_world) = node_worlds.get(parent_idx) else {
+            continue;
+        };
+        if node_idx >= node_worlds.len() {
+            continue;
+        }
+        let translation = rest_translations
+            .get(node_idx)
+            .copied()
+            .unwrap_or(Vec3::ZERO);
+        let rotation = current_or_rest_rotation(node_idx, local_rotations, rest_rotations);
+        let scale = rest_scales.get(node_idx).copied().unwrap_or(Vec3::ONE);
+        let world =
+            parent_world * Mat4::from_scale_rotation_translation(scale, rotation, translation);
+        if world.is_finite() {
+            node_worlds[node_idx] = world;
+        }
+    }
+}
+
+fn build_chain_state(
+    chain: &SpringChain,
+    node_worlds: &[Mat4],
+    node_parents: &[Option<usize>],
+) -> Option<ChainState> {
+    if chain.joints.is_empty() {
+        return None;
+    }
+    let center_inv = chain
+        .center
+        .and_then(|c| node_worlds.get(c).copied())
+        .filter(Mat4::is_finite)
+        .map(|m| m.inverse())
+        .filter(Mat4::is_finite);
+    let effective_center = center_inv.and(chain.center);
+
+    let mut joints = Vec::new();
+    if chain.joints.len() >= 2 {
+        for pair in chain.joints.windows(2) {
+            let joint = pair[0];
+            let tail_idx = pair[1].node;
+            let Some(&head_world) = node_worlds.get(joint.node) else {
+                continue;
+            };
+            let Some(&tail_world) = node_worlds.get(tail_idx) else {
+                continue;
+            };
+            if !head_world.is_finite() || !tail_world.is_finite() {
+                continue;
+            }
+            let head_inv = head_world.inverse();
+            if !head_inv.is_finite() {
+                continue;
+            }
+            let tail_pos = tail_world.w_axis.truncate();
+            let rest_local_tail = head_inv.transform_point3(tail_pos);
+            let bone_length = rest_local_tail.length();
+            if !bone_length.is_finite() || bone_length <= 1e-6 {
+                continue;
+            }
+            let rest_local_dir = rest_local_tail / bone_length;
+            let stored_tail = center_inv.map_or(tail_pos, |inv| inv.transform_point3(tail_pos));
+            if !stored_tail.is_finite() {
+                continue;
+            }
+            joints.push(JointState {
+                joint,
+                tail_node: Some(tail_idx),
+                rest_local_dir,
+                bone_length,
+                prev_tail: stored_tail,
+                curr_tail: stored_tail,
+            });
+        }
+    } else {
+        let joint = chain.joints[0];
+        if let Some(&head_world) = node_worlds.get(joint.node)
+            && head_world.is_finite()
+        {
+            let head_inv = head_world.inverse();
+            if head_inv.is_finite() {
+                let head_pos = head_world.w_axis.truncate();
+                let world_dir = node_parents
+                    .get(joint.node)
+                    .copied()
+                    .flatten()
+                    .and_then(|p| node_worlds.get(p).copied())
+                    .filter(Mat4::is_finite)
+                    .and_then(|pw| (head_pos - pw.w_axis.truncate()).try_normalize())
+                    .unwrap_or(Vec3::NEG_Y);
+                let tail_pos = head_pos + world_dir * LEAF_TAIL_LENGTH;
+                let rest_local_tail = head_inv.transform_point3(tail_pos);
+                let bone_length = rest_local_tail.length();
+                let stored_tail = center_inv.map_or(tail_pos, |inv| inv.transform_point3(tail_pos));
+                if bone_length.is_finite() && bone_length > 1e-6 && stored_tail.is_finite() {
+                    joints.push(JointState {
+                        joint,
+                        tail_node: None,
+                        rest_local_dir: rest_local_tail / bone_length,
+                        bone_length,
+                        prev_tail: stored_tail,
+                        curr_tail: stored_tail,
+                    });
+                }
+            }
+        }
+    }
+
+    (!joints.is_empty()).then(|| ChainState {
+        center: effective_center,
+        collider_indices: chain.collider_indices.clone(),
+        joints,
+    })
+}
+
+impl SpringBoneSolver {
+    /// Initialize Verlet tail states from rest world transforms and parent links.
+    #[must_use]
+    pub fn new(
+        config: VrmSpringBoneConfig,
+        node_worlds: &[Mat4],
+        node_parents: &[Option<usize>],
+    ) -> Self {
+        let mut chains: Vec<ChainState> = config
+            .chains
+            .iter()
+            .filter_map(|chain| build_chain_state(chain, node_worlds, node_parents))
+            .collect();
+        chains.sort_unstable_by_key(|c| node_depth(c.joints[0].joint.node, node_parents));
+        let affected_descendants = collect_affected_descendants(&chains, node_parents);
+        Self {
+            config,
+            chains,
+            affected_descendants,
+        }
+    }
+
+    /// Borrow the underlying [`VrmSpringBoneConfig`].
+    #[must_use]
+    pub fn config(&self) -> &VrmSpringBoneConfig {
+        &self.config
+    }
+
+    /// Returns `true` when there are no active simulated spring chains.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.chains.is_empty()
+    }
+
+    /// Reset all Verlet tail histories to match `node_worlds` (useful after teleports).
+    pub fn reset(&mut self, node_worlds: &[Mat4]) {
+        for chain in &mut self.chains {
+            let center_inv = chain
+                .center
+                .and_then(|c| node_worlds.get(c).copied())
+                .filter(Mat4::is_finite)
+                .map(|m| m.inverse())
+                .filter(Mat4::is_finite);
+            for state in &mut chain.joints {
+                let Some(&head_world) = node_worlds.get(state.joint.node) else {
+                    continue;
+                };
+                if !head_world.is_finite() {
+                    continue;
+                }
+                let tail_world = state
+                    .tail_node
+                    .and_then(|t| node_worlds.get(t).copied())
+                    .filter(Mat4::is_finite)
+                    .map_or_else(
+                        || head_world.transform_point3(state.rest_local_dir * state.bone_length),
+                        |m| m.w_axis.truncate(),
+                    );
+                let stored = center_inv.map_or(tail_world, |inv| inv.transform_point3(tail_world));
+                if stored.is_finite() {
+                    state.prev_tail = stored;
+                    state.curr_tail = stored;
+                }
+            }
+        }
+    }
+
+    /// Advance Verlet secondary-motion physics by `dt` seconds, writing updated joint
+    /// quaternions into `local_rotations` and updated transforms into `node_worlds`.
+    ///
+    /// Returns `true` if at least one spring joint updated.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn step(
+        &mut self,
+        dt: f32,
+        node_worlds: &mut [Mat4],
+        local_rotations: &mut [f32],
+        node_parents: &[Option<usize>],
+        rest_translations: &[Vec3],
+        rest_rotations: &[Quat],
+        rest_scales: &[Vec3],
+    ) -> bool {
+        if !dt.is_finite() || dt <= 0.0 || self.chains.is_empty() || node_worlds.is_empty() {
+            return false;
+        }
+
+        let clamped_dt = dt.min(MAX_SUBSTEP_DT);
+        let substeps: u8 = if clamped_dt > 3.0 / 60.0 {
+            4
+        } else if clamped_dt > 2.0 / 60.0 {
+            3
+        } else if clamped_dt > 1.0 / 60.0 {
+            2
+        } else {
+            1
+        };
+        let sub_dt = clamped_dt / f32::from(substeps);
+        let sub_dt_sq = sub_dt * sub_dt;
+        let drag_exp = sub_dt * 60.0;
+
+        let mut any_updated = false;
+        for _ in 0..substeps {
+            for chain in &mut self.chains {
+                let center_pair = chain.center.and_then(|c| {
+                    let world = *node_worlds.get(c)?;
+                    if !world.is_finite() {
+                        return None;
+                    }
+                    let inv = world.inverse();
+                    inv.is_finite().then_some((world, inv))
+                });
+
+                for state in &mut chain.joints {
+                    let head_node = state.joint.node;
+                    if head_node >= node_worlds.len() {
+                        continue;
+                    }
+                    let parent_world = node_parents
+                        .get(head_node)
+                        .copied()
+                        .flatten()
+                        .and_then(|p| node_worlds.get(p).copied())
+                        .filter(Mat4::is_finite)
+                        .unwrap_or(Mat4::IDENTITY);
+                    let parent_inv = parent_world.inverse();
+                    if !parent_inv.is_finite() {
+                        continue;
+                    }
+
+                    let head_t = rest_translations
+                        .get(head_node)
+                        .copied()
+                        .unwrap_or(Vec3::ZERO);
+                    let head_rest_r = rest_rotations
+                        .get(head_node)
+                        .copied()
+                        .map_or(Quat::IDENTITY, safe_quat_normalize);
+                    let head_s = rest_scales.get(head_node).copied().unwrap_or(Vec3::ONE);
+
+                    let head_world_pos = parent_world.transform_point3(head_t);
+                    let rest_world = parent_world
+                        * Mat4::from_scale_rotation_translation(head_s, head_rest_r, head_t);
+                    if !head_world_pos.is_finite() || !rest_world.is_finite() {
+                        continue;
+                    }
+                    let rest_local_tail = state.rest_local_dir * state.bone_length;
+                    let rest_tail_world = rest_world.transform_point3(rest_local_tail);
+                    let rest_vec = rest_tail_world - head_world_pos;
+                    let world_bone_length = rest_vec.length();
+                    if !world_bone_length.is_finite() || world_bone_length <= 1e-6 {
+                        continue;
+                    }
+                    let rest_world_dir = rest_vec / world_bone_length;
+
+                    let (prev_world, curr_world) = match center_pair {
+                        Some((c_world, _)) => (
+                            c_world.transform_point3(state.prev_tail),
+                            c_world.transform_point3(state.curr_tail),
+                        ),
+                        None => (state.prev_tail, state.curr_tail),
+                    };
+                    if !prev_world.is_finite() || !curr_world.is_finite() {
+                        continue;
+                    }
+
+                    let drag = state.joint.drag_force.clamp(0.0, 1.0);
+                    let keep_vel = if drag >= 1.0 {
+                        0.0
+                    } else if drag <= 0.0 {
+                        1.0
+                    } else {
+                        (1.0 - drag).powf(drag_exp)
+                    };
+
+                    let inertia = (curr_world - prev_world) * keep_vel;
+                    let stiffness = state.joint.stiffness.max(0.0);
+                    let stiffness_force = rest_world_dir * (stiffness * sub_dt_sq);
+                    let gravity_dir = Vec3::from_array(state.joint.gravity_dir)
+                        .try_normalize()
+                        .unwrap_or(Vec3::NEG_Y);
+                    let gravity_power = state.joint.gravity_power.max(0.0);
+                    let gravity_force = gravity_dir * (gravity_power * sub_dt_sq);
+
+                    let mut next_tail = curr_world + inertia + stiffness_force + gravity_force;
+                    if !next_tail.is_finite() {
+                        next_tail = rest_tail_world;
+                    }
+
+                    // Constrain tail onto the bone-length sphere around head.
+                    let dir = (next_tail - head_world_pos)
+                        .try_normalize()
+                        .unwrap_or(rest_world_dir);
+                    next_tail = head_world_pos + dir * world_bone_length;
+
+                    // Resolve sphere and capsule colliders and re-project onto bone length.
+                    if !chain.collider_indices.is_empty() {
+                        for _ in 0..4 {
+                            let mut hit = false;
+                            for &col_idx in &chain.collider_indices {
+                                let Some(collider) = self.config.colliders.get(col_idx) else {
+                                    continue;
+                                };
+                                if let Some(pushed) = resolve_collider_push(
+                                    collider,
+                                    node_worlds,
+                                    head_world_pos,
+                                    state.joint.hit_radius,
+                                    next_tail,
+                                ) {
+                                    let constrained_dir = (pushed - head_world_pos)
+                                        .try_normalize()
+                                        .unwrap_or(rest_world_dir);
+                                    next_tail =
+                                        head_world_pos + constrained_dir * world_bone_length;
+                                    hit = true;
+                                }
+                            }
+                            if !hit {
+                                break;
+                            }
+                        }
+                    }
+
+                    if !next_tail.is_finite() {
+                        continue;
+                    }
+
+                    // Store Verlet tail history (in center-local space when a center node is set).
+                    if let Some((_, c_inv)) = center_pair {
+                        let next_local = c_inv.transform_point3(next_tail);
+                        if next_local.is_finite() {
+                            state.prev_tail = state.curr_tail;
+                            state.curr_tail = next_local;
+                        }
+                    } else {
+                        state.prev_tail = curr_world;
+                        state.curr_tail = next_tail;
+                    }
+
+                    // Compute local rotation delta aligning rest bone axis to new tail direction.
+                    let rest_in_parent = head_rest_r * (head_s * rest_local_tail);
+                    let target_in_parent = parent_inv.transform_point3(next_tail) - head_t;
+                    let Some(from_dir) = rest_in_parent.try_normalize() else {
+                        continue;
+                    };
+                    let Some(to_dir) = target_in_parent.try_normalize() else {
+                        continue;
+                    };
+                    let delta_rot = rotation_arc(from_dir, to_dir);
+                    let new_local_rot = safe_quat_normalize(delta_rot * head_rest_r);
+
+                    let rot_base = 4 * head_node;
+                    if rot_base + 4 <= local_rotations.len() {
+                        local_rotations[rot_base..rot_base + 4]
+                            .copy_from_slice(&new_local_rot.to_array());
+                    }
+
+                    let new_head_world = parent_world
+                        * Mat4::from_scale_rotation_translation(head_s, new_local_rot, head_t);
+                    if new_head_world.is_finite() {
+                        node_worlds[head_node] = new_head_world;
+                        any_updated = true;
+
+                        // Immediately propagate to a direct tail child so subsequent chain joints
+                        // and tip nodes see the updated world transform.
+                        if let Some(tail_idx) = state.tail_node
+                            && tail_idx < node_worlds.len()
+                            && node_parents.get(tail_idx).copied().flatten() == Some(head_node)
+                        {
+                            let tail_t = rest_translations
+                                .get(tail_idx)
+                                .copied()
+                                .unwrap_or(Vec3::ZERO);
+                            let tail_r =
+                                current_or_rest_rotation(tail_idx, local_rotations, rest_rotations);
+                            let tail_s = rest_scales.get(tail_idx).copied().unwrap_or(Vec3::ONE);
+                            let tail_world = new_head_world
+                                * Mat4::from_scale_rotation_translation(tail_s, tail_r, tail_t);
+                            if tail_world.is_finite() {
+                                node_worlds[tail_idx] = tail_world;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if any_updated && !self.affected_descendants.is_empty() {
+                update_descendant_worlds(
+                    &self.affected_descendants,
+                    node_worlds,
+                    local_rotations,
+                    node_parents,
+                    rest_translations,
+                    rest_rotations,
+                    rest_scales,
+                );
+            }
+        }
+
+        any_updated
+    }
+}
+
+// === VRM 1.0 and VRM 0.x JSON deserialization ===
+
+const fn default_one() -> f32 {
+    1.0
+}
+
+const fn default_gravity_dir() -> [f32; 3] {
+    [0.0, -1.0, 0.0]
+}
+
+const fn default_drag_vrm1() -> f32 {
+    0.5
+}
+
+const fn default_drag_vrm0() -> f32 {
+    0.4
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(untagged)]
+enum Vec3Json {
+    Array([f32; 3]),
+    Object { x: f32, y: f32, z: f32 },
+}
+
+impl Vec3Json {
+    const fn to_array(self) -> [f32; 3] {
+        match self {
+            Self::Array(arr) => arr,
+            Self::Object { x, y, z } => [x, y, z],
+        }
+    }
+}
+
+fn validate_vec3_finite(v: [f32; 3], label: &str) -> Result<[f32; 3]> {
+    ensure!(v.iter().all(|c| c.is_finite()), "non-finite {label}");
+    Ok(v)
+}
+
+fn normalize_gravity_dir(raw: [f32; 3]) -> Result<[f32; 3]> {
+    let v = validate_vec3_finite(raw, "spring gravityDir")?;
+    Ok(Vec3::from_array(v)
+        .try_normalize()
+        .map_or([0.0, -1.0, 0.0], |n| n.to_array()))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct RawVrm1SpringBone {
+    #[serde(deserialize_with = "bounded::<_, _, 4096>")]
+    colliders: Vec<RawVrm1Collider>,
+    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
+    collider_groups: Vec<RawVrm1ColliderGroup>,
+    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
+    springs: Vec<RawVrm1Spring>,
+}
+
+#[derive(Deserialize)]
+struct RawVrm1Collider {
+    node: usize,
+    shape: RawVrm1ColliderShape,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawVrm1ColliderShape {
+    sphere: Option<RawVrm1Sphere>,
+    capsule: Option<RawVrm1Capsule>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawVrm1Sphere {
+    offset: [f32; 3],
+    radius: f32,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawVrm1Capsule {
+    offset: [f32; 3],
+    tail: [f32; 3],
+    radius: f32,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawVrm1ColliderGroup {
+    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
+    colliders: Vec<usize>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawVrm1Spring {
+    name: String,
+    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
+    joints: Vec<RawVrm1Joint>,
+    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
+    collider_groups: Vec<usize>,
+    center: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawVrm1Joint {
+    node: usize,
+    #[serde(default)]
+    hit_radius: f32,
+    #[serde(default = "default_one")]
+    stiffness: f32,
+    #[serde(default)]
+    gravity_power: f32,
+    #[serde(default = "default_gravity_dir")]
+    gravity_dir: [f32; 3],
+    #[serde(default = "default_drag_vrm1")]
+    drag_force: f32,
+}
+
+fn parse_vrm1_colliders(
+    raw_colliders: Vec<RawVrm1Collider>,
+    nodes: usize,
+) -> Result<Vec<SpringCollider>> {
+    let mut colliders = Vec::with_capacity(raw_colliders.len());
+    for raw in raw_colliders {
+        ensure!(raw.node < nodes, "invalid VRMC_springBone collider node");
+        let shape = if let Some(sphere) = raw.shape.sphere {
+            let offset = validate_vec3_finite(sphere.offset, "sphere collider offset")?;
+            ensure!(
+                sphere.radius.is_finite() && sphere.radius >= 0.0,
+                "invalid sphere collider radius"
+            );
+            SpringColliderShape::Sphere {
+                offset,
+                radius: sphere.radius,
+            }
+        } else if let Some(capsule) = raw.shape.capsule {
+            let offset = validate_vec3_finite(capsule.offset, "capsule collider offset")?;
+            let tail = validate_vec3_finite(capsule.tail, "capsule collider tail")?;
+            ensure!(
+                capsule.radius.is_finite() && capsule.radius >= 0.0,
+                "invalid capsule collider radius"
+            );
+            SpringColliderShape::Capsule {
+                offset,
+                tail,
+                radius: capsule.radius,
+            }
+        } else {
+            bail!("VRMC_springBone collider missing sphere or capsule shape");
+        };
+        colliders.push(SpringCollider {
+            node: raw.node,
+            shape,
+        });
+    }
+    Ok(colliders)
+}
+
+impl RawVrm1SpringBone {
+    pub(super) fn into_config(self, nodes: usize) -> Result<VrmSpringBoneConfig> {
+        let colliders = parse_vrm1_colliders(self.colliders, nodes)?;
+
+        for group in &self.collider_groups {
+            for &col_idx in &group.colliders {
+                ensure!(
+                    col_idx < colliders.len(),
+                    "invalid VRMC_springBone collider index"
+                );
+            }
+        }
+
+        let mut chains = Vec::with_capacity(self.springs.len());
+        for spring in self.springs {
+            if let Some(center) = spring.center {
+                ensure!(center < nodes, "invalid VRMC_springBone center node");
+            }
+            let mut collider_indices = Vec::new();
+            for group_idx in spring.collider_groups {
+                let group = self
+                    .collider_groups
+                    .get(group_idx)
+                    .context("invalid VRMC_springBone colliderGroup index")?;
+                for &col_idx in &group.colliders {
+                    if !collider_indices.contains(&col_idx) {
+                        collider_indices.push(col_idx);
+                    }
+                }
+            }
+
+            let mut joints = Vec::with_capacity(spring.joints.len());
+            for j in spring.joints {
+                ensure!(j.node < nodes, "invalid VRMC_springBone joint node");
+                ensure!(
+                    j.hit_radius.is_finite() && j.hit_radius >= 0.0,
+                    "invalid spring joint hitRadius"
+                );
+                ensure!(
+                    j.stiffness.is_finite() && j.stiffness >= 0.0,
+                    "invalid spring joint stiffness"
+                );
+                ensure!(
+                    j.gravity_power.is_finite() && j.gravity_power >= 0.0,
+                    "invalid spring joint gravityPower"
+                );
+                ensure!(j.drag_force.is_finite(), "invalid spring joint dragForce");
+                let gravity_dir = normalize_gravity_dir(j.gravity_dir)?;
+                joints.push(SpringJoint {
+                    node: j.node,
+                    hit_radius: j.hit_radius,
+                    stiffness: j.stiffness,
+                    gravity_power: j.gravity_power,
+                    gravity_dir,
+                    drag_force: j.drag_force.clamp(0.0, 1.0),
+                });
+            }
+
+            if !joints.is_empty() {
+                chains.push(SpringChain {
+                    name: spring.name,
+                    joints,
+                    collider_indices,
+                    center: spring.center,
+                });
+            }
+        }
+
+        Ok(VrmSpringBoneConfig { colliders, chains })
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct RawVrm1FirstPerson {
+    #[serde(deserialize_with = "bounded::<_, _, 16384>")]
+    mesh_annotations: Vec<RawVrm1MeshAnnotation>,
+}
+
+#[derive(Deserialize)]
+struct RawVrm1MeshAnnotation {
+    node: usize,
+    #[serde(rename = "type", default)]
+    mode: VrmFirstPersonMode,
+}
+
+impl RawVrm1FirstPerson {
+    pub(super) fn into_annotations(self, nodes: usize) -> Result<Vec<VrmFirstPersonAnnotation>> {
+        let mut out = Vec::with_capacity(self.mesh_annotations.len());
+        for ann in self.mesh_annotations {
+            ensure!(ann.node < nodes, "invalid VRMC_vrm firstPerson node");
+            out.push(VrmFirstPersonAnnotation {
+                node: ann.node,
+                mode: ann.mode,
+            });
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct RawVrm0SecondaryAnimation {
+    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
+    bone_groups: Vec<RawVrm0BoneGroup>,
+    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
+    collider_groups: Vec<RawVrm0ColliderGroup>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawVrm0BoneGroup {
+    comment: String,
+    #[serde(default = "default_one", alias = "stiffiness")]
+    stiffness: f32,
+    #[serde(default)]
+    gravity_power: f32,
+    gravity_dir: Option<Vec3Json>,
+    #[serde(default = "default_drag_vrm0")]
+    drag_force: f32,
+    center: Option<i64>,
+    #[serde(default)]
+    hit_radius: f32,
+    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
+    bones: Vec<i64>,
+    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
+    collider_groups: Vec<usize>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawVrm0ColliderGroup {
+    node: i64,
+    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
+    colliders: Vec<RawVrm0Collider>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawVrm0Collider {
+    offset: Option<Vec3Json>,
+    radius: f32,
+}
+
+fn parse_legacy_collider_groups(
+    groups: Vec<RawVrm0ColliderGroup>,
+    nodes: usize,
+) -> Result<(Vec<SpringCollider>, Vec<Vec<usize>>)> {
+    let mut colliders = Vec::new();
+    let mut group_to_colliders: Vec<Vec<usize>> = Vec::with_capacity(groups.len());
+
+    for group in groups {
+        if group.node < 0 {
+            group_to_colliders.push(Vec::new());
+            continue;
+        }
+        let node_idx =
+            usize::try_from(group.node).context("invalid legacy spring collider node")?;
+        ensure!(node_idx < nodes, "invalid legacy spring collider node");
+        let mut indices = Vec::with_capacity(group.colliders.len());
+        for col in group.colliders {
+            let offset = validate_vec3_finite(
+                col.offset.map_or([0.0; 3], Vec3Json::to_array),
+                "legacy collider offset",
+            )?;
+            ensure!(
+                col.radius.is_finite() && col.radius >= 0.0,
+                "invalid legacy collider radius"
+            );
+            let col_idx = colliders.len();
+            colliders.push(SpringCollider {
+                node: node_idx,
+                shape: SpringColliderShape::Sphere {
+                    offset,
+                    radius: col.radius,
+                },
+            });
+            indices.push(col_idx);
+        }
+        group_to_colliders.push(indices);
+    }
+
+    Ok((colliders, group_to_colliders))
+}
+
+impl RawVrm0SecondaryAnimation {
+    pub(super) fn into_config(self, nodes: usize) -> Result<VrmSpringBoneConfig> {
+        let (colliders, group_to_colliders) =
+            parse_legacy_collider_groups(self.collider_groups, nodes)?;
+
+        let mut chains = Vec::with_capacity(self.bone_groups.len());
+        for group in self.bone_groups {
+            ensure!(
+                group.hit_radius.is_finite() && group.hit_radius >= 0.0,
+                "invalid legacy spring hitRadius"
+            );
+            ensure!(
+                group.stiffness.is_finite() && group.stiffness >= 0.0,
+                "invalid legacy spring stiffness"
+            );
+            ensure!(
+                group.gravity_power.is_finite() && group.gravity_power >= 0.0,
+                "invalid legacy spring gravityPower"
+            );
+            ensure!(
+                group.drag_force.is_finite(),
+                "invalid legacy spring dragForce"
+            );
+            let gravity_dir = normalize_gravity_dir(
+                group
+                    .gravity_dir
+                    .map_or(default_gravity_dir(), Vec3Json::to_array),
+            )?;
+            let center = match group.center {
+                Some(c) if c >= 0 => {
+                    let idx = usize::try_from(c).context("invalid legacy spring center node")?;
+                    ensure!(idx < nodes, "invalid legacy spring center node");
+                    Some(idx)
+                }
+                _ => None,
+            };
+
+            let mut collider_indices = Vec::new();
+            for group_idx in group.collider_groups {
+                let mapped = group_to_colliders
+                    .get(group_idx)
+                    .context("invalid legacy spring colliderGroup index")?;
+                for &col_idx in mapped {
+                    if !collider_indices.contains(&col_idx) {
+                        collider_indices.push(col_idx);
+                    }
+                }
+            }
+
+            let mut joints = Vec::with_capacity(group.bones.len());
+            for raw_node in group.bones {
+                if raw_node < 0 {
+                    continue;
+                }
+                let node_idx =
+                    usize::try_from(raw_node).context("invalid legacy spring bone node")?;
+                ensure!(node_idx < nodes, "invalid legacy spring bone node");
+                joints.push(SpringJoint {
+                    node: node_idx,
+                    hit_radius: group.hit_radius,
+                    stiffness: group.stiffness,
+                    gravity_power: group.gravity_power,
+                    gravity_dir,
+                    drag_force: group.drag_force.clamp(0.0, 1.0),
+                });
+            }
+
+            if !joints.is_empty() {
+                chains.push(SpringChain {
+                    name: group.comment,
+                    joints,
+                    collider_indices,
+                    center,
+                });
+            }
+        }
+
+        Ok(VrmSpringBoneConfig { colliders, chains })
+    }
+}
+
+/// Expand VRM 0.x `boneGroups` root bone lists along `glTF` node children into
+/// individual spring chains while preserving explicitly authored linear chains.
+pub(super) fn expand_legacy_spring_chains(config: &mut VrmSpringBoneConfig, nodes: &[Node]) {
+    if config.chains.is_empty() || nodes.is_empty() {
+        return;
+    }
+
+    let old_chains = std::mem::take(&mut config.chains);
+    let mut expanded = Vec::with_capacity(old_chains.len());
+
+    for chain in old_chains {
+        let mut by_node: HashMap<usize, SpringJoint> = HashMap::with_capacity(chain.joints.len());
+        for &j in &chain.joints {
+            by_node.entry(j.node).or_insert(j);
+        }
+
+        // Identify nodes within this boneGroup that are direct children of another joint in it.
+        let mut has_parent_in_group: HashSet<usize> = HashSet::new();
+        for &j in &chain.joints {
+            if let Some(node) = nodes.get(j.node) {
+                for &child in &node.children {
+                    if by_node.contains_key(&child) {
+                        has_parent_in_group.insert(child);
+                    }
+                }
+            }
+        }
+
+        let mut roots = Vec::new();
+        for &j in &chain.joints {
+            if !has_parent_in_group.contains(&j.node) {
+                roots.push(j);
+            }
+        }
+        if roots.is_empty() {
+            roots.push(chain.joints[0]);
+        }
+
+        let mut visited_global: HashSet<usize> = HashSet::new();
+        for root_joint in roots {
+            let mut pending = vec![root_joint];
+            while let Some(start_joint) = pending.pop() {
+                if !visited_global.insert(start_joint.node) {
+                    continue;
+                }
+                let mut joints = vec![start_joint];
+                let mut cur = start_joint.node;
+                while let Some(node) = nodes.get(cur) {
+                    let next_children: Vec<usize> = node
+                        .children
+                        .iter()
+                        .copied()
+                        .filter(|&c| c < nodes.len() && !visited_global.contains(&c))
+                        .collect();
+                    let Some(&first) = next_children.first() else {
+                        break;
+                    };
+                    for &branch in next_children.iter().skip(1) {
+                        let branch_joint = by_node.get(&branch).copied().unwrap_or(SpringJoint {
+                            node: branch,
+                            ..start_joint
+                        });
+                        pending.push(branch_joint);
+                    }
+                    visited_global.insert(first);
+                    let next_joint = by_node.get(&first).copied().unwrap_or(SpringJoint {
+                        node: first,
+                        ..start_joint
+                    });
+                    joints.push(next_joint);
+                    cur = first;
+                }
+                expanded.push(SpringChain {
+                    name: chain.name.clone(),
+                    joints,
+                    collider_indices: chain.collider_indices.clone(),
+                    center: chain.center,
+                });
+            }
+        }
+    }
+
+    config.chains = expanded;
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct RawVrm0FirstPerson {
+    #[serde(deserialize_with = "bounded::<_, _, 16384>")]
+    mesh_annotations: Vec<RawVrm0MeshAnnotation>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawVrm0MeshAnnotation {
+    mesh: Option<i64>,
+    node: Option<i64>,
+    #[serde(alias = "type")]
+    first_person_flag: Option<String>,
+}
+
+fn parse_legacy_first_person_mode(flag: Option<&str>) -> Result<VrmFirstPersonMode> {
+    let Some(raw) = flag else {
+        return Ok(VrmFirstPersonMode::Auto);
+    };
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+        Ok(VrmFirstPersonMode::Auto)
+    } else if raw.eq_ignore_ascii_case("both") {
+        Ok(VrmFirstPersonMode::Both)
+    } else if raw.eq_ignore_ascii_case("thirdpersononly") {
+        Ok(VrmFirstPersonMode::ThirdPersonOnly)
+    } else if raw.eq_ignore_ascii_case("firstpersononly") {
+        Ok(VrmFirstPersonMode::FirstPersonOnly)
+    } else {
+        bail!("invalid VRM firstPerson mode {raw}");
+    }
+}
+
+pub(super) type LegacyFirstPersonAnnotations = (
+    Vec<VrmFirstPersonAnnotation>,
+    Vec<(usize, VrmFirstPersonMode)>,
+);
+
+impl RawVrm0FirstPerson {
+    pub(super) fn into_annotations(self, nodes: usize) -> Result<LegacyFirstPersonAnnotations> {
+        let mut by_node = Vec::new();
+        let mut by_mesh = Vec::new();
+        for ann in self.mesh_annotations {
+            let mode = parse_legacy_first_person_mode(ann.first_person_flag.as_deref())?;
+            if let Some(raw_node) = ann.node
+                && raw_node >= 0
+            {
+                let node_idx = usize::try_from(raw_node).context("invalid VRM firstPerson node")?;
+                ensure!(node_idx < nodes, "invalid VRM firstPerson node");
+                by_node.push(VrmFirstPersonAnnotation {
+                    node: node_idx,
+                    mode,
+                });
+            }
+            if let Some(raw_mesh) = ann.mesh
+                && raw_mesh >= 0
+            {
+                let mesh_idx = usize::try_from(raw_mesh).context("invalid VRM firstPerson mesh")?;
+                by_mesh.push((mesh_idx, mode));
+            }
+        }
+        Ok((by_node, by_mesh))
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct RawVrm0MaterialProperty {
+    name: String,
+    shader: String,
+    float_properties: HashMap<String, f32>,
+    vector_properties: HashMap<String, Vec<f32>>,
+}
+
+fn read_rgb_vector(props: &HashMap<String, Vec<f32>>, key: &str) -> Result<Option<[f32; 3]>> {
+    let Some(vec) = props.get(key) else {
+        return Ok(None);
+    };
+    if vec.len() < 3 {
+        return Ok(None);
+    }
+    let rgb = [vec[0], vec[1], vec[2]];
+    ensure!(rgb.iter().all(|c| c.is_finite()), "non-finite VRM {key}");
+    Ok(Some(rgb.map(|c| c.max(0.0))))
+}
+
+fn is_legacy_mtoon_shader(shader: &str) -> bool {
+    shader.eq_ignore_ascii_case("VRM/MToon")
+        || shader.eq_ignore_ascii_case("MToon")
+        || shader.ends_with("/MToon")
+        || shader.ends_with("/mtoon")
+}
+
+impl RawVrm0MaterialProperty {
+    pub(super) fn into_legacy_material(self) -> Result<VrmLegacyMaterial> {
+        if !is_legacy_mtoon_shader(&self.shader) {
+            return Ok(VrmLegacyMaterial {
+                name: self.name,
+                mtoon: None,
+                gi_equalization: None,
+            });
+        }
+
+        let mut params = MToonParams::default();
+        if let Some(shade_color) = read_rgb_vector(&self.vector_properties, "_ShadeColor")? {
+            params.shade_color = shade_color;
+        }
+        if let Some(&shift) = self.float_properties.get("_ShadeShift") {
+            ensure!(shift.is_finite(), "non-finite VRM _ShadeShift");
+            params.shading_shift = shift.clamp(-1.0, 1.0);
+        }
+        if let Some(&toony) = self.float_properties.get("_ShadeToony") {
+            ensure!(toony.is_finite(), "non-finite VRM _ShadeToony");
+            params.shading_toony = toony.clamp(0.0, 1.0);
+        }
+        if let Some(rim_color) = read_rgb_vector(&self.vector_properties, "_RimColor")? {
+            params.rim_color = rim_color;
+        }
+        if let Some(&fresnel) = self.float_properties.get("_RimFresnelPower") {
+            ensure!(fresnel.is_finite(), "non-finite VRM _RimFresnelPower");
+            params.rim_fresnel_power = fresnel.max(0.0);
+        }
+        if let Some(&lift) = self.float_properties.get("_RimLift") {
+            ensure!(lift.is_finite(), "non-finite VRM _RimLift");
+            params.rim_lift = lift;
+        }
+        let outline_mode = self.float_properties.get("_OutlineWidthMode").copied();
+        if let Some(mode) = outline_mode
+            && mode.is_finite()
+            && mode < 0.5
+        {
+            params.outline_width = 0.0;
+        } else if let Some(&width) = self.float_properties.get("_OutlineWidth") {
+            ensure!(width.is_finite(), "non-finite VRM _OutlineWidth");
+            let scaled = if outline_mode.is_some_and(|mode| (mode - 1.0).abs() < 0.5) {
+                width * 0.01
+            } else {
+                width
+            };
+            params.outline_width = scaled.max(0.0);
+        }
+        if let Some(outline_color) = read_rgb_vector(&self.vector_properties, "_OutlineColor")? {
+            params.outline_color = outline_color;
+        }
+
+        let gi_equalization =
+            if let Some(&indirect) = self.float_properties.get("_IndirectLightIntensity") {
+                ensure!(
+                    indirect.is_finite(),
+                    "non-finite VRM _IndirectLightIntensity"
+                );
+                Some((1.0 - indirect).clamp(0.0, 1.0))
+            } else {
+                None
+            };
+
+        Ok(VrmLegacyMaterial {
+            name: self.name,
+            mtoon: Some(params),
+            gi_equalization,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glb::tests::{pack, triangle};
+    use crate::{World, rigged_glb};
+    use serde_json::json;
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parses_vrm1_mtoon_spring_bone_and_first_person() {
+        let (mut doc, bin) = triangle();
+        doc["extensionsUsed"] = json!(["VRMC_vrm", "VRMC_springBone", "VRMC_materials_mtoon"]);
+        doc["extensionsRequired"] = json!(["VRMC_vrm", "VRMC_springBone", "VRMC_materials_mtoon"]);
+        doc["materials"] = json!([{
+            "name": "AvatarSkin",
+            "pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.9, 0.85, 1.0]},
+            "extensions": {
+                "KHR_materials_unlit": {},
+                "VRMC_materials_mtoon": {
+                    "shadeColorFactor": [0.65, 0.45, 0.55],
+                    "shadingShiftFactor": -0.15,
+                    "shadingToonyFactor": 0.85,
+                    "parametricRimColorFactor": [0.9, 0.7, 0.5],
+                    "parametricRimFresnelPowerFactor": 4.0,
+                    "parametricRimLiftFactor": 0.12,
+                    "matcapFactor": [0.8, 0.85, 0.9],
+                    "outlineWidthFactor": 0.004,
+                    "outlineColorFactor": [0.1, 0.05, 0.12],
+                    "giEqualizationFactor": 0.75
+                }
+            }
+        }]);
+        doc["meshes"][0]["primitives"][0]["material"] = json!(0);
+        // Nodes:
+        // 0: head (ThirdPersonOnly), 1: hands (FirstPersonOnly), 2: body (Both),
+        // 3: accessory (unannotated VRM mesh), 4: hair_root, 5: hair_tip, 6: collider_host
+        doc["nodes"] = json!([
+            {"name": "head", "mesh": 0, "children": [4, 6]},
+            {"name": "hands", "mesh": 0},
+            {"name": "body", "mesh": 0},
+            {"name": "accessory", "mesh": 0},
+            {"name": "hair_root", "translation": [0.0, 0.2, 0.0], "children": [5]},
+            {"name": "hair_tip", "translation": [0.3, 0.0, 0.0]},
+            {"name": "collider_host", "translation": [0.0, 0.1, 0.0]}
+        ]);
+        doc["scenes"][0]["nodes"] = json!([0, 1, 2, 3]);
+        doc["extensions"] = json!({
+            "VRMC_vrm": {
+                "specVersion": "1.0",
+                "humanoid": {
+                    "humanBones": {
+                        "head": {"node": 0}
+                    }
+                },
+                "firstPerson": {
+                    "meshAnnotations": [
+                        {"node": 0, "type": "thirdPersonOnly"},
+                        {"node": 1, "type": "firstPersonOnly"},
+                        {"node": 2, "type": "both"}
+                    ]
+                }
+            },
+            "VRMC_springBone": {
+                "specVersion": "1.0",
+                "colliders": [
+                    {
+                        "node": 6,
+                        "shape": {"sphere": {"offset": [0.0, 0.0, 0.0], "radius": 0.12}}
+                    },
+                    {
+                        "node": 6,
+                        "shape": {"capsule": {"offset": [0.0, 0.0, 0.0], "tail": [0.0, 0.2, 0.0], "radius": 0.08}}
+                    }
+                ],
+                "colliderGroups": [
+                    {"name": "HeadGroup", "colliders": [0, 1]}
+                ],
+                "springs": [
+                    {
+                        "name": "HairStrand",
+                        "joints": [
+                            {
+                                "node": 4,
+                                "hitRadius": 0.03,
+                                "stiffness": 0.8,
+                                "gravityPower": 2.5,
+                                "gravityDir": [0.0, -1.0, 0.0],
+                                "dragForce": 0.3
+                            },
+                            {"node": 5}
+                        ],
+                        "colliderGroups": [0],
+                        "center": 0
+                    }
+                ]
+            }
+        });
+
+        let bytes = pack(doc, bin);
+        let (scene, mut rig) = rigged_glb(&bytes).unwrap();
+        scene.validate().unwrap();
+        assert!(scene.warnings.is_empty(), "warnings: {:?}", scene.warnings);
+        assert!(scene.front_yaw.abs() < f32::EPSILON);
+
+        let mat = &scene.materials[0];
+        assert!(!mat.unlit, "VRMC_materials_mtoon must disable unlit");
+        let mt = mat.mtoon.expect("mtoon populated");
+        assert!((mt.shade_color[0] - 0.65).abs() < 1e-5);
+        assert!((mt.shading_shift - (-0.15)).abs() < 1e-5);
+        assert!((mt.shading_toony - 0.85).abs() < 1e-5);
+        assert!((mt.rim_color[2] - 0.5).abs() < 1e-5);
+        assert!((mt.rim_fresnel_power - 4.0).abs() < 1e-5);
+        assert!((mt.rim_lift - 0.12).abs() < 1e-5);
+        assert!((mt.matcap_factor[1] - 0.85).abs() < 1e-5);
+        assert!((mt.outline_width - 0.004).abs() < 1e-5);
+        assert!((mt.outline_color[2] - 0.12).abs() < 1e-5);
+        assert!((mat.stylized_param - 0.75).abs() < 1e-5);
+
+        // FirstPerson layers on instances: 0=head, 1=hands, 2=body, 3=accessory.
+        assert_eq!(
+            scene.instance_state(0).layer_mask,
+            CHAR_LAYER | THIRD_PERSON_LAYER
+        );
+        assert_eq!(
+            scene.instance_state(1).layer_mask,
+            CHAR_LAYER | FIRST_PERSON_LAYER
+        );
+        assert_eq!(
+            scene.instance_state(2).layer_mask,
+            CHAR_LAYER | FIRST_PERSON_LAYER | THIRD_PERSON_LAYER
+        );
+        assert_eq!(
+            scene.instance_state(3).layer_mask,
+            CHAR_LAYER | FIRST_PERSON_LAYER | THIRD_PERSON_LAYER
+        );
+
+        assert_eq!(rig.humanoid()["head"], 0);
+        assert!(rig.has_spring_bones());
+        assert_eq!(rig.node_count(), 7);
+        assert!(rig.committed_world(4).is_some());
+
+        // Step spring bones on the rig directly and verify tip world moves under gravity.
+        let mut scene_copy = scene.clone();
+        let tip_before = rig.committed_world(5).unwrap().w_axis.truncate();
+        for _ in 0..30 {
+            assert!(
+                rig.step_spring_bones(
+                    1.0 / 60.0,
+                    &mut scene_copy.instances,
+                    &mut scene_copy.geometries,
+                )
+                .unwrap()
+            );
+        }
+        let tip_after = rig.committed_world(5).unwrap().w_axis.truncate();
+        assert!(
+            tip_after.y < tip_before.y - 0.01,
+            "expected gravity sag: before={tip_before:?} after={tip_after:?}"
+        );
+
+        // Verify World rebases VRM instance_states cleanly after a static scene.
+        let mut world = World::default();
+        let (static_doc, static_bin) = triangle();
+        world
+            .add_glb(&pack(static_doc, static_bin), Mat4::IDENTITY, false)
+            .unwrap();
+        let actor_id = world.add_glb(&bytes, Mat4::IDENTITY, true).unwrap();
+        assert_eq!(world.scene().instance_state(0).layer_mask, u32::MAX);
+        assert_eq!(
+            world.scene().instance_state(1).layer_mask,
+            CHAR_LAYER | THIRD_PERSON_LAYER
+        );
+        assert_eq!(
+            world.scene().instance_state(2).layer_mask,
+            CHAR_LAYER | FIRST_PERSON_LAYER
+        );
+        assert!(world.step_spring_bones(actor_id, 1.0 / 60.0).unwrap());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parses_vrm0_secondary_animation_first_person_and_mtoon() {
+        let (mut doc, bin) = triangle();
+        doc["extensionsUsed"] = json!(["VRM"]);
+        doc["extensionsRequired"] = json!(["VRM"]);
+        doc["materials"] = json!([
+            {
+                "name": "ToonBody",
+                "extensions": {"KHR_materials_unlit": {}}
+            }
+        ]);
+        doc["meshes"][0]["primitives"][0]["material"] = json!(0);
+        let mesh0 = doc["meshes"][0].clone();
+        doc["meshes"].as_array_mut().unwrap().push(mesh0);
+        doc["nodes"] = json!([
+            {"name": "head_mesh", "mesh": 0, "children": [2, 4]},
+            {"name": "body_mesh", "mesh": 1},
+            {"name": "skirt_root", "translation": [0.0, 1.0, 0.0], "children": [3]},
+            {"name": "skirt_tip", "translation": [0.4, 0.0, 0.0]},
+            {"name": "hips_col", "translation": [0.0, 0.8, 0.0]}
+        ]);
+        doc["scenes"][0]["nodes"] = json!([0, 1]);
+        doc["extensions"] = json!({
+            "VRM": {
+                "humanoid": {
+                    "humanBones": [{"bone": "head", "node": 0}]
+                },
+                "firstPerson": {
+                    "meshAnnotations": [
+                        {"mesh": 0, "firstPersonFlag": "ThirdPersonOnly"},
+                        {"mesh": 1, "firstPersonFlag": "Both"}
+                    ]
+                },
+                "secondaryAnimation": {
+                    "colliderGroups": [
+                        {
+                            "node": 4,
+                            "colliders": [
+                                {"offset": {"x": 0.0, "y": 0.0, "z": 0.0}, "radius": 0.15}
+                            ]
+                        }
+                    ],
+                    "boneGroups": [
+                        {
+                            "comment": "Skirt",
+                            "stiffiness": 0.7,
+                            "gravityPower": 3.0,
+                            "gravityDir": {"x": 0.0, "y": -1.0, "z": 0.0},
+                            "dragForce": 0.35,
+                            "center": -1,
+                            "hitRadius": 0.02,
+                            "bones": [2],
+                            "colliderGroups": [0]
+                        }
+                    ]
+                },
+                "materialProperties": [
+                    {
+                        "name": "ToonBody",
+                        "shader": "VRM/MToon",
+                        "floatProperties": {
+                            "_ShadeShift": -0.2,
+                            "_ShadeToony": 0.8,
+                            "_RimFresnelPower": 3.5,
+                            "_RimLift": 0.05,
+                            "_OutlineWidthMode": 1.0,
+                            "_OutlineWidth": 0.5
+                        },
+                        "vectorProperties": {
+                            "_ShadeColor": [0.5, 0.4, 0.6, 1.0],
+                            "_RimColor": [0.4, 0.5, 0.6, 1.0],
+                            "_OutlineColor": [0.1, 0.1, 0.15, 1.0]
+                        }
+                    }
+                ]
+            }
+        });
+
+        let bytes = pack(doc, bin);
+        let (mut scene, mut rig) = rigged_glb(&bytes).unwrap();
+        scene.validate().unwrap();
+        assert!(scene.warnings.is_empty(), "warnings: {:?}", scene.warnings);
+        assert!((scene.front_yaw - std::f32::consts::PI).abs() < 1e-5);
+
+        let mat = &scene.materials[0];
+        assert!(!mat.unlit, "VRM 0.x MToon must disable unlit");
+        let mt = mat.mtoon.expect("legacy VRM MToon parsed");
+        assert!((mt.shade_color[0] - 0.5).abs() < 1e-5);
+        assert!((mt.shading_shift - (-0.2)).abs() < 1e-5);
+        assert!((mt.shading_toony - 0.8).abs() < 1e-5);
+        assert!((mt.rim_color[2] - 0.6).abs() < 1e-5);
+        assert!((mt.rim_fresnel_power - 3.5).abs() < 1e-5);
+        assert!((mt.rim_lift - 0.05).abs() < 1e-5);
+        assert!((mt.outline_width - 0.005).abs() < 1e-5);
+        assert!((mt.outline_color[2] - 0.15).abs() < 1e-5);
+
+        assert_eq!(
+            scene.instance_state(0).layer_mask,
+            CHAR_LAYER | THIRD_PERSON_LAYER
+        );
+        assert_eq!(
+            scene.instance_state(1).layer_mask,
+            CHAR_LAYER | FIRST_PERSON_LAYER | THIRD_PERSON_LAYER
+        );
+
+        assert!(rig.has_spring_bones());
+        let tip_before = rig.committed_world(3).unwrap().w_axis.truncate();
+        for _ in 0..30 {
+            assert!(
+                rig.step_spring_bones(1.0 / 60.0, &mut scene.instances, &mut scene.geometries)
+                    .unwrap()
+            );
+        }
+        let tip_after = rig.committed_world(3).unwrap().w_axis.truncate();
+        assert!(tip_after.y < tip_before.y - 0.01);
+    }
+
+    #[test]
+    fn spring_bone_solver_gravity_sag() {
+        let rest_t = [Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 0.0, 0.0)];
+        let rest_r = [Quat::IDENTITY, Quat::IDENTITY];
+        let rest_s = [Vec3::ONE, Vec3::ONE];
+        let parents = [None, Some(0)];
+        let mut worlds = [
+            Mat4::from_translation(rest_t[0]),
+            Mat4::from_translation(rest_t[0] + rest_t[1]),
+        ];
+        let mut rots = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+        let cfg = VrmSpringBoneConfig {
+            colliders: Vec::new(),
+            chains: vec![SpringChain {
+                name: "hair".to_owned(),
+                joints: vec![
+                    SpringJoint {
+                        node: 0,
+                        hit_radius: 0.02,
+                        stiffness: 0.5,
+                        gravity_power: 9.8,
+                        gravity_dir: [0.0, -1.0, 0.0],
+                        drag_force: 0.2,
+                    },
+                    SpringJoint {
+                        node: 1,
+                        hit_radius: 0.02,
+                        stiffness: 0.5,
+                        gravity_power: 9.8,
+                        gravity_dir: [0.0, -1.0, 0.0],
+                        drag_force: 0.2,
+                    },
+                ],
+                collider_indices: Vec::new(),
+                center: None,
+            }],
+        };
+
+        let mut solver = SpringBoneSolver::new(cfg, &worlds, &parents);
+        for _ in 0..60 {
+            assert!(solver.step(
+                1.0 / 60.0,
+                &mut worlds,
+                &mut rots,
+                &parents,
+                &rest_t,
+                &rest_r,
+                &rest_s,
+            ));
+        }
+
+        let head = worlds[0].w_axis.truncate();
+        let tail = worlds[1].w_axis.truncate();
+        assert!(
+            tail.y < 0.7,
+            "expected substantial gravity sag below y=1.0, got {tail:?}"
+        );
+        assert!(
+            ((tail - head).length() - 1.0).abs() < 1e-4,
+            "bone length drifted: {}",
+            (tail - head).length()
+        );
+        let q = Quat::from_slice(&rots[0..4]);
+        assert!((q.length() - 1.0).abs() < 1e-5);
+        assert!(q.angle_between(Quat::IDENTITY) > 0.2);
+    }
+
+    #[test]
+    fn spring_bone_solver_sphere_collider_pushout() {
+        // Bone hangs down from (0, 1, 0) to (0, 0, 0); sphere sits at (0.05, 0.1, 0) with r=0.4.
+        let rest_t = [
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.05, 0.1, 0.0),
+        ];
+        let rest_r = [Quat::IDENTITY; 3];
+        let rest_s = [Vec3::ONE; 3];
+        let parents = [None, Some(0), None];
+        let mut worlds = [
+            Mat4::from_translation(rest_t[0]),
+            Mat4::from_translation(Vec3::ZERO),
+            Mat4::from_translation(rest_t[2]),
+        ];
+        let mut rots = [0.0_f32; 12];
+        for i in 0..3 {
+            rots[4 * i + 3] = 1.0;
+        }
+
+        let sphere_radius = 0.4_f32;
+        let hit_radius = 0.05_f32;
+        let cfg = VrmSpringBoneConfig {
+            colliders: vec![SpringCollider {
+                node: 2,
+                shape: SpringColliderShape::Sphere {
+                    offset: [0.0; 3],
+                    radius: sphere_radius,
+                },
+            }],
+            chains: vec![SpringChain {
+                name: "pendulum".to_owned(),
+                joints: vec![
+                    SpringJoint {
+                        node: 0,
+                        hit_radius,
+                        stiffness: 1.0,
+                        gravity_power: 4.0,
+                        gravity_dir: [0.0, -1.0, 0.0],
+                        drag_force: 0.3,
+                    },
+                    SpringJoint {
+                        node: 1,
+                        hit_radius,
+                        stiffness: 1.0,
+                        gravity_power: 4.0,
+                        gravity_dir: [0.0, -1.0, 0.0],
+                        drag_force: 0.3,
+                    },
+                ],
+                collider_indices: vec![0],
+                center: None,
+            }],
+        };
+
+        let mut solver = SpringBoneSolver::new(cfg, &worlds, &parents);
+        for _ in 0..20 {
+            assert!(solver.step(
+                1.0 / 60.0,
+                &mut worlds,
+                &mut rots,
+                &parents,
+                &rest_t,
+                &rest_r,
+                &rest_s,
+            ));
+        }
+
+        let head = worlds[0].w_axis.truncate();
+        let tail = worlds[1].w_axis.truncate();
+        let dist = (tail - rest_t[2]).length();
+        assert!(
+            dist >= sphere_radius + hit_radius - 2e-3,
+            "tail penetrated sphere: dist={dist} min={}",
+            sphere_radius + hit_radius
+        );
+        assert!(((tail - head).length() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn spring_bone_solver_capsule_collider_pushout() {
+        let rest_t = [
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 0.05, 0.0),
+        ];
+        let rest_r = [Quat::IDENTITY; 3];
+        let rest_s = [Vec3::ONE; 3];
+        let parents = [None, Some(0), None];
+        let mut worlds = [
+            Mat4::from_translation(rest_t[0]),
+            Mat4::from_translation(Vec3::ZERO),
+            Mat4::from_translation(rest_t[2]),
+        ];
+        let mut rots = [0.0_f32; 12];
+        for i in 0..3 {
+            rots[4 * i + 3] = 1.0;
+        }
+
+        let cap_radius = 0.3_f32;
+        let hit_radius = 0.05_f32;
+        let cap_a = [0.05, 0.0, -0.5];
+        let cap_b = [0.05, 0.0, 0.5];
+        let cfg = VrmSpringBoneConfig {
+            colliders: vec![SpringCollider {
+                node: 2,
+                shape: SpringColliderShape::Capsule {
+                    offset: cap_a,
+                    tail: cap_b,
+                    radius: cap_radius,
+                },
+            }],
+            chains: vec![SpringChain {
+                name: "ribbon".to_owned(),
+                joints: vec![
+                    SpringJoint {
+                        node: 0,
+                        hit_radius,
+                        stiffness: 0.5,
+                        gravity_power: 5.0,
+                        gravity_dir: [0.0, -1.0, 0.0],
+                        drag_force: 0.25,
+                    },
+                    SpringJoint {
+                        node: 1,
+                        hit_radius,
+                        stiffness: 0.5,
+                        gravity_power: 5.0,
+                        gravity_dir: [0.0, -1.0, 0.0],
+                        drag_force: 0.25,
+                    },
+                ],
+                collider_indices: vec![0],
+                center: None,
+            }],
+        };
+
+        let mut solver = SpringBoneSolver::new(cfg, &worlds, &parents);
+        for _ in 0..20 {
+            assert!(solver.step(
+                1.0 / 60.0,
+                &mut worlds,
+                &mut rots,
+                &parents,
+                &rest_t,
+                &rest_r,
+                &rest_s,
+            ));
+        }
+
+        let head = worlds[0].w_axis.truncate();
+        let tail = worlds[1].w_axis.truncate();
+        let a_world = worlds[2].transform_point3(Vec3::from_array(cap_a));
+        let b_world = worlds[2].transform_point3(Vec3::from_array(cap_b));
+        let ab = b_world - a_world;
+        let param = ((tail - a_world).dot(ab) / ab.length_squared()).clamp(0.0, 1.0);
+        let closest = a_world + ab * param;
+        let dist = (tail - closest).length();
+        assert!(
+            dist >= cap_radius + hit_radius - 2e-3,
+            "tail penetrated capsule: dist={dist} min={}",
+            cap_radius + hit_radius
+        );
+        assert!(((tail - head).length() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn spring_bone_solver_zero_nan_stability_on_extreme_inputs() {
+        // Tail starts dead-center inside both a sphere and a degenerate capsule;
+        // test zero/negative/NaN/huge dt, anti-parallel gravity, and 300 steps.
+        let rest_t = [
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::ZERO,
+        ];
+        let rest_r = [Quat::IDENTITY; 3];
+        let rest_s = [Vec3::ONE; 3];
+        let parents = [None, Some(0), None];
+        let mut worlds = [
+            Mat4::from_translation(rest_t[0]),
+            Mat4::from_translation(Vec3::ZERO),
+            Mat4::from_translation(Vec3::ZERO),
+        ];
+        let mut rots = [0.0_f32; 12];
+        for i in 0..3 {
+            rots[4 * i + 3] = 1.0;
+        }
+
+        let cfg = VrmSpringBoneConfig {
+            colliders: vec![
+                SpringCollider {
+                    node: 2,
+                    shape: SpringColliderShape::Sphere {
+                        offset: [0.0; 3],
+                        radius: 0.25,
+                    },
+                },
+                SpringCollider {
+                    node: 2,
+                    shape: SpringColliderShape::Capsule {
+                        offset: [0.0; 3],
+                        tail: [0.0; 3],
+                        radius: 0.25,
+                    },
+                },
+            ],
+            chains: vec![SpringChain {
+                name: "extreme".to_owned(),
+                joints: vec![
+                    SpringJoint {
+                        node: 0,
+                        hit_radius: 0.05,
+                        stiffness: 500.0,
+                        gravity_power: 100.0,
+                        gravity_dir: [0.0, 1.0, 0.0],
+                        drag_force: 0.0,
+                    },
+                    SpringJoint {
+                        node: 1,
+                        hit_radius: 0.05,
+                        stiffness: 500.0,
+                        gravity_power: 100.0,
+                        gravity_dir: [0.0, 1.0, 0.0],
+                        drag_force: 0.0,
+                    },
+                ],
+                collider_indices: vec![0, 1],
+                center: None,
+            }],
+        };
+
+        let mut solver = SpringBoneSolver::new(cfg, &worlds, &parents);
+        assert!(!solver.step(
+            0.0,
+            &mut worlds,
+            &mut rots,
+            &parents,
+            &rest_t,
+            &rest_r,
+            &rest_s
+        ));
+        assert!(!solver.step(
+            -1.0,
+            &mut worlds,
+            &mut rots,
+            &parents,
+            &rest_t,
+            &rest_r,
+            &rest_s
+        ));
+        assert!(!solver.step(
+            f32::NAN,
+            &mut worlds,
+            &mut rots,
+            &parents,
+            &rest_t,
+            &rest_r,
+            &rest_s,
+        ));
+        assert!(!solver.step(
+            f32::INFINITY,
+            &mut worlds,
+            &mut rots,
+            &parents,
+            &rest_t,
+            &rest_r,
+            &rest_s,
+        ));
+
+        for dt in [10.0_f32, 0.25, 1.0 / 30.0, 1.0 / 60.0, 1.0 / 240.0] {
+            for _ in 0..60 {
+                assert!(solver.step(
+                    dt,
+                    &mut worlds,
+                    &mut rots,
+                    &parents,
+                    &rest_t,
+                    &rest_r,
+                    &rest_s,
+                ));
+            }
+        }
+
+        assert!(worlds.iter().all(Mat4::is_finite));
+        assert!(rots.iter().all(|v| v.is_finite()));
+        for chunk in rots.chunks_exact(4) {
+            let len = Quat::from_slice(chunk).length();
+            assert!((len - 1.0).abs() < 1e-4, "non-unit quat len={len}");
+        }
+    }
+
+    #[test]
+    fn over_256_joint_rig_with_bounded_active_joints_is_gpu_compatible_and_populates_gpu_morphs() {
+        let (mut doc, mut bin) = triangle();
+        // Add smooth normals, JOINTS_0, WEIGHTS_0, and 1 morph target on a 300-joint skin
+        // where only joint 0 has positive weight.
+        let norm_off = bin.len();
+        for _ in 0..3 {
+            for val in [0.0_f32, 0.0, 1.0] {
+                bin.extend(val.to_le_bytes());
+            }
+        }
+        let joints_off = bin.len();
+        bin.extend([0u8; 12]);
+        let weights_off = bin.len();
+        for _ in 0..3 {
+            bin.extend([255u8, 0, 0, 0]);
+        }
+        let delta_off = bin.len();
+        for _ in 0..3 {
+            for val in [0.0_f32, 0.5, 0.0] {
+                bin.extend(val.to_le_bytes());
+            }
+        }
+        let views = doc["bufferViews"].as_array_mut().unwrap();
+        views.push(json!({"buffer": 0, "byteOffset": norm_off, "byteLength": 36}));
+        views.push(json!({"buffer": 0, "byteOffset": joints_off, "byteLength": 12}));
+        views.push(json!({"buffer": 0, "byteOffset": weights_off, "byteLength": 12}));
+        views.push(json!({"buffer": 0, "byteOffset": delta_off, "byteLength": 36}));
+        let accessors = doc["accessors"].as_array_mut().unwrap();
+        accessors.push(json!({"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3"}));
+        accessors.push(json!({"bufferView": 3, "componentType": 5121, "count": 3, "type": "VEC4"}));
+        accessors.push(json!({"bufferView": 4, "componentType": 5121, "count": 3, "type": "VEC4", "normalized": true}));
+        accessors.push(json!({"bufferView": 5, "componentType": 5126, "count": 3, "type": "VEC3"}));
+
+        let prim = &mut doc["meshes"][0]["primitives"][0];
+        prim["attributes"]["NORMAL"] = json!(3);
+        prim["attributes"]["JOINTS_0"] = json!(4);
+        prim["attributes"]["WEIGHTS_0"] = json!(5);
+        prim["targets"] = json!([{"POSITION": 6}]);
+
+        let mut nodes = vec![json!({"mesh": 0, "skin": 0})];
+        let mut joints_list = Vec::with_capacity(300);
+        for idx in 1..=300 {
+            nodes.push(json!({"name": format!("j{idx}")}));
+            joints_list.push(idx);
+        }
+        let roots: Vec<usize> = (0..=300).collect();
+        doc["nodes"] = json!(nodes);
+        doc["scenes"][0]["nodes"] = json!(roots);
+        doc["skins"] = json!([{"joints": joints_list}]);
+
+        let bytes = pack(doc, bin);
+        let (scene, rig) = rigged_glb(&bytes).unwrap();
+        scene.validate().unwrap();
+        assert!(
+            rig.gpu_compatible(),
+            "300-joint rig with 1 active joint must be GPU-compatible"
+        );
+        assert_eq!(rig.skin_count(), 1);
+        assert!(rig.skin_joint_bind(0, 299).is_some());
+        assert!(rig.skin_joint_bind(0, 300).is_none());
+        let gpu_morph = scene
+            .morph_targets_for(0)
+            .expect("GPU morph target data populated on GLB import");
+        assert_eq!(gpu_morph.target_count, 1);
+        assert_eq!(gpu_morph.position_deltas.len(), 3);
+        assert!((gpu_morph.position_deltas[0][1] - 0.5).abs() < 1e-6);
+    }
+}

@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, ensure};
-use glam::{Mat4, Quat, Vec3, Vec4};
+use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
+use super::vrm::{SpringBoneSolver, VrmSpringBoneConfig};
 use super::{Data, Node, Skin, flat_normal, import};
 use crate::{
     Scene, Vertex,
@@ -277,6 +278,48 @@ fn is_overflow_safe(cache: &NodeCache, palettes: &[Palette], node_count: usize) 
     true
 }
 
+fn decompose_rest_trs(node: &Node) -> (Vec3, Quat, Vec3) {
+    if let Some(raw) = node.matrix {
+        let mat = Mat4::from_cols_array(&raw);
+        let translation = mat.w_axis.truncate();
+        let sx = mat.x_axis.truncate().length();
+        let sy = mat.y_axis.truncate().length();
+        let sz = mat.z_axis.truncate().length();
+        if sx > 1e-6 && sy > 1e-6 && sz > 1e-6 {
+            let lin = Mat3::from_cols(
+                mat.x_axis.truncate() / sx,
+                mat.y_axis.truncate() / sy,
+                mat.z_axis.truncate() / sz,
+            );
+            let (rot_mat, scale) = if lin.determinant() < 0.0 {
+                (
+                    Mat3::from_cols(-lin.x_axis, lin.y_axis, lin.z_axis),
+                    Vec3::new(-sx, sy, sz),
+                )
+            } else {
+                (lin, Vec3::new(sx, sy, sz))
+            };
+            let rot = Quat::from_mat3(&rot_mat);
+            let rotation = if rot.is_finite() && rot.length_squared() > 1e-12 {
+                rot.normalize()
+            } else {
+                Quat::IDENTITY
+            };
+            return (translation, rotation, scale);
+        }
+        return (translation, Quat::IDENTITY, Vec3::ONE);
+    }
+    let translation = Vec3::from_array(node.translation.unwrap_or_default());
+    let raw_rot = Quat::from_array(node.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]));
+    let rotation = if raw_rot.is_finite() && raw_rot.length_squared() > 1e-12 {
+        raw_rot.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    let scale = Vec3::from_array(node.scale.unwrap_or([1.0; 3]));
+    (translation, rotation, scale)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Skinning {
     Cpu,
@@ -306,6 +349,13 @@ pub struct Rig {
     pub(super) has_rigid_draws: bool,
     pub(super) overflow_safe: bool,
     pub(super) gpu_ok: bool,
+    pub(super) spring_bones: Option<VrmSpringBoneConfig>,
+    pub(super) spring_solver: Option<SpringBoneSolver>,
+    pub(super) current_rotations: Vec<f32>,
+    pub(super) node_parents: Vec<Option<usize>>,
+    pub(super) rest_translations: Vec<Vec3>,
+    pub(super) rest_rotations: Vec<Quat>,
+    pub(super) rest_scales: Vec<Vec3>,
 }
 
 /// Decode a GLB once and keep reusable rest geometry for live poses.
@@ -349,15 +399,54 @@ impl Rig {
         self.scratch_worlds = vec![Mat4::IDENTITY; node_count];
         self.staged_worlds = Vec::new();
 
+        self.node_parents = vec![None; node_count];
+        for &(id, parent) in &self.order {
+            if id < node_count {
+                self.node_parents[id] = parent;
+            }
+        }
+        self.rest_translations = Vec::with_capacity(node_count);
+        self.rest_rotations = Vec::with_capacity(node_count);
+        self.rest_scales = Vec::with_capacity(node_count);
+        for node in &self.nodes {
+            let (t, r, s) = decompose_rest_trs(node);
+            self.rest_translations.push(t);
+            self.rest_rotations.push(r);
+            self.rest_scales.push(s);
+        }
+        if self.spring_bones.is_some() {
+            self.current_rotations = self.rotations();
+        }
+        self.spring_solver = None;
+
         self.node_cache = build_node_cache(&self.order, &self.nodes);
         self.overflow_safe = is_overflow_safe(&self.node_cache, &self.palette_list, node_count);
         self.has_rigid_draws = self.draws.iter().any(|&(_, node)| node.is_some());
+
+        let mut active_per_slot: Vec<Vec<bool>> = self
+            .palette_list
+            .iter()
+            .map(|p| vec![false; p.matrices.len()])
+            .collect();
+        for binding in &self.bindings {
+            let used = &mut active_per_slot[binding.palette_slot];
+            for inf in &binding.influences {
+                for (joint, weight) in inf.joints.into_iter().zip(inf.weights) {
+                    if weight > 0.0 {
+                        let idx = usize::from(joint);
+                        if idx < used.len() {
+                            used[idx] = true;
+                        }
+                    }
+                }
+            }
+        }
         self.gpu_ok = !self.bindings.is_empty()
             && self.bindings.iter().all(|b| !b.flat && b.weighted)
-            && self
-                .palette_list
-                .iter()
-                .all(|p| (1..=Self::GPU_MAX_JOINTS).contains(&p.matrices.len()));
+            && active_per_slot.iter().all(|used| {
+                let active = used.iter().filter(|&&flag| flag).count();
+                (1..=Self::GPU_MAX_JOINTS).contains(&active)
+            });
     }
 
     /// VRM 0.x or VRM 1.0 humanoid bone names mapped to authored node indices.
@@ -415,6 +504,148 @@ impl Rig {
                 b.influences.as_slice(),
             )
         })
+    }
+
+    /// Last committed world transform for `node_idx`, if in range.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn committed_world(&self, node_idx: usize) -> Option<Mat4> {
+        self.committed_worlds.get(node_idx).copied()
+    }
+
+    /// Number of authored `glTF` nodes in this rig.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Upper bound on source skin IDs addressable in this rig.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn skin_count(&self) -> usize {
+        self.skin_to_slot.len()
+    }
+
+    /// Return `(node_idx, inverse_bind_matrix)` for `(skin, orig_joint)` if valid.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn skin_joint_bind(&self, skin: usize, orig_joint: usize) -> Option<(usize, Mat4)> {
+        let &slot = self.skin_to_slot.get(skin)?;
+        self.palette_list.get(slot)?.binds.get(orig_joint).copied()
+    }
+
+    /// Returns `true` when this rig has VRM `SpringBone` secondary-motion chains configured.
+    #[must_use]
+    pub fn has_spring_bones(&self) -> bool {
+        self.spring_bones
+            .as_ref()
+            .is_some_and(|cfg| !cfg.is_empty())
+    }
+
+    /// Attach or replace VRM `SpringBone` secondary-motion chains on this rig.
+    pub fn set_spring_bones(&mut self, config: VrmSpringBoneConfig) {
+        if config.is_empty() {
+            self.spring_bones = None;
+        } else {
+            self.spring_bones = Some(config);
+            if self.current_rotations.len() != 4 * self.nodes.len() {
+                self.current_rotations = self.rotations();
+            }
+        }
+        self.spring_solver = None;
+    }
+
+    #[must_use]
+    pub(crate) fn current_rotations(&self) -> &[f32] {
+        &self.current_rotations
+    }
+
+    /// Advance VRM `SpringBone` secondary-motion physics by `dt` seconds.
+    ///
+    /// Lazily initializes [`SpringBoneSolver`] from the current node world transforms and
+    /// parent hierarchy, steps Verlet physics, updates committed world transforms and skin
+    /// palettes, and updates CPU vertices only when the rig requires CPU skinning.
+    ///
+    /// # Errors
+    /// Rejects mismatched `instances` or `geometries` layouts or non-finite skin transforms.
+    pub fn step_spring_bones(
+        &mut self,
+        dt: f32,
+        instances: &mut [crate::Instance],
+        geometries: &mut [crate::Geometry],
+    ) -> Result<bool> {
+        let Some(config) = self.spring_bones.as_ref() else {
+            return Ok(false);
+        };
+        if config.is_empty() {
+            return Ok(false);
+        }
+        ensure!(
+            instances.len() == self.draws.len(),
+            "rig instance count mismatch"
+        );
+        for (&(geometry, _), instance) in self.draws.iter().zip(instances.iter()) {
+            ensure!(
+                geometry == instance.geometry && geometry < geometries.len(),
+                "rig geometry mismatch"
+            );
+        }
+        for binding in &self.bindings {
+            ensure!(
+                geometries[binding.geometry].vertices.len() == binding.rest.len(),
+                "rig vertex count mismatch"
+            );
+        }
+
+        if self.current_rotations.len() != 4 * self.nodes.len() {
+            self.current_rotations = self.rotations();
+        }
+        let solver = self.spring_solver.get_or_insert_with(|| {
+            SpringBoneSolver::new(config.clone(), &self.committed_worlds, &self.node_parents)
+        });
+
+        let changed = solver.step(
+            dt,
+            &mut self.committed_worlds,
+            &mut self.current_rotations,
+            &self.node_parents,
+            &self.rest_translations,
+            &self.rest_rotations,
+            &self.rest_scales,
+        );
+        if !changed {
+            return Ok(false);
+        }
+
+        for palette in &mut self.palette_list {
+            palette.stage_flat(&self.committed_worlds)?;
+        }
+        if !self.gpu_ok {
+            for binding in &mut self.bindings {
+                binding.stage(&self.palette_list[binding.palette_slot].staged)?;
+            }
+        }
+        for palette in &mut self.palette_list {
+            palette.commit();
+        }
+        if !self.gpu_ok {
+            for binding in &self.bindings {
+                let vertices = &mut geometries[binding.geometry].vertices;
+                for (dest, src) in vertices.iter_mut().zip(&binding.scratch) {
+                    dest.position = src.position;
+                    dest.normal = src.normal;
+                }
+            }
+        }
+        if self.has_rigid_draws {
+            for (&(_, node), instance) in self.draws.iter().zip(instances.iter_mut()) {
+                if let Some(id) = node {
+                    instance.transform = self.committed_worlds[id];
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Last committed pose for a skin ID from `gpu_bindings`, before actor placement.
@@ -487,6 +718,17 @@ impl Rig {
         Ok(())
     }
 
+    fn sync_current_rotations(&mut self, local_rotations: &[f32]) {
+        if self.spring_bones.is_some() {
+            if self.current_rotations.len() == local_rotations.len() {
+                self.current_rotations.copy_from_slice(local_rotations);
+            } else {
+                self.current_rotations.clear();
+                self.current_rotations.extend_from_slice(local_rotations);
+            }
+        }
+    }
+
     /// Evaluate the pre-validated deferred pose directly into `committed_worlds`.
     pub(crate) fn eval_committed_worlds(&mut self, local_rotations: &[f32]) {
         let nc = &self.node_cache;
@@ -522,6 +764,7 @@ impl Rig {
                 };
             }
         }
+        self.sync_current_rotations(local_rotations);
     }
 
     /// Compute projected joint matrices `(vp_root * world[node]) * inv_bind`
@@ -655,6 +898,7 @@ impl Rig {
 
         // All fallible work precedes the commit. Keep user-owned UVs and colors.
         std::mem::swap(&mut self.committed_worlds, &mut self.scratch_worlds);
+        self.sync_current_rotations(local_rotations);
         for palette in &mut self.palette_list {
             palette.commit();
         }

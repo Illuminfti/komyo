@@ -454,6 +454,71 @@ impl Plan {
         self.single_scene_bounds = None;
         self.single_all_front = None;
     }
+    pub fn push_geometry_bound(&mut self, bounds: Bounds) {
+        self.bounds.push(bounds);
+        self.all_white = None;
+        self.single_scene_bounds = None;
+        self.single_all_front = None;
+    }
+    /// Disable single-pair and mega-batch fast paths when live runtime mutations
+    /// alter scene topology, visibility, or materials.
+    pub fn disable_fast_paths(&mut self) {
+        self.single_opaque_pair = None;
+        self.single_scene_bounds = None;
+        self.single_all_front = None;
+        self.single_models.clear();
+        self.single_models_back.clear();
+        self.single_trs.clear();
+        self.single_models_dirty_scene = false;
+    }
+    /// Register a newly appended instance at `inst_idx` in O(1) without rebuilding the full plan.
+    pub fn add_instance(&mut self, scene: &Scene, inst_idx: usize) {
+        self.sync_single_models_to_scene_readonly(scene);
+        self.disable_fast_paths();
+        let mat = &scene.materials[scene.instances[inst_idx].material];
+        if mat.transmission > 0.01 {
+            self.transmissive.push(inst_idx);
+        } else if mat.is_blended() {
+            self.blend.push(inst_idx);
+        } else {
+            self.opaque.push(inst_idx);
+            self.sort_opaque(scene);
+        }
+    }
+    /// Re-bucket `inst_idx` after a live material or render-order swap without full re-import.
+    pub fn reclassify_instance(&mut self, scene: &Scene, inst_idx: usize) {
+        self.disable_fast_paths();
+        self.opaque.retain(|&i| i != inst_idx);
+        self.transmissive.retain(|&i| i != inst_idx);
+        self.blend.retain(|&i| i != inst_idx);
+        let mat = &scene.materials[scene.instances[inst_idx].material];
+        if mat.transmission > 0.01 {
+            self.transmissive.push(inst_idx);
+        } else if mat.is_blended() {
+            self.blend.push(inst_idx);
+        } else {
+            self.opaque.push(inst_idx);
+            self.sort_opaque(scene);
+        }
+    }
+    fn sort_opaque(&mut self, scene: &Scene) {
+        self.opaque.sort_unstable_by_key(|i| {
+            let x = scene.instances[*i];
+            let m = &scene.materials[x.material];
+            (
+                scene.effective_render_order(*i),
+                m.unlit,
+                m.effective_cull_mode() as u8,
+                m.alpha_cutoff > 0.,
+                m.raw_shader,
+                x.geometry,
+                x.material,
+            )
+        });
+    }
+    fn sync_single_models_to_scene_readonly(&mut self, _scene: &Scene) {
+        self.single_models_dirty_scene = false;
+    }
     pub fn invalidate_scene_bounds(&mut self) {
         self.single_scene_bounds = None;
         self.single_all_front = None;
