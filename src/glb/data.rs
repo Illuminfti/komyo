@@ -2,6 +2,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
+use super::meshopt_decode;
+
 const MAX_FILE: usize = 256 << 20;
 const MAX_JSON: usize = 8 << 20;
 
@@ -46,11 +48,53 @@ pub(super) fn split(mut input: &[u8]) -> Result<(&[u8], &[u8])> {
     Ok((json, bin))
 }
 
+#[derive(Default, Deserialize)]
+struct BufferExt {
+    #[serde(rename = "EXT_meshopt_compression")]
+    meshopt: Option<MeshoptBufferExt>,
+}
+
+#[derive(Default, Deserialize)]
+struct MeshoptBufferExt {
+    #[serde(default)]
+    fallback: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Buffer {
     byte_length: usize,
     uri: Option<String>,
+    #[serde(default)]
+    extensions: BufferExt,
+}
+
+impl Buffer {
+    fn is_meshopt_fallback(&self) -> bool {
+        self.extensions
+            .meshopt
+            .as_ref()
+            .is_some_and(|ext| ext.fallback)
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct ViewExt {
+    #[serde(rename = "EXT_meshopt_compression")]
+    meshopt: Option<MeshoptViewExt>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MeshoptViewExt {
+    buffer: usize,
+    #[serde(default)]
+    byte_offset: usize,
+    byte_length: usize,
+    byte_stride: usize,
+    count: usize,
+    mode: String,
+    filter: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +105,8 @@ pub(super) struct View {
     byte_offset: usize,
     byte_length: usize,
     byte_stride: Option<usize>,
+    #[serde(default)]
+    extensions: ViewExt,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +153,7 @@ pub(super) struct Data<'a> {
     bytes: &'a [u8],
     views: &'a [View],
     accessors: &'a [Accessor],
+    decoded_views: Vec<Option<Vec<u8>>>,
 }
 
 pub(super) struct Elements<'a> {
@@ -117,6 +164,59 @@ pub(super) struct Elements<'a> {
     dimensions: usize,
 }
 
+fn decode_meshopt_view(
+    bytes: &[u8],
+    view: &View,
+    ext: &MeshoptViewExt,
+    buffer_count: usize,
+    decoded_budget: &mut usize,
+) -> Result<Vec<u8>> {
+    ensure!(ext.buffer == 0, "external meshopt buffer view");
+    ensure!(
+        view.buffer < buffer_count,
+        "invalid buffer index in meshopt view"
+    );
+    let encoded = bytes
+        .get(ext.byte_offset..)
+        .and_then(|b| b.get(..ext.byte_length))
+        .context("meshopt buffer view outside binary buffer")?;
+    let expected_len = ext
+        .count
+        .checked_mul(ext.byte_stride)
+        .context("meshopt decoded byte length overflow")?;
+    ensure!(
+        expected_len == view.byte_length,
+        "meshopt decoded size does not match bufferView byteLength"
+    );
+    *decoded_budget = decoded_budget
+        .checked_sub(expected_len)
+        .context("meshopt decoded buffer budget exceeded")?;
+
+    let mut decoded = match ext.mode.as_str() {
+        "ATTRIBUTES" => meshopt_decode::decode_vertex_buffer(encoded, ext.count, ext.byte_stride)?,
+        "TRIANGLES" => meshopt_decode::decode_index_buffer(encoded, ext.count, ext.byte_stride)?,
+        "INDICES" => meshopt_decode::decode_index_sequence(encoded, ext.count, ext.byte_stride)?,
+        other => bail!("unsupported EXT_meshopt_compression mode {other}"),
+    };
+    match ext.filter.as_deref() {
+        None | Some("NONE") => {}
+        Some("OCTAHEDRAL") => {
+            meshopt_decode::apply_filter_oct(&mut decoded, ext.count, ext.byte_stride)?;
+        }
+        Some("QUATERNION") => {
+            meshopt_decode::apply_filter_quat(&mut decoded, ext.count, ext.byte_stride)?;
+        }
+        Some("EXPONENTIAL") => {
+            meshopt_decode::apply_filter_exp(&mut decoded, ext.count, ext.byte_stride)?;
+        }
+        Some("COLOR") => {
+            meshopt_decode::apply_filter_color(&mut decoded, ext.count, ext.byte_stride)?;
+        }
+        Some(other) => bail!("unsupported EXT_meshopt_compression filter {other}"),
+    }
+    Ok(decoded)
+}
+
 impl<'a> Data<'a> {
     pub fn new(
         bin: &'a [u8],
@@ -124,23 +224,55 @@ impl<'a> Data<'a> {
         views: &'a [View],
         accessors: &'a [Accessor],
     ) -> Result<Self> {
-        let [buffer] = buffers else {
-            bail!("expected a single embedded buffer")
+        let Some((primary, rest)) = buffers.split_first() else {
+            bail!("expected a single embedded buffer");
         };
-        ensure!(buffer.uri.is_none(), "external buffers are unsupported");
+        ensure!(primary.uri.is_none(), "external buffers are unsupported");
+        ensure!(
+            !primary.is_meshopt_fallback(),
+            "buffer 0 cannot be a meshopt fallback buffer"
+        );
+        for extra in rest {
+            ensure!(
+                extra.uri.is_none() && extra.is_meshopt_fallback(),
+                "expected a single embedded buffer"
+            );
+        }
         let bytes = bin
-            .get(..buffer.byte_length)
+            .get(..primary.byte_length)
             .context("truncated binary buffer")?;
         ensure!(bin.len() - bytes.len() < 4, "invalid binary padding");
+
+        let has_meshopt = views.iter().any(|v| v.extensions.meshopt.is_some());
+        let mut decoded_views = if has_meshopt {
+            vec![None; views.len()]
+        } else {
+            Vec::new()
+        };
+        if has_meshopt {
+            let mut decoded_budget = MAX_FILE;
+            for (idx, view) in views.iter().enumerate() {
+                if let Some(ext) = view.extensions.meshopt.as_ref() {
+                    let decoded =
+                        decode_meshopt_view(bytes, view, ext, buffers.len(), &mut decoded_budget)
+                            .with_context(|| format!("bufferView {idx}"))?;
+                    decoded_views[idx] = Some(decoded);
+                }
+            }
+        }
         Ok(Self {
             bytes,
             views,
             accessors,
+            decoded_views,
         })
     }
 
-    fn view(&self, index: usize) -> Result<(&'a View, &'a [u8])> {
+    fn view(&self, index: usize) -> Result<(&View, &[u8])> {
         let view = self.views.get(index).context("invalid buffer view index")?;
+        if let Some(decoded) = self.decoded_views.get(index).and_then(Option::as_deref) {
+            return Ok((view, decoded));
+        }
         ensure!(view.buffer == 0, "external buffer view");
         let bytes = self
             .bytes
@@ -150,13 +282,13 @@ impl<'a> Data<'a> {
         Ok((view, bytes))
     }
 
-    pub fn image(&self, index: usize) -> Result<&'a [u8]> {
+    pub fn image(&self, index: usize) -> Result<&[u8]> {
         let (view, bytes) = self.view(index)?;
         ensure!(view.byte_stride.is_none(), "image must be contiguous");
         Ok(bytes)
     }
 
-    pub fn elements(&self, index: usize, shape: &str) -> Result<Elements<'a>> {
+    pub fn elements(&self, index: usize, shape: &str) -> Result<Elements<'_>> {
         let a = self
             .accessors
             .get(index)

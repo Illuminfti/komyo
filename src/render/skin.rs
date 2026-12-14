@@ -4,14 +4,16 @@
 //! Also supports runtime sidecar skins bound to an existing actor's skeleton and
 //! standalone GPU skins updated directly via bone matrix arrays.
 use super::{
-    Bounds, Camera, Kind, Mesh, MorphGpu, Plan, bind, gpu,
+    Camera, gpu,
     meshopt::{
         CompactActorPalette, CompactSkinVertex, compact_active_joints, compact_actor_joints,
         optimize_skinned_vertex_cache, optimize_vertex_fetch, pack_skin_vertex,
     },
-    uniform,
+    pipelines::Kind,
+    plan::Plan,
+    resources::{Mesh, MorphGpu, bind, uniform},
 };
-use crate::{Geometry, Rig, Vertex, motion::Influence, world::Actor};
+use crate::{Bounds, Geometry, Rig, Vertex, motion::Influence, world::Actor};
 use anyhow::{Context, Result, ensure};
 use glam::{Mat3, Mat4, Vec3};
 use wgpu::util::DeviceExt;

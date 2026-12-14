@@ -1,10 +1,12 @@
 use super::plan::Pose;
 use crate::{
-    CullMode, EnvironmentConfig, Geometry, MAX_CLIP_PLANES, MAX_SCENE_LIGHTS, MORPH_PAIR_VEC4S,
-    Material, MorphTargetData, SamplerFilter, SamplerWrap, Scene, TILE_GRID_X, TILE_GRID_Y,
-    Texture, Texture3D, Texture3DFormat, TextureRef, TextureSampler, Vertex, build_tile_light_grid,
-    pack_sparse_morph_weights,
+    CompressedTexture, CompressedTextureFormat, CullMode, EnvironmentConfig, Geometry,
+    MAX_CLIP_PLANES, MAX_SCENE_LIGHTS, MORPH_PAIR_VEC4S, Material, MorphTargetData,
+    RenderTargetDesc, RenderTargetFormat, SamplerFilter, SamplerWrap, Scene, TILE_GRID_X,
+    TILE_GRID_Y, Texture, Texture3D, Texture3DFormat, TextureRef, TextureSampler, Vertex,
+    build_tile_light_grid, pack_sparse_morph_weights,
 };
+use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::collections::HashSet;
@@ -313,11 +315,329 @@ pub(super) fn image_view(
     .create_view(&TextureViewDescriptor::default())
 }
 
+pub(super) struct UserRenderTarget {
+    pub width: u32,
+    pub height: u32,
+    pub format: TextureFormat,
+    pub has_depth: bool,
+    #[allow(dead_code)]
+    pub color_tex: wgpu::Texture,
+    pub color_view: TextureView,
+    pub msaa_view: TextureView,
+    pub depth_msaa_view: TextureView,
+    #[allow(dead_code)]
+    pub depth_resolved_tex: Option<wgpu::Texture>,
+    pub depth_resolved_view: Option<TextureView>,
+    pub depth_resolve_group: Option<BindGroup>,
+    pub scratch_resolved_view: Option<TextureView>,
+    pub copy_group: Option<BindGroup>,
+}
+
+impl UserRenderTarget {
+    /// Allocate a user offscreen render target with 4x MSAA scene rendering support and
+    /// optional resolved `R32Float` depth texture.
+    ///
+    /// # Errors
+    /// Rejects invalid dimensions or targets exceeding the device 2D texture limit.
+    pub fn new(
+        d: &Device,
+        desc: RenderTargetDesc,
+        depth_resolve_layout: &BindGroupLayout,
+    ) -> Result<Self> {
+        desc.validate()?;
+        let max_dim = d.limits().max_texture_dimension_2d.min(4096);
+        ensure!(
+            desc.width <= max_dim && desc.height <= max_dim,
+            "render target exceeds device texture dimension limit"
+        );
+        let format = match desc.format {
+            RenderTargetFormat::Rgba8Unorm => TextureFormat::Rgba8Unorm,
+            RenderTargetFormat::Rgba16Float => TextureFormat::Rgba16Float,
+            RenderTargetFormat::Rg32Float => TextureFormat::Rg32Float,
+        };
+        let is_gl = d.adapter_info().backend == wgpu::Backend::Gl;
+        let msaa_color = if is_gl {
+            TextureFormat::Rgba8Unorm
+        } else {
+            TextureFormat::Rgba16Float
+        };
+        let size = Extent3d {
+            width: desc.width,
+            height: desc.height,
+            depth_or_array_layers: 1,
+        };
+        let color_tex = d.create_texture(&TextureDescriptor {
+            label: Some("user render target color"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&TextureViewDescriptor::default());
+        let msaa_view = image_view(d, [desc.width, desc.height], msaa_color, 4, false);
+        let scratch_resolved_view = (format != msaa_color)
+            .then(|| image_view(d, [desc.width, desc.height], msaa_color, 1, true));
+        let depth_resolve_supported = !is_gl;
+        let depth_msaa_view = image_view(
+            d,
+            [desc.width, desc.height],
+            TextureFormat::Depth24Plus,
+            4,
+            desc.depth && depth_resolve_supported,
+        );
+        let (depth_resolved_tex, depth_resolved_view, depth_resolve_group) =
+            if desc.depth && depth_resolve_supported {
+                let d_tex = d.create_texture(&TextureDescriptor {
+                    label: Some("user render target depth resolved"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::R32Float,
+                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let d_view = d_tex.create_view(&TextureViewDescriptor::default());
+                let d_group = bind(
+                    d,
+                    depth_resolve_layout,
+                    &[BindingResource::TextureView(&depth_msaa_view)],
+                );
+                (Some(d_tex), Some(d_view), Some(d_group))
+            } else {
+                (None, None, None)
+            };
+        Ok(Self {
+            width: desc.width,
+            height: desc.height,
+            format,
+            has_depth: desc.depth,
+            color_tex,
+            color_view,
+            msaa_view,
+            depth_msaa_view,
+            depth_resolved_tex,
+            depth_resolved_view,
+            depth_resolve_group,
+            scratch_resolved_view,
+            copy_group: None,
+        })
+    }
+
+    pub fn ensure_copy_group(
+        &mut self,
+        d: &Device,
+        copy_layout: &BindGroupLayout,
+        sampler: &Sampler,
+    ) {
+        if self.copy_group.is_none()
+            && let Some(scratch) = &self.scratch_resolved_view
+        {
+            self.copy_group = Some(bind(
+                d,
+                copy_layout,
+                &[
+                    BindingResource::TextureView(scratch),
+                    BindingResource::Sampler(sampler),
+                ],
+            ));
+        }
+    }
+}
+
 struct UploadedTexture {
     texture: wgpu::Texture,
     view: TextureView,
     size: [u32; 2],
     render_target: bool,
+    compressed: bool,
+}
+
+fn map_compressed_format(
+    d: &Device,
+    format: CompressedTextureFormat,
+    srgb: bool,
+) -> Option<TextureFormat> {
+    let features = d.features();
+    match format {
+        CompressedTextureFormat::Bc1Rgba => features
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+            .then_some(if srgb {
+                TextureFormat::Bc1RgbaUnormSrgb
+            } else {
+                TextureFormat::Bc1RgbaUnorm
+            }),
+        CompressedTextureFormat::Bc3Rgba => features
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+            .then_some(if srgb {
+                TextureFormat::Bc3RgbaUnormSrgb
+            } else {
+                TextureFormat::Bc3RgbaUnorm
+            }),
+        CompressedTextureFormat::Bc7Rgba => features
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+            .then_some(if srgb {
+                TextureFormat::Bc7RgbaUnormSrgb
+            } else {
+                TextureFormat::Bc7RgbaUnorm
+            }),
+        CompressedTextureFormat::Etc2Rgb8 => features
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2)
+            .then_some(if srgb {
+                TextureFormat::Etc2Rgb8UnormSrgb
+            } else {
+                TextureFormat::Etc2Rgb8Unorm
+            }),
+        CompressedTextureFormat::Etc2Rgba8 => features
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2)
+            .then_some(if srgb {
+                TextureFormat::Etc2Rgba8UnormSrgb
+            } else {
+                TextureFormat::Etc2Rgba8Unorm
+            }),
+        CompressedTextureFormat::Astc4x4Rgba => features
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC)
+            .then_some(TextureFormat::Astc {
+                block: wgpu::AstcBlock::B4x4,
+                channel: if srgb {
+                    wgpu::AstcChannel::UnormSrgb
+                } else {
+                    wgpu::AstcChannel::Unorm
+                },
+            }),
+        CompressedTextureFormat::Rgba8Unorm
+        | CompressedTextureFormat::Rgba16Float
+        | CompressedTextureFormat::BasisUastc
+        | CompressedTextureFormat::BasisEtc1s => None,
+    }
+}
+
+fn upload_compressed_texture_owned(
+    d: &Device,
+    q: &Queue,
+    ct: &CompressedTexture,
+    gpu_format: TextureFormat,
+) -> UploadedTexture {
+    let base_extent = Extent3d {
+        width: ct.width,
+        height: ct.height,
+        depth_or_array_layers: 1,
+    };
+    let max_mips = base_extent.max_mips(TextureDimension::D2);
+    let mip_count = u32::try_from(ct.levels.len())
+        .unwrap_or(1)
+        .clamp(1, max_mips);
+    let texture = d.create_texture(&TextureDescriptor {
+        label: Some("ktx2 compressed texture"),
+        size: base_extent,
+        mip_level_count: mip_count,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: gpu_format,
+        usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let (bw, bh) = ct.format.block_dims();
+    let bytes_per_block = u32::try_from(ct.format.bytes_per_block()).unwrap_or(16);
+    for (lvl_idx, lvl) in ct.levels.iter().take(mip_count as usize).enumerate() {
+        let mip_level = u32::try_from(lvl_idx).unwrap_or(0);
+        let logical_size = Extent3d {
+            width: (ct.width >> mip_level).max(1),
+            height: (ct.height >> mip_level).max(1),
+            depth_or_array_layers: 1,
+        };
+        let copy_size = logical_size.physical_size(gpu_format);
+        let blocks_x = copy_size.width / bw;
+        let blocks_y = copy_size.height / bh;
+        let bytes_per_row = blocks_x * bytes_per_block;
+        let needed = (bytes_per_row as usize).saturating_mul(blocks_y as usize);
+        let slice = &lvl.bytes[..needed.min(lvl.bytes.len())];
+        q.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            slice,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(blocks_y),
+            },
+            copy_size,
+        );
+    }
+    let view = texture.create_view(&TextureViewDescriptor::default());
+    UploadedTexture {
+        texture,
+        view,
+        size: [ct.width, ct.height],
+        render_target: false,
+        compressed: true,
+    }
+}
+
+fn upload_slot_texture(
+    d: &Device,
+    q: &Queue,
+    tex: &Texture,
+    compressed: Option<&CompressedTexture>,
+    srgb: bool,
+) -> UploadedTexture {
+    if let Some(ct) = compressed
+        && let Some(gpu_format) = map_compressed_format(d, ct.format, srgb)
+    {
+        let (bw, bh) = ct.format.block_dims();
+        let base_extent = Extent3d {
+            width: ct.width,
+            height: ct.height,
+            depth_or_array_layers: 1,
+        };
+        let max_mips = base_extent.max_mips(TextureDimension::D2) as usize;
+        let mip_count = ct.levels.len().min(max_mips);
+        let mips_valid = mip_count > 0
+            && ct.width.is_multiple_of(bw)
+            && ct.height.is_multiple_of(bh)
+            && ct
+                .levels
+                .iter()
+                .take(mip_count)
+                .enumerate()
+                .all(|(i, lvl)| {
+                    let lw = (ct.width >> i).max(1);
+                    let lh = (ct.height >> i).max(1);
+                    lvl.bytes.len() >= ct.format.expected_level_bytes(lw, lh)
+                });
+        if mips_valid {
+            return upload_compressed_texture_owned(d, q, ct, gpu_format);
+        }
+    }
+    let fallback_format = if srgb {
+        TextureFormat::Rgba8UnormSrgb
+    } else {
+        TextureFormat::Rgba8Unorm
+    };
+    let expected_rgba = (tex.width as usize)
+        .saturating_mul(tex.height as usize)
+        .saturating_mul(4);
+    if tex.rgba.len() == expected_rgba {
+        upload_texture_owned(d, q, tex, fallback_format)
+    } else if let Some(ct) = compressed {
+        let decoded = Texture {
+            width: ct.width,
+            height: ct.height,
+            rgba: ct.decode_level0_rgba8(),
+        };
+        upload_texture_owned(d, q, &decoded, fallback_format)
+    } else {
+        upload_texture_owned(d, q, tex, fallback_format)
+    }
 }
 
 fn write_texture_data(q: &Queue, tex: &wgpu::Texture, t: &Texture) {
@@ -366,6 +686,7 @@ fn upload_texture_owned(
         view,
         size: [t.width, t.height],
         render_target: false,
+        compressed: false,
     }
 }
 
@@ -397,6 +718,7 @@ fn create_render_target_texture(
         view,
         size: [width, height],
         render_target: true,
+        compressed: false,
     }
 }
 
@@ -1133,7 +1455,7 @@ impl Surfaces {
             groups: Vec::with_capacity(scene.materials.len()),
         };
         for m in &scene.materials {
-            let group = s.make(d, q, layout, &scene.textures, &scene.texture_samplers, m);
+            let group = s.make(d, q, layout, scene, m);
             s.groups.push(group);
         }
         s
@@ -1157,8 +1479,31 @@ impl Surfaces {
         if index >= scene.textures.len() || index >= self.slots.len() {
             return None;
         }
-        self.ensure_slot(d, q, &scene.textures[index], index, true);
+        self.ensure_slot(
+            d,
+            q,
+            &scene.textures[index],
+            scene.compressed_texture_for(index),
+            index,
+            true,
+        );
         self.slots[index].srgb.as_ref().map(|u| &u.view)
+    }
+
+    pub fn upload_compressed_slot(&mut self, d: &Device, q: &Queue, scene: &Scene, index: usize) {
+        if index >= scene.textures.len() || index >= self.slots.len() {
+            return;
+        }
+        let ct = scene.compressed_texture_for(index);
+        let srgb = ct.is_none_or(|c| c.srgb);
+        self.ensure_slot(d, q, &scene.textures[index], ct, index, srgb);
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub fn has_uploaded_texture(&self, index: usize) -> bool {
+        self.slots
+            .get(index)
+            .is_some_and(|s| s.srgb.is_some() || s.linear.is_some())
     }
 
     pub fn push_texture_slot(&mut self) {
@@ -1171,11 +1516,10 @@ impl Surfaces {
         d: &Device,
         q: &Queue,
         layout: &MaterialLayout,
-        textures: &[Texture],
-        texture_samplers: &[TextureSampler],
+        scene: &Scene,
         material: &Material,
     ) {
-        let group = self.make(d, q, layout, textures, texture_samplers, material);
+        let group = self.make(d, q, layout, scene, material);
         self.groups.push(group);
     }
 
@@ -1191,6 +1535,7 @@ impl Surfaces {
             view,
             size,
             render_target: true,
+            compressed: false,
         });
     }
 
@@ -1223,8 +1568,7 @@ impl Surfaces {
             }
             for (mat_idx, mat) in scene.materials.iter().enumerate() {
                 if material_uses_texture(mat, index) {
-                    let group =
-                        self.make(d, q, layout, &scene.textures, &scene.texture_samplers, mat);
+                    let group = self.make(d, q, layout, scene, mat);
                     self.groups[mat_idx] = group;
                 }
             }
@@ -1241,7 +1585,15 @@ impl Surfaces {
             .unwrap_or_default()
     }
 
-    fn ensure_slot(&mut self, d: &Device, q: &Queue, tex: &Texture, index: usize, srgb: bool) {
+    fn ensure_slot(
+        &mut self,
+        d: &Device,
+        q: &Queue,
+        tex: &Texture,
+        compressed: Option<&CompressedTexture>,
+        index: usize,
+        srgb: bool,
+    ) {
         let slot = &mut self.slots[index];
         let entry = if srgb {
             &mut slot.srgb
@@ -1249,12 +1601,7 @@ impl Surfaces {
             &mut slot.linear
         };
         if entry.is_none() {
-            let format = if srgb {
-                TextureFormat::Rgba8UnormSrgb
-            } else {
-                TextureFormat::Rgba8Unorm
-            };
-            *entry = Some(upload_texture_owned(d, q, tex, format));
+            *entry = Some(upload_slot_texture(d, q, tex, compressed, srgb));
         }
     }
 
@@ -1266,7 +1613,14 @@ impl Surfaces {
         index: usize,
         is_rgbm: bool,
     ) {
-        self.ensure_slot(d, q, &scene.textures[index], index, !is_rgbm);
+        self.ensure_slot(
+            d,
+            q,
+            &scene.textures[index],
+            scene.compressed_texture_for(index),
+            index,
+            !is_rgbm,
+        );
     }
 
     pub fn env_view(&self, index: usize, is_rgbm: bool) -> Option<&TextureView> {
@@ -1291,7 +1645,14 @@ impl Surfaces {
         }
         let tex_sampler = scene.texture_sampler(index);
         self.samplers.ensure(d, tex_sampler);
-        self.ensure_slot(d, q, &scene.textures[index], index, true);
+        self.ensure_slot(
+            d,
+            q,
+            &scene.textures[index],
+            scene.compressed_texture_for(index),
+            index,
+            true,
+        );
         let view = &self.slots[index]
             .srgb
             .as_ref()
@@ -1323,7 +1684,7 @@ impl Surfaces {
         let mut recreated = false;
         let slot = &mut self.slots[index];
         if let Some(up) = &mut slot.srgb {
-            if up.size == new_size {
+            if up.size == new_size && !up.compressed {
                 write_texture_data(q, &up.texture, tex);
             } else {
                 *up = upload_texture_owned(d, q, tex, TextureFormat::Rgba8UnormSrgb);
@@ -1331,7 +1692,7 @@ impl Surfaces {
             }
         }
         if let Some(up) = &mut slot.linear {
-            if up.size == new_size {
+            if up.size == new_size && !up.compressed {
                 write_texture_data(q, &up.texture, tex);
             } else {
                 *up = upload_texture_owned(d, q, tex, TextureFormat::Rgba8Unorm);
@@ -1345,8 +1706,7 @@ impl Surfaces {
             }
             for (mat_idx, mat) in scene.materials.iter().enumerate() {
                 if material_uses_texture(mat, index) {
-                    let group =
-                        self.make(d, q, layout, &scene.textures, &scene.texture_samplers, mat);
+                    let group = self.make(d, q, layout, scene, mat);
                     self.groups[mat_idx] = group;
                 }
             }
@@ -1359,10 +1719,11 @@ impl Surfaces {
         device: &Device,
         queue: &Queue,
         layout: &MaterialLayout,
-        textures: &[Texture],
-        texture_samplers: &[TextureSampler],
+        scene: &Scene,
         material: &Material,
     ) -> SurfaceGroups {
+        let textures = &scene.textures;
+        let texture_samplers = &scene.texture_samplers;
         let params = SurfaceParams::from(material);
         let buf = device.create_buffer_init(&util::BufferInitDescriptor {
             label: None,
@@ -1383,6 +1744,7 @@ impl Surfaces {
                     device,
                     queue,
                     &textures[tex_ref.texture],
+                    scene.compressed_texture_for(tex_ref.texture),
                     tex_ref.texture,
                     srgb,
                 );

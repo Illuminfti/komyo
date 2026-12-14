@@ -1112,6 +1112,7 @@ impl RotationClip {
 
 #[cfg(target_arch = "wasm32")]
 mod browser {
+    #[cfg(feature = "extras")]
     use super::RotationInterpolation;
     use std::cell::RefCell;
     use wasm_bindgen::prelude::*;
@@ -1119,6 +1120,7 @@ mod browser {
 
     /// Sparse rotation player. Reuse an output `Float32Array` and pass it to
     /// `viewer.poseActor(id, output)` after sampling.
+    #[cfg(feature = "extras")]
     #[wasm_bindgen]
     pub struct RotationClip {
         clip: super::RotationClip,
@@ -1137,6 +1139,7 @@ mod browser {
         Ok(value as usize)
     }
 
+    #[cfg(feature = "extras")]
     #[wasm_bindgen]
     impl RotationClip {
         /// Use the flattened rotations from `JSON.parse(world.rigInfo(id))`.
@@ -1206,6 +1209,7 @@ mod browser {
         }
     }
 
+    #[cfg(feature = "extras")]
     impl RotationClip {
         fn wrap(clip: super::RotationClip) -> Self {
             Self {

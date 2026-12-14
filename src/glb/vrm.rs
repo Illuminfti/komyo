@@ -14,7 +14,7 @@ const MAX_SUBSTEP_DT: f32 = 1.0 / 15.0;
 const LEAF_TAIL_LENGTH: f32 = 0.07;
 
 /// Collision primitive attached to a skeleton node for VRM `SpringBone` simulation.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SpringColliderShape {
     Sphere {
@@ -26,6 +26,36 @@ pub enum SpringColliderShape {
         tail: [f32; 3],
         radius: f32,
     },
+}
+
+impl<'de> Deserialize<'de> for SpringColliderShape {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(rename = "type")]
+            kind: String,
+            offset: [f32; 3],
+            radius: f32,
+            tail: Option<[f32; 3]>,
+        }
+        let w = Wire::deserialize(deserializer)?;
+        match w.kind.as_str() {
+            "sphere" => Ok(Self::Sphere {
+                offset: w.offset,
+                radius: w.radius,
+            }),
+            "capsule" => Ok(Self::Capsule {
+                offset: w.offset,
+                tail: w
+                    .tail
+                    .ok_or_else(|| serde::de::Error::missing_field("tail"))?,
+                radius: w.radius,
+            }),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown collider shape '{other}'"
+            ))),
+        }
+    }
 }
 
 /// One `SpringBone` collider bound to a `glTF` node transform.
@@ -827,11 +857,55 @@ const fn default_drag_vrm0() -> f32 {
     0.4
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(untagged)]
+#[derive(Clone, Copy)]
 enum Vec3Json {
     Array([f32; 3]),
     Object { x: f32, y: f32, z: f32 },
+}
+
+impl<'de> Deserialize<'de> for Vec3Json {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Vis;
+        impl<'de> serde::de::Visitor<'de> for Vis {
+            type Value = Vec3Json;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("[x, y, z] array or {x, y, z} object")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let x = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                let y = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                let z = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                Ok(Vec3Json::Array([x, y, z]))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let (mut x, mut y, mut z) = (0.0_f32, 0.0_f32, 0.0_f32);
+                while let Some(k) = map.next_key::<&str>()? {
+                    match k {
+                        "x" => x = map.next_value()?,
+                        "y" => y = map.next_value()?,
+                        "z" => z = map.next_value()?,
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Vec3Json::Object { x, y, z })
+            }
+        }
+        deserializer.deserialize_any(Vis)
+    }
 }
 
 impl Vec3Json {
@@ -1588,7 +1662,10 @@ mod tests {
         assert!(scene.front_yaw.abs() < f32::EPSILON);
 
         let mat = &scene.materials[0];
-        assert!(!mat.unlit, "VRMC_materials_mtoon must disable unlit");
+        assert!(
+            mat.unlit,
+            "KHR_materials_unlit must stay honored for glTF parity while VRMC_materials_mtoon metadata is preserved"
+        );
         let mt = mat.mtoon.expect("mtoon populated");
         assert!((mt.shade_color[0] - 0.65).abs() < 1e-5);
         assert!((mt.shading_shift - (-0.15)).abs() < 1e-5);
@@ -1748,7 +1825,10 @@ mod tests {
         assert!((scene.front_yaw - std::f32::consts::PI).abs() < 1e-5);
 
         let mat = &scene.materials[0];
-        assert!(!mat.unlit, "VRM 0.x MToon must disable unlit");
+        assert!(
+            mat.unlit,
+            "KHR_materials_unlit must stay honored for glTF parity while VRM 0.x MToon metadata is preserved"
+        );
         let mt = mat.mtoon.expect("legacy VRM MToon parsed");
         assert!((mt.shade_color[0] - 0.5).abs() < 1e-5);
         assert!((mt.shading_shift - (-0.2)).abs() < 1e-5);

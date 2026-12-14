@@ -7,12 +7,15 @@ mod animation;
 mod data;
 mod humanoid;
 mod material;
+mod meshopt_decode;
 mod rig;
 mod vrm;
 
 pub use material::extract_glb_image_slices;
 #[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "full"))]
 pub(crate) use material::peek_image_dimensions;
+pub use meshopt_decode::{decode_index_buffer, decode_index_sequence, decode_vertex_buffer};
 pub(crate) use rig::Skinning;
 use rig::{Binding, Palette};
 pub use rig::{Rig, rigged_glb};
@@ -25,9 +28,10 @@ pub use vrm::{
 mod tests;
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 use serde::{
     Deserialize, Deserializer,
@@ -53,6 +57,8 @@ const SUPPORTED: &[&str] = &[
     "KHR_materials_anisotropy",
     "KHR_texture_transform",
     "EXT_texture_webp",
+    "EXT_meshopt_compression",
+    "KHR_texture_basisu",
     "KHR_mesh_quantization",
     "VRMC_materials_mtoon",
     "VRMC_springBone",
@@ -98,7 +104,7 @@ struct Document {
     #[serde(default)]
     extensions: humanoid::Extensions,
     asset: Asset,
-    #[serde(deserialize_with = "bounded::<_, _, 1>")]
+    #[serde(deserialize_with = "bounded::<_, _, 64>")]
     buffers: Vec<Buffer>,
     #[serde(deserialize_with = "bounded::<_, _, 131072>")]
     buffer_views: Vec<View>,
@@ -216,6 +222,179 @@ struct Primitive {
     material: Option<usize>,
     #[serde(default, deserialize_with = "bounded::<_, _, 256>")]
     targets: Vec<MorphAttributes>,
+    #[serde(default)]
+    extensions: PrimitiveExtensions,
+}
+
+#[derive(Default, Deserialize)]
+struct PrimitiveExtensions {
+    #[serde(rename = "KHR_draco_mesh_compression")]
+    draco: Option<DracoPrimitiveExt>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DracoPrimitiveExt {
+    buffer_view: usize,
+    #[serde(default)]
+    attributes: BTreeMap<String, u32>,
+}
+
+/// Metadata describing one `KHR_draco_mesh_compression` primitive inside a GLB,
+/// allowing external (e.g. browser Draco WASM) pre-decoding before scene import.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct DracoPrimitiveInfo {
+    pub mesh_index: usize,
+    pub primitive_index: usize,
+    pub buffer_view: usize,
+    pub glb_byte_offset: Option<usize>,
+    pub byte_length: usize,
+    pub indices_accessor: Option<usize>,
+    pub attributes: BTreeMap<String, u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DracoInspectBufferView {
+    buffer: usize,
+    #[serde(default)]
+    byte_offset: usize,
+    byte_length: usize,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct DracoInspectPrimitive {
+    indices: Option<usize>,
+    extensions: PrimitiveExtensions,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct DracoInspectMesh {
+    primitives: Vec<DracoInspectPrimitive>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DracoInspectDoc {
+    asset: Asset,
+    #[serde(default)]
+    buffer_views: Vec<DracoInspectBufferView>,
+    #[serde(default)]
+    meshes: Vec<DracoInspectMesh>,
+}
+
+/// Inspect a GLB for `KHR_draco_mesh_compression` primitives and return their `bufferView`,
+/// byte slice locations, and Draco attribute IDs so callers (such as the JS browser loader)
+/// can pre-decode them via Draco WASM before scene import.
+///
+/// # Errors
+/// Rejects malformed GLB framing, invalid JSON, unsupported `glTF` versions, excessive metadata
+/// counts, or out-of-range Draco `bufferView` indices and byte ranges.
+pub fn inspect_draco_primitives(bytes: &[u8]) -> Result<Vec<DracoPrimitiveInfo>> {
+    let (json, bin) = data::split(bytes)?;
+    let bin_offset = 28_usize
+        .checked_add(json.len())
+        .context("GLB offset overflow")?;
+    let json_str = std::str::from_utf8(json).context("invalid UTF-8 in glTF JSON")?;
+    let doc: DracoInspectDoc = serde_json::from_str(json_str).context("invalid glTF JSON")?;
+    ensure!(doc.asset.version == "2.0", "expected glTF 2.0");
+    ensure!(
+        doc.buffer_views.len() <= 131_072 && doc.meshes.len() <= 16_384,
+        "GLB metadata exceeds limits"
+    );
+
+    let mut out = Vec::new();
+    for (mesh_index, mesh) in doc.meshes.into_iter().enumerate() {
+        for (primitive_index, prim) in mesh.primitives.into_iter().enumerate() {
+            let Some(draco) = prim.extensions.draco else {
+                continue;
+            };
+            ensure!(draco.attributes.len() <= 64, "too many Draco attributes");
+            let bv = doc
+                .buffer_views
+                .get(draco.buffer_view)
+                .context("invalid Draco bufferView index")?;
+            let glb_byte_offset = if bv.buffer == 0 {
+                let bin_end = bv
+                    .byte_offset
+                    .checked_add(bv.byte_length)
+                    .context("Draco bufferView overflow")?;
+                ensure!(bin_end <= bin.len(), "Draco bufferView outside BIN chunk");
+                let glb_off = bin_offset
+                    .checked_add(bv.byte_offset)
+                    .context("Draco GLB offset overflow")?;
+                ensure!(
+                    glb_off
+                        .checked_add(bv.byte_length)
+                        .is_some_and(|end| end <= bytes.len()),
+                    "Draco bufferView outside GLB"
+                );
+                Some(glb_off)
+            } else {
+                None
+            };
+            out.push(DracoPrimitiveInfo {
+                mesh_index,
+                primitive_index,
+                buffer_view: draco.buffer_view,
+                glb_byte_offset,
+                byte_length: bv.byte_length,
+                indices_accessor: prim.indices,
+                attributes: draco.attributes,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn format_draco_attrs(attrs: &BTreeMap<String, u32>) -> String {
+    let mut out = String::new();
+    for (idx, (name, id)) in attrs.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{name}:{id}");
+    }
+    out
+}
+
+fn format_draco_diagnostics(primitives: &[DracoPrimitiveInfo]) -> String {
+    if primitives.is_empty() {
+        return "KHR_draco_mesh_compression requires pre-decoding via Draco WASM before import"
+            .to_owned();
+    }
+    let mut msg = format!(
+        "KHR_draco_mesh_compression requires pre-decoding ({} primitive(s): ",
+        primitives.len()
+    );
+    for (idx, prim) in primitives.iter().enumerate() {
+        if idx > 0 {
+            msg.push_str("; ");
+        }
+        let attrs = format_draco_attrs(&prim.attributes);
+        let _ = write!(
+            msg,
+            "mesh {} primitive {} bufferView={} byteLength={} glbOffset={:?} indices={:?} attributes=[{attrs}]",
+            prim.mesh_index,
+            prim.primitive_index,
+            prim.buffer_view,
+            prim.byte_length,
+            prim.glb_byte_offset,
+            prim.indices_accessor
+        );
+    }
+    msg.push_str("); use inspect_draco_primitives to decode via Draco WASM");
+    msg
+}
+
+fn format_single_draco_error(mesh_idx: usize, draco: &DracoPrimitiveExt) -> String {
+    let attrs = format_draco_attrs(&draco.attributes);
+    format!(
+        "KHR_draco_mesh_compression requires pre-decoding (mesh {mesh_idx} bufferView={} attributes=[{attrs}]); use inspect_draco_primitives to decode via Draco WASM",
+        draco.buffer_view
+    )
 }
 
 #[derive(Hash, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -391,7 +570,8 @@ fn import_with_images(
         "texture edge must be in 1..=4096"
     );
     let (json, bin) = data::split(bytes)?;
-    let mut doc: Document = serde_json::from_slice(json).context("invalid glTF JSON")?;
+    let json_str = std::str::from_utf8(json).context("invalid UTF-8 in glTF JSON")?;
+    let mut doc: Document = serde_json::from_str(json_str).context("invalid glTF JSON")?;
     ensure!(doc.asset.version == "2.0", "expected glTF 2.0");
     ensure!(
         doc.extensions_required
@@ -403,6 +583,10 @@ fn import_with_images(
     let joint_count: usize = doc.skins.iter().map(|s| s.joints.len()).sum();
     ensure!(joint_count <= 131_072, "skin matrix budget exceeded");
     for name in &doc.extensions_required {
+        if name == "KHR_draco_mesh_compression" {
+            let draco_primitives = inspect_draco_primitives(bytes)?;
+            bail!("{}", format_draco_diagnostics(&draco_primitives));
+        }
         ensure!(
             SUPPORTED.contains(&name.as_str()),
             "unsupported required extension {name}"
@@ -437,6 +621,7 @@ fn import_with_images(
         decoded_images: HashMap::new(),
         predecoded,
         predecoded_sources: Vec::new(),
+        #[allow(clippy::default_constructed_unit_structs)]
         png_scratch: material::PngScratch::default(),
         edge: max_edge,
         pixel_budget: 128 << 20,
@@ -731,6 +916,9 @@ impl Importer<'_> {
         skin: Option<usize>,
         initial_weights: &[f32],
     ) -> Result<()> {
+        if let Some(draco) = &p.extensions.draco {
+            bail!("{}", format_single_draco_error(mesh_idx, draco));
+        }
         ensure!(
             self.scene.instances.len() < 262_144,
             "instance budget exceeded"
@@ -799,59 +987,6 @@ impl Importer<'_> {
         Ok(())
     }
 
-    fn indices(&mut self, p: &Primitive, vertex_count: usize, flat: bool) -> Result<Vec<u32>> {
-        let elements = p
-            .indices
-            .map(|id| self.data.elements(id, "SCALAR"))
-            .transpose()?;
-        let count = elements.as_ref().map_or(vertex_count, Elements::len);
-        ensure!(
-            count > 0 && count <= 9_000_000 && count.is_multiple_of(3),
-            "incomplete triangle"
-        );
-        self.indices_left = self
-            .indices_left
-            .checked_sub(count)
-            .context("index budget exceeded")?;
-        let needed = if flat {
-            count.max(vertex_count)
-        } else {
-            vertex_count
-        };
-        self.vertices_left = self
-            .vertices_left
-            .checked_sub(needed)
-            .context("vertex budget exceeded")?;
-
-        match elements {
-            Some(data) => data.indices(vertex_count),
-            None => Ok((0..u32::try_from(vertex_count)?).collect()),
-        }
-    }
-
-    fn binding(
-        &mut self,
-        skin: Option<usize>,
-        flat: bool,
-        index_count: usize,
-        vertex_count: usize,
-    ) -> Result<Option<Binding>> {
-        let Some(id) = skin.filter(|_| self.retain_rig) else {
-            return Ok(None);
-        };
-        let len = if flat { index_count } else { vertex_count };
-        self.rig_vertices_left = self
-            .rig_vertices_left
-            .checked_sub(len)
-            .context("live rig vertex budget exceeded")?;
-        Ok(Some(Binding::new(
-            self.scene.geometries.len(),
-            id,
-            flat,
-            len,
-        )))
-    }
-
     fn geometry(
         &mut self,
         p: &Primitive,
@@ -878,10 +1013,24 @@ impl Importer<'_> {
             None
         };
         let flat = normal.is_none();
-        let mut indices = self.indices(p, vertex_count, flat)?;
+        let mut indices = read_indices(
+            &self.data,
+            p,
+            vertex_count,
+            flat,
+            &mut self.indices_left,
+            &mut self.vertices_left,
+        )?;
         let source_indices = (flat && !p.targets.is_empty()).then(|| indices.clone());
         let count = indices.len();
-        let mut binding = self.binding(skin, flat, count, vertex_count)?;
+        let bind_len = if flat { count } else { vertex_count };
+        let mut binding = make_binding(
+            skin.filter(|_| self.retain_rig),
+            self.scene.geometries.len(),
+            flat,
+            bind_len,
+            &mut self.rig_vertices_left,
+        )?;
         let skinning = skin_accessors.map(|(id, joints, weights)| {
             (
                 &self.rig.palettes[&id].matrices,
@@ -1041,8 +1190,59 @@ fn build_gpu_morph_data(morph_mesh: &MorphTargetMesh, vertex_count: usize) -> Mo
     }
 }
 
+fn read_indices(
+    data: &Data<'_>,
+    p: &Primitive,
+    vertex_count: usize,
+    flat: bool,
+    indices_left: &mut usize,
+    vertices_left: &mut usize,
+) -> Result<Vec<u32>> {
+    let elements = p
+        .indices
+        .map(|id| data.elements(id, "SCALAR"))
+        .transpose()?;
+    let count = elements.as_ref().map_or(vertex_count, Elements::len);
+    ensure!(
+        count > 0 && count <= 9_000_000 && count.is_multiple_of(3),
+        "incomplete triangle"
+    );
+    *indices_left = indices_left
+        .checked_sub(count)
+        .context("index budget exceeded")?;
+    let needed = if flat {
+        count.max(vertex_count)
+    } else {
+        vertex_count
+    };
+    *vertices_left = vertices_left
+        .checked_sub(needed)
+        .context("vertex budget exceeded")?;
+
+    match elements {
+        Some(data) => data.indices(vertex_count),
+        None => Ok((0..u32::try_from(vertex_count)?).collect()),
+    }
+}
+
+fn make_binding(
+    skin: Option<usize>,
+    geometry_index: usize,
+    flat: bool,
+    len: usize,
+    rig_vertices_left: &mut usize,
+) -> Result<Option<Binding>> {
+    let Some(id) = skin else {
+        return Ok(None);
+    };
+    *rig_vertices_left = rig_vertices_left
+        .checked_sub(len)
+        .context("live rig vertex budget exceeded")?;
+    Ok(Some(Binding::new(geometry_index, id, flat, len)))
+}
+
 fn checked_attr<'a>(
-    data: &Data<'a>,
+    data: &'a Data<'_>,
     idx: Option<usize>,
     ty: &str,
     vertex_count: usize,

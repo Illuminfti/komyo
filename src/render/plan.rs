@@ -1,4 +1,5 @@
 //! Group opaque draws by resource identity. Keep blended draws in camera order.
+#![cfg_attr(not(feature = "full"), allow(dead_code))]
 use crate::{Bounds, Scene};
 use anyhow::{bail, ensure};
 use bytemuck::{Pod, Zeroable};

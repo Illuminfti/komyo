@@ -129,6 +129,8 @@ export interface UploadTarget {
   attachSkinnedMesh?(specJson: string, vertices: Float32Array, indices: Uint32Array, joints: Uint16Array, weights: Float32Array): string;
   setSkinMatrices?(skinId: number, matrices: Float32Array): void;
   stepSpringBones?(actorId: number, dt: number): boolean;
+  renderGraph?(cmdJson: string): string;
+  uploadKtx2?(bytes: Uint8Array): number;
 }
 
 export interface ImportOptions {

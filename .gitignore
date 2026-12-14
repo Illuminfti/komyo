@@ -1,5 +1,6 @@
 /target/
 /web/pkg/
+/web/pkg-core/
 /dist/
 /node_modules/
 *.log

@@ -475,15 +475,65 @@ pub(super) struct RawPipelineKey {
     pub state: PipelineStateKey,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct BlitPipelineKey {
+    pub format: Format,
+    pub blend_mode: BlendMode,
+}
+
+const RAW_BLIT_VS_WGSL: &str = r"struct _KomyoBlitOut {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f,
+}
+@vertex fn vs_blit_quad(@builtin(vertex_index) i: u32) -> _KomyoBlitOut {
+    let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return _KomyoBlitOut(vec4f(p * 2.0 - 1.0, 0.0, 1.0), vec2f(p.x, 1.0 - p.y));
+}
+";
+
+fn prepend_blit_vs(wgsl: &str) -> String {
+    let mut insert_at = 0usize;
+    let mut offset = 0usize;
+    for line in wgsl.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("enable ")
+            || trimmed.starts_with("diagnostic(")
+            || trimmed.starts_with("requires ")
+        {
+            offset += line.len();
+            if trimmed.starts_with("enable ")
+                || trimmed.starts_with("diagnostic(")
+                || trimmed.starts_with("requires ")
+            {
+                insert_at = offset;
+            }
+        } else {
+            break;
+        }
+    }
+    let mut out = String::with_capacity(wgsl.len() + RAW_BLIT_VS_WGSL.len() + 2);
+    out.push_str(&wgsl[..insert_at]);
+    out.push_str(RAW_BLIT_VS_WGSL);
+    out.push_str(&wgsl[insert_at..]);
+    out
+}
+
 pub(super) struct RawShaderPipeline {
     shader: gpu::ShaderModule,
+    wgsl_source: String,
+    blit_shader: OnceLock<gpu::ShaderModule>,
     vs_entry: Option<String>,
     vs_skin_entry: Option<String>,
     fs_entry: Option<String>,
+    blit_vs_entry: &'static str,
+    blit_fs_entry: Option<String>,
     pub uniform_buf: gpu::Buffer,
     pub bind_group: Option<gpu::BindGroup>,
     pub bind_group_dirty: bool,
     pub pipelines: HashMap<RawPipelineKey, gpu::RenderPipeline>,
+    pub blit_pipelines: HashMap<BlitPipelineKey, gpu::RenderPipeline>,
 }
 
 impl RawShaderPipeline {
@@ -497,25 +547,114 @@ impl RawShaderPipeline {
             label: Some("raw_wgsl_shader"),
             source: gpu::ShaderSource::Wgsl(wgsl.into()),
         });
-        let vs_entry = wgsl.contains("fn vs_main").then(|| "vs_main".to_string());
+        let has_vs_post = wgsl.contains("fn vs_post");
+        let has_vs_main = wgsl.contains("fn vs_main");
+        let has_vs_main_fullscreen = has_vs_main && wgsl.contains("@builtin(vertex_index)");
+        let vs_entry = (has_vs_main && !has_vs_main_fullscreen).then(|| "vs_main".to_string());
         let vs_skin_entry = if wgsl.contains("fn vs_skin") {
             Some("vs_skin".to_string())
         } else {
             vs_entry.clone()
         };
         let fs_entry = wgsl.contains("fn fs_main").then(|| "fs_main".to_string());
+        let vertex_entry = if has_vs_post {
+            "vs_post"
+        } else if has_vs_main_fullscreen {
+            "vs_main"
+        } else {
+            "vs_blit_quad"
+        };
+        let fragment_entry = if wgsl.contains("fn fs_post") {
+            Some("fs_post".to_string())
+        } else {
+            fs_entry.clone()
+        };
         let uniform_buf = resources::uniform(d, RAW_UNIFORM_FLOATS * size_of::<f32>());
         q.write_buffer(&uniform_buf, 0, bytemuck::cast_slice(uniforms));
         Self {
             shader,
+            wgsl_source: wgsl.to_string(),
+            blit_shader: OnceLock::new(),
             vs_entry,
             vs_skin_entry,
             fs_entry,
+            blit_vs_entry: vertex_entry,
+            blit_fs_entry: fragment_entry,
             uniform_buf,
             bind_group: None,
             bind_group_dirty: true,
             pipelines: HashMap::new(),
+            blit_pipelines: HashMap::new(),
         }
+    }
+
+    #[must_use]
+    pub fn has_mesh_vertex(&self) -> bool {
+        self.vs_entry.is_some()
+    }
+
+    pub fn get_or_create_blit(
+        &mut self,
+        d: &gpu::Device,
+        pipe_layout: &gpu::PipelineLayout,
+        key: BlitPipelineKey,
+    ) -> (&gpu::RenderPipeline, bool) {
+        if self.blit_pipelines.contains_key(&key) {
+            return (&self.blit_pipelines[&key], false);
+        }
+        let module = if self.blit_vs_entry == "vs_blit_quad" {
+            self.blit_shader.get_or_init(|| {
+                let combined = prepend_blit_vs(&self.wgsl_source);
+                d.create_shader_module(gpu::ShaderModuleDescriptor {
+                    label: Some("raw_wgsl_blit_shader"),
+                    source: gpu::ShaderSource::Wgsl(combined.into()),
+                })
+            })
+        } else {
+            &self.shader
+        };
+        let blend = if key.format == Format::Rg32Float
+            && !d.features().contains(gpu::Features::FLOAT32_BLENDABLE)
+        {
+            None
+        } else {
+            map_blend_mode(key.blend_mode)
+        };
+        let targets = [Some(gpu::ColorTargetState {
+            format: key.format,
+            blend,
+            write_mask: gpu::ColorWrites::ALL,
+        })];
+        let pipe = d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+            label: Some("raw_wgsl_blit_pipeline"),
+            layout: Some(pipe_layout),
+            vertex: gpu::VertexState {
+                module,
+                entry_point: Some(self.blit_vs_entry),
+                buffers: &[],
+                compilation_options: gpu::PipelineCompilationOptions::default(),
+            },
+            primitive: gpu::PrimitiveState {
+                cull_mode: None,
+                topology: gpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: gpu::MultisampleState {
+                count: 1,
+                ..Default::default()
+            },
+            fragment: Some(gpu::FragmentState {
+                module,
+                entry_point: self.blit_fs_entry.as_deref(),
+                targets: &targets,
+                compilation_options: gpu::PipelineCompilationOptions::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.blit_pipelines.insert(key, pipe);
+        (&self.blit_pipelines[&key], true)
     }
 
     pub fn get_or_create(
@@ -734,6 +873,25 @@ const DEPTH_RESOLVE_WGSL: &str = r"
     let d2 = textureLoad(depth_msaa, coord, 2);
     let d3 = textureLoad(depth_msaa, coord, 3);
     return vec4f(min(min(d0, d1), min(d2, d3)), 0.0, 0.0, 1.0);
+}
+";
+
+const COPY_BLIT_WGSL: &str = r"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_sampler: sampler;
+
+struct CopyOut {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f,
+}
+
+@vertex fn vs_copy(@builtin(vertex_index) i: u32) -> CopyOut {
+    let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return CopyOut(vec4f(p * 2.0 - 1.0, 0.0, 1.0), vec2f(p.x, 1.0 - p.y));
+}
+
+@fragment fn fs_copy(v: CopyOut) -> @location(0) vec4f {
+    return textureSampleLevel(src_tex, src_sampler, v.uv, 0.0);
 }
 ";
 
@@ -1505,6 +1663,10 @@ pub(super) struct PostPipelines {
     shader: gpu::ShaderModule,
     pub(super) layout: gpu::PipelineLayout,
     depth_resolve_layout: gpu::PipelineLayout,
+    copy_bind_layout: gpu::BindGroupLayout,
+    copy_pipe_layout: gpu::PipelineLayout,
+    copy_shader: OnceLock<gpu::ShaderModule>,
+    copy_pipelines: HashMap<(Format, bool), gpu::RenderPipeline>,
     finish: gpu::RenderPipeline,
     rtt_finish: OnceLock<gpu::RenderPipeline>,
     pub(super) format: Format,
@@ -1529,6 +1691,14 @@ impl PostPipelines {
         let shader = d.create_shader_module(gpu::include_wgsl!("post.wgsl"));
         let post_layout = layout(d, &[Some(globals), Some(image), Some(env)]);
         let depth_resolve_layout = layout(d, &[Some(depth_resolve_group)]);
+        let copy_bind_layout = resources::layout(
+            d,
+            &[
+                resources::texture_entry(0, false),
+                resources::sampler_entry(1, false),
+            ],
+        );
+        let copy_pipe_layout = layout(d, &[Some(&copy_bind_layout)]);
         let kind = if color == Format::Rgba8Unorm {
             Ldr
         } else {
@@ -1539,6 +1709,10 @@ impl PostPipelines {
             shader,
             layout: post_layout,
             depth_resolve_layout,
+            copy_bind_layout,
+            copy_pipe_layout,
+            copy_shader: OnceLock::new(),
+            copy_pipelines: HashMap::new(),
             finish,
             rtt_finish: OnceLock::new(),
             format,
@@ -1549,6 +1723,57 @@ impl PostPipelines {
             wboit_compose: OnceLock::new(),
             depth_resolve: OnceLock::new(),
         }
+    }
+
+    pub fn copy_bind_layout(&self) -> &gpu::BindGroupLayout {
+        &self.copy_bind_layout
+    }
+
+    pub fn copy_pipeline(
+        &mut self,
+        d: &gpu::Device,
+        format: Format,
+        alpha_blend: bool,
+    ) -> &gpu::RenderPipeline {
+        let blend_enabled = alpha_blend
+            && (format != Format::Rg32Float
+                || d.features().contains(gpu::Features::FLOAT32_BLENDABLE));
+        let key = (format, blend_enabled);
+        let shader = self.copy_shader.get_or_init(|| {
+            d.create_shader_module(gpu::ShaderModuleDescriptor {
+                label: Some("copy_blit"),
+                source: gpu::ShaderSource::Wgsl(COPY_BLIT_WGSL.into()),
+            })
+        });
+        let pipe_layout = &self.copy_pipe_layout;
+        self.copy_pipelines.entry(key).or_insert_with(|| {
+            let targets = [Some(gpu::ColorTargetState {
+                format,
+                blend: blend_enabled.then_some(gpu::BlendState::ALPHA_BLENDING),
+                write_mask: gpu::ColorWrites::ALL,
+            })];
+            d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                label: Some("copy_blit_pipeline"),
+                layout: Some(pipe_layout),
+                vertex: gpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs_copy"),
+                    buffers: &[],
+                    compilation_options: gpu::PipelineCompilationOptions::default(),
+                },
+                primitive: gpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: gpu::MultisampleState::default(),
+                fragment: Some(gpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs_copy"),
+                    targets: &targets,
+                    compilation_options: gpu::PipelineCompilationOptions::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
     }
 
     pub fn finish(&self) -> &gpu::RenderPipeline {
@@ -2136,5 +2361,19 @@ mod tests {
             [1.0_f32, 2.0, 3.0].map(f32::to_bits)
         );
         assert!((packed[7] - 7.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn prepend_blit_vs_preserves_directives_and_injects_quad_entry() {
+        let plain = "@fragment fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f { return vec4f(uv, 0.0, 1.0); }";
+        let out_plain = prepend_blit_vs(plain);
+        assert!(out_plain.starts_with("struct _KomyoBlitOut"));
+        assert!(out_plain.contains("fn vs_blit_quad"));
+        assert!(out_plain.ends_with(plain));
+
+        let with_enable = "enable f16;\n@fragment fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f { return vec4f(uv, 0.0, 1.0); }";
+        let out_en = prepend_blit_vs(with_enable);
+        assert!(out_en.starts_with("enable f16;\nstruct _KomyoBlitOut"));
+        assert!(out_en.contains("fn vs_blit_quad"));
     }
 }

@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "full"), allow(dead_code))]
 //! GLSL ES 3.00 shaders for the direct WebGL 2 backend.
 //!
 //! Geometry shaders output linear RGB into a 4x MSAA `RGBA8` renderbuffer
@@ -5,6 +6,7 @@
 //! exact zero-`pow` IEC 61966-2-1 sRGB tone mapping and studio backdrop directly
 //! into the default canvas framebuffer.
 
+#[cfg(feature = "extras")]
 use crate::{CompiledKslMaterial, CompiledKslPost};
 use std::borrow::Cow;
 
@@ -99,6 +101,7 @@ fn inject_after_version(src: &str, prefix: &str) -> String {
     }
 }
 
+#[cfg(feature = "extras")]
 pub(super) fn build_ksl_material_sources(
     compiled: &CompiledKslMaterial,
     skinned: bool,
@@ -115,6 +118,7 @@ pub(super) fn build_ksl_material_sources(
     (vs, fs)
 }
 
+#[cfg(feature = "extras")]
 #[allow(dead_code)]
 pub(super) fn build_ksl_post_source(compiled: &CompiledKslPost) -> String {
     let with_def = inject_after_version(FS_FINISH_PRO, "#define KOMYO_KSL_POST 1\n");
@@ -286,12 +290,19 @@ impl ProgramKind {
             ),
             Self::BloomDown => (Cow::Borrowed(VS_FULLSCREEN), Cow::Borrowed(FS_BLOOM_DOWN)),
             Self::BloomUp => (Cow::Borrowed(VS_FULLSCREEN), Cow::Borrowed(FS_BLOOM_UP)),
+            #[cfg(feature = "extras")]
             Self::ParticleBillboard => (
                 Cow::Borrowed(VS_PARTICLE_BILLBOARD),
                 Cow::Borrowed(FS_PARTICLE_BILLBOARD),
             ),
+            #[cfg(feature = "extras")]
             Self::Line => (Cow::Borrowed(VS_LINE), Cow::Borrowed(FS_LINE)),
+            #[cfg(feature = "extras")]
             Self::Sprite => (Cow::Borrowed(VS_SPRITE), Cow::Borrowed(FS_SPRITE)),
+            #[cfg(not(feature = "extras"))]
+            Self::ParticleBillboard | Self::Line | Self::Sprite => {
+                (Cow::Borrowed(VS_FINISH), Cow::Borrowed(FS_FINISH))
+            }
             Self::MegaLit => (Cow::Borrowed(VS_MEGA_LIT), Cow::Borrowed(FS_MAIN)),
             Self::MegaColor => (Cow::Borrowed(VS_MEGA_COLOR), Cow::Borrowed(FS_COLOR)),
             Self::MegaWire => (Cow::Borrowed(VS_MEGA_WIRE), Cow::Borrowed(FS_WIRE)),
@@ -329,7 +340,10 @@ impl ProgramKind {
                 Cow::Borrowed(VS_MORPH_POINT_SHADOW),
                 Cow::Borrowed(FS_POINT_SHADOW),
             ),
+            #[cfg(feature = "extras")]
             Self::Splat => (Cow::Borrowed(VS_SPLAT), Cow::Borrowed(FS_SPLAT)),
+            #[cfg(not(feature = "extras"))]
+            Self::Splat => (Cow::Borrowed(VS_FINISH), Cow::Borrowed(FS_FINISH)),
             Self::WboitLit => (
                 Cow::Borrowed(VS_MAIN),
                 Cow::Owned(inject_after_version(FS_MAIN, "#define KOMYO_WBOIT 1\n")),
@@ -3534,6 +3548,18 @@ void main() {
 }
 ";
 
+// Minimal fullscreen triangle vertex shader used by `BlitPostPass` when a raw shader
+// does not declare custom `gl_VertexID` fullscreen vertex logic.
+pub(super) const VS_BLIT_POST: &str = r"#version 300 es
+precision highp float;
+out vec2 v_uv;
+void main() {
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    v_uv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+";
+
 const FS_BLOOM_EXTRACT: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform LightsBlock {
@@ -4299,6 +4325,7 @@ void main() {
 ";
 
 // GPU instanced 32-byte camera-facing soft-disc billboard particle shaders.
+#[cfg(feature = "extras")]
 const VS_PARTICLE_BILLBOARD: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -4326,6 +4353,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_PARTICLE_BILLBOARD: &str = r"#version 300 es
 precision highp float;
 in vec2 v_quad_uv;
@@ -4340,6 +4368,7 @@ void main() {
 ";
 
 // Native GPU line-list shaders (28-byte LineVertex: vec3 pos + vec4 color).
+#[cfg(feature = "extras")]
 const VS_LINE: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -4358,6 +4387,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_LINE: &str = r"#version 300 es
 precision highp float;
 in vec4 v_color;
@@ -4369,6 +4399,7 @@ void main() {
 ";
 
 // Native GPU instanced textured billboard sprite shaders (48-byte SpriteInstance).
+#[cfg(feature = "extras")]
 const VS_SPRITE: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -4398,6 +4429,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_SPRITE: &str = r"#version 300 es
 precision highp float;
 uniform sampler2D u_base_map;
@@ -4412,6 +4444,7 @@ void main() {
 ";
 
 // KSL custom material vertex templates (vertex displacement + world/local pass-through).
+#[cfg(feature = "extras")]
 const VS_MAIN_KSL: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -4475,6 +4508,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_SKIN_KSL: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -5596,6 +5630,7 @@ void main() {
 ";
 
 // Native 3D Gaussian Splatting EWA shaders (64-byte SplatGpuInstance, 1 instanced TRIANGLE_STRIP draw).
+#[cfg(feature = "extras")]
 const VS_SPLAT: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -5688,6 +5723,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_SPLAT: &str = r"#version 300 es
 precision highp float;
 in vec2 v_local;

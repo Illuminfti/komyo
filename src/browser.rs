@@ -1,9 +1,9 @@
 use crate::{
     CustomVertexAttr, EnvironmentConfig, Geometry, Instance, InstanceState, LineVertex,
     MAX_CLIP_PLANES, MAX_CUSTOM_SHADERS, MAX_CUSTOM_VERTEX_ATTRS, MAX_MORPH_TARGETS,
-    MAX_RAW_SHADERS, Material, MorphTargetData, RawShaderDesc, SamplerFilter, SamplerWrap, Scene,
-    SceneMutation, SidecarSkinSpec, SpriteInstance, Texture, Texture3D, Texture3DFormat,
-    TextureSampler, UniformValue, Vertex, World,
+    MAX_RAW_SHADERS, Material, MorphTargetData, RawShaderDesc, RenderGraphCommand, SamplerFilter,
+    SamplerWrap, Scene, SceneMutation, SidecarSkinSpec, SpriteInstance, Texture, Texture3D,
+    Texture3DFormat, TextureSampler, UniformValue, Vertex, World,
     bvh::SceneBvh,
     from_glb, from_streams,
     hdr::{HdrImage, PMREM_MIPS, decode_exr_hdr, decode_rgbe_hdr, generate_studio_hdr},
@@ -501,6 +501,17 @@ struct MeshOpRequest {
     height: Option<f32>,
     depth: Option<f32>,
     bevel: Option<f32>,
+}
+
+fn render_graph_touches_screen(cmd: &RenderGraphCommand) -> bool {
+    match cmd {
+        RenderGraphCommand::CreateTarget(_) | RenderGraphCommand::DestroyTarget { .. } => false,
+        RenderGraphCommand::RenderPass(p) => p.target.is_none(),
+        RenderGraphCommand::BlitPostPass(p) => p.target.is_none(),
+        RenderGraphCommand::Execute { commands } => {
+            commands.iter().any(render_graph_touches_screen)
+        }
+    }
 }
 
 fn error(e: impl std::fmt::Display) -> JsValue {
@@ -1067,6 +1078,63 @@ impl Viewer {
             #[cfg(feature = "webgl")]
             Backend::WebGl2(gpu) => gpu.set_skin_matrices(skin_id as usize, data).map_err(error),
         }
+    }
+    /// Execute a composable multi-pass render-graph command or batch (`create_target`,
+    /// `destroy_target`, `render_pass`, `blit_post_pass`, `execute`) and return JSON receipt.
+    #[wasm_bindgen(js_name=renderGraph)]
+    pub fn render_graph(&mut self, cmd_json: &str) -> Result<String, JsValue> {
+        let cmd: RenderGraphCommand = serde_json::from_str(cmd_json).map_err(error)?;
+        let needs_screen = render_graph_touches_screen(&cmd);
+        let receipt = match &mut self.backend {
+            Backend::WebGpu {
+                gpu,
+                surface,
+                config,
+            } => {
+                if needs_screen {
+                    let mut frame_opt = None;
+                    for _ in 0..2 {
+                        match surface.get_current_texture() {
+                            Current::Success(frame) | Current::Suboptimal(frame) => {
+                                frame_opt = Some(frame);
+                                break;
+                            }
+                            Current::Occluded | Current::Timeout => {
+                                return serde_json::to_string(&crate::RenderGraphReceipt::default())
+                                    .map_err(error);
+                            }
+                            Current::Outdated => surface.configure(gpu.device(), config),
+                            Current::Validation | Current::Lost => {
+                                return Err(error("Canvas lost. Recreate the viewer."));
+                            }
+                        }
+                    }
+                    let frame = frame_opt.ok_or_else(|| error("Canvas resize failed"))?;
+                    let view = frame
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor::default());
+                    let r = gpu.execute_render_graph(cmd, Some(&view)).map_err(error)?;
+                    gpu.queue().present(frame);
+                    r
+                } else {
+                    gpu.execute_render_graph(cmd, None).map_err(error)?
+                }
+            }
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.execute_render_graph(cmd).map_err(error)?,
+        };
+        serde_json::to_string(&receipt).map_err(error)
+    }
+    /// Decode a Khronos KTX2 buffer (`BC1`/`BC3`/`BC7`/`ETC2`/`ASTC`/`UASTC`/`RGBA8`) and upload it
+    /// directly as a GPU-compressed texture (falling back to RGBA8 if unsupported), returning its ID.
+    #[wasm_bindgen(js_name=uploadKtx2)]
+    pub fn upload_ktx2(&mut self, bytes: &[u8]) -> Result<u32, JsValue> {
+        let id = match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.upload_ktx2(bytes).map_err(error)?,
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.upload_ktx2(bytes).map_err(error)?,
+        };
+        u32::try_from(id).map_err(error)
     }
     /// Step VRM `VRMC_springBone` secondary-motion physics on `actor_id` by `dt` seconds.
     #[wasm_bindgen(js_name=stepSpringBones)]

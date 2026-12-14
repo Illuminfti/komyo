@@ -466,7 +466,7 @@ impl Material {
             || self.render_order != 0
             || self.raw_shader.is_some()
             || self.custom_depth_shader.is_some()
-            || self.mtoon.is_some()
+            || (!self.unlit && self.mtoon.is_some())
     }
 
     /// Returns `true` when any physical `PBR` extension, occlusion map, or stylized mode is active.
@@ -492,7 +492,7 @@ impl Material {
             || self.stylized_mode != STYLIZED_PBR
             || self.custom_shader.is_some()
             || self.raw_shader.is_some()
-            || self.mtoon.is_some()
+            || (!self.unlit && self.mtoon.is_some())
     }
 
     /// Alias for [`Self::has_physical`].
@@ -1432,7 +1432,7 @@ pub fn pack_sparse_morph_weights(
 }
 
 /// One live O(1) structural mutation applied to a resident [`Scene`] without full re-import.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SceneMutation {
     AddMaterial {
@@ -1445,9 +1445,7 @@ pub enum SceneMutation {
     AddInstance {
         geometry: usize,
         material: usize,
-        #[serde(default = "default_identity_mat4")]
         transform: [f32; 16],
-        #[serde(default)]
         state: Option<InstanceState>,
     },
     RemoveInstance {
@@ -1472,6 +1470,107 @@ pub enum SceneMutation {
         count: usize,
         active_count: usize,
     },
+}
+
+enum MaterialOrIndex {
+    Obj(Box<Material>),
+    Idx(usize),
+}
+
+impl<'de> Deserialize<'de> for MaterialOrIndex {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Vis;
+        impl<'de> serde::de::Visitor<'de> for Vis {
+            type Value = MaterialOrIndex;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("material index or material object")
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                usize::try_from(v)
+                    .map(MaterialOrIndex::Idx)
+                    .map_err(|_| E::custom("material index out of range"))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mat = Material::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(MaterialOrIndex::Obj(Box::new(mat)))
+            }
+        }
+        deserializer.deserialize_any(Vis)
+    }
+}
+
+impl<'de> Deserialize<'de> for SceneMutation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            op: String,
+            material: Option<MaterialOrIndex>,
+            vertices: Option<Vec<f32>>,
+            indices: Option<Vec<u32>>,
+            geometry: Option<usize>,
+            transform: Option<[f32; 16]>,
+            state: Option<InstanceState>,
+            index: Option<usize>,
+            visible: Option<bool>,
+            start: Option<usize>,
+            count: Option<usize>,
+            active_count: Option<usize>,
+        }
+        let w = Wire::deserialize(deserializer)?;
+        let miss = |f: &'static str| serde::de::Error::missing_field(f);
+        match w.op.as_str() {
+            "add_material" => match w.material {
+                Some(MaterialOrIndex::Obj(material)) => Ok(Self::AddMaterial { material }),
+                _ => Err(miss("material")),
+            },
+            "add_geometry" => Ok(Self::AddGeometry {
+                vertices: w.vertices.ok_or_else(|| miss("vertices"))?,
+                indices: w.indices.ok_or_else(|| miss("indices"))?,
+            }),
+            "add_instance" => {
+                let Some(MaterialOrIndex::Idx(material)) = w.material else {
+                    return Err(miss("material"));
+                };
+                Ok(Self::AddInstance {
+                    geometry: w.geometry.ok_or_else(|| miss("geometry"))?,
+                    material,
+                    transform: w.transform.unwrap_or_else(default_identity_mat4),
+                    state: w.state,
+                })
+            }
+            "remove_instance" => Ok(Self::RemoveInstance {
+                index: w.index.ok_or_else(|| miss("index"))?,
+            }),
+            "set_instance_material" => {
+                let Some(MaterialOrIndex::Idx(material)) = w.material else {
+                    return Err(miss("material"));
+                };
+                Ok(Self::SetInstanceMaterial {
+                    index: w.index.ok_or_else(|| miss("index"))?,
+                    material,
+                })
+            }
+            "set_instance_visible" => Ok(Self::SetInstanceVisible {
+                index: w.index.ok_or_else(|| miss("index"))?,
+                visible: w.visible.ok_or_else(|| miss("visible"))?,
+            }),
+            "set_instance_state" => Ok(Self::SetInstanceState {
+                index: w.index.ok_or_else(|| miss("index"))?,
+                state: w.state.ok_or_else(|| miss("state"))?,
+            }),
+            "set_instance_range_visible" => Ok(Self::SetInstanceRangeVisible {
+                start: w.start.ok_or_else(|| miss("start"))?,
+                count: w.count.ok_or_else(|| miss("count"))?,
+                active_count: w.active_count.ok_or_else(|| miss("active_count"))?,
+            }),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown scene mutation op '{other}'"
+            ))),
+        }
+    }
 }
 
 fn default_identity_mat4() -> [f32; 16] {
@@ -2089,6 +2188,8 @@ pub struct Scene {
     pub geometry_custom_attrs: Vec<Vec<CustomVertexAttr>>,
     /// Volumetric `Data3DTexture` table (`TEXTURE_3D` / `texture_3d`).
     pub textures_3d: Vec<Texture3D>,
+    /// Optional GPU-compressed texture payloads parallel to [`Self::textures`] (KTX2/BC/ETC2/ASTC).
+    pub compressed_textures: Vec<Option<crate::ktx2::CompressedTexture>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2161,13 +2262,31 @@ impl Scene {
                 "non-finite vertex"
             );
         }
-        for t in &self.textures {
-            ensure!(
-                (1..=4096).contains(&t.width)
-                    && (1..=4096).contains(&t.height)
-                    && t.rgba.len() == (4 * t.width * t.height) as usize,
-                "invalid RGBA texture"
-            );
+        ensure!(
+            self.compressed_textures.len() <= self.textures.len(),
+            "compressed_textures exceeds textures length"
+        );
+        for (tex_idx, t) in self.textures.iter().enumerate() {
+            if let Some(ct) = self
+                .compressed_textures
+                .get(tex_idx)
+                .and_then(Option::as_ref)
+            {
+                ct.validate()?;
+                ensure!(
+                    t.width == ct.width
+                        && t.height == ct.height
+                        && (t.rgba.is_empty() || t.rgba.len() == (4 * t.width * t.height) as usize),
+                    "invalid compressed texture companion metadata"
+                );
+            } else {
+                ensure!(
+                    (1..=4096).contains(&t.width)
+                        && (1..=4096).contains(&t.height)
+                        && t.rgba.len() == (4 * t.width * t.height) as usize,
+                    "invalid RGBA texture"
+                );
+            }
         }
         ensure!(
             self.texture_samplers.len() <= self.textures.len(),
@@ -2460,6 +2579,40 @@ impl Scene {
         let copy_len = weights.len().min(morph.target_count);
         morph.weights[..copy_len].copy_from_slice(&weights[..copy_len]);
         Ok(())
+    }
+
+    /// Borrow the GPU-compressed payload for `tex_idx`, if present.
+    #[must_use]
+    pub fn compressed_texture_for(
+        &self,
+        tex_idx: usize,
+    ) -> Option<&crate::ktx2::CompressedTexture> {
+        self.compressed_textures
+            .get(tex_idx)
+            .and_then(Option::as_ref)
+    }
+
+    /// Append a GPU-compressed texture alongside an optional RGBA8 software fallback and return its ID.
+    ///
+    /// # Errors
+    /// Rejects invalid compressed mip payloads.
+    pub fn push_compressed_texture(
+        &mut self,
+        ct: crate::ktx2::CompressedTexture,
+        fallback_rgba: Vec<u8>,
+    ) -> Result<usize> {
+        ct.validate()?;
+        let id = self.textures.len();
+        self.textures.push(Texture {
+            width: ct.width,
+            height: ct.height,
+            rgba: fallback_rgba,
+        });
+        if self.compressed_textures.len() < id {
+            self.compressed_textures.resize(id, None);
+        }
+        self.compressed_textures.push(Some(ct));
+        Ok(id)
     }
 
     /// Borrow GPU [`MorphTargetData`] attached to `geom_idx`, if present.

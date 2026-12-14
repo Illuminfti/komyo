@@ -463,6 +463,10 @@ impl World {
             dst.texture_samplers.resize(t, TextureSampler::default());
             dst.texture_samplers.extend(src.texture_samplers);
         }
+        if !src.compressed_textures.is_empty() {
+            dst.compressed_textures.resize(t, None);
+            dst.compressed_textures.extend(src.compressed_textures);
+        }
         dst.textures.extend(src.textures);
         #[cfg(target_arch = "wasm32")]
         self.bitmaps.resize_with(dst.textures.len(), || None);
@@ -1062,5 +1066,88 @@ mod tests {
         assert_eq!(world.morph_target_count(a0), 1);
         assert!((world.morph_targets_for(0).unwrap().weights[0] - 0.25).abs() < 1e-6);
         world.into_scene().validate().unwrap();
+    }
+
+    #[test]
+    fn world_append_rebases_compressed_textures_aligned_with_textures() {
+        let make_scene = || Scene {
+            geometries: vec![Geometry {
+                vertices: vec![Vertex::default(); 3],
+                indices: vec![0, 1, 2],
+            }],
+            materials: vec![Material::default()],
+            instances: vec![Instance::default()],
+            ..Scene::default()
+        };
+
+        let mut plain0 = make_scene();
+        plain0.textures.push(Texture {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 0, 255],
+        });
+
+        let bc7_a = crate::CompressedTexture {
+            width: 4,
+            height: 4,
+            format: crate::CompressedTextureFormat::Bc7Rgba,
+            srgb: true,
+            levels: vec![crate::CompressedMipLevel {
+                width: 4,
+                height: 4,
+                bytes: vec![0xAA; 16],
+            }],
+        };
+        let mut comp1 = make_scene();
+        let t_comp1 = comp1
+            .push_compressed_texture(bc7_a.clone(), vec![255; 4 * 4 * 4])
+            .unwrap();
+        comp1.materials[0].base_map = Some(TextureRef {
+            texture: t_comp1,
+            ..TextureRef::default()
+        });
+
+        let mut plain2 = make_scene();
+        plain2.textures.push(Texture {
+            width: 1,
+            height: 1,
+            rgba: vec![0, 255, 0, 255],
+        });
+
+        let bc1_b = crate::CompressedTexture {
+            width: 4,
+            height: 4,
+            format: crate::CompressedTextureFormat::Bc1Rgba,
+            srgb: false,
+            levels: vec![crate::CompressedMipLevel {
+                width: 4,
+                height: 4,
+                bytes: vec![0x55; 8],
+            }],
+        };
+        let mut comp3 = make_scene();
+        let t_comp3 = comp3
+            .push_compressed_texture(bc1_b.clone(), vec![128; 4 * 4 * 4])
+            .unwrap();
+        comp3.materials[0].base_map = Some(TextureRef {
+            texture: t_comp3,
+            ..TextureRef::default()
+        });
+
+        let mut world = World::default();
+        world.add(plain0, Mat4::IDENTITY).unwrap();
+        world.add(comp1, Mat4::from_translation(Vec3::X)).unwrap();
+        world.add(plain2, Mat4::from_translation(Vec3::Y)).unwrap();
+        world.add(comp3, Mat4::from_translation(Vec3::Z)).unwrap();
+
+        let scene = world.into_scene();
+        scene.validate().unwrap();
+        assert_eq!(scene.textures.len(), 4);
+        assert!(scene.compressed_texture_for(0).is_none());
+        assert_eq!(scene.compressed_texture_for(1), Some(&bc7_a));
+        assert!(scene.compressed_texture_for(2).is_none());
+        assert_eq!(scene.compressed_texture_for(3), Some(&bc1_b));
+        assert_eq!(scene.materials[1].base_map.unwrap().texture, 1);
+        assert_eq!(scene.materials[3].base_map.unwrap().texture, 3);
     }
 }

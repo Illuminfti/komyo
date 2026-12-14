@@ -20,7 +20,7 @@ pub const MAX_CUSTOM_VERTEX_ATTRS: usize = 3;
 pub const MAX_RAW_SHADER_TEXTURES: usize = 8;
 
 /// Typed custom uniform value passed to a raw GLSL/WGSL shader program.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum UniformValue {
     Float(f32),
@@ -31,6 +31,154 @@ pub enum UniformValue {
     Mat4([[f32; 4]; 4]),
     FloatArray(Vec<f32>),
     Vec4Array(Vec<[f32; 4]>),
+}
+
+enum UniformPayload {
+    NumF(f32),
+    NumI(i32),
+    Floats(Vec<f32>),
+    Vec4s(Vec<[f32; 4]>),
+}
+
+impl<'de> Deserialize<'de> for UniformPayload {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PayVis;
+        impl<'de> serde::de::Visitor<'de> for PayVis {
+            type Value = UniformPayload;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("number, float array, or vec4 array")
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                i32::try_from(v)
+                    .map(UniformPayload::NumI)
+                    .map_err(|_| E::custom("int uniform out of i32 range"))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                i32::try_from(v)
+                    .map(UniformPayload::NumI)
+                    .map_err(|_| E::custom("uint uniform out of i32 range"))
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(UniformPayload::NumF(v as f32))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                enum Elem {
+                    F(f32),
+                    V4([f32; 4]),
+                }
+                impl<'de> Deserialize<'de> for Elem {
+                    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                        struct ElemVis;
+                        impl<'de> serde::de::Visitor<'de> for ElemVis {
+                            type Value = Elem;
+                            fn expecting(
+                                &self,
+                                f: &mut std::fmt::Formatter<'_>,
+                            ) -> std::fmt::Result {
+                                f.write_str("float or vec4")
+                            }
+                            #[allow(clippy::cast_precision_loss)]
+                            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Elem, E> {
+                                Ok(Elem::F(v as f32))
+                            }
+                            #[allow(clippy::cast_precision_loss)]
+                            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Elem, E> {
+                                Ok(Elem::F(v as f32))
+                            }
+                            #[allow(clippy::cast_possible_truncation)]
+                            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Elem, E> {
+                                Ok(Elem::F(v as f32))
+                            }
+                            fn visit_seq<S: serde::de::SeqAccess<'de>>(
+                                self,
+                                mut seq_acc: S,
+                            ) -> Result<Elem, S::Error> {
+                                let v0 = seq_acc
+                                    .next_element()?
+                                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                                let v1 = seq_acc
+                                    .next_element()?
+                                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                                let v2 = seq_acc
+                                    .next_element()?
+                                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                                let v3 = seq_acc
+                                    .next_element()?
+                                    .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+                                Ok(Elem::V4([v0, v1, v2, v3]))
+                            }
+                        }
+                        d.deserialize_any(ElemVis)
+                    }
+                }
+                let Some(first) = seq.next_element::<Elem>()? else {
+                    return Ok(UniformPayload::Floats(Vec::new()));
+                };
+                match first {
+                    Elem::F(x) => {
+                        let mut out = vec![x];
+                        while let Some(v) = seq.next_element::<f32>()? {
+                            out.push(v);
+                        }
+                        Ok(UniformPayload::Floats(out))
+                    }
+                    Elem::V4(v0) => {
+                        let mut out = vec![v0];
+                        while let Some(v) = seq.next_element::<[f32; 4]>()? {
+                            out.push(v);
+                        }
+                        Ok(UniformPayload::Vec4s(out))
+                    }
+                }
+            }
+        }
+        deserializer.deserialize_any(PayVis)
+    }
+}
+
+impl<'de> Deserialize<'de> for UniformValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(rename = "type")]
+            kind: String,
+            value: UniformPayload,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let err = |msg: &str| serde::de::Error::custom(msg);
+        match (wire.kind.as_str(), wire.value) {
+            ("float", UniformPayload::NumF(v)) => Ok(Self::Float(v)),
+            #[allow(clippy::cast_precision_loss)]
+            ("float", UniformPayload::NumI(v)) => Ok(Self::Float(v as f32)),
+            ("int", UniformPayload::NumI(v)) => Ok(Self::Int(v)),
+            ("vec2", UniformPayload::Floats(v)) if v.len() == 2 => Ok(Self::Vec2([v[0], v[1]])),
+            ("vec3", UniformPayload::Floats(v)) if v.len() == 3 => {
+                Ok(Self::Vec3([v[0], v[1], v[2]]))
+            }
+            ("vec4", UniformPayload::Floats(v)) if v.len() == 4 => {
+                Ok(Self::Vec4([v[0], v[1], v[2], v[3]]))
+            }
+            ("mat4", UniformPayload::Vec4s(v)) if v.len() == 4 => {
+                Ok(Self::Mat4([v[0], v[1], v[2], v[3]]))
+            }
+            ("mat4", UniformPayload::Floats(v)) if v.len() == 16 => Ok(Self::Mat4([
+                [v[0], v[1], v[2], v[3]],
+                [v[4], v[5], v[6], v[7]],
+                [v[8], v[9], v[10], v[11]],
+                [v[12], v[13], v[14], v[15]],
+            ])),
+            ("float_array", UniformPayload::Floats(v)) => Ok(Self::FloatArray(v)),
+            ("vec4_array", UniformPayload::Vec4s(v)) => Ok(Self::Vec4Array(v)),
+            ("vec4_array", UniformPayload::Floats(v)) if v.is_empty() => {
+                Ok(Self::Vec4Array(Vec::new()))
+            }
+            _ => Err(err("invalid uniform type or value")),
+        }
+    }
 }
 
 impl UniformValue {
@@ -69,7 +217,7 @@ impl UniformValue {
 }
 
 /// Source bound to a named `sampler2D` or `sampler3D` uniform in a [`RawShaderDesc`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "kind", content = "index", rename_all = "snake_case")]
 pub enum TextureBindingSource {
     /// Scene 2D texture at `scene.textures[index]`.
@@ -84,6 +232,29 @@ pub enum TextureBindingSource {
     SceneColor,
     /// Live resolved scene depth buffer (`texture2D` depth sample).
     SceneDepth,
+}
+
+impl<'de> Deserialize<'de> for TextureBindingSource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            kind: String,
+            index: Option<usize>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let req = |opt: Option<usize>| opt.ok_or_else(|| serde::de::Error::missing_field("index"));
+        match wire.kind.as_str() {
+            "scene2_d" => Ok(Self::Scene2D(req(wire.index)?)),
+            "scene3_d" => Ok(Self::Scene3D(req(wire.index)?)),
+            "render_target_color" => Ok(Self::RenderTargetColor(req(wire.index)?)),
+            "render_target_depth" => Ok(Self::RenderTargetDepth(req(wire.index)?)),
+            "scene_color" => Ok(Self::SceneColor),
+            "scene_depth" => Ok(Self::SceneDepth),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown texture binding kind '{other}'"
+            ))),
+        }
+    }
 }
 
 /// Unrestricted programmable shader program descriptor (`GLSL 300 es` + optional `WGSL`).

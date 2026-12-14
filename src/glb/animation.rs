@@ -76,8 +76,9 @@ impl RotationClip {
     /// animations and 1,000,000 keys across the selected animation's tracks.
     pub fn from_glb(bytes: &[u8], index: usize, looping: bool) -> Result<Self> {
         let (json, bin) = data::split(bytes)?;
+        let json_str = std::str::from_utf8(json).context("invalid UTF-8 in animation JSON")?;
         let doc: AnimationDocument =
-            serde_json::from_slice(json).context("invalid animation JSON")?;
+            serde_json::from_str(json_str).context("invalid animation JSON")?;
         ensure!(doc.asset.version == "2.0", "expected glTF 2.0");
         for name in &doc.extensions_required {
             ensure!(
@@ -600,8 +601,9 @@ impl FullClip {
     /// budget violations, zero duration, or sparse accessors.
     pub fn from_glb(bytes: &[u8], clip_index: usize, looping: bool) -> Result<Self> {
         let (json, bin) = data::split(bytes)?;
+        let json_str = std::str::from_utf8(json).context("invalid UTF-8 in animation JSON")?;
         let doc: FullAnimationDocument =
-            serde_json::from_slice(json).context("invalid animation JSON")?;
+            serde_json::from_str(json_str).context("invalid animation JSON")?;
         ensure!(doc.asset.version == "2.0", "expected glTF 2.0");
         for name in &doc.extensions_required {
             ensure!(

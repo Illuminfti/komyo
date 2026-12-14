@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "full"), allow(dead_code))]
 //! Post-transform vertex cache optimization (packed Tipsify cache-aware
 //! triangle reordering), skinned bone-count bucketed vertex cache optimization,
 //! vertex fetch reordering, compact 32-byte skin vertex packing, and active
