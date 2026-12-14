@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 
 /// Maximum number of concurrent user-allocated render targets (`0..32`).
 pub const MAX_USER_RENDER_TARGETS: usize = 32;
+/// Maximum number of cached named render-graph templates (`0..16`).
+pub const MAX_SAVED_RENDER_GRAPHS: usize = 16;
 
 /// Color attachment pixel format for a user [`RenderTargetDesc`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -172,10 +174,23 @@ impl BlitPostPassDesc {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RenderGraphCommand {
     CreateTarget(RenderTargetDesc),
-    DestroyTarget { id: usize },
+    DestroyTarget {
+        id: usize,
+    },
     RenderPass(Box<RenderPassDesc>),
     BlitPostPass(Box<BlitPostPassDesc>),
-    Execute { commands: Vec<RenderGraphCommand> },
+    Execute {
+        commands: Vec<RenderGraphCommand>,
+    },
+    DefineGraph {
+        id: usize,
+        commands: Vec<RenderGraphCommand>,
+    },
+    RunGraph {
+        id: usize,
+        seconds: Option<f32>,
+        view: Option<[f32; 19]>,
+    },
 }
 
 impl<'de> Deserialize<'de> for RenderGraphCommand {
@@ -244,6 +259,15 @@ impl<'de> Deserialize<'de> for RenderGraphCommand {
             }))),
             "execute" => Ok(Self::Execute {
                 commands: w.commands,
+            }),
+            "define_graph" => Ok(Self::DefineGraph {
+                id: w.id.ok_or_else(|| serde::de::Error::missing_field("id"))?,
+                commands: w.commands,
+            }),
+            "run_graph" => Ok(Self::RunGraph {
+                id: w.id.ok_or_else(|| serde::de::Error::missing_field("id"))?,
+                seconds: w.seconds,
+                view: w.view,
             }),
             other => Err(serde::de::Error::custom(format!(
                 "unknown render_graph op '{other}'"

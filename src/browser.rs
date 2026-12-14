@@ -505,7 +505,10 @@ struct MeshOpRequest {
 
 fn render_graph_touches_screen(cmd: &RenderGraphCommand) -> bool {
     match cmd {
-        RenderGraphCommand::CreateTarget(_) | RenderGraphCommand::DestroyTarget { .. } => false,
+        RenderGraphCommand::CreateTarget(_)
+        | RenderGraphCommand::DestroyTarget { .. }
+        | RenderGraphCommand::DefineGraph { .. } => false,
+        RenderGraphCommand::RunGraph { .. } => true,
         RenderGraphCommand::RenderPass(p) => p.target.is_none(),
         RenderGraphCommand::BlitPostPass(p) => p.target.is_none(),
         RenderGraphCommand::Execute { commands } => {

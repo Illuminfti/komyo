@@ -39,7 +39,7 @@ pub(super) enum SkinSource {
 pub(super) enum PackedKey {
     Actor(usize),
     Sidecar(usize),
-    Standalone(usize),
+    StandaloneMesh(usize),
 }
 
 pub(super) struct SkinGpuCtx<'a> {
@@ -63,6 +63,7 @@ pub(super) struct StandaloneAttach {
     pub geom_idx: usize,
     pub inst_idx: usize,
     pub joint_count: usize,
+    pub existing_skin_id: Option<usize>,
 }
 
 fn create_skin_buffers(
@@ -129,12 +130,12 @@ struct SidecarSkin {
 }
 
 struct StandaloneSkin {
-    geometry: usize,
+    geometries: Vec<usize>,
     instance: usize,
     matrices: Vec<Mat4>,
     skin_buffer: gpu::Buffer,
     proj_buffer: gpu::Buffer,
-    packed: PackedMesh,
+    group: gpu::BindGroup,
     skin_dirty: bool,
     proj_dirty: bool,
     last_vp_root: Option<Mat4>,
@@ -143,10 +144,12 @@ struct StandaloneSkin {
 
 pub(super) struct Stream {
     pub source: SkinSource,
+    pub geom_idx: usize,
     pub start: u32,
     pub offset: u64,
     pub group: gpu::BindGroup,
     pub new_to_old: Option<Vec<usize>>,
+    override_packed: Option<PackedMesh>,
     extents: Vec<(usize, Bounds)>,
     morph_pad: Vec3,
 }
@@ -157,7 +160,7 @@ impl Stream {
         match self.source {
             SkinSource::Actor { actor, .. } => PackedKey::Actor(actor),
             SkinSource::Sidecar { sidecar_idx, .. } => PackedKey::Sidecar(sidecar_idx),
-            SkinSource::Standalone { skin_id } => PackedKey::Standalone(skin_id),
+            SkinSource::Standalone { .. } => PackedKey::StandaloneMesh(self.geom_idx),
         }
     }
 }
@@ -433,10 +436,12 @@ impl Skins {
                             actor: id,
                             palette: palette_idx,
                         },
+                        geom_idx: index,
                         start,
                         offset,
                         group: palette.group.clone(),
                         new_to_old: Some(new_to_old),
+                        override_packed: None,
                         extents: joint_bounds(rest, influences, remap, palette.entries.len()),
                         morph_pad: Vec3::ZERO,
                     });
@@ -519,15 +524,21 @@ impl Skins {
                 actor: spec.actor_id,
                 sidecar_idx,
             },
+            geom_idx: spec.geom_idx,
             start: 0,
             offset: 0,
             group,
             new_to_old: Some(new_to_old),
+            override_packed: None,
             extents,
             morph_pad: Vec3::ZERO,
         });
         self.bytes += len * size_of::<Mat4>();
         bounds
+    }
+
+    pub fn standalone_joint_count(&self, skin_id: usize) -> Option<usize> {
+        self.standalones.get(skin_id).map(|s| s.matrices.len())
     }
 
     pub fn attach_standalone(
@@ -543,38 +554,49 @@ impl Skins {
             .collect();
         let (packed, new_to_old) =
             pack_single_skinned_mesh(ctx.device, ctx.queue, geom, influences, &remap, mesh);
-        let (skin_buffer, proj_buffer, group) =
-            create_skin_buffers(ctx.device, ctx.globals, ctx.frame);
-        let matrices = vec![Mat4::IDENTITY; spec.joint_count];
-        ctx.queue
-            .write_buffer(&skin_buffer, 0, bytemuck::cast_slice(&matrices));
         let extents = joint_bounds(&geom.vertices, influences, &remap, spec.joint_count);
-        let bounds = animated_bounds(&extents, &matrices, Vec3::ZERO);
 
-        let skin_id = self.standalones.len();
-        self.standalones.push(StandaloneSkin {
-            geometry: spec.geom_idx,
-            instance: spec.inst_idx,
-            matrices,
-            skin_buffer,
-            proj_buffer,
-            packed,
-            skin_dirty: false,
-            proj_dirty: true,
-            last_vp_root: None,
-            bounds_dirty: false,
-        });
+        let (skin_id, group, bounds) = if let Some(existing_id) = spec.existing_skin_id {
+            let skin = &mut self.standalones[existing_id];
+            skin.geometries.push(spec.geom_idx);
+            let bounds = animated_bounds(&extents, &skin.matrices, Vec3::ZERO);
+            (existing_id, skin.group.clone(), bounds)
+        } else {
+            let (skin_buffer, proj_buffer, group) =
+                create_skin_buffers(ctx.device, ctx.globals, ctx.frame);
+            let matrices = vec![Mat4::IDENTITY; spec.joint_count];
+            ctx.queue
+                .write_buffer(&skin_buffer, 0, bytemuck::cast_slice(&matrices));
+            let bounds = animated_bounds(&extents, &matrices, Vec3::ZERO);
+            let skin_id = self.standalones.len();
+            self.standalones.push(StandaloneSkin {
+                geometries: vec![spec.geom_idx],
+                instance: spec.inst_idx,
+                matrices,
+                skin_buffer,
+                proj_buffer,
+                group: group.clone(),
+                skin_dirty: false,
+                proj_dirty: true,
+                last_vp_root: None,
+                bounds_dirty: false,
+            });
+            self.bytes += spec.joint_count * size_of::<Mat4>();
+            (skin_id, group, bounds)
+        };
+
         self.resize_streams(spec.geom_idx + 1);
         self.streams[spec.geom_idx] = Some(Stream {
             source: SkinSource::Standalone { skin_id },
+            geom_idx: spec.geom_idx,
             start: 0,
             offset: 0,
             group,
             new_to_old: Some(new_to_old),
+            override_packed: Some(packed),
             extents,
             morph_pad: Vec3::ZERO,
         });
-        self.bytes += spec.joint_count * size_of::<Mat4>();
         (skin_id, bounds)
     }
 
@@ -602,13 +624,18 @@ impl Skins {
         Ok(())
     }
 
-    pub fn mesh(&self, stream: &Stream) -> &PackedMesh {
+    pub fn mesh<'a>(&'a self, stream: &'a Stream) -> &'a PackedMesh {
+        if let Some(packed) = &stream.override_packed {
+            return packed;
+        }
         match stream.source {
             SkinSource::Actor { actor, .. } => {
                 self.packed[actor].as_ref().expect("mounted GPU actor")
             }
             SkinSource::Sidecar { sidecar_idx, .. } => &self.sidecars[sidecar_idx].packed,
-            SkinSource::Standalone { skin_id } => &self.standalones[skin_id].packed,
+            SkinSource::Standalone { .. } => {
+                unreachable!("standalone skins always carry an override_packed mesh")
+            }
         }
     }
 
@@ -782,15 +809,13 @@ impl Skins {
                 continue;
             }
             standalone.bounds_dirty = false;
-            if let Some(stream) = self
-                .streams
-                .get(standalone.geometry)
-                .and_then(Option::as_ref)
-            {
-                plan.update_bound(
-                    standalone.geometry,
-                    animated_bounds(&stream.extents, &standalone.matrices, stream.morph_pad),
-                );
+            for &geom_idx in &standalone.geometries {
+                if let Some(stream) = self.streams.get(geom_idx).and_then(Option::as_ref) {
+                    plan.update_bound(
+                        geom_idx,
+                        animated_bounds(&stream.extents, &standalone.matrices, stream.morph_pad),
+                    );
+                }
             }
         }
     }

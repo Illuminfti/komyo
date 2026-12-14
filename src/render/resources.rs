@@ -350,12 +350,18 @@ impl UserRenderTarget {
             desc.width <= max_dim && desc.height <= max_dim,
             "render target exceeds device texture dimension limit"
         );
+        let is_gl = d.adapter_info().backend == wgpu::Backend::Gl;
         let format = match desc.format {
             RenderTargetFormat::Rgba8Unorm => TextureFormat::Rgba8Unorm,
             RenderTargetFormat::Rgba16Float => TextureFormat::Rgba16Float,
-            RenderTargetFormat::Rg32Float => TextureFormat::Rg32Float,
+            RenderTargetFormat::Rg32Float => {
+                if is_gl {
+                    TextureFormat::Rgba16Float
+                } else {
+                    TextureFormat::Rg32Float
+                }
+            }
         };
-        let is_gl = d.adapter_info().backend == wgpu::Backend::Gl;
         let msaa_color = if is_gl {
             TextureFormat::Rgba8Unorm
         } else {

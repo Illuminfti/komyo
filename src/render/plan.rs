@@ -160,6 +160,7 @@ pub(crate) struct Plan {
     pub has_transmissive: bool,
     pub transmissive_range: Range<usize>,
     pub need_poses: bool,
+    pub shadow_only: bool,
 }
 impl Plan {
     pub fn new(scene: &Scene, bounds: Vec<Bounds>) -> Self {
@@ -239,6 +240,7 @@ impl Plan {
             has_transmissive: false,
             transmissive_range: 0..0,
             need_poses: false,
+            shadow_only: false,
         };
         plan.refresh_bounds_fast(scene);
         plan
@@ -1172,6 +1174,9 @@ impl Plan {
             } else if phase == 2 {
                 trans_end = phase_start;
             }
+            if self.shadow_only && phase > 0 {
+                continue;
+            }
             let len = match phase {
                 0 => self.opaque.len(),
                 1 => self.transmissive.len(),
@@ -1185,9 +1190,12 @@ impl Plan {
                     1 => self.transmissive[pos],
                     _ => self.blend[pos],
                 };
-                if has_inst_states || active_layer_mask != u32::MAX {
+                if has_inst_states || active_layer_mask != u32::MAX || self.shadow_only {
                     let st = scene.instance_state(idx);
-                    if !st.visible || (st.layer_mask & active_layer_mask) == 0 {
+                    if !st.visible
+                        || (st.layer_mask & active_layer_mask) == 0
+                        || (self.shadow_only && !st.cast_shadow)
+                    {
                         continue;
                     }
                 }

@@ -2089,6 +2089,7 @@ pub struct InstanceState {
     pub visible: bool,
     pub layer_mask: u32,
     pub render_order: Option<i32>,
+    pub cast_shadow: bool,
 }
 
 impl Default for InstanceState {
@@ -2097,6 +2098,7 @@ impl Default for InstanceState {
             visible: true,
             layer_mask: u32::MAX,
             render_order: None,
+            cast_shadow: true,
         }
     }
 }
@@ -2633,17 +2635,13 @@ impl Scene {
         geom_idx: usize,
         values: &[f32],
         vertex_offset: usize,
-    ) -> Result<Bounds> {
+    ) -> Result<(Bounds, bool, bool)> {
         let geom = self
             .geometries
             .get_mut(geom_idx)
             .ok_or_else(|| anyhow::anyhow!("unknown geometry index"))?;
         let slice: &[Vertex] = bytemuck::try_cast_slice(values)
             .map_err(|_| anyhow::anyhow!("invalid vertex layout"))?;
-        ensure!(
-            values.iter().all(|v| v.is_finite()),
-            "non-finite vertex data"
-        );
         let end = vertex_offset
             .checked_add(slice.len())
             .ok_or_else(|| anyhow::anyhow!("vertex offset overflow"))?;
@@ -2651,8 +2649,54 @@ impl Scene {
             end <= geom.vertices.len(),
             "vertex sub-upload exceeds geometry vertex count"
         );
+        ensure!(
+            values.iter().all(|v| v.is_finite()),
+            "non-finite vertex data"
+        );
+        let white_bits = [1.0f32.to_bits(); 4];
+        let full_replace = vertex_offset == 0 && end == geom.vertices.len();
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        let mut white = true;
+        let mut has_normals = true;
+        if full_replace {
+            for v in slice {
+                let pv = Vec3::from_array(v.position);
+                min = min.min(pv);
+                max = max.max(pv);
+                if white && v.color.map(f32::to_bits) != white_bits {
+                    white = false;
+                }
+                if has_normals && Vec3::from_array(v.normal).length_squared() < 1e-16 {
+                    has_normals = false;
+                }
+            }
+        }
         geom.vertices[vertex_offset..end].copy_from_slice(slice);
-        Ok(geom.bounds())
+        if full_replace {
+            let bounds = if slice.is_empty() {
+                Bounds {
+                    center: Vec3::ZERO,
+                    half: Vec3::ZERO,
+                }
+            } else {
+                Bounds {
+                    center: (min + max) * 0.5,
+                    half: (max - min) * 0.5,
+                }
+            };
+            Ok((bounds, white, has_normals))
+        } else {
+            let all_w = geom
+                .vertices
+                .iter()
+                .all(|v| v.color.map(f32::to_bits) == white_bits);
+            let all_n = geom
+                .vertices
+                .iter()
+                .all(|v| Vec3::from_array(v.normal).length_squared() >= 1e-16);
+            Ok((geom.bounds(), all_w, all_n))
+        }
     }
 
     /// Toggle visibility across an instanced range `[start .. start + count]` so `[start .. start + active_count]`

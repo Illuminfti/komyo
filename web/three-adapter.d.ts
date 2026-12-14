@@ -57,6 +57,7 @@ export interface InstanceState {
   visible: boolean;
   layer_mask: number;
   render_order: number | null;
+  cast_shadow?: boolean;
 }
 
 export type Texture3DFormat = 'rgba8_unorm' | 'rgba16_float' | 'rg32_float';
@@ -131,6 +132,8 @@ export interface UploadTarget {
   stepSpringBones?(actorId: number, dt: number): boolean;
   renderGraph?(cmdJson: string): string;
   uploadKtx2?(bytes: Uint8Array): number;
+  prewarmShaders?(): number;
+  pendingShaderCompiles?(): number;
 }
 
 export interface ImportOptions {

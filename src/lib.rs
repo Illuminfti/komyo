@@ -45,8 +45,8 @@ pub use raw_shader::{
 };
 pub mod render_graph;
 pub use render_graph::{
-    BlitPostPassDesc, MAX_USER_RENDER_TARGETS, RenderGraphCommand, RenderGraphReceipt,
-    RenderPassDesc, RenderTargetDesc, RenderTargetFormat,
+    BlitPostPassDesc, MAX_SAVED_RENDER_GRAPHS, MAX_USER_RENDER_TARGETS, RenderGraphCommand,
+    RenderGraphReceipt, RenderPassDesc, RenderTargetDesc, RenderTargetFormat,
 };
 pub mod ktx2;
 pub use ktx2::{

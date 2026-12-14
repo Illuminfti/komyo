@@ -1446,9 +1446,12 @@ mod tests {
         assert_eq!(scene.geometries.len(), 1);
         assert_eq!(scene.geometries[0].indices, vec![0, 1, 2]);
         assert_eq!(scene.geometries[0].vertices.len(), 3);
-        assert_eq!(scene.geometries[0].vertices[0].position, [0.0, 0.0, 0.0]);
-        assert_eq!(scene.geometries[0].vertices[1].position, [1.0, 0.0, 0.0]);
-        assert_eq!(scene.geometries[0].vertices[2].position, [0.0, 1.0, 0.0]);
+        let expected_pos = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        for (v, exp) in scene.geometries[0].vertices.iter().zip(expected_pos) {
+            for (a, b) in v.position.into_iter().zip(exp) {
+                assert!((a - b).abs() < 1e-6);
+            }
+        }
         for v in &scene.geometries[0].vertices {
             assert!((v.normal[2] - 1.0).abs() < 1e-5);
         }

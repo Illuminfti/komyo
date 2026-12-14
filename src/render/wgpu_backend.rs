@@ -19,10 +19,11 @@ use crate::{
     Armillary, BlendMode, BlitPostPassDesc, Bounds, CompiledKslMaterial, CompiledKslPost,
     CustomVertexAttr, EnvironmentConfig, FogMode, Geometry, IblPrefilter, Instance, InstanceState,
     LightKind, LineVertex, MAX_CUSTOM_SHADERS, MAX_CUSTOM_VERTEX_ATTRS, MAX_RAW_SHADERS,
-    MAX_USER_RENDER_TARGETS, Material, MorphTargetData, MutationReceipt, RawShaderDesc,
-    RenderGraphCommand, RenderGraphReceipt, RenderPassDesc, RenderTargetDesc, Scene, SceneMutation,
-    SidecarSkinReceipt, SidecarSkinSpec, SkyMode, SplatCloud, SplatGpuInstance, SplatInfo,
-    SpriteInstance, Texture, Texture3D, TextureBindingSource, TextureSampler, UniformValue, Vertex,
+    MAX_SAVED_RENDER_GRAPHS, MAX_USER_RENDER_TARGETS, Material, MorphTargetData, MutationReceipt,
+    RawShaderDesc, RenderGraphCommand, RenderGraphReceipt, RenderPassDesc, RenderTargetDesc, Scene,
+    SceneMutation, SidecarSkinReceipt, SidecarSkinSpec, SkyMode, SplatCloud, SplatGpuInstance,
+    SplatInfo, SpriteInstance, Texture, Texture3D, TextureBindingSource, TextureSampler,
+    UniformValue, Vertex,
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Vec3};
@@ -757,6 +758,7 @@ enum SkinAttachment {
     },
     Standalone {
         joint_count: usize,
+        existing_skin_id: Option<usize>,
     },
 }
 
@@ -822,6 +824,7 @@ pub struct Renderer {
     particle_sim_buf: Option<gpu::Buffer>,
     rtt_targets: Option<RttTargets>,
     user_targets: Vec<Option<UserRenderTarget>>,
+    saved_graphs: [Option<Vec<RenderGraphCommand>>; MAX_SAVED_RENDER_GRAPHS],
     color: Format,
     srgb: bool,
     last_seconds: f32,
@@ -1016,6 +1019,7 @@ impl Renderer {
             particle_sim_buf,
             rtt_targets: None,
             user_targets: Vec::new(),
+            saved_graphs: std::array::from_fn(|_| None),
             color,
             srgb: format.is_srgb(),
             last_seconds: 0.0,
@@ -2046,41 +2050,98 @@ impl Renderer {
     /// # Errors
     /// Rejects invalid descriptors, unknown target IDs, empty or non-`WGSL` raw shader slots,
     /// missing `screen_out` when targeting the screen, or read/write target aliasing.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn execute_render_graph(
         &mut self,
         cmd: RenderGraphCommand,
         screen_out: Option<&gpu::TextureView>,
     ) -> Result<RenderGraphReceipt> {
         let mut receipt = RenderGraphReceipt::default();
-        self.execute_render_graph_into(cmd, screen_out, &mut receipt)?;
+        self.execute_render_graph_cmd(&cmd, screen_out, None, None, &mut receipt)?;
         Ok(receipt)
     }
-    fn execute_render_graph_into(
+    fn execute_render_graph_cmd(
         &mut self,
-        cmd: RenderGraphCommand,
+        cmd: &RenderGraphCommand,
         screen_out: Option<&gpu::TextureView>,
+        override_seconds: Option<f32>,
+        override_view: Option<[f32; 19]>,
         receipt: &mut RenderGraphReceipt,
     ) -> Result<()> {
         match cmd {
             RenderGraphCommand::CreateTarget(desc) => {
-                let id = self.create_render_target(desc)?;
+                let id = self.create_render_target(*desc)?;
                 receipt.created_targets.push(id);
             }
             RenderGraphCommand::DestroyTarget { id } => {
-                self.destroy_render_target(id);
+                self.destroy_render_target(*id);
             }
             RenderGraphCommand::RenderPass(desc) => {
-                self.execute_render_pass(&desc, screen_out)?;
+                if override_seconds.is_some() || override_view.is_some() {
+                    let mut patched = (**desc).clone();
+                    if let Some(sec) = override_seconds {
+                        patched.seconds = sec;
+                    }
+                    if let Some(v) = override_view {
+                        patched.view = Some(v);
+                    }
+                    self.execute_render_pass(&patched, screen_out)?;
+                } else {
+                    self.execute_render_pass(desc, screen_out)?;
+                }
                 receipt.passes_executed += 1;
             }
             RenderGraphCommand::BlitPostPass(desc) => {
-                self.execute_blit_post_pass(&desc, screen_out)?;
+                self.execute_blit_post_pass(desc, screen_out)?;
                 receipt.passes_executed += 1;
             }
             RenderGraphCommand::Execute { commands } => {
                 for sub in commands {
-                    self.execute_render_graph_into(sub, screen_out, receipt)?;
+                    self.execute_render_graph_cmd(
+                        sub,
+                        screen_out,
+                        override_seconds,
+                        override_view,
+                        receipt,
+                    )?;
                 }
+            }
+            RenderGraphCommand::DefineGraph { id, commands } => {
+                ensure!(
+                    *id < MAX_SAVED_RENDER_GRAPHS,
+                    "render graph id out of range (max {MAX_SAVED_RENDER_GRAPHS})"
+                );
+                self.saved_graphs[*id] = Some(commands.clone());
+            }
+            RenderGraphCommand::RunGraph { id, seconds, view } => {
+                ensure!(
+                    *id < MAX_SAVED_RENDER_GRAPHS,
+                    "render graph id out of range (max {MAX_SAVED_RENDER_GRAPHS})"
+                );
+                if let Some(sec) = *seconds {
+                    ensure!(sec.is_finite(), "non-finite run_graph seconds");
+                }
+                if let Some(v) = *view {
+                    ensure!(v.iter().all(|x| x.is_finite()), "non-finite run_graph view");
+                }
+                let saved = self.saved_graphs[*id]
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("render graph id {id} is not defined"))?;
+                let mut run_res = Ok(());
+                for sub in &saved {
+                    run_res = self.execute_render_graph_cmd(
+                        sub,
+                        screen_out,
+                        (*seconds).or(override_seconds),
+                        (*view).or(override_view),
+                        receipt,
+                    );
+                    if run_res.is_err() {
+                        break;
+                    }
+                }
+                self.saved_graphs[*id] = Some(saved);
+                run_res?;
             }
         }
         Ok(())
@@ -3025,23 +3086,13 @@ impl Renderer {
         vertex_offset: usize,
     ) -> Result<()> {
         let c = &mut self.content;
-        let new_bounds = c
-            .scene
-            .update_geometry_vertices(geom_idx, values, vertex_offset)?;
+        let (new_bounds, white, _) =
+            c.scene
+                .update_geometry_vertices(geom_idx, values, vertex_offset)?;
         let geom = &c.scene.geometries[geom_idx];
         let slice = &geom.vertices[vertex_offset..vertex_offset + values.len() / 12];
         let mesh = &mut c.meshes[geom_idx];
-        if vertex_offset == 0 && slice.len() == geom.vertices.len() {
-            mesh.white = slice
-                .iter()
-                .all(|v| v.color.map(f32::to_bits) == [1f32.to_bits(); 4]);
-        } else if mesh.white
-            && slice
-                .iter()
-                .any(|v| v.color.map(f32::to_bits) != [1f32.to_bits(); 4])
-        {
-            mesh.white = false;
-        }
+        mesh.white = white;
         if !mesh.white
             && let Some(slot) = c.projected_geoms.get_mut(geom_idx)
         {
@@ -3403,6 +3454,30 @@ impl Renderer {
                 },
                 xform,
             )
+        } else if let Some(existing_id) = spec.skin_id {
+            let joint_count = c
+                .skins
+                .standalone_joint_count(existing_id)
+                .context("unknown standalone skin_id")?;
+            ensure!(
+                joints.iter().all(|&j| usize::from(j) < joint_count),
+                "joint index outside shared standalone skin palette"
+            );
+            let xform = match spec.transform {
+                Some(raw) => {
+                    let m = Mat4::from_cols_array(&raw);
+                    ensure!(crate::affine(m), "singular or invalid transform");
+                    m
+                }
+                None => Mat4::IDENTITY,
+            };
+            (
+                SkinAttachment::Standalone {
+                    joint_count,
+                    existing_skin_id: Some(existing_id),
+                },
+                xform,
+            )
         } else {
             let joint_count = spec
                 .joint_count
@@ -3424,7 +3499,13 @@ impl Renderer {
                 }
                 None => Mat4::IDENTITY,
             };
-            (SkinAttachment::Standalone { joint_count }, xform)
+            (
+                SkinAttachment::Standalone {
+                    joint_count,
+                    existing_skin_id: None,
+                },
+                xform,
+            )
         };
 
         c.plan.sync_single_models_to_scene(&mut c.scene);
@@ -3491,13 +3572,17 @@ impl Renderer {
                 );
                 (None, bounds)
             }
-            SkinAttachment::Standalone { joint_count } => {
+            SkinAttachment::Standalone {
+                joint_count,
+                existing_skin_id,
+            } => {
                 let (sid, bounds) = c.skins.attach_standalone(
                     &ctx,
                     skin::StandaloneAttach {
                         geom_idx: geom_id,
                         inst_idx: inst_id,
                         joint_count,
+                        existing_skin_id,
                     },
                     &c.scene.geometries[geom_id],
                     &influences,
@@ -7063,6 +7148,7 @@ struct VsOut {
                 visible: false,
                 layer_mask: 0b0010,
                 render_order: Some(42),
+                ..InstanceState::default()
             },
         )
         .expect("set instance state");
@@ -7530,11 +7616,13 @@ struct VsOut {
                     visible: true,
                     layer_mask: 1,
                     render_order: None,
+                    cast_shadow: true,
                 },
                 InstanceState {
                     visible: true,
                     layer_mask: CHAR_LAYER,
                     render_order: None,
+                    cast_shadow: true,
                 },
             ],
             ..Scene::default()
