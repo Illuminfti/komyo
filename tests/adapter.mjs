@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as T from 'three';
-import { importThree, cameraView } from '../web/three-adapter.js';
+import { importThree, cameraView, translateThreeShaderToKomyo, KomyoWebGLRenderer } from '../web/three-adapter.js';
 
 // Capture the exact typed arrays at the Wasm boundary without requiring a GPU.
 class Capture {
@@ -904,4 +904,188 @@ test('pkg-core adapter enables physical PBR, single-draw instanceColor, onBefore
   assert.deepEqual(rangeVisCalls, [{ start: 1, activeCount: 2, cap: 4 }]);
   assert.ok(rawUniformUpdates.some(u => u.slot === obcShader.slot && Math.abs(u.uniforms.uRim.value - 1.5) < 1e-5));
   assert.ok(geomMorphCalls.some(c => Math.abs(c.w0 - 0.25) < 1e-5));
+});
+
+test('forwards alphaToCoverage, texture anisotropy, 3D RepeatWrapping sampler, translates GLSL1+#include+onBeforeCompile, and drives KomyoWebGLRenderer', async () => {
+  const rawShaders = [];
+  const tex3dCalls = [];
+  const graphCalls = [];
+  const draws = [];
+  let prewarmed = 0;
+  const target = {
+    upload(json, vertices, indices, rgba, matrices) {
+      this.scene = JSON.parse(json);
+      this.matrices = matrices;
+    },
+    setTransforms() {},
+    setMaterialState() {},
+    setRawShader(slot, json) { rawShaders.push({ slot, desc: JSON.parse(json) }); },
+    setRawShaderUniforms() {},
+    setGeometryCustomAttr() {},
+    setGeometryCustomAttrEx() {},
+    setActiveLayerMask() {},
+    uploadTexture3D(w, h, d, fmt, data, samplerJson) {
+      tex3dCalls.push({ w, h, d, fmt, sampler: samplerJson ? JSON.parse(samplerJson) : null });
+      return tex3dCalls.length - 1;
+    },
+    prewarmShaders() { prewarmed++; return rawShaders.length; },
+    pendingShaderCompiles() { return 0; },
+    renderGraph(cmdJson) {
+      const cmd = JSON.parse(cmdJson);
+      graphCalls.push(cmd);
+      if (cmd.op === 'create_target') return JSON.stringify({ created_targets: [0] });
+      if (cmd.op === 'read_pixels') return JSON.stringify({ read_pixels: [[11, 22, 33, 255]] });
+      return JSON.stringify({ passes_executed: 1 });
+    },
+    drawCamera(view) { draws.push(Array.from(view)); },
+    stats() { return JSON.stringify({ draws: 7, triangles: 1234 }); },
+    resize(w, h) { this.resized = [w, h]; },
+    free() { this.freed = true; },
+  };
+
+  const scene = new T.Scene();
+  // 1) alphaToCoverage + anisotropy=16 texture
+  const texAniso = new T.DataTexture(new Uint8Array(16).fill(255), 2, 2);
+  texAniso.anisotropy = 16;
+  const a2cMat = new T.MeshStandardMaterial({ map: texAniso, alphaTest: 0.5, alphaToCoverage: true });
+  scene.add(new T.Mesh(new T.PlaneGeometry(1, 1), a2cMat));
+
+  // 2) GLSL1 ShaderMaterial with 4 custom attrs, flat varying, texture2D, Data3DTexture RepeatWrapping, and #include chunks
+  const tex3d = new T.Data3DTexture(new Uint8Array(2 * 2 * 2 * 4).fill(128), 2, 2, 2);
+  tex3d.wrapS = T.RepeatWrapping;
+  tex3d.wrapT = T.RepeatWrapping;
+  tex3d.wrapR = T.RepeatWrapping;
+  tex3d.minFilter = T.LinearFilter;
+  tex3d.magFilter = T.LinearFilter;
+  const gCity = new T.PlaneGeometry(1, 1);
+  gCity.setAttribute('plate', new T.Float32BufferAttribute(new Float32Array(16), 4));
+  gCity.setAttribute('atlasUv', new T.Float32BufferAttribute(new Float32Array(8), 2));
+  gCity.setAttribute('paint', new T.Float32BufferAttribute(new Float32Array(12), 3));
+  gCity.setAttribute('aLodRadius', new T.Float32BufferAttribute(new Float32Array(4), 1));
+  const cityMat = new T.ShaderMaterial({
+    uniforms: { featureMap: { value: texAniso }, uVol: { value: tex3d } },
+    vertexShader: `
+      attribute vec4 plate;
+      attribute vec2 atlasUv;
+      attribute vec3 paint;
+      attribute float aLodRadius;
+      varying vec2 vPlate;
+      flat varying vec2 vTag;
+      void main() {
+        vPlate = plate.xy + atlasUv;
+        vTag = vec2(paint.x, aLodRadius);
+        gl_Position = projectionMatrix * viewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      #include <common>
+      #include <packing>
+      uniform sampler2D featureMap;
+      uniform sampler3D uVol;
+      varying vec2 vPlate;
+      flat varying vec2 vTag;
+      void main() {
+        vec4 a = texture2D(featureMap, vPlate);
+        vec4 b = texture(uVol, vec3(vPlate, vTag.x));
+        gl_FragColor = vec4(a.rgb * b.rgb, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `,
+  });
+  scene.add(new T.Mesh(gCity, cityMat));
+
+  // 3) Full Three.js onBeforeCompile (UnifyShaderPatch-style using diffuseColor, outgoingLight, viewMatrix, cameraPosition)
+  const unifyMat = new T.MeshStandardMaterial({ color: 0xffffff, map: texAniso });
+  unifyMat.onBeforeCompile = (shader) => {
+    shader.uniforms.uUnifyTint = { value: new T.Color(0.8, 0.9, 1.0) };
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vUnifyWorldPos;')
+      .replace('#include <project_vertex>', '#include <project_vertex>\nvUnifyWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nuniform vec3 uUnifyTint;\nvarying vec3 vUnifyWorldPos;')
+      .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.rgb *= uUnifyTint;')
+      .replace('#include <opaque_fragment>', 'outgoingLight *= mix(0.8, 1.0, clamp(length(cameraPosition - vUnifyWorldPos) * 0.1, 0.0, 1.0));\n#include <opaque_fragment>');
+  };
+  scene.add(new T.Mesh(new T.BoxGeometry(1, 1, 1), unifyMat));
+
+  // Drive through KomyoWebGLRenderer drop-in facade
+  const renderer = new KomyoWebGLRenderer(target, { width: 640, height: 360 });
+  renderer.setPixelRatio(2);
+  renderer.setSize(640, 360);
+  assert.deepEqual(target.resized, [1280, 720]);
+
+  const cam = new T.PerspectiveCamera(60, 640 / 360, 0.1, 100);
+  cam.position.set(0, 1, 4);
+  await renderer.compileAsync(scene, cam);
+  assert.equal(prewarmed, 1);
+  assert.ok(renderer.info.programs.length >= 2);
+
+  // Verify material alpha_to_coverage, texture anisotropy=16, and 3D RepeatWrapping sampler
+  assert.equal(target.scene.materials[0].alpha_to_coverage, true);
+  assert.equal(target.scene.textures[0].anisotropy, 16);
+  assert.equal(tex3dCalls.length, 1);
+  assert.deepEqual(tex3dCalls[0].sampler, {
+    wrap_u: 'repeat',
+    wrap_v: 'repeat',
+    wrap_w: 'repeat',
+    filter: 'linear',
+  });
+
+  // Verify GLSL1 -> 300es translation on cityMat + full onBeforeCompile translation on unifyMat
+  const cityRaw = rawShaders[0].desc;
+  assert.ok(cityRaw.glsl_vs.startsWith('#version 300 es'));
+  assert.ok(cityRaw.glsl_vs.includes('plate = a_custom0;'));
+  assert.ok(cityRaw.glsl_vs.includes('atlasUv = a_custom1.xy;'));
+  assert.ok(cityRaw.glsl_vs.includes('paint = a_custom2.xyz;'));
+  assert.ok(cityRaw.glsl_vs.includes('aLodRadius = a_custom3.x;'));
+  assert.ok(cityRaw.glsl_vs.includes('flat out vec2 vTag;'));
+  assert.ok(cityRaw.glsl_fs.includes('flat in vec2 vTag;'));
+  assert.ok(cityRaw.glsl_fs.includes('texture(featureMap, vPlate)'));
+  assert.ok(!cityRaw.glsl_fs.includes('#include'));
+  assert.ok(!cityRaw.glsl_fs.includes('gl_FragColor'));
+  assert.ok(!cityRaw.glsl_fs.includes('#pragma komyo_shadow'), '16-sampler unlit city shader should not pull shadow pragma');
+
+  const unifyRaw = rawShaders[1].desc;
+  assert.ok(unifyRaw.glsl_vs.startsWith('#version 300 es'));
+  assert.ok(unifyRaw.glsl_fs.includes('uUnifyTint'));
+  assert.ok(unifyRaw.glsl_fs.includes('#pragma komyo_shadow'));
+  assert.ok(unifyRaw.glsl_fs.includes('#pragma komyo_ibl'));
+  assert.ok(!unifyRaw.glsl_fs.includes('#include'));
+
+  // Verify render -> offscreen RT + readRenderTargetPixels + canvas render
+  const rt = new T.WebGLRenderTarget(320, 180, { type: T.HalfFloatType });
+  renderer.setRenderTarget(rt);
+  renderer.render(scene, cam);
+  assert.ok(graphCalls.some(c => c.op === 'create_target' && c.format === 'rgba16_float'));
+  assert.ok(graphCalls.some(c => c.op === 'render_pass' && c.target === 0));
+  const px = new Uint8Array(4);
+  renderer.readRenderTargetPixels(rt, 0, 0, 1, 1, px);
+  assert.deepEqual(Array.from(px), [11, 22, 33, 255]);
+  renderer.setRenderTarget(null);
+  renderer.render(scene, cam);
+  assert.equal(draws.length, 1);
+  assert.equal(renderer.info.render.frame, 2);
+  assert.equal(renderer.info.render.calls, 7);
+  renderer.dispose();
+  assert.equal(target.freed, true);
+
+  // Direct translator API check (fullscreen quad, sampler3D precision, sRGBTransferEOTF, skinning getBoneMatrix)
+  const direct = translateThreeShaderToKomyo(
+    'varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    'uniform sampler3D uLut;\nvarying vec2 vUv;\nvoid main() { gl_FragColor = sRGBTransferEOTF(texture(uLut, vec3(vUv, 0.5))); }',
+  );
+  assert.equal(direct.translated, true);
+  assert.ok(direct.glsl_vs.includes('gl_VertexID'));
+  assert.ok(direct.glsl_vs.includes('out vec2 vUv;'));
+  assert.ok(direct.glsl_fs.includes('precision highp sampler3D;'));
+  assert.ok(direct.glsl_fs.includes('vec4 sRGBTransferEOTF'));
+  assert.ok(direct.glsl_fs.includes('o_col = sRGBTransferEOTF'));
+
+  const skinnedDirect = translateThreeShaderToKomyo(
+    '#include <common>\n#include <skinning_pars_vertex>\nvoid main() { #include <begin_vertex>\n #include <skinbase_vertex>\n mat4 h = getBoneMatrix(1.0); gl_Position = projectionMatrix * modelViewMatrix * h * vec4(transformed, 1.0); }',
+    'void main() { gl_FragColor = vec4(1.0); }',
+    { supportsSkinning: true },
+  );
+  assert.ok(skinnedDirect.glsl_vs.includes('mat4 getBoneMatrix(const in float i)'));
 });

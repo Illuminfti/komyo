@@ -1045,6 +1045,7 @@ mod parser {
             rig.humanoid = vrm.humanoid;
             rig.expressions = vrm.expressions;
             rig.look_at = vrm.look_at;
+            rig.is_vrm0 = vrm.is_legacy;
             if !vrm.spring_bones.is_empty() {
                 let mut spring_bones = vrm.spring_bones;
                 if vrm.is_legacy {

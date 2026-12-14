@@ -3486,6 +3486,7 @@ mod tests {
             filter,
             is_hdr_rgbm: false,
             mipmaps: false,
+            anisotropy: 0,
         };
         let red_blue = Texture {
             width: 2,

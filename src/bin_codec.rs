@@ -10,7 +10,7 @@
 use crate::SmallMap;
 use std::sync::Arc;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use glam::{Mat4, Quat, Vec3, Vec4};
 
 use crate::clip::{ChannelTrack, ClipInterpolation, FullClip, FullNode, WeightsTrack};
@@ -171,7 +171,7 @@ impl<'a> Reader<'a> {
     #[inline(never)]
     fn finish(&self) -> Result<()> {
         if let Some(msg) = self.err {
-            bail!("{msg}");
+            return Err(anyhow::Error::msg(msg));
         }
         Ok(())
     }
@@ -509,6 +509,7 @@ pub(crate) fn encode_packed_model(
         w.bool(samp.filter == SamplerFilter::Nearest);
         w.bool(samp.is_hdr_rgbm);
         w.bool(samp.mipmaps);
+        w.u8(samp.anisotropy);
         w.u8(tex_fmt_u8(scene.texture_format(i)));
         w.opt_usize(bitmap_sources.get(i).copied().flatten());
         if let Some(ct) = scene.compressed_texture_for(i) {
@@ -549,6 +550,7 @@ pub(crate) fn encode_packed_model(
         w.bool(m.blend);
         w.bool(m.double_sided);
         w.bool(m.unlit);
+        w.bool(m.alpha_to_coverage);
         w.f32(m.clearcoat);
         w.f32(m.clearcoat_roughness);
         w.f32s(&m.sheen_color);
@@ -834,6 +836,7 @@ fn encode_rig(w: &mut Writer, r: &Rig) {
         w.usize(g);
         w.usize(body_count);
     }
+    w.bool(r.is_vrm0);
 }
 
 /// Decode a `KMDL` binary buffer into a validated [`DecodedModel`] ready for mounting.
@@ -928,6 +931,7 @@ pub(crate) fn decode_packed_model(bytes: &[u8]) -> Result<DecodedModel> {
         };
         let is_hdr_rgbm = r.bool();
         let mipmaps = r.bool();
+        let anisotropy = r.u8();
         let fmt = u8_tex_fmt(r.u8());
         let bmp_src = r.opt_usize();
         bitmap_sources.push(bmp_src);
@@ -937,6 +941,7 @@ pub(crate) fn decode_packed_model(bytes: &[u8]) -> Result<DecodedModel> {
             filter,
             is_hdr_rgbm,
             mipmaps,
+            anisotropy,
         };
         if r.u8() != 0 {
             let cw = r.u32();
@@ -1010,6 +1015,7 @@ pub(crate) fn decode_packed_model(bytes: &[u8]) -> Result<DecodedModel> {
             blend: r.bool(),
             double_sided: r.bool(),
             unlit: r.bool(),
+            alpha_to_coverage: r.bool(),
             clearcoat: r.f32(),
             clearcoat_roughness: r.f32(),
             sheen_color: r.f32_arr(),
@@ -1286,6 +1292,8 @@ fn decode_rig(r: &mut Reader<'_>) -> Rig {
         first_person_head_ranges.push((g, body_count));
     }
 
+    let is_vrm0 = r.bool();
+
     Rig::from_packed_parts(
         humanoid,
         nodes,
@@ -1299,6 +1307,7 @@ fn decode_rig(r: &mut Reader<'_>) -> Rig {
         morph_target_names,
         first_person_head_instances,
         first_person_head_ranges,
+        is_vrm0,
         spring_bones,
     )
 }
@@ -1493,6 +1502,12 @@ pub(crate) fn encode_packed_vrma(vrma: &VrmaClip) -> Vec<u8> {
     for &p in &vrma.node_parents {
         w.opt_usize(p);
     }
+    w.usize(vrma.expression_nodes.len());
+    for (name, node) in &vrma.expression_nodes {
+        w.str(name);
+        w.usize(*node);
+    }
+    w.opt_usize(vrma.look_at_node);
     w.buf
 }
 
@@ -1563,6 +1578,12 @@ pub(crate) fn decode_packed_vrma(bytes: &[u8]) -> Result<VrmaClip> {
     for _ in 0..np_len {
         node_parents.push(r.opt_usize());
     }
+    let expr_len = r.count(512);
+    let mut expression_nodes = Vec::with_capacity(expr_len);
+    for _ in 0..expr_len {
+        expression_nodes.push((r.str(), r.usize()));
+    }
+    let look_at_node = r.opt_usize();
     r.finish()?;
 
     Ok(VrmaClip {
@@ -1582,6 +1603,8 @@ pub(crate) fn decode_packed_vrma(bytes: &[u8]) -> Result<VrmaClip> {
         hips_node,
         source_hips_height,
         node_parents,
+        expression_nodes,
+        look_at_node,
     })
 }
 

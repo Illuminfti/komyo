@@ -198,6 +198,8 @@ pub struct TextureSampler {
     pub filter: SamplerFilter,
     pub is_hdr_rgbm: bool,
     pub mipmaps: bool,
+    /// Per-texture anisotropic filtering level (`0` = default auto up to 4x; `1..=16` = explicit).
+    pub anisotropy: u8,
 }
 
 impl TextureSampler {
@@ -210,6 +212,7 @@ impl TextureSampler {
             filter: SamplerFilter::Linear,
             is_hdr_rgbm: true,
             mipmaps: false,
+            anisotropy: 0,
         }
     }
 
@@ -222,6 +225,7 @@ impl TextureSampler {
             filter: SamplerFilter::Linear,
             is_hdr_rgbm: false,
             mipmaps: true,
+            anisotropy: 0,
         }
     }
 }
@@ -504,6 +508,8 @@ pub struct Material {
     /// When `false`, disables framebuffer color writes (`gl.colorMask(false, false, false, false)`)
     /// for depth-only prepasses and `fpPartitionDepth` masking.
     pub color_write: bool,
+    /// When `true`, enables `GL_SAMPLE_ALPHA_TO_COVERAGE` on MSAA render targets (crisp anime hair/lace edges).
+    pub alpha_to_coverage: bool,
     /// Optional per-material stencil test/write configuration (e.g. brows-through-bangs).
     pub stencil: Option<StencilState>,
     pub polygon_offset: Option<[f32; 2]>,
@@ -556,6 +562,7 @@ impl Default for Material {
             depth_test: true,
             depth_func: DepthFunc::LessEqual,
             color_write: true,
+            alpha_to_coverage: false,
             stencil: None,
             polygon_offset: None,
             render_order: 0,
@@ -629,6 +636,7 @@ impl Material {
             || self.depth_write.is_some()
             || !self.depth_test
             || !self.color_write
+            || self.alpha_to_coverage
             || self.stencil.is_some()
             || !matches!(self.depth_func, DepthFunc::LessEqual)
             || self.polygon_offset.is_some()
@@ -1451,7 +1459,7 @@ impl MorphTargetData {
     pub fn validate(&self, vertex_count: usize) -> Result<()> {
         ensure!(
             self.target_count <= MAX_MORPH_TARGETS,
-            "too many morph targets (max {MAX_MORPH_TARGETS})"
+            "too many morph targets"
         );
         let expected = self
             .target_count
@@ -2465,9 +2473,34 @@ pub struct Texture3D {
     pub depth: u32,
     pub format: Texture3DFormat,
     pub data: Vec<u8>,
+    pub wrap_u: SamplerWrap,
+    pub wrap_v: SamplerWrap,
+    pub wrap_w: SamplerWrap,
+    pub filter: SamplerFilter,
 }
 
 impl Texture3D {
+    /// Construct a 3D texture with standard `ClampToEdge` + `Linear` LUT sampling.
+    #[must_use]
+    pub fn new(
+        width: u32,
+        height: u32,
+        depth: u32,
+        format: Texture3DFormat,
+        data: Vec<u8>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            depth,
+            format,
+            data,
+            wrap_u: SamplerWrap::ClampToEdge,
+            wrap_v: SamplerWrap::ClampToEdge,
+            wrap_w: SamplerWrap::ClampToEdge,
+            filter: SamplerFilter::Linear,
+        }
+    }
     /// Validate dimensions (`1..=256` per axis) and byte length.
     ///
     /// # Errors
@@ -2661,8 +2694,7 @@ impl Scene {
         for (geom_idx, attrs) in self.geometry_custom_attrs.iter().enumerate() {
             ensure!(
                 attrs.len() <= crate::MAX_CUSTOM_VERTEX_ATTRS,
-                "geometry custom_attrs exceeds max {}",
-                crate::MAX_CUSTOM_VERTEX_ATTRS
+                "geometry custom_attrs exceeds maximum"
             );
             let vc = self.geometries[geom_idx].vertices.len();
             for attr in attrs {

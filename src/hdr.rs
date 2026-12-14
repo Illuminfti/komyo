@@ -564,6 +564,7 @@ impl HdrImage {
             filter: SamplerFilter::Linear,
             is_hdr_rgbm: true,
             mipmaps: false,
+            anisotropy: 0,
         }
     }
 

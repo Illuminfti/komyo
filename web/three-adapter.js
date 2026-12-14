@@ -285,6 +285,9 @@ function textureEntry(width, height, tex) {
     if (tex.generateMipmaps !== false && tex.minFilter !== 1003 && tex.minFilter !== 1006) {
       entry.mipmaps = true;
     }
+    if (Number.isFinite(tex.anisotropy) && tex.anisotropy > 1) {
+      entry.anisotropy = Math.min(16, Math.max(1, Math.round(tex.anisotropy)));
+    }
   }
   return entry;
 }
@@ -777,21 +780,29 @@ function packTexture3D(tex) {
   if (![width, height, depth].every(n => Number.isInteger(n) && n >= 1 && n <= 256) || !raw) {
     throw Error('3D texture unavailable or dimensions outside 1..256.');
   }
+  const wrapU = threeWrap(tex.wrapS ?? 1001);
+  const wrapV = threeWrap(tex.wrapT ?? 1001);
+  const wrapW = threeWrap(tex.wrapR ?? 1001);
+  const filter = threeFilter(tex.minFilter, tex.magFilter);
+  const sampler = (wrapU !== 'clamp_to_edge' || wrapV !== 'clamp_to_edge' ||
+      wrapW !== 'clamp_to_edge' || filter !== 'linear')
+    ? { wrap_u: wrapU, wrap_v: wrapV, wrap_w: wrapW, filter }
+    : null;
   const texels = width * height * depth;
   if ((raw instanceof Uint8Array || raw instanceof Uint8ClampedArray) && raw.length === texels * 4) {
     const copy = new Uint8Array(raw.length);
     copy.set(raw);
-    return { width, height, depth, format: 'rgba8_unorm', data: copy };
+    return { width, height, depth, format: 'rgba8_unorm', data: copy, sampler };
   }
   if (raw instanceof Uint16Array && raw.length === texels * 4) {
     const copy = new Uint8Array(raw.byteLength);
     copy.set(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
-    return { width, height, depth, format: 'rgba16_float', data: copy };
+    return { width, height, depth, format: 'rgba16_float', data: copy, sampler };
   }
   if (raw instanceof Float32Array && raw.length === texels * 2) {
     const copy = new Uint8Array(raw.byteLength);
     copy.set(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
-    return { width, height, depth, format: 'rg32_float', data: copy };
+    return { width, height, depth, format: 'rg32_float', data: copy, sampler };
   }
   if (raw instanceof Float32Array && raw.length === texels * 4) {
     const half = new Uint16Array(raw.length);
@@ -802,6 +813,7 @@ function packTexture3D(tex) {
       depth,
       format: 'rgba16_float',
       data: new Uint8Array(half.buffer),
+      sampler,
     };
   }
   throw Error('Unsupported 3D texture format or byte length.');
@@ -1057,6 +1069,383 @@ function unitDir(from, to) {
   return len > 1e-6 ? [dx / len, dy / len, dz / len] : [0, -1, 0];
 }
 
+const THREE_BUILTIN_ATTRS = new Set([
+  'position', 'normal', 'uv', 'uv1', 'uv2', 'color', 'tangent',
+  'skinIndex', 'skinWeight', 'instanceMatrix', 'instanceColor',
+]);
+
+const THREE_BUILTIN_UNIFORMS = new Set([
+  'projectionMatrix', 'viewMatrix', 'modelMatrix', 'modelViewMatrix',
+  'normalMatrix', 'cameraPosition', 'isOrthographic',
+]);
+
+const THREE_SHADER_CHUNKS = {
+  common: /* glsl */ `
+#ifndef PI
+#define PI 3.141592653589793
+#define PI2 6.283185307179586
+#define PI_HALF 1.5707963267948966
+#define RECIPROCAL_PI 0.3183098861837907
+#define RECIPROCAL_PI2 0.15915494309189535
+#define EPSILON 1e-6
+#endif
+#ifndef saturate
+#define saturate(a) clamp(a, 0.0, 1.0)
+#endif
+float pow2(const in float x) { return x * x; }
+vec3 pow2(const in vec3 x) { return x * x; }
+float pow3(const in float x) { return x * x * x; }
+float pow4(const in float x) { float x2 = x * x; return x2 * x2; }
+float average(const in vec3 c) { return dot(c, vec3(0.3333333333)); }
+float max3(vec3 v) { return max(max(v.x, v.y), v.z); }
+highp float rand(const in vec2 uv) {
+  const highp float a = 12.9898, b = 78.233, c = 43758.5453;
+  highp float dt = dot(uv.xy, vec2(a, b)), sn = mod(dt, PI);
+  return fract(sin(sn) * c);
+}
+float linearToRelativeLuminance(const in vec3 c) {
+  return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+#ifndef KOMYO_SRGB_TRANSFER
+#define KOMYO_SRGB_TRANSFER
+vec4 sRGBTransferEOTF(in vec4 v) {
+  return vec4(mix(pow(max(v.rgb, vec3(0.0)) * 0.9478672986 + vec3(0.0521327014), vec3(2.4)), max(v.rgb, vec3(0.0)) * 0.0773993808, vec3(lessThanEqual(v.rgb, vec3(0.04045)))), v.a);
+}
+vec4 sRGBTransferOETF(in vec4 v) {
+  return vec4(mix(pow(max(v.rgb, vec3(0.0)), vec3(0.41666)) * 1.055 - vec3(0.055), max(v.rgb, vec3(0.0)) * 12.92, vec3(lessThanEqual(v.rgb, vec3(0.0031308)))), v.a);
+}
+#endif
+struct IncidentLight { vec3 color; vec3 direction; bool visible; };
+struct ReflectedLight { vec3 directDiffuse; vec3 directSpecular; vec3 indirectDiffuse; vec3 indirectSpecular; };
+struct GeometricContext { vec3 position; vec3 normal; vec3 viewDir; };
+vec3 transformDirection(in vec3 dir, in mat4 matrix) { return normalize((matrix * vec4(dir, 0.0)).xyz); }
+vec3 inverseTransformDirection(in vec3 dir, in mat4 matrix) { return normalize((vec4(dir, 0.0) * matrix).xyz); }
+`,
+  packing: /* glsl */ `
+vec3 packNormalToRGB(const in vec3 normal) { return normalize(normal) * 0.5 + 0.5; }
+vec3 unpackRGBToNormal(const in vec3 rgb) { return 2.0 * rgb.xyz - 1.0; }
+const float PackUpscale = 256.0 / 255.0;
+const float UnpackDownscale = 255.0 / 256.0;
+const vec3 PackFactors = vec3(256.0 * 256.0 * 256.0, 256.0 * 256.0, 256.0);
+const vec4 UnpackFactors = UnpackDownscale / vec4(PackFactors, 1.0);
+const float ShiftRight8 = 1.0 / 256.0;
+vec4 packDepthToRGBA(const in float v) {
+  vec4 r = vec4(fract(v * PackFactors), v);
+  r.yzw -= r.xyz * ShiftRight8;
+  return r * PackUpscale;
+}
+float unpackRGBAToDepth(const in vec4 v) { return dot(v, UnpackFactors); }
+float viewZToOrthographicDepth(const in float viewZ, const in float near, const in float far) {
+  return (viewZ + near) / (near - far);
+}
+float orthographicDepthToViewZ(const in float depth, const in float near, const in float far) {
+  return depth * (near - far) - near;
+}
+float viewZToPerspectiveDepth(const in float viewZ, const in float near, const in float far) {
+  return ((near + viewZ) * far) / ((far - near) * viewZ);
+}
+float perspectiveDepthToViewZ(const in float depth, const in float near, const in float far) {
+  return (near * far) / ((far - near) * depth - far);
+}
+`,
+  morphtarget_pars_vertex: '/* komyo: morph targets via #pragma komyo_morph */',
+  skinning_pars_vertex: 'const mat4 bindMatrix = mat4(1.0);\nconst mat4 bindMatrixInverse = mat4(1.0);\nvec4 skinWeight;\nuvec4 skinIndex;\nmat4 getBoneMatrix(const in float i) { return komyo_skin_matrix(); }\nmat4 getBoneMatrix(const in int i) { return komyo_skin_matrix(); }',
+  beginnormal_vertex: 'vec3 objectNormal = vec3(normal);',
+  morphnormal_vertex: '/* komyo: morph normals applied with position */',
+  skinbase_vertex: 'mat4 komyoSkinMat = komyo_skin_matrix();\nmat4 boneMatX = komyoSkinMat;\nmat4 boneMatY = komyoSkinMat;\nmat4 boneMatZ = komyoSkinMat;\nmat4 boneMatW = komyoSkinMat;\nskinWeight = vec4(1.0, 0.0, 0.0, 0.0);\nskinIndex = uvec4(0u);',
+  skinnormal_vertex: 'objectNormal = mat3(komyoSkinMat) * objectNormal;\nvec3 transformedNormal = normalize(normalMatrix * objectNormal);',
+  begin_vertex: 'vec3 transformed = vec3(position);',
+  morphtarget_vertex: '{ vec3 _kmN = normal; komyo_apply_morph(transformed, _kmN); }',
+  skinning_vertex: 'transformed = (komyo_skin_matrix() * vec4(transformed, 1.0)).xyz;',
+  morphinstance_vertex: '/* komyo: morph instance */',
+  uv_vertex: '#ifdef USE_UV\n  vUv = uv;\n  vMapUv = uv;\n#endif',
+  project_vertex: 'vec4 mvPosition = vec4(transformed, 1.0);\n#ifdef USE_INSTANCING\n  mvPosition = instanceMatrix * mvPosition;\n#endif\nmvPosition = modelViewMatrix * mvPosition;\ngl_Position = projectionMatrix * mvPosition;',
+  worldpos_vertex: 'vec4 worldPosition = vec4(transformed, 1.0);\n#ifdef USE_INSTANCING\n  worldPosition = instanceMatrix * worldPosition;\n#endif\nworldPosition = modelMatrix * worldPosition;',
+  fog_pars_vertex: 'out float vFogDepth;',
+  fog_vertex: 'vFogDepth = length(cameraPosition - (modelMatrix * vec4(transformed, 1.0)).xyz);',
+  fog_pars_fragment: 'in float vFogDepth;\nuniform vec3 fogColor;\nuniform float fogNear;\nuniform float fogFar;\nuniform float fogDensity;',
+  fog_fragment: '#ifdef USE_FOG\n  float fogFactor = smoothstep(fogNear, max(fogFar, fogNear + 1e-4), vFogDepth);\n  gl_FragColor.rgb = mix(gl_FragColor.rgb, fogColor, fogFactor);\n#endif',
+  shadowmap_pars_vertex: '/* komyo: shadowmap via CSM */',
+  shadowmap_vertex: '/* komyo: shadowmap worldpos */',
+  shadowmap_pars_fragment: '/* komyo: #pragma komyo_shadow */',
+  shadowmask_pars_fragment: 'float getShadowMask() { return komyo_shadow_factor(vKomyoWorldPos); }',
+  envmap_common_pars_fragment: '/* komyo: #pragma komyo_ibl */\n#ifndef KOMYO_ENVMAP_INTENSITY\n#define KOMYO_ENVMAP_INTENSITY\nconst float envMapIntensity = 1.0;\n#endif',
+  cube_uv_reflection_fragment: 'vec4 textureCubeUV(sampler2D envMap, vec3 sampleDir, float mipInt) { return vec4(komyo_sample_ibl(sampleDir, clamp(mipInt, 0.0, 1.0)), 1.0); }',
+  map_fragment: '#ifdef USE_MAP\n  vec4 sampledDiffuseColor = texture(map, vMapUv);\n  diffuseColor *= sampledDiffuseColor;\n#endif',
+  color_fragment: '#ifdef USE_COLOR\n  diffuseColor *= vColor;\n#endif',
+  alphatest_fragment: '#ifdef ALPHATEST\n  if (diffuseColor.a < float(ALPHATEST)) discard;\n#endif',
+  roughnessmap_fragment: 'float roughnessFactor = roughness;',
+  emissivemap_fragment: 'vec3 totalEmissiveRadiance = emissive;',
+  normal_fragment_maps: '/* komyo: normal map */',
+  lights_fragment_end: '/* komyo: lights end */',
+  clipping_planes_fragment: 'for (int _ci = 0; _ci < 4; _ci++) { if (_ci < int(u_clip_shadow.x + 0.5) && dot(vec4(vKomyoWorldPos, 1.0), u_clip_planes[_ci]) < 0.0) discard; }',
+  opaque_fragment: 'gl_FragColor = vec4(outgoingLight, diffuseColor.a);',
+  tonemapping_fragment: '/* komyo: tonemapping handled in Finish / pass */',
+  colorspace_fragment: '/* komyo: colorspace handled in Finish / pass */',
+  premultiplied_alpha_fragment: '#ifdef PREMULTIPLIED_ALPHA\n  gl_FragColor.rgb *= gl_FragColor.a;\n#endif',
+  dithering_fragment: '/* komyo: dithering */',
+};
+
+function expandThreeIncludes(src, isFragment, flags, depth = 0) {
+  if (!src || depth > 4) return src || '';
+  return src.replace(/^[ \t]*#include\s*<([A-Za-z0-9_]+)>[ \t]*$/gm, (_, name) => {
+    if (name === 'shadowmap_pars_fragment' || name === 'shadowmask_pars_fragment') flags.needsShadow = true;
+    if (name === 'envmap_common_pars_fragment' || name === 'cube_uv_reflection_fragment') flags.needsIbl = true;
+    if (name === 'skinning_pars_vertex' || name === 'skinbase_vertex' || name === 'skinning_vertex') flags.needsSkin = true;
+    if (name === 'morphtarget_pars_vertex' || name === 'morphtarget_vertex') flags.needsMorph = true;
+    if (name === 'shadowmask_pars_fragment' || name === 'clipping_planes_fragment') flags.needsWorldPosVarying = true;
+    const chunk = THREE_SHADER_CHUNKS[name];
+    if (chunk === undefined) return `/* komyo: omitted include <${name}> */`;
+    return expandThreeIncludes(chunk, isFragment, flags, depth + 1);
+  });
+}
+
+function isNativeKomyoGlsl(vs, fs) {
+  const both = `${vs || ''}\n${fs || ''}`;
+  if (both.includes('#pragma komyo_')) return true;
+  if (/^\s*#version\s+300\s+es\b/m.test(vs || '') &&
+      /\b(a_pos|u_vp|komyo_model_matrix|FrameBlock)\b/.test(vs || '')) {
+    return true;
+  }
+  return false;
+}
+
+function swizzleForType(glslType) {
+  if (glslType === 'float' || glslType === 'int' || glslType === 'uint') return '.x';
+  if (glslType === 'vec2' || glslType === 'ivec2' || glslType === 'uvec2') return '.xy';
+  if (glslType === 'vec3' || glslType === 'ivec3' || glslType === 'uvec3') return '.xyz';
+  return '';
+}
+
+function injectIntoGlslMain(src, initCode) {
+  if (!initCode) return src;
+  return src.replace(/\bvoid\s+main\s*\(\s*(?:void)?\s*\)\s*\{/, m => `${m}\n${initCode}\n`);
+}
+
+function stripVersionAndLegacyExtensions(src) {
+  return src
+    .replace(/^[ \t]*#version\b[^\n]*$/gm, '')
+    .replace(/^[ \t]*#extension\s+GL_(?:OES_standard_derivatives|EXT_shader_texture_lod|EXT_frag_depth|EXT_draw_buffers)\b[^\n]*$/gm, '');
+}
+
+/**
+ * Translate a Three.js GLSL 1.00 / GLSL3 ShaderMaterial (with `#include <...>` chunks,
+ * `attribute`/`varying`, `texture2D`, `gl_FragColor`, and Three.js built-ins) into a
+ * self-contained Komyo GLSL ES 3.00 shader pair with `#pragma komyo_*` bindings.
+ */
+export function translateThreeShaderToKomyo(vsSrc, fsSrc, opts = {}) {
+  const rawVs = typeof vsSrc === 'string' ? vsSrc : '';
+  const rawFs = typeof fsSrc === 'string' ? fsSrc : '';
+  if (isNativeKomyoGlsl(rawVs, rawFs)) {
+    return {
+      glsl_vs: rawVs,
+      glsl_fs: rawFs,
+      customAttrs: Array.isArray(opts.customAttrs) ? opts.customAttrs.slice(0, 4) : [],
+      supportsSkinning: Boolean(opts.supportsSkinning),
+      supportsMorph: Boolean(opts.supportsMorph),
+      translated: false,
+    };
+  }
+  const flags = {
+    needsShadow: Boolean(opts.needsShadow),
+    needsIbl: Boolean(opts.needsIbl),
+    needsSkin: Boolean(opts.supportsSkinning),
+    needsMorph: Boolean(opts.supportsMorph),
+    needsWorldPosVarying: false,
+  };
+
+  let vs = expandThreeIncludes(stripVersionAndLegacyExtensions(rawVs), false, flags);
+  let fs = expandThreeIncludes(stripVersionAndLegacyExtensions(rawFs), true, flags);
+
+  const customAttrs = Array.isArray(opts.customAttrs) ? opts.customAttrs.slice(0, 4) : [];
+  const customAttrDecls = [];
+  const customAttrInits = [];
+  const instanceColorSlot = opts.instanceColorSlot ?? null;
+
+  // Rewrite `attribute [prec] <type> <name>;` in VS
+  vs = vs.replace(
+    /^[ \t]*attribute\s+(?:(?:highp|mediump|lowp)\s+)?([A-Za-z0-9_]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/gm,
+    (_, glslType, name) => {
+      if (THREE_BUILTIN_ATTRS.has(name)) return '';
+      let slot = customAttrs.indexOf(name);
+      if (slot < 0 && customAttrs.length < 4) {
+        slot = customAttrs.length;
+        customAttrs.push(name);
+      }
+      if (slot >= 0 && slot < 4) {
+        customAttrDecls.push(`${glslType} ${name};`);
+        customAttrInits.push(`${name} = a_custom${slot}${swizzleForType(glslType)};`);
+        return '';
+      }
+      customAttrDecls.push(`${glslType} ${name};`);
+      return '';
+    },
+  );
+
+  // Strip duplicate built-in Three.js uniform declarations from RawShaderMaterials
+  const stripBuiltinUniforms = code => code.replace(
+    /^[ \t]*uniform\s+(?:(?:highp|mediump|lowp)\s+)?(?:mat4|mat3|vec3|bool)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/gm,
+    (m, name) => (THREE_BUILTIN_UNIFORMS.has(name) ? '' : m),
+  );
+  vs = stripBuiltinUniforms(vs);
+  fs = stripBuiltinUniforms(fs);
+
+  // Rewrite GLSL1 `varying` -> `out` (VS) / `in` (FS), preserving flat/smooth/noperspective qualifiers
+  const rewriteVarying = (code, kw) => code
+    .replace(/(^|\n)([ \t]*)(?:(flat|smooth|noperspective)\s+)?varying\s+(?:(flat|smooth|noperspective)\s+)?/g,
+      (_, nl, ind, q1, q2) => `${nl}${ind}${q1 || q2 ? `${q1 || q2} ` : ''}${kw} `);
+  vs = rewriteVarying(vs, 'out');
+  fs = rewriteVarying(fs, 'in');
+
+  // Rewrite legacy GLSL1 texture builtins
+  const rewriteTexBuiltins = code => code
+    .replace(/\btexture2DLodEXT\s*\(/g, 'textureLod(')
+    .replace(/\btextureCubeLodEXT\s*\(/g, 'textureLod(')
+    .replace(/\btexture2DGradEXT\s*\(/g, 'textureGrad(')
+    .replace(/\btexture2DProj\s*\(/g, 'textureProj(')
+    .replace(/\btexture2D\s*\(/g, 'texture(')
+    .replace(/\btextureCube\s*\(/g, 'texture(')
+    .replace(/\bgl_FragDepthEXT\b/g, 'gl_FragDepth');
+  vs = rewriteTexBuiltins(vs);
+  fs = rewriteTexBuiltins(fs);
+
+  // Rewrite gl_FragColor / gl_FragData in FS
+  let fsOutDecls = '';
+  const hasExplicitOut = /\bout\s+(?:(?:highp|mediump|lowp)\s+)?vec4\s+[A-Za-z_]/m.test(fs);
+  if (/\bgl_FragData\s*\[/.test(fs)) {
+    let maxIdx = 0;
+    fs = fs.replace(/\bgl_FragData\s*\[\s*(\d+)\s*\]/g, (_, d) => {
+      const idx = Number(d);
+      if (idx > maxIdx) maxIdx = idx;
+      return `o_frag_${idx}`;
+    });
+    for (let k = 0; k <= maxIdx; k++) {
+      fsOutDecls += `layout(location = ${k}) out vec4 o_frag_${k};\n`;
+    }
+  } else if (/\bgl_FragColor\b/.test(fs)) {
+    fs = fs.replace(/\bgl_FragColor\b/g, 'o_col');
+    if (!hasExplicitOut) fsOutDecls = 'out vec4 o_col;\n';
+  } else if (!hasExplicitOut) {
+    fsOutDecls = 'out vec4 o_col;\n';
+  }
+
+  // Strip redundant user precision lines (we emit highp float/int once right after #version 300 es)
+  vs = vs.replace(/^[ \t]*precision\s+(?:highp|mediump|lowp)\s+(?:float|int)\s*;/gm, '');
+  fs = fs.replace(/^[ \t]*precision\s+(?:highp|mediump|lowp)\s+(?:float|int)\s*;/gm, '');
+
+  // Build #define block from material.defines + auto flags
+  const defineLines = [];
+  if (opts.defines && typeof opts.defines === 'object') {
+    for (const [k, v] of Object.entries(opts.defines)) {
+      if (!IDENT_RE.test(k) || v === false || v === null || v === undefined) continue;
+      defineLines.push(v === true ? `#define ${k}` : `#define ${k} ${v}`);
+    }
+  }
+  if (flags.needsSkin && !defineLines.some(l => l.startsWith('#define USE_SKINNING'))) {
+    defineLines.push('#define USE_SKINNING');
+  }
+  if (flags.needsMorph && !defineLines.some(l => l.startsWith('#define USE_MORPHTARGETS'))) {
+    defineLines.push('#define USE_MORPHTARGETS');
+  }
+  const definesBlock = defineLines.length ? `${defineLines.join('\n')}\n` : '';
+
+  const needsWorldPos = flags.needsWorldPosVarying || /\bvKomyoWorldPos\b/.test(fs);
+  const isFullscreenPassVs = !flags.needsSkin && !flags.needsMorph && customAttrs.length === 0 &&
+    !/\b(projectionMatrix|modelViewMatrix|modelMatrix|viewMatrix|normalMatrix)\b/.test(rawVs) &&
+    /gl_Position\s*=\s*vec4\s*\(\s*position\.xy/.test(rawVs);
+
+  let finalVs;
+  if (isFullscreenPassVs) {
+    const outUvMatch = vs.match(/\bout\s+(?:(?:highp|mediump|lowp)\s+)?vec2\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/);
+    const uvOutName = outUvMatch ? outUvMatch[1] : 'vUv';
+    const extraOut = uvOutName !== 'v_uv' ? `out vec2 ${uvOutName};` : '';
+    const extraAssign = uvOutName !== 'v_uv' ? `  ${uvOutName} = v_uv;\n` : '';
+    finalVs = [
+      '#version 300 es',
+      'precision highp float;',
+      'precision highp int;',
+      definesBlock.trimEnd(),
+      'out vec2 v_uv;',
+      extraOut,
+      'void main() {',
+      '  vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);',
+      '  v_uv = p * 0.5 + 0.5;',
+      extraAssign.trimEnd(),
+      '  gl_Position = vec4(p, 0.0, 1.0);',
+      '}',
+    ].filter(Boolean).join('\n') + '\n';
+  } else {
+    const vsHeader = [
+      '#version 300 es',
+      'precision highp float;',
+      'precision highp int;',
+      'precision highp sampler3D;',
+      definesBlock.trimEnd(),
+      '#pragma komyo_frame',
+      '#pragma komyo_lights',
+      flags.needsSkin ? '#pragma komyo_skin' : '',
+      flags.needsMorph ? '#pragma komyo_morph' : '',
+      (customAttrs.length > 0 || instanceColorSlot !== null) ? '#pragma komyo_custom_attrs' : '',
+      'vec3 position; vec3 normal; vec2 uv; vec2 uv1; vec2 uv2; vec4 color;',
+      'mat4 modelMatrix; mat4 viewMatrix; mat4 projectionMatrix; mat4 modelViewMatrix; mat3 normalMatrix;',
+      'vec3 cameraPosition; mat4 instanceMatrix; vec3 instanceColor;',
+      'const bool isOrthographic = false;',
+      needsWorldPos ? 'out vec3 vKomyoWorldPos;' : '',
+      customAttrDecls.join('\n'),
+    ].filter(Boolean).join('\n');
+
+    const vsInit = [
+      '  position = a_pos; normal = a_normal; uv = a_uv; uv1 = a_uv; uv2 = a_uv; color = a_color;',
+      '  modelMatrix = komyo_model_matrix(); viewMatrix = mat4(1.0); projectionMatrix = u_vp;',
+      '  modelViewMatrix = modelMatrix; normalMatrix = komyo_normal_matrix();',
+      '  cameraPosition = u_eye.xyz; instanceMatrix = mat4(1.0);',
+      instanceColorSlot !== null ? `  instanceColor = a_custom${instanceColorSlot}.rgb;` : '  instanceColor = vec3(1.0);',
+      needsWorldPos ? '  vKomyoWorldPos = (modelMatrix * vec4(a_pos, 1.0)).xyz;' : '',
+      ...customAttrInits.map(s => `  ${s}`),
+    ].filter(Boolean).join('\n');
+    finalVs = `${vsHeader}\n${injectIntoGlslMain(vs, vsInit)}\n`;
+  }
+
+  const needsSrgbTransfer = /\bsRGBTransfer(?:EOTF|OETF)\b/.test(fs) && !/\bKOMYO_SRGB_TRANSFER\b/.test(fs);
+  const srgbTransferGlsl = needsSrgbTransfer ? /* glsl */ `
+#ifndef KOMYO_SRGB_TRANSFER
+#define KOMYO_SRGB_TRANSFER
+vec4 sRGBTransferEOTF(in vec4 v) {
+  return vec4(mix(pow(max(v.rgb, vec3(0.0)) * 0.9478672986 + vec3(0.0521327014), vec3(2.4)), max(v.rgb, vec3(0.0)) * 0.0773993808, vec3(lessThanEqual(v.rgb, vec3(0.04045)))), v.a);
+}
+vec4 sRGBTransferOETF(in vec4 v) {
+  return vec4(mix(pow(max(v.rgb, vec3(0.0)), vec3(0.41666)) * 1.055 - vec3(0.055), max(v.rgb, vec3(0.0)) * 12.92, vec3(lessThanEqual(v.rgb, vec3(0.0031308)))), v.a);
+}
+#endif` : '';
+
+  const fsHeader = [
+    '#version 300 es',
+    'precision highp float;',
+    'precision highp int;',
+    'precision highp sampler3D;',
+    definesBlock.trimEnd(),
+    '#pragma komyo_frame',
+    '#pragma komyo_lights',
+    flags.needsShadow ? '#pragma komyo_shadow' : '',
+    flags.needsIbl ? '#pragma komyo_ibl' : '',
+    srgbTransferGlsl.trim(),
+    'mat4 viewMatrix; vec3 cameraPosition; const bool isOrthographic = false;',
+    needsWorldPos ? 'in vec3 vKomyoWorldPos;' : '',
+    fsOutDecls.trimEnd(),
+  ].filter(Boolean).join('\n');
+
+  const fsInit = '  viewMatrix = mat4(1.0); cameraPosition = u_eye.xyz;';
+
+  return {
+    glsl_vs: finalVs,
+    glsl_fs: `${fsHeader}\n${injectIntoGlslMain(fs, fsInit)}\n`,
+    customAttrs,
+    supportsSkinning: flags.needsSkin,
+    supportsMorph: flags.needsMorph,
+    translated: true,
+  };
+}
+
 const THREE_OBC_VS_TEMPLATE = [
   '#include <common>',
   'void main() {',
@@ -1075,6 +1464,119 @@ const THREE_OBC_FS_TEMPLATE = [
   '}',
 ].join('\n');
 
+const THREE_STD_VS_TEMPLATE = /* glsl */ `
+#include <common>
+#include <morphtarget_pars_vertex>
+#include <skinning_pars_vertex>
+#include <fog_pars_vertex>
+varying vec2 vUv;
+varying vec2 vMapUv;
+varying vec3 vNormal;
+varying vec3 vViewPosition;
+varying vec4 vColor;
+void main() {
+  #include <uv_vertex>
+  vUv = uv;
+  vMapUv = uv;
+  vColor = color;
+  #include <beginnormal_vertex>
+  #include <morphnormal_vertex>
+  #include <skinbase_vertex>
+  #include <skinnormal_vertex>
+  #include <begin_vertex>
+  #include <morphtarget_vertex>
+  #include <skinning_vertex>
+  #include <project_vertex>
+  #include <worldpos_vertex>
+  #include <fog_vertex>
+  #include <shadowmap_vertex>
+  vNormal = normalize(normalMatrix * objectNormal);
+  vViewPosition = cameraPosition - (modelMatrix * vec4(transformed, 1.0)).xyz;
+}
+`;
+
+function buildThreeStdFsTemplate(isMtoon) {
+  return /* glsl */ `
+#include <common>
+#include <shadowmap_pars_fragment>
+#include <shadowmask_pars_fragment>
+#include <envmap_common_pars_fragment>
+#include <cube_uv_reflection_fragment>
+#include <fog_pars_fragment>
+#ifndef NUM_DIR_LIGHTS
+#define NUM_DIR_LIGHTS 1
+#endif
+#ifndef NUM_DIR_LIGHT_SHADOWS
+#define NUM_DIR_LIGHT_SHADOWS 0
+#endif
+#ifndef NUM_POINT_LIGHTS
+#define NUM_POINT_LIGHTS 0
+#endif
+#ifndef NUM_SPOT_LIGHTS
+#define NUM_SPOT_LIGHTS 0
+#endif
+#ifndef NUM_HEMI_LIGHTS
+#define NUM_HEMI_LIGHTS 0
+#endif
+struct DirectionalLight { vec3 direction; vec3 color; };
+uniform vec3 diffuse;
+uniform float opacity;
+uniform float roughness;
+uniform float metalness;
+uniform vec3 emissive;
+#ifdef USE_MAP
+uniform sampler2D map;
+#endif
+varying vec2 vUv;
+varying vec2 vMapUv;
+varying vec3 vNormal;
+varying vec3 vViewPosition;
+varying vec4 vColor;
+void main() {
+  #include <clipping_planes_fragment>
+  vec2 uv = vMapUv;
+  vec4 diffuseColor = vec4( diffuse, opacity );
+  #include <map_fragment>
+  #include <color_fragment>
+  #include <alphatest_fragment>
+  #include <roughnessmap_fragment>
+  float metalnessFactor = metalness;
+  vec3 normal = normalize(vNormal);
+  if (!gl_FrontFacing) normal = -normal;
+  #include <normal_fragment_maps>
+  #include <emissivemap_fragment>
+  vec3 V = normalize(vViewPosition + vec3(1e-5));
+  vec3 L = normalize(dot(u_sun.xyz, u_sun.xyz) > 1e-6 ? u_sun.xyz : u_sun_dir.xyz);
+  DirectionalLight directionalLights[1];
+  directionalLights[0] = DirectionalLight(L, vec3(max(u_sun.w, 1.0)));
+  float shadowVis = getShadowMask();
+  ReflectedLight reflectedLight = ReflectedLight(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
+  ${isMtoon ? `// -- MToon: lighting
+  float nl = dot(normal, L) * 0.5 + 0.5;
+  reflectedLight.directDiffuse = diffuseColor.rgb * mix(0.45, 1.0, smoothstep(0.35, 0.65, nl) * shadowVis);
+  reflectedLight.indirectDiffuse = diffuseColor.rgb * komyo_sample_sh9(normal) * 0.35;
+  vec3 col = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;
+  // -- MToon: rim lighting
+  float rimMix = 0.0;
+  vec3 rim = vec3(0.0);
+  col += rimMix * rim;
+  vec3 outgoingLight = col + totalEmissiveRadiance;` : `float nl = max(dot(normal, L), 0.0);
+  reflectedLight.directDiffuse = diffuseColor.rgb * (1.0 - metalnessFactor) * nl * shadowVis * max(u_sun.w, 1.0);
+  reflectedLight.indirectDiffuse = diffuseColor.rgb * (1.0 - metalnessFactor) * komyo_sample_sh9(normal);
+  vec3 R = reflect(-V, normal);
+  reflectedLight.indirectSpecular = komyo_sample_ibl(R, roughnessFactor) * mix(vec3(0.04), diffuseColor.rgb, metalnessFactor);
+  vec3 outgoingLight = reflectedLight.directDiffuse + reflectedLight.directSpecular + reflectedLight.indirectDiffuse + reflectedLight.indirectSpecular + totalEmissiveRadiance;`}
+  #include <lights_fragment_end>
+  ${isMtoon ? 'gl_FragColor = vec4( col, diffuseColor.a );' : '#include <opaque_fragment>'}
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+  #include <fog_fragment>
+  #include <premultiplied_alpha_fragment>
+  #include <dithering_fragment>
+}
+`;
+}
+
 function extractAnchorDelta(modified, anchor, beforeAnchor, afterAnchor) {
   if (typeof modified !== 'string') return '';
   const lo = beforeAnchor ? modified.indexOf(beforeAnchor) : 0;
@@ -1085,52 +1587,109 @@ function extractAnchorDelta(modified, anchor, beforeAnchor, afterAnchor) {
   return chunk;
 }
 
-function captureOnBeforeCompile(source) {
+const THREE_OBC_IDENT_RE = /\b(diffuseColor|outgoingLight|reflectedLight|roughnessFactor|metalnessFactor|totalEmissiveRadiance|transformed|objectNormal|mvPosition|worldPosition|vMapUv|vViewPosition|gl_FragColor|viewMatrix|modelMatrix|modelViewMatrix|projectionMatrix|normalMatrix|cameraPosition|texture2D|sRGBTransferEOTF|col)\b/;
+
+function captureOnBeforeCompile(source, meshCtx) {
   if (!Object.hasOwn(source, 'onBeforeCompile') || typeof source.onBeforeCompile !== 'function') {
     return null;
   }
-  const shaderObj = {
+  const isMtoon = Boolean(extractMToon(source) || source.isMToonMaterial || source.type === 'MToonMaterial');
+  const fullVsTpl = THREE_STD_VS_TEMPLATE;
+  const fullFsTpl = buildThreeStdFsTemplate(isMtoon);
+  const fullUniforms = {
+    diffuse: { value: source.color ? { isColor: true, r: source.color.r, g: source.color.g, b: source.color.b } : { isColor: true, r: 1, g: 1, b: 1 } },
+    opacity: { value: Number.isFinite(source.opacity) ? source.opacity : 1 },
+    roughness: { value: Number.isFinite(source.roughness) ? source.roughness : 1 },
+    metalness: { value: Number.isFinite(source.metalness) ? source.metalness : 0 },
+    emissive: {
+      value: {
+        isColor: true,
+        r: (source.emissive?.r ?? 0) * (source.emissiveIntensity ?? 1),
+        g: (source.emissive?.g ?? 0) * (source.emissiveIntensity ?? 1),
+        b: (source.emissive?.b ?? 0) * (source.emissiveIntensity ?? 1),
+      },
+    },
+  };
+  if (source.map) fullUniforms.map = { value: source.map };
+
+  const shaderFull = {
+    uniforms: { ...fullUniforms },
+    vertexShader: fullVsTpl,
+    fragmentShader: fullFsTpl,
+  };
+  try {
+    source.onBeforeCompile(shaderFull, { capabilities: { isWebGL2: true } });
+  } catch {
+    return null;
+  }
+  const vsFullChanged = shaderFull.vertexShader !== fullVsTpl;
+  const fsFullChanged = shaderFull.fragmentShader !== fullFsTpl;
+  const addedUniformKeys = Object.keys(shaderFull.uniforms || {}).filter(k => !(k in fullUniforms));
+  if (!vsFullChanged && !fsFullChanged && addedUniformKeys.length === 0) return null;
+
+  // Check if this is a lightweight Komyo-hook-compatible onBeforeCompile (e.g. `lit += ...`)
+  const shaderLite = {
     uniforms: {},
     vertexShader: THREE_OBC_VS_TEMPLATE,
     fragmentShader: THREE_OBC_FS_TEMPLATE,
   };
+  let liteOk = false;
   try {
-    source.onBeforeCompile(shaderObj, { capabilities: { isWebGL2: true } });
+    source.onBeforeCompile(shaderLite, { capabilities: { isWebGL2: true } });
+    liteOk = shaderLite.vertexShader !== THREE_OBC_VS_TEMPLATE ||
+      shaderLite.fragmentShader !== THREE_OBC_FS_TEMPLATE ||
+      Object.keys(shaderLite.uniforms || {}).length > 0;
   } catch {
-    return null;
+    liteOk = false;
   }
-  const vs = shaderObj.vertexShader;
-  const fs = shaderObj.fragmentShader;
-  const vsChanged = vs !== THREE_OBC_VS_TEMPLATE;
-  const fsChanged = fs !== THREE_OBC_FS_TEMPLATE;
-  const hasUniforms = shaderObj.uniforms && Object.keys(shaderObj.uniforms).length > 0;
-  if (!vsChanged && !fsChanged && !hasUniforms) return null;
-
-  const vertex_pars = extractAnchorDelta(vs, '#include <common>', null, 'void main() {');
-  const vBegin = extractAnchorDelta(vs, '#include <begin_vertex>', 'void main() {', '#include <project_vertex>');
-  const vProj = extractAnchorDelta(vs, '#include <project_vertex>', '#include <begin_vertex>', '}');
-  const vertex_transform = [vBegin, vProj].filter(Boolean).join('\n');
-
-  const fragment_pars = extractAnchorDelta(fs, '#include <common>', null, 'void main() {');
-  const fColor = extractAnchorDelta(fs, '#include <color_fragment>', 'void main() {', '#include <roughnessmap_fragment>');
-  const fRough = extractAnchorDelta(fs, '#include <roughnessmap_fragment>', '#include <color_fragment>', '#include <lights_fragment_end>');
-  const fragment_surface = [fColor, fRough].filter(Boolean).join('\n');
-  const fragment_lighting = extractAnchorDelta(fs, '#include <lights_fragment_end>', '#include <roughnessmap_fragment>', '#include <dithering_fragment>');
-  const fragment_output = extractAnchorDelta(fs, '#include <dithering_fragment>', '#include <lights_fragment_end>', '}');
-
-  if (!vertex_pars && !vertex_transform && !fragment_pars && !fragment_surface && !fragment_lighting && !fragment_output && !hasUniforms) {
-    return null;
+  if (liteOk) {
+    const vs = shaderLite.vertexShader;
+    const fs = shaderLite.fragmentShader;
+    const vertex_pars = extractAnchorDelta(vs, '#include <common>', null, 'void main() {');
+    const vBegin = extractAnchorDelta(vs, '#include <begin_vertex>', 'void main() {', '#include <project_vertex>');
+    const vProj = extractAnchorDelta(vs, '#include <project_vertex>', '#include <begin_vertex>', '}');
+    const vertex_transform = [vBegin, vProj].filter(Boolean).join('\n');
+    const fragment_pars = extractAnchorDelta(fs, '#include <common>', null, 'void main() {');
+    const fColor = extractAnchorDelta(fs, '#include <color_fragment>', 'void main() {', '#include <roughnessmap_fragment>');
+    const fRough = extractAnchorDelta(fs, '#include <roughnessmap_fragment>', '#include <color_fragment>', '#include <lights_fragment_end>');
+    const fragment_surface = [fColor, fRough].filter(Boolean).join('\n');
+    const fragment_lighting = extractAnchorDelta(fs, '#include <lights_fragment_end>', '#include <roughnessmap_fragment>', '#include <dithering_fragment>');
+    const fragment_output = extractAnchorDelta(fs, '#include <dithering_fragment>', '#include <lights_fragment_end>', '}');
+    const allDelta = `${vertex_pars}\n${vertex_transform}\n${fragment_pars}\n${fragment_surface}\n${fragment_lighting}\n${fragment_output}`;
+    const hasHookCode = allDelta.trim().length > 0 || Object.keys(shaderLite.uniforms || {}).length > 0;
+    const usesThreeVars = THREE_OBC_IDENT_RE.test(allDelta) ||
+      fullFsTpl.length !== shaderFull.fragmentShader.length && !fragment_surface && !fragment_lighting && !fragment_output && !vertex_transform;
+    if (hasHookCode && !usesThreeVars) {
+      return {
+        hooks: {
+          vertex_pars,
+          vertex_transform,
+          fragment_pars,
+          fragment_surface,
+          fragment_lighting,
+          fragment_output,
+        },
+        uniforms: shaderLite.uniforms,
+      };
+    }
   }
+
+  // Full Three.js onBeforeCompile patch -> translate directly to complete GLSL ES 3.00!
+  const defines = { ...(source.defines || {}) };
+  if (source.map) defines.USE_MAP = true;
+  if (source.vertexColors) defines.USE_COLOR = true;
+  if (source.alphaTest > 0) defines.ALPHATEST = source.alphaTest;
+  const translated = translateThreeShaderToKomyo(shaderFull.vertexShader, shaderFull.fragmentShader, {
+    defines,
+    customAttrs: meshCtx?.customAttrs || [],
+    supportsSkinning: Boolean(meshCtx?.supportsSkinning),
+    supportsMorph: Boolean(meshCtx?.supportsMorph),
+    needsShadow: true,
+    needsIbl: true,
+  });
   return {
-    hooks: {
-      vertex_pars,
-      vertex_transform,
-      fragment_pars,
-      fragment_surface,
-      fragment_lighting,
-      fragment_output,
-    },
-    uniforms: shaderObj.uniforms,
+    fullGlsl: translated,
+    uniforms: shaderFull.uniforms,
   };
 }
 
@@ -1147,7 +1706,7 @@ function materials(description, images, warn, canPhysical, rawShaders) {
       if (obcCache.has(source)) {
         obcCaptured = obcCache.get(source);
       } else {
-        obcCaptured = captureOnBeforeCompile(source);
+        obcCaptured = captureOnBeforeCompile(source, meshCtx);
         obcCache.set(source, obcCaptured);
       }
     }
@@ -1232,6 +1791,9 @@ function materials(description, images, warn, canPhysical, rawShaders) {
     }
     if (source.colorWrite === false) {
       record.color_write = false;
+    }
+    if (source.alphaToCoverage) {
+      record.alpha_to_coverage = true;
     }
     if (source.stencilWrite) {
       record.stencil = {
@@ -1678,15 +2240,28 @@ export function importThree(viewer, scene, options) {
       }
       const obcCaptured = meshCtx?.obcCaptured || null;
       const baseHooksObj = source.userData?.komyoHooks || obcCaptured?.hooks || null;
-      const isHookSynth = !source.isShaderMaterial && (Boolean(baseHooksObj && typeof baseHooksObj === 'object') || instColorSlot !== null);
-      const glslVs = typeof source.vertexShader === 'string' ? source.vertexShader : '';
-      const glslFs = typeof source.fragmentShader === 'string' ? source.fragmentShader : '';
+      const obcFullGlsl = obcCaptured?.fullGlsl || null;
+      const isHookSynth = !source.isShaderMaterial && !obcFullGlsl && (Boolean(baseHooksObj && typeof baseHooksObj === 'object') || instColorSlot !== null);
+      let glslVs = obcFullGlsl ? obcFullGlsl.glsl_vs : (typeof source.vertexShader === 'string' ? source.vertexShader : '');
+      let glslFs = obcFullGlsl ? obcFullGlsl.glsl_fs : (typeof source.fragmentShader === 'string' ? source.fragmentShader : '');
       if (!isHookSynth && (!glslVs.trim() || !glslFs.trim())) {
         warn('Skipped ShaderMaterial with empty vertex or fragment shader source.');
         return null;
       }
+      let translatedMeta = obcFullGlsl;
+      if (!isHookSynth && !obcFullGlsl) {
+        translatedMeta = translateThreeShaderToKomyo(glslVs, glslFs, {
+          defines: source.defines,
+          customAttrs: meshCtx?.customAttrs || [],
+          instanceColorSlot: instColorSlot,
+          supportsSkinning: Boolean(meshCtx?.supportsSkinning),
+          supportsMorph: Boolean(meshCtx?.supportsMorph),
+        });
+        glslVs = translatedMeta.glsl_vs;
+        glslFs = translatedMeta.glsl_fs;
+      }
       const slot = rawShaderEntries.length;
-      const uniformsSrc = isHookSynth
+      const uniformsSrc = (isHookSynth || obcFullGlsl)
         ? (source.userData?.komyoUniforms || obcCaptured?.uniforms || source.uniforms)
         : source.uniforms;
       const hooksObj = isHookSynth ? {
@@ -1709,7 +2284,9 @@ export function importThree(viewer, scene, options) {
       );
       const uniforms = extractShaderUniforms(uniformsSrc, glslKinds, warn);
       const textures = extractShaderTextures(uniformsSrc, images, registerTexture3D, warn);
-      const customAttrs = meshCtx?.customAttrs ? meshCtx.customAttrs.slice(0, 4) : [];
+      const customAttrs = translatedMeta?.customAttrs?.length
+        ? translatedMeta.customAttrs.slice(0, 4)
+        : (meshCtx?.customAttrs ? meshCtx.customAttrs.slice(0, 4) : []);
       const desc = {
         name: source.name || `shader_${slot}`,
         glsl_vs: isHookSynth ? '' : glslVs,
@@ -1717,8 +2294,8 @@ export function importThree(viewer, scene, options) {
         uniforms,
         textures,
         custom_attrs: customAttrs,
-        supports_skinning: Boolean(meshCtx?.supportsSkinning),
-        supports_morph: Boolean(meshCtx?.supportsMorph),
+        supports_skinning: Boolean(meshCtx?.supportsSkinning || translatedMeta?.supportsSkinning),
+        supports_morph: Boolean(meshCtx?.supportsMorph || translatedMeta?.supportsMorph),
       };
       if (isHookSynth) {
         desc.base_material = source.userData?.komyoBaseMaterial || (extractMToon(source) ? 'mtoon' : 'pbr');
@@ -3122,7 +3699,9 @@ export function importThree(viewer, scene, options) {
     const remap = new Map();
     for (let k = 0; k < textures3dEntries.length; k++) {
       const t = textures3dEntries[k];
-      const assigned = viewer.uploadTexture3D(t.width, t.height, t.depth, t.format, t.data);
+      const assigned = t.sampler
+        ? viewer.uploadTexture3D(t.width, t.height, t.depth, t.format, t.data, JSON.stringify(t.sampler))
+        : viewer.uploadTexture3D(t.width, t.height, t.depth, t.format, t.data);
       if (typeof assigned === 'number' && Number.isInteger(assigned) && assigned >= 0 && assigned !== t.index) {
         remap.set(t.index, assigned);
       }
@@ -3362,4 +3941,240 @@ export function cameraView(camera, target = new Float32Array(19), viewer = null)
     out[16] = target[16]; out[17] = target[17]; out[18] = target[18];
   }
   return target;
+}
+
+function rtFormatFromThree(rt) {
+  const type = rt?.texture?.type;
+  if (type === 1015) return 'rgba32_float'; // FloatType
+  if (type === 1016) return 'rgba16_float'; // HalfFloatType
+  return 'rgba8_unorm';
+}
+
+/**
+ * Drop-in Three.js `WebGLRenderer`-compatible facade backed by a live Komyo `Viewer`.
+ * Implements `setSize`, `setPixelRatio`, `setRenderTarget`, `setClearColor`, `clear`,
+ * `compile`, `compileAsync`, `render`, `readRenderTargetPixels`, `dispose`, and `info.programs`.
+ */
+export class KomyoWebGLRenderer {
+  constructor(viewerOrOpts, options = {}) {
+    let viewer = viewerOrOpts;
+    let opts = options;
+    if (viewerOrOpts && typeof viewerOrOpts === 'object' && viewerOrOpts.viewer && typeof viewerOrOpts.upload !== 'function') {
+      viewer = viewerOrOpts.viewer;
+      opts = viewerOrOpts;
+    }
+    if (!viewer) throw Error('KomyoWebGLRenderer requires a live Komyo Viewer instance.');
+    this.viewer = viewer;
+    this.domElement = opts.canvas || viewer.canvas || null;
+    this._pixelRatio = Number.isFinite(opts.pixelRatio) ? opts.pixelRatio : 1;
+    this._width = opts.width || this.domElement?.width || 1280;
+    this._height = opts.height || this.domElement?.height || 720;
+    this._clearColor = [0, 0, 0, 1];
+    this._renderTarget = null;
+    this._bridges = new WeakMap();
+    this._rtIds = new WeakMap();
+    this._viewBuf = new Float32Array(19);
+    this._seconds = 0;
+    this.autoClear = true;
+    this.outputColorSpace = 'srgb';
+    this.toneMapping = 0;
+    this.toneMappingExposure = 1;
+    this.shadowMap = { enabled: true, autoUpdate: true, needsUpdate: false, type: 2 };
+    this.capabilities = {
+      isWebGL2: true,
+      maxTextures: 16,
+      maxAnisotropy: 16,
+      getMaxAnisotropy: () => 16,
+    };
+    this.info = {
+      render: { frame: 0, calls: 0, triangles: 0, points: 0, lines: 0 },
+      memory: { geometries: 0, textures: 0 },
+      programs: [],
+    };
+  }
+
+  getPixelRatio() { return this._pixelRatio; }
+
+  setPixelRatio(value) {
+    if (Number.isFinite(value) && value > 0) this._pixelRatio = value;
+  }
+
+  getSize(target = { x: 0, y: 0 }) {
+    target.x = this._width;
+    target.y = this._height;
+    return target;
+  }
+
+  getDrawingBufferSize(target = { x: 0, y: 0 }) {
+    target.x = Math.max(1, Math.round(this._width * this._pixelRatio));
+    target.y = Math.max(1, Math.round(this._height * this._pixelRatio));
+    return target;
+  }
+
+  setSize(width, height, updateStyle = true) {
+    this._width = Math.max(1, Math.round(width));
+    this._height = Math.max(1, Math.round(height));
+    const pw = Math.max(1, Math.round(this._width * this._pixelRatio));
+    const ph = Math.max(1, Math.round(this._height * this._pixelRatio));
+    if (this.domElement) {
+      this.domElement.width = pw;
+      this.domElement.height = ph;
+      if (updateStyle && this.domElement.style) {
+        this.domElement.style.width = `${this._width}px`;
+        this.domElement.style.height = `${this._height}px`;
+      }
+    }
+    if (typeof this.viewer.resize === 'function') this.viewer.resize(pw, ph);
+  }
+
+  setClearColor(color, alpha = 1) {
+    if (typeof color === 'number') {
+      this._clearColor = [
+        ((color >> 16) & 255) / 255,
+        ((color >> 8) & 255) / 255,
+        (color & 255) / 255,
+        Number.isFinite(alpha) ? alpha : 1,
+      ];
+    } else if (color && typeof color === 'object') {
+      this._clearColor = [color.r ?? 0, color.g ?? 0, color.b ?? 0, Number.isFinite(alpha) ? alpha : 1];
+    }
+  }
+
+  getRenderTarget() { return this._renderTarget; }
+
+  _ensureTargetId(rt) {
+    if (!rt) return null;
+    if (this._rtIds.has(rt)) {
+      const id = this._rtIds.get(rt);
+      if (rt.width > 0 && rt.height > 0 && typeof this.viewer.resizeRenderTarget === 'function') {
+        if (rt.__komyoW !== rt.width || rt.__komyoH !== rt.height) {
+          this.viewer.resizeRenderTarget(id, rt.width, rt.height);
+          rt.__komyoW = rt.width;
+          rt.__komyoH = rt.height;
+        }
+      }
+      return id;
+    }
+    if (typeof this.viewer.renderGraph !== 'function') return null;
+    const desc = {
+      op: 'create_target',
+      width: Math.max(1, Math.round(rt.width || this._width)),
+      height: Math.max(1, Math.round(rt.height || this._height)),
+      format: rtFormatFromThree(rt),
+      depth: rt.depthBuffer !== false,
+      samples: Math.max(1, Math.min(4, Math.round(rt.samples || 1))),
+    };
+    const receipt = JSON.parse(this.viewer.renderGraph(JSON.stringify(desc)));
+    const id = receipt?.created_targets?.[0] ?? null;
+    if (id !== null) {
+      this._rtIds.set(rt, id);
+      rt.__komyoW = desc.width;
+      rt.__komyoH = desc.height;
+      if (rt.texture) {
+        rt.texture.userData = rt.texture.userData || {};
+        rt.texture.userData.komyoBinding = { kind: 'render_target_color', index: id };
+      }
+      if (rt.depthTexture) {
+        rt.depthTexture.userData = rt.depthTexture.userData || {};
+        rt.depthTexture.userData.komyoBinding = { kind: 'render_target_depth', index: id };
+      }
+    }
+    return id;
+  }
+
+  setRenderTarget(renderTarget) {
+    this._renderTarget = renderTarget || null;
+    if (this._renderTarget) this._ensureTargetId(this._renderTarget);
+  }
+
+  clear() {
+    // Clearing is performed automatically by the next RenderPass or drawCamera.
+  }
+
+  _ensureBridge(scene, camera) {
+    let bridge = this._bridges.get(scene);
+    if (!bridge) {
+      bridge = importThree(this.viewer, scene, { camera, includeHidden: true });
+      this._bridges.set(scene, bridge);
+      this.info.programs = [{ name: 'komyo_scene_pipeline', bridgeWarnings: bridge.warnings }];
+    }
+    return bridge;
+  }
+
+  compile(scene, camera) {
+    this._ensureBridge(scene, camera);
+    if (typeof this.viewer.prewarmShaders === 'function') {
+      const count = this.viewer.prewarmShaders();
+      if (Number.isInteger(count) && count > this.info.programs.length) {
+        this.info.programs = Array.from({ length: count }, (_, i) => ({ id: i, name: `komyo_prog_${i}` }));
+      }
+    }
+  }
+
+  async compileAsync(scene, camera) {
+    this.compile(scene, camera);
+    if (typeof this.viewer.pendingShaderCompiles === 'function') {
+      let guard = 0;
+      while (this.viewer.pendingShaderCompiles() > 0 && guard++ < 240) {
+        await new Promise(resolve => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(resolve) : setTimeout(resolve, 4)));
+      }
+    }
+    return scene;
+  }
+
+  render(scene, camera) {
+    const bridge = this._ensureBridge(scene, camera);
+    bridge.sync(camera);
+    const view = cameraView(camera, this._viewBuf, this.viewer);
+    const rtId = this._renderTarget ? this._ensureTargetId(this._renderTarget) : null;
+    if (rtId !== null && typeof this.viewer.renderGraph === 'function') {
+      const pass = {
+        op: 'render_pass',
+        target: rtId,
+        clear_color: this.autoClear ? this._clearColor : null,
+        clear_depth: this.autoClear ? 1.0 : null,
+        layer_mask: camera?.layers?.mask >>> 0 || 0xffffffff,
+        view: Array.from(view),
+        seconds: this._seconds,
+      };
+      this.viewer.renderGraph(JSON.stringify(pass));
+    } else if (typeof this.viewer.drawCamera === 'function') {
+      this.viewer.drawCamera(view, this._seconds, 0, false);
+    }
+    this.info.render.frame++;
+    if (typeof this.viewer.stats === 'function') {
+      try {
+        const s = JSON.parse(this.viewer.stats());
+        this.info.render.calls = s.draws ?? s.draw_calls ?? this.info.render.calls;
+        this.info.render.triangles = s.triangles ?? this.info.render.triangles;
+      } catch {
+        // Ignore optional stats parse failure.
+      }
+    }
+  }
+
+  readRenderTargetPixels(renderTarget, x, y, width, height, buffer) {
+    const rtId = this._ensureTargetId(renderTarget);
+    if (rtId === null || typeof this.viewer.renderGraph !== 'function') return;
+    const cmd = {
+      op: 'read_pixels',
+      target: rtId,
+      x: Math.max(0, Math.floor(x)),
+      y: Math.max(0, Math.floor(y)),
+      width: Math.max(1, Math.floor(width)),
+      height: Math.max(1, Math.floor(height)),
+    };
+    const res = JSON.parse(this.viewer.renderGraph(JSON.stringify(cmd)));
+    const px = res?.read_pixels?.[0];
+    if (px && buffer) {
+      const n = Math.min(px.length, buffer.length);
+      for (let i = 0; i < n; i++) buffer[i] = px[i];
+    }
+  }
+
+  dispose() {
+    this._renderTarget = null;
+    this.info.programs = [];
+    if (typeof this.viewer.free === 'function') this.viewer.free();
+  }
 }

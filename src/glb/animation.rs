@@ -956,6 +956,8 @@ mod glb_parse_anim {
     #[derive(Default)]
     pub(super) struct VrmaExt {
         pub(super) humanoid: Option<VrmaHumanoid>,
+        pub(super) expressions: Vec<(String, usize)>,
+        pub(super) look_at_node: Option<usize>,
     }
 
     #[derive(Default)]
@@ -996,7 +998,30 @@ mod glb_parse_anim {
                             Ok::<_, anyhow::Error>(VrmaHumanoid { human_bones })
                         })
                         .transpose()?;
-                    Ok::<_, anyhow::Error>(VrmaExt { humanoid })
+                    let mut expressions = Vec::new();
+                    if let Some(exprs) = ext.get("expressions").filter(|x| !x.is_null()) {
+                        for group in ["preset", "custom"] {
+                            if let Some(map) = exprs.get(group).filter(|x| !x.is_null()) {
+                                for (k, val) in map.req_obj("VRMA.expressions")? {
+                                    if let Some(node_val) = val.get("node") {
+                                        let node = node_val.req_usize("VRMA.expression.node")?;
+                                        expressions.push((k.clone(), node));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let look_at_node = ext
+                        .get("lookAt")
+                        .and_then(|la| la.get("node"))
+                        .filter(|x| !x.is_null())
+                        .map(|x| x.req_usize("VRMA.lookAt.node"))
+                        .transpose()?;
+                    Ok::<_, anyhow::Error>(VrmaExt {
+                        humanoid,
+                        expressions,
+                        look_at_node,
+                    })
                 })
                 .transpose()?;
             Ok(Self {
@@ -1018,6 +1043,10 @@ pub struct VrmaClip {
     pub(crate) hips_node: Option<usize>,
     pub(crate) source_hips_height: f32,
     pub(crate) node_parents: Vec<Option<usize>>,
+    /// `(expression_name, node_id)` pairs from `VRMC_vrm_animation.expressions.{preset,custom}`.
+    pub(crate) expression_nodes: Vec<(String, usize)>,
+    /// Optional gaze target node index from `VRMC_vrm_animation.lookAt.node`.
+    pub(crate) look_at_node: Option<usize>,
 }
 
 impl VrmaClip {
@@ -1031,12 +1060,16 @@ impl VrmaClip {
         let (json, _) = data::split(bytes)?;
         let val = parse_json_slice(json).context("invalid VRMA JSON")?;
         let doc = glb_parse_anim::VrmaDocument::from_json(&val).context("invalid VRMA JSON")?;
-        let raw_bones = doc
+        let vrma_ext = doc
             .extensions
             .vrma
-            .and_then(|e| e.humanoid)
+            .context("GLB lacks VRMC_vrm_animation extension")?;
+        let raw_bones = vrma_ext
+            .humanoid
             .map(|h| h.human_bones)
             .context("GLB lacks VRMC_vrm_animation humanoid bone mapping")?;
+        let raw_expressions = vrma_ext.expressions;
+        let raw_look_at_node = vrma_ext.look_at_node;
         ensure!(!raw_bones.is_empty(), "VRMA has no humanoid bones");
         let n = doc.nodes.len();
         let mut node_parents = vec![None; n];
@@ -1095,6 +1128,11 @@ impl VrmaClip {
             .map(|h| rest_world_pos[h].y.abs())
             .filter(|&y| y.is_finite() && y > 0.05)
             .unwrap_or(1.0);
+        let expression_nodes: Vec<(String, usize)> = raw_expressions
+            .into_iter()
+            .filter(|(_, node_id)| *node_id < n)
+            .collect();
+        let look_at_node = raw_look_at_node.filter(|&node_id| node_id < n);
         Ok(Self {
             clip,
             human_bones,
@@ -1103,6 +1141,8 @@ impl VrmaClip {
             hips_node,
             source_hips_height,
             node_parents,
+            expression_nodes,
+            look_at_node,
         })
     }
 
@@ -1110,6 +1150,13 @@ impl VrmaClip {
     #[must_use]
     pub fn duration(&self) -> f32 {
         self.clip.duration()
+    }
+
+    /// Whether this VRMA clip drives VRM expressions or gaze `lookAt`.
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn has_expressions_or_look_at(&self) -> bool {
+        !self.expression_nodes.is_empty() || self.look_at_node.is_some()
     }
 
     /// Sample normalized humanoid bone rotations and hips translation delta at `seconds` and
@@ -1149,7 +1196,31 @@ impl VrmaClip {
                 .get(h)
                 .map(|&t| t - self.rest_hips_translation)
         });
-        target_rig.set_normalized_humanoid_pose(&names, &quats, hips_delta, self.source_hips_height)
+        target_rig.set_normalized_humanoid_pose(
+            &names,
+            &quats,
+            hips_delta,
+            self.source_hips_height,
+        )?;
+        // Per VRMC_vrm_animation 1.0 spec, each expression node's `translation.x` drives weight in [0, 1].
+        for (expr_name, node_id) in &self.expression_nodes {
+            if let Some(t) = sampled.translations.get(*node_id) {
+                target_rig.set_expression_weight(expr_name, t.x.clamp(0.0, 1.0));
+            }
+        }
+        // Per VRMC_vrm_animation 1.0 spec, lookAt node's translation defines the gaze target.
+        if let Some(la_node) = self.look_at_node
+            && let Some(&target_in) = sampled.translations.get(la_node)
+            && target_in.is_finite()
+        {
+            let target = if target_rig.is_vrm0() {
+                Vec3::new(-target_in.x, target_in.y, -target_in.z)
+            } else {
+                target_in
+            };
+            let _ = target_rig.apply_look_at_world(target, glam::Mat4::IDENTITY);
+        }
+        Ok(())
     }
 }
 
@@ -1471,5 +1542,131 @@ mod tests {
         let rots = target_rig.current_rotations();
         let q = Quat::from_slice(&rots[0..4]);
         assert!((q * Vec3::X).abs_diff_eq((Vec3::X + Vec3::Y).normalize(), 1e-4));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn vrma_clip_handles_vrm0_axis_flip_and_expression_look_at_tracks_and_bin_roundtrip() {
+        let (mut doc, mut bin) = triangle();
+        // Node 0: hips (translation + rotation), Node 1: happy expr (translation.x = 0.75), Node 2: lookAt target
+        let t_off = bin.len();
+        for v in [0.0_f32, 1.0] {
+            bin.extend(v.to_le_bytes());
+        }
+        let hips_r_off = bin.len();
+        let q_90x = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        for q in [Quat::IDENTITY, q_90x] {
+            for c in q.to_array() {
+                bin.extend(c.to_le_bytes());
+            }
+        }
+        let hips_pos_off = bin.len();
+        for p in [[0.0_f32, 1.0, 0.0], [0.2, 1.1, 0.4]] {
+            for c in p {
+                bin.extend(c.to_le_bytes());
+            }
+        }
+        let expr_t_off = bin.len();
+        for p in [[0.0_f32, 0.0, 0.0], [0.75, 0.0, 0.0]] {
+            for c in p {
+                bin.extend(c.to_le_bytes());
+            }
+        }
+        let look_t_off = bin.len();
+        for p in [[0.0_f32, 1.5, 2.0], [0.6, 1.5, 2.0]] {
+            for c in p {
+                bin.extend(c.to_le_bytes());
+            }
+        }
+        let views = doc["bufferViews"].as_array_mut().unwrap();
+        views.push(json!({"buffer": 0, "byteOffset": t_off, "byteLength": 8})); // 2
+        views.push(json!({"buffer": 0, "byteOffset": hips_r_off, "byteLength": 32})); // 3
+        views.push(json!({"buffer": 0, "byteOffset": hips_pos_off, "byteLength": 24})); // 4
+        views.push(json!({"buffer": 0, "byteOffset": expr_t_off, "byteLength": 24})); // 5
+        views.push(json!({"buffer": 0, "byteOffset": look_t_off, "byteLength": 24})); // 6
+        let accessors = doc["accessors"].as_array_mut().unwrap();
+        accessors
+            .push(json!({"bufferView": 2, "componentType": 5126, "count": 2, "type": "SCALAR"})); // 3
+        accessors.push(json!({"bufferView": 3, "componentType": 5126, "count": 2, "type": "VEC4"})); // 4
+        accessors.push(json!({"bufferView": 4, "componentType": 5126, "count": 2, "type": "VEC3"})); // 5
+        accessors.push(json!({"bufferView": 5, "componentType": 5126, "count": 2, "type": "VEC3"})); // 6
+        accessors.push(json!({"bufferView": 6, "componentType": 5126, "count": 2, "type": "VEC3"})); // 7
+        doc["nodes"] = json!([
+            {"name": "hips", "translation": [0.0, 1.0, 0.0]},
+            {"name": "expr_happy", "translation": [0.0, 0.0, 0.0]},
+            {"name": "look_target", "translation": [0.0, 1.5, 2.0]}
+        ]);
+        doc["animations"] = json!([{
+            "channels": [
+                {"sampler": 0, "target": {"node": 0, "path": "rotation"}},
+                {"sampler": 1, "target": {"node": 0, "path": "translation"}},
+                {"sampler": 2, "target": {"node": 1, "path": "translation"}},
+                {"sampler": 3, "target": {"node": 2, "path": "translation"}}
+            ],
+            "samplers": [
+                {"input": 3, "output": 4},
+                {"input": 3, "output": 5},
+                {"input": 3, "output": 6},
+                {"input": 3, "output": 7}
+            ]
+        }]);
+        doc["extensions"] = json!({
+            "VRMC_vrm_animation": {
+                "specVersion": "1.0",
+                "humanoid": { "humanBones": { "hips": {"node": 0} } },
+                "expressions": { "preset": { "happy": {"node": 1} } },
+                "lookAt": { "node": 2 }
+            }
+        });
+        let vrma_bytes = pack(doc.clone(), bin.clone());
+        let vrma_raw = super::VrmaClip::from_glb(&vrma_bytes, 0, false).unwrap();
+        assert!(vrma_raw.has_expressions_or_look_at());
+        // Round-trip through bin_codec KVRM!
+        let packed = crate::bin_codec::encode_packed_vrma(&vrma_raw);
+        let vrma = crate::bin_codec::decode_packed_vrma(&packed).unwrap();
+        assert!(vrma.has_expressions_or_look_at());
+
+        // Legacy VRM 0.x target rig!
+        let mut target_doc = doc;
+        target_doc["nodes"] = json!([{"name": "hips", "mesh": 0, "translation": [0.0, 1.0, 0.0]}]);
+        target_doc["animations"] = json!([]);
+        target_doc["extensions"] = json!({
+            "VRM": {
+                "humanoid": { "humanBones": [{ "bone": "hips", "node": 0 }] },
+                "blendShapeMaster": {
+                    "blendShapeGroups": [{
+                        "name": "Joy",
+                        "presetName": "joy",
+                        "binds": [{ "mesh": 0, "index": 0, "weight": 100 }]
+                    }]
+                }
+            }
+        });
+        let target_bytes = pack(target_doc, bin);
+        let (mut target_scene, mut rig_vrm0) = rigged_glb(&target_bytes).unwrap();
+        assert!(rig_vrm0.is_vrm0());
+        vrma.sample_into_rig(1.0, &mut rig_vrm0).unwrap();
+        let rots_now = rig_vrm0.current_rotations().to_vec();
+        rig_vrm0.pose(&mut target_scene, &rots_now).unwrap();
+        // VRM 0.x flips X/Z of normalized rotation: +90 deg X becomes -90 deg X!
+        let q = Quat::from_slice(&rig_vrm0.current_rotations()[0..4]);
+        let expected = Quat::from_xyzw(-q_90x.x, q_90x.y, -q_90x.z, q_90x.w);
+        assert!(
+            q.dot(expected).abs() > 0.999,
+            "VRM 0.x rotation axis flip failed: got {q:?}, expected {expected:?}"
+        );
+        // VRM 0.x flips X/Z of hips delta: (+0.2, +0.1, +0.4) -> (-0.2, +0.1, -0.4)
+        let hips_w = rig_vrm0.node_worlds()[0].w_axis.truncate();
+        assert!(
+            hips_w.abs_diff_eq(Vec3::new(-0.2, 1.1, -0.4), 1e-4),
+            "VRM 0.x hips delta flip failed: got {hips_w:?}"
+        );
+        // Expression track `happy` (VRM 0.x preset `joy` -> canonical `happy`) drove weight 0.75!
+        let (gw, _) = rig_vrm0.evaluate_expressions();
+        let happy_w = gw.get(&0).and_then(|v| v.first()).copied().unwrap_or(0.0);
+        assert!(
+            (happy_w - 0.75).abs() < 1e-4,
+            "VRMA expression weight expected 0.75, got {happy_w}"
+        );
     }
 }

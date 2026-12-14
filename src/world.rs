@@ -48,7 +48,7 @@ pub(crate) struct Actor {
     facing: Mat4,
     local: Vec<Instance>,
     all_local_identity: bool,
-    instances: Range<usize>,
+    pub(crate) instances: Range<usize>,
     pub geometry: Range<usize>,
     pub morphs: Range<usize>,
     pub rig: Option<Rig>,
@@ -839,16 +839,15 @@ impl World {
             let g = dst.geometries.len();
             let old_g = src_geom_range.start;
             let geom_count = src_geom_range.len();
-            let cloned_geoms: Vec<_> = dst.geometries[src_geom_range.clone()].to_vec();
-            dst.geometries.extend(cloned_geoms);
+            dst.geometries.extend_from_within(src_geom_range.clone());
 
             if has_gpu_morphs {
                 dst.gpu_morph_targets.resize(g, None);
-                let cloned_gpu_morphs: Vec<_> = src_geom_range
-                    .clone()
-                    .map(|gi| dst.gpu_morph_targets.get(gi).cloned().flatten())
-                    .collect();
-                dst.gpu_morph_targets.extend(cloned_gpu_morphs);
+                dst.gpu_morph_targets.reserve(geom_count);
+                for gi in src_geom_range.clone() {
+                    let item = dst.gpu_morph_targets.get(gi).cloned().flatten();
+                    dst.gpu_morph_targets.push(item);
+                }
             }
             if !dst.geometry_custom_attrs.is_empty()
                 && src_geom_range.clone().any(|gi| {
@@ -858,39 +857,75 @@ impl World {
                 })
             {
                 dst.geometry_custom_attrs.resize_with(g, Vec::new);
-                let cloned_attrs: Vec<_> = src_geom_range
-                    .clone()
-                    .map(|gi| {
-                        dst.geometry_custom_attrs
-                            .get(gi)
-                            .cloned()
-                            .unwrap_or_default()
-                    })
-                    .collect();
-                dst.geometry_custom_attrs.extend(cloned_attrs);
+                dst.geometry_custom_attrs.reserve(geom_count);
+                for gi in src_geom_range.clone() {
+                    let item = dst
+                        .geometry_custom_attrs
+                        .get(gi)
+                        .cloned()
+                        .unwrap_or_default();
+                    dst.geometry_custom_attrs.push(item);
+                }
             }
             let morph_first = dst.morph_targets.len();
-            let cloned_morphs: Vec<_> = dst.morph_targets[src_morph_range]
-                .iter()
-                .cloned()
-                .map(|mut mt| {
-                    mt.geometry = g + (mt.geometry - old_g);
-                    mt
-                })
-                .collect();
-            dst.morph_targets.extend(cloned_morphs);
+            dst.morph_targets.reserve(src_morph_range.len());
+            for mi in src_morph_range {
+                let mut mt = dst.morph_targets[mi].clone();
+                mt.geometry = g + (mt.geometry - old_g);
+                dst.morph_targets.push(mt);
+            }
             let morph_end = dst.morph_targets.len();
 
             let mut rig = src_rig;
+            // Clone materials referenced by VRM expression material_color_binds so cloned actors
+            // have isolated per-actor material state (e.g. Idol 0 blush never mutates Idols 1..3).
+            let mut mat_remap: Vec<(usize, usize)> = Vec::new();
             if let Some(r) = &mut rig {
+                for ex in &mut r.expressions {
+                    for mc in &mut ex.material_color_binds {
+                        let resolved = mc.material.or_else(|| {
+                            let nm = mc.material_name.as_deref()?;
+                            for i in src_instances_range.clone() {
+                                let mi = dst.instances[i].material;
+                                if dst.materials.get(mi).is_some_and(|m| m.name == nm) {
+                                    return Some(mi);
+                                }
+                            }
+                            None
+                        });
+                        if let Some(old_mi) = resolved
+                            && old_mi < dst.materials.len()
+                        {
+                            let new_mi = if let Some(&(_, mapped)) =
+                                mat_remap.iter().find(|&&(o, _)| o == old_mi)
+                            {
+                                mapped
+                            } else {
+                                let nm = dst.materials.len();
+                                let cloned_mat = dst.materials[old_mi].clone();
+                                dst.materials.push(cloned_mat);
+                                mat_remap.push((old_mi, nm));
+                                nm
+                            };
+                            mc.material = Some(new_mi);
+                        }
+                    }
+                }
                 r.rebase_geometries(g - old_g);
             }
             let mut insts = Vec::with_capacity(local.len());
             for (local_i, loc) in local.iter().enumerate() {
                 let tmpl_inst = dst.instances[src_instances_range.start + local_i];
+                let mut mapped_mat = tmpl_inst.material;
+                for &(old_mi, new_mi) in &mat_remap {
+                    if old_mi == tmpl_inst.material {
+                        mapped_mat = new_mi;
+                        break;
+                    }
+                }
                 insts.push(Instance {
                     geometry: g + (tmpl_inst.geometry - old_g),
-                    material: tmpl_inst.material,
+                    material: mapped_mat,
                     transform: base * loc.transform,
                 });
             }
@@ -900,10 +935,11 @@ impl World {
         dst.instances.extend(new_instances);
         if !dst.instance_states.is_empty() {
             dst.instance_states.resize(first, InstanceState::default());
-            let cloned_states: Vec<_> = src_instances_range
-                .map(|idx| dst.instance_state(idx))
-                .collect();
-            dst.instance_states.extend(cloned_states);
+            dst.instance_states.reserve(src_instances_range.len());
+            for idx in src_instances_range {
+                let st = dst.instance_state(idx);
+                dst.instance_states.push(st);
+            }
         }
         let id = self.actors.len();
         self.actors.push(Actor {
@@ -1607,5 +1643,40 @@ mod tests {
         assert_eq!(scene.compressed_texture_for(3), Some(&bc1_b));
         assert_eq!(scene.materials[1].base_map.unwrap().texture, 1);
         assert_eq!(scene.materials[3].base_map.unwrap().texture, 3);
+    }
+
+    #[test]
+    fn clone_actor_isolates_expression_bound_materials() {
+        let (mut s, mut rig) = crate::rigged_glb(&pure_skinned_actor()).unwrap();
+        s.materials[0].name = "FaceMat".to_owned();
+        rig.expressions.push(crate::glb::vrm::VrmExpression {
+            name: "blush".to_owned(),
+            material_color_binds: vec![crate::glb::vrm::VrmMaterialColorBind {
+                material: Some(0),
+                material_name: Some("FaceMat".to_owned()),
+                kind: "color".to_owned(),
+                target_value: [1.0, 0.3, 0.3, 1.0],
+            }],
+            ..crate::glb::vrm::VrmExpression::default()
+        });
+        let mut world = World::default();
+        let a0 = world.add_rigged(s, rig, Mat4::IDENTITY).unwrap();
+        let a1 = world
+            .clone_actor(a0, Mat4::from_translation(Vec3::X))
+            .unwrap();
+        let m0 = world.scene.instances[world.actors[a0].instances.start].material;
+        let m1 = world.scene.instances[world.actors[a1].instances.start].material;
+        assert_ne!(
+            m0, m1,
+            "clone must receive isolated material for expression binds"
+        );
+        let b0 = world.actors[a0].rig.as_ref().unwrap().expressions[0].material_color_binds[0]
+            .material
+            .unwrap();
+        let b1 = world.actors[a1].rig.as_ref().unwrap().expressions[0].material_color_binds[0]
+            .material
+            .unwrap();
+        assert_eq!(b0, m0);
+        assert_eq!(b1, m1);
     }
 }

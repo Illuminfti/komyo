@@ -1213,6 +1213,7 @@ mod tests {
                 filter: SamplerFilter::Nearest,
                 is_hdr_rgbm: false,
                 mipmaps: false,
+                anisotropy: 0,
             },
         );
         scene.push_texture_with_sampler(
@@ -1223,6 +1224,7 @@ mod tests {
                 filter: SamplerFilter::Linear,
                 is_hdr_rgbm: false,
                 mipmaps: false,
+                anisotropy: 0,
             },
         );
         scene.push_texture_with_sampler(pixel_tex([180, 180, 180, 255]), TextureSampler::default());
@@ -1313,6 +1315,7 @@ mod tests {
                 filter: SamplerFilter::Nearest,
                 is_hdr_rgbm: false,
                 mipmaps: false,
+                anisotropy: 0,
             }
         );
         assert_eq!(
@@ -1323,6 +1326,7 @@ mod tests {
                 filter: SamplerFilter::Linear,
                 is_hdr_rgbm: false,
                 mipmaps: false,
+                anisotropy: 0,
             }
         );
         assert_eq!(

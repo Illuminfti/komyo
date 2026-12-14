@@ -128,7 +128,7 @@ export interface UploadTarget {
   setInstanceState?(index: number, jsonOrVisible: string | boolean, layerMask?: number, renderOrder?: number | null): void;
   setRawShader?(slot: number, json: string): void;
   setRawShaderUniforms?(slot: number, json: string): void;
-  uploadTexture3D?(width: number, height: number, depth: number, format: Texture3DFormat, data: Uint8Array): number;
+  uploadTexture3D?(width: number, height: number, depth: number, format: Texture3DFormat, data: Uint8Array, samplerJson?: string): number;
   setGeometryCustomAttr?(geomIndex: number, slot: number, name: string, data: Float32Array): void;
   updateGeometryVertices?(geomId: number, vertices: Float32Array, vertexOffset: number): void;
   mutateScene?(opsJson: string): string;
@@ -179,3 +179,66 @@ export interface SourceCamera {
  * When a viewer exposing setActiveLayerMask is provided, forwards camera.layers.mask. */
 export function cameraView(camera: SourceCamera, target?: Float32Array, viewer?: UploadTarget): Float32Array;
 export function cameraView(camera: SourceCamera, viewer: UploadTarget): Float32Array;
+
+export interface TranslatedShader {
+  glsl_vs: string;
+  glsl_fs: string;
+  customAttrs: string[];
+  supportsSkinning: boolean;
+  supportsMorph: boolean;
+  translated: boolean;
+}
+
+export interface TranslateShaderOptions {
+  defines?: Record<string, string | number | boolean | null | undefined>;
+  customAttrs?: string[];
+  instanceColorSlot?: number | null;
+  supportsSkinning?: boolean;
+  supportsMorph?: boolean;
+  needsShadow?: boolean;
+  needsIbl?: boolean;
+}
+
+/** Translate Three.js GLSL 1.00 / `#include <...>` shader sources into Komyo GLSL ES 3.00. */
+export function translateThreeShaderToKomyo(
+  vsSrc: string,
+  fsSrc: string,
+  opts?: TranslateShaderOptions,
+): TranslatedShader;
+
+/** Drop-in Three.js WebGLRenderer facade backed by a live Komyo Viewer. */
+export class KomyoWebGLRenderer {
+  readonly viewer: UploadTarget;
+  domElement: HTMLCanvasElement | null;
+  autoClear: boolean;
+  outputColorSpace: string;
+  toneMapping: number;
+  toneMappingExposure: number;
+  shadowMap: { enabled: boolean; autoUpdate: boolean; needsUpdate: boolean; type: number };
+  capabilities: {
+    isWebGL2: boolean;
+    maxTextures: number;
+    maxAnisotropy: number;
+    getMaxAnisotropy(): number;
+  };
+  info: {
+    render: { frame: number; calls: number; triangles: number; points: number; lines: number };
+    memory: { geometries: number; textures: number };
+    programs: Array<Record<string, unknown>>;
+  };
+  constructor(viewer: UploadTarget, options?: { canvas?: HTMLCanvasElement; pixelRatio?: number; width?: number; height?: number });
+  getPixelRatio(): number;
+  setPixelRatio(value: number): void;
+  getSize(target?: { x: number; y: number }): { x: number; y: number };
+  getDrawingBufferSize(target?: { x: number; y: number }): { x: number; y: number };
+  setSize(width: number, height: number, updateStyle?: boolean): void;
+  setClearColor(color: number | { r?: number; g?: number; b?: number }, alpha?: number): void;
+  getRenderTarget(): unknown;
+  setRenderTarget(renderTarget: unknown): void;
+  clear(): void;
+  compile(scene: SceneRoot, camera: SourceCamera): void;
+  compileAsync(scene: SceneRoot, camera: SourceCamera): Promise<SceneRoot>;
+  render(scene: SceneRoot, camera: SourceCamera): void;
+  readRenderTargetPixels(renderTarget: unknown, x: number, y: number, width: number, height: number, buffer: ArrayLike<number> & { [index: number]: number }): void;
+  dispose(): void;
+}

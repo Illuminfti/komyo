@@ -940,13 +940,13 @@ impl Texture3DGpu {
     }
 
     pub fn dummy(d: &Device, q: &Queue) -> Self {
-        let tex = Texture3D {
-            width: 1,
-            height: 1,
-            depth: 1,
-            format: Texture3DFormat::Rgba8Unorm,
-            data: vec![255, 255, 255, 255],
-        };
+        let tex = Texture3D::new(
+            1,
+            1,
+            1,
+            Texture3DFormat::Rgba8Unorm,
+            vec![255, 255, 255, 255],
+        );
         Self::new(d, q, &tex)
     }
 }

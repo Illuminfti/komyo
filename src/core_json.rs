@@ -56,21 +56,32 @@ pub(crate) fn parse_sampler_filter(v: &JsonVal) -> Result<SamplerFilter> {
 #[inline(never)]
 pub(crate) fn parse_texture_sampler_val(v: &JsonVal) -> Result<TextureSampler> {
     v.reject_unknown(
-        &["wrap_u", "wrap_v", "filter", "is_hdr_rgbm", "mipmaps"],
+        &[
+            "wrap_u",
+            "wrap_v",
+            "filter",
+            "is_hdr_rgbm",
+            "mipmaps",
+            "anisotropy",
+        ],
         "TextureSampler",
     )?;
     let mut s = TextureSampler::default();
-    if let Some(x) = v.get("wrap_u").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("wrap_u") {
         s.wrap_u = parse_sampler_wrap(x)?;
     }
-    if let Some(x) = v.get("wrap_v").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("wrap_v") {
         s.wrap_v = parse_sampler_wrap(x)?;
     }
-    if let Some(x) = v.get("filter").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("filter") {
         s.filter = parse_sampler_filter(x)?;
     }
     v.set_bool("is_hdr_rgbm", &mut s.is_hdr_rgbm)?;
     v.set_bool("mipmaps", &mut s.mipmaps)?;
+    if let Some(x) = v.opt("anisotropy") {
+        let a = x.req_u32("TextureSampler.anisotropy")?;
+        s.anisotropy = u8::try_from(a.min(16)).unwrap_or(16);
+    }
     Ok(s)
 }
 
@@ -138,22 +149,22 @@ fn parse_custom_blend(v: &JsonVal) -> Result<CustomBlend> {
         "CustomBlend",
     )?;
     let mut b = CustomBlend::default();
-    if let Some(x) = v.get("src_rgb").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("src_rgb") {
         b.src_rgb = parse_blend_factor(x)?;
     }
-    if let Some(x) = v.get("dst_rgb").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("dst_rgb") {
         b.dst_rgb = parse_blend_factor(x)?;
     }
-    if let Some(x) = v.get("op_rgb").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("op_rgb") {
         b.op_rgb = parse_blend_op(x)?;
     }
-    if let Some(x) = v.get("src_alpha").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("src_alpha") {
         b.src_alpha = parse_blend_factor(x)?;
     }
-    if let Some(x) = v.get("dst_alpha").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("dst_alpha") {
         b.dst_alpha = parse_blend_factor(x)?;
     }
-    if let Some(x) = v.get("op_alpha").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("op_alpha") {
         b.op_alpha = parse_blend_op(x)?;
     }
     Ok(b)
@@ -233,19 +244,19 @@ pub(crate) fn parse_stencil_state(v: &JsonVal) -> Result<StencilState> {
         "StencilState",
     )?;
     let mut s = StencilState::default();
-    if let Some(x) = v.get("func").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("func") {
         s.func = parse_stencil_func(x)?;
     }
     v.set_i32("reference", &mut s.reference)?;
     v.set_u32("read_mask", &mut s.read_mask)?;
     v.set_u32("write_mask", &mut s.write_mask)?;
-    if let Some(x) = v.get("fail_op").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("fail_op") {
         s.fail_op = parse_stencil_op(x)?;
     }
-    if let Some(x) = v.get("zfail_op").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("zfail_op") {
         s.zfail_op = parse_stencil_op(x)?;
     }
-    if let Some(x) = v.get("zpass_op").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("zpass_op") {
         s.zpass_op = parse_stencil_op(x)?;
     }
     Ok(s)
@@ -282,18 +293,10 @@ fn parse_mtoon_params(v: &JsonVal) -> Result<MToonParams> {
     v.set_f32s("outline_color", &mut m.outline_color)?;
     v.set_f32("outline_lighting_mix", &mut m.outline_lighting_mix)?;
     if let Some(x) = v.get("shade_multiply_texture") {
-        m.shade_multiply_texture = if x.is_null() {
-            None
-        } else {
-            Some(parse_texture_ref_val(x)?)
-        };
+        m.shade_multiply_texture = opt_tex_ref(x)?;
     }
     if let Some(x) = v.get("matcap_texture") {
-        m.matcap_texture = if x.is_null() {
-            None
-        } else {
-            Some(parse_texture_ref_val(x)?)
-        };
+        m.matcap_texture = opt_tex_ref(x)?;
     }
     Ok(m)
 }
@@ -381,6 +384,7 @@ pub(crate) fn patch_material_val(m: &mut Material, v: &JsonVal, deny_unknown: bo
             "unlit" => Some(&mut m.unlit),
             "depth_test" => Some(&mut m.depth_test),
             "color_write" => Some(&mut m.color_write),
+            "alpha_to_coverage" => Some(&mut m.alpha_to_coverage),
             _ => None,
         } {
             *dst = val.req_bool(ks)?;
@@ -714,7 +718,7 @@ pub(crate) fn parse_texture_binding_val(v: &JsonVal) -> Result<TextureBindingSou
                 .or_else(|| v.get("index"))
                 .context("render_target_attachment missing target")?
                 .req_usize("target")?;
-            let attachment = v.get("attachment").and_then(JsonVal::as_usize).unwrap_or(0);
+            let attachment = v.u_or0("attachment");
             Ok(TextureBindingSource::RenderTargetAttachment { target, attachment })
         }
         "render_target_depth" => Ok(TextureBindingSource::RenderTargetDepth(req_idx("index")?)),
@@ -783,16 +787,16 @@ pub(crate) fn parse_raw_shader_desc(json: &str) -> Result<RawShaderDesc> {
     v.set_str("glsl_fs", &mut d.glsl_fs)?;
     v.set_opt_str("wgsl", &mut d.wgsl)?;
     v.set_opt_str("base_material", &mut d.base_material)?;
-    if let Some(x) = v.get("hooks").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("hooks") {
         d.hooks = Some(parse_shader_hooks_val(x)?);
     }
-    if let Some(x) = v.get("uniforms").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("uniforms") {
         d.uniforms = parse_uniforms_map_val(x)?;
     }
-    if let Some(x) = v.get("textures").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("textures") {
         d.textures = parse_textures_map_val(x)?;
     }
-    if let Some(x) = v.get("custom_attrs").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("custom_attrs") {
         d.custom_attrs = x.req_vec_string("custom_attrs")?;
     }
     v.set_bool("supports_skinning", &mut d.supports_skinning)?;
@@ -822,6 +826,27 @@ fn parse_front_face(v: &JsonVal) -> Result<FrontFace> {
 }
 
 #[inline(never)]
+fn set_opt_stencil(v: &JsonVal, dst: &mut Option<StencilState>) -> Result<()> {
+    if let Some(x) = v.get("stencil") {
+        *dst = if x.is_null() {
+            None
+        } else {
+            Some(parse_stencil_state(x)?)
+        };
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn parse_graph_cmds(v: &JsonVal) -> Result<Vec<RenderGraphCommand>> {
+    let mut commands = Vec::new();
+    for c in v.field("commands")?.req_arr("commands")? {
+        commands.push(parse_render_graph_cmd_val(c)?);
+    }
+    Ok(commands)
+}
+
+#[inline(never)]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn parse_render_graph_cmd_val(v: &JsonVal) -> Result<RenderGraphCommand> {
     let _ = v.req_obj("RenderGraphCommand")?;
@@ -831,14 +856,14 @@ pub(crate) fn parse_render_graph_cmd_val(v: &JsonVal) -> Result<RenderGraphComma
             let mut d = RenderTargetDesc::default();
             v.set_u32("width", &mut d.width)?;
             v.set_u32("height", &mut d.height)?;
-            if let Some(x) = v.get("format").filter(|x| !x.is_null()) {
+            if let Some(x) = v.opt("format") {
                 d.format = parse_rt_format(x)?;
             }
             v.set_bool("depth", &mut d.depth)?;
             v.set_u32("samples", &mut d.samples)?;
             v.set_bool("stencil", &mut d.stencil)?;
             v.set_bool("mipmaps", &mut d.mipmaps)?;
-            if let Some(x) = v.get("color_attachments").filter(|x| !x.is_null()) {
+            if let Some(x) = v.opt("color_attachments") {
                 let mut fmts = Vec::new();
                 for f in x.req_arr("color_attachments")? {
                     fmts.push(parse_rt_format(f)?);
@@ -846,7 +871,7 @@ pub(crate) fn parse_render_graph_cmd_val(v: &JsonVal) -> Result<RenderGraphComma
                 d.color_attachments = fmts;
             }
             v.set_bool("auto_resize", &mut d.auto_resize)?;
-            if let Some(x) = v.get("scale_percent").filter(|x| !x.is_null()) {
+            if let Some(x) = v.opt("scale_percent") {
                 let sp = x.req_u32("scale_percent")?;
                 d.scale_percent = u16::try_from(sp).context("scale_percent overflow")?;
             }
@@ -867,13 +892,7 @@ pub(crate) fn parse_render_graph_cmd_val(v: &JsonVal) -> Result<RenderGraphComma
             v.set_opt_f32("clear_depth", &mut d.clear_depth)?;
             v.set_opt_i32("clear_stencil", &mut d.clear_stencil)?;
             v.set_opt_bool("color_write", &mut d.color_write)?;
-            if let Some(x) = v.get("stencil") {
-                d.stencil = if x.is_null() {
-                    None
-                } else {
-                    Some(parse_stencil_state(x)?)
-                };
-            }
+            set_opt_stencil(v, &mut d.stencil)?;
             v.opt_u32_arr4("viewport", &mut d.viewport)?;
             v.opt_u32_arr4("scissor", &mut d.scissor)?;
             v.set_opt_u32("layer_mask", &mut d.layer_mask)?;
@@ -907,23 +926,17 @@ pub(crate) fn parse_render_graph_cmd_val(v: &JsonVal) -> Result<RenderGraphComma
             v.set_opt_usize("target", &mut d.target)?;
             d.shader_slot = v.f_usize("shader_slot")?;
             v.opt_f32_arr("clear_color", &mut d.clear_color)?;
-            if let Some(x) = v.get("blend_mode").filter(|x| !x.is_null()) {
+            if let Some(x) = v.opt("blend_mode") {
                 d.blend_mode = parse_blend_mode(x)?;
             }
             v.set_opt_bool("color_write", &mut d.color_write)?;
-            if let Some(x) = v.get("stencil") {
-                d.stencil = if x.is_null() {
-                    None
-                } else {
-                    Some(parse_stencil_state(x)?)
-                };
-            }
+            set_opt_stencil(v, &mut d.stencil)?;
             v.opt_u32_arr4("viewport", &mut d.viewport)?;
             v.opt_u32_arr4("scissor", &mut d.scissor)?;
-            if let Some(x) = v.get("textures").filter(|x| !x.is_null()) {
+            if let Some(x) = v.opt("textures") {
                 d.textures = parse_textures_map_val(x)?;
             }
-            if let Some(x) = v.get("uniforms").filter(|x| !x.is_null()) {
+            if let Some(x) = v.opt("uniforms") {
                 d.uniforms = parse_uniforms_map_val(x)?;
             }
             Ok(RenderGraphCommand::BlitPostPass(Box::new(d)))
@@ -944,27 +957,19 @@ pub(crate) fn parse_render_graph_cmd_val(v: &JsonVal) -> Result<RenderGraphComma
             Ok(RenderGraphCommand::ReadPixels {
                 target,
                 attachment,
-                x: v.get("x").and_then(JsonVal::as_u32).unwrap_or(0),
-                y: v.get("y").and_then(JsonVal::as_u32).unwrap_or(0),
+                x: v.u32_or0("x"),
+                y: v.u32_or0("y"),
                 width: v.f_u32("width")?,
                 height: v.f_u32("height")?,
             })
         }
-        "execute" => {
-            let mut commands = Vec::new();
-            for c in v.field("commands")?.req_arr("commands")? {
-                commands.push(parse_render_graph_cmd_val(c)?);
-            }
-            Ok(RenderGraphCommand::Execute { commands })
-        }
-        "define_graph" => {
-            let id = v.f_usize("id")?;
-            let mut commands = Vec::new();
-            for c in v.field("commands")?.req_arr("commands")? {
-                commands.push(parse_render_graph_cmd_val(c)?);
-            }
-            Ok(RenderGraphCommand::DefineGraph { id, commands })
-        }
+        "execute" => Ok(RenderGraphCommand::Execute {
+            commands: parse_graph_cmds(v)?,
+        }),
+        "define_graph" => Ok(RenderGraphCommand::DefineGraph {
+            id: v.f_usize("id")?,
+            commands: parse_graph_cmds(v)?,
+        }),
         "run_graph" => {
             let mut seconds = None;
             let mut view = None;
@@ -999,7 +1004,7 @@ fn parse_custom_vertex_attr_val(v: &JsonVal) -> Result<CustomVertexAttr> {
     for item in arr {
         data.push(item.req_f32_arr("CustomVertexAttr.data item")?);
     }
-    let divisor = v.get("divisor").and_then(JsonVal::as_u32).unwrap_or(0);
+    let divisor = v.u32_or0("divisor");
     Ok(CustomVertexAttr {
         name,
         data,
@@ -1031,11 +1036,7 @@ pub(crate) fn parse_scene_mutations(json: &str) -> Result<Vec<SceneMutation>> {
                     geometry: v.f_usize("geometry")?,
                     material: v.f_usize("material")?,
                     transform: tf.unwrap_or_else(|| Mat4::IDENTITY.to_cols_array()),
-                    state: v
-                        .get("state")
-                        .filter(|x| !x.is_null())
-                        .map(parse_instance_state_val)
-                        .transpose()?,
+                    state: v.opt("state").map(parse_instance_state_val).transpose()?,
                 }
             }
             "remove_instance" => SceneMutation::RemoveInstance {
@@ -1065,27 +1066,23 @@ pub(crate) fn parse_scene_mutations(json: &str) -> Result<Vec<SceneMutation>> {
             },
             "set_geometry_draw_range" => SceneMutation::SetGeometryDrawRange {
                 geometry: v.f_usize("geometry")?,
-                start: v.get("start").and_then(JsonVal::as_usize).unwrap_or(0),
+                start: v.u_or0("start"),
                 count: v.f_usize("count")?,
             },
             "update_geometry_indices" => SceneMutation::UpdateGeometryIndices {
                 geometry: v.f_usize("geometry")?,
-                offset: v.get("offset").and_then(JsonVal::as_usize).unwrap_or(0),
+                offset: v.u_or0("offset"),
                 indices: v.field("indices")?.req_vec_u32("indices")?,
             },
             "update_geometry_pos_normal" => SceneMutation::UpdateGeometryPosNormal {
                 geometry: v.f_usize("geometry")?,
-                vertex_offset: v
-                    .get("vertex_offset")
-                    .and_then(JsonVal::as_usize)
-                    .unwrap_or(0),
+                vertex_offset: v.u_or0("vertex_offset"),
                 data: v.field("data")?.req_vec_f32("data")?,
             },
             "query_bone_worlds" => SceneMutation::QueryBoneWorlds {
                 actor_id: v.f_usize("actor_id")?,
                 nodes: v
-                    .get("nodes")
-                    .filter(|x| !x.is_null())
+                    .opt("nodes")
                     .map(|x| x.req_vec_usize("nodes"))
                     .transpose()?
                     .unwrap_or_default(),
@@ -1095,9 +1092,8 @@ pub(crate) fn parse_scene_mutations(json: &str) -> Result<Vec<SceneMutation>> {
                 actor_id: v.f_usize("actor_id")?,
                 node: v.f_usize("node")?,
                 offset: v
-                    .get("bone_offset")
-                    .or_else(|| v.get("transform"))
-                    .filter(|x| !x.is_null())
+                    .opt("bone_offset")
+                    .or_else(|| v.opt("transform"))
                     .map(|x| x.req_f32_arr("bone_offset"))
                     .transpose()?,
             },
@@ -1131,15 +1127,15 @@ pub(crate) fn parse_sidecar_skin_spec(json: &str) -> Result<SidecarSkinSpec> {
     v.set_usize("material", &mut s.material)?;
     v.set_opt_usize("actor_id", &mut s.actor_id)?;
     v.set_opt_usize("skin_id", &mut s.skin_id)?;
-    if let Some(x) = v.get("joint_nodes").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("joint_nodes") {
         s.joint_nodes = x.req_vec_usize("joint_nodes")?;
     }
-    if let Some(x) = v.get("inverse_bind_matrices").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("inverse_bind_matrices") {
         s.inverse_bind_matrices = x.req_vec_f32("inverse_bind_matrices")?;
     }
     v.set_opt_usize("joint_count", &mut s.joint_count)?;
     v.opt_f32_arr("transform", &mut s.transform)?;
-    if let Some(x) = v.get("state").filter(|x| !x.is_null()) {
+    if let Some(x) = v.opt("state") {
         s.state = Some(parse_instance_state_val(x)?);
     }
     Ok(s)
@@ -1154,32 +1150,16 @@ pub(crate) fn write_mutation_receipt(r: &MutationReceipt) -> String {
     let mut w = JsonOut::new();
     w.begin_obj();
     w.key("geometry_ids");
-    w.begin_arr();
-    for &id in &r.geometry_ids {
-        w.usize_val(id);
-    }
-    w.end_arr();
+    w.usize_arr(&r.geometry_ids);
     w.key("material_ids");
-    w.begin_arr();
-    for &id in &r.material_ids {
-        w.usize_val(id);
-    }
-    w.end_arr();
+    w.usize_arr(&r.material_ids);
     w.key("instance_ids");
-    w.begin_arr();
-    for &id in &r.instance_ids {
-        w.usize_val(id);
-    }
-    w.end_arr();
+    w.usize_arr(&r.instance_ids);
     if !r.bone_worlds.is_empty() {
         w.key("bone_worlds");
         w.begin_arr();
         for mat in &r.bone_worlds {
-            w.begin_arr();
-            for &f in mat {
-                w.f32_val(f);
-            }
-            w.end_arr();
+            w.f32_arr(mat);
         }
         w.end_arr();
     }
@@ -1190,10 +1170,8 @@ pub(crate) fn write_mutation_receipt(r: &MutationReceipt) -> String {
 pub(crate) fn write_sidecar_receipt(r: &SidecarSkinReceipt) -> String {
     let mut w = JsonOut::new();
     w.begin_obj();
-    w.key("geometry_id");
-    w.usize_val(r.geometry_id);
-    w.key("instance_id");
-    w.usize_val(r.instance_id);
+    w.kv_usize("geometry_id", r.geometry_id);
+    w.kv_usize("instance_id", r.instance_id);
     w.key("skin_id");
     match r.skin_id {
         Some(id) => w.usize_val(id),
@@ -1207,13 +1185,8 @@ pub(crate) fn write_render_graph_receipt(r: &RenderGraphReceipt) -> String {
     let mut w = JsonOut::new();
     w.begin_obj();
     w.key("created_targets");
-    w.begin_arr();
-    for &id in &r.created_targets {
-        w.usize_val(id);
-    }
-    w.end_arr();
-    w.key("passes_executed");
-    w.usize_val(r.passes_executed);
+    w.usize_arr(&r.created_targets);
+    w.kv_usize("passes_executed", r.passes_executed);
     if !r.read_pixels.is_empty() {
         w.key("read_pixels");
         w.begin_arr();
@@ -1320,36 +1293,24 @@ pub(crate) fn write_core_stats(
 ) -> String {
     let mut w = JsonOut::new();
     w.begin_obj();
-    w.key("backend");
-    w.str_val(backend);
-    w.key("paletteBytes");
-    w.usize_val(palette_bytes);
-    w.key("instances");
-    w.usize_val(instances);
-    w.key("geometries");
-    w.usize_val(geometries);
-    w.key("triangles");
-    w.usize_val(triangles);
-    w.key("materials");
-    w.usize_val(materials);
-    w.key("draws");
-    w.usize_val(draws);
+    w.kv_str("backend", backend);
+    w.kv_usize("paletteBytes", palette_bytes);
+    w.kv_usize("instances", instances);
+    w.kv_usize("geometries", geometries);
+    w.kv_usize("triangles", triangles);
+    w.kv_usize("materials", materials);
+    w.kv_usize("draws", draws);
     w.key("warnings");
-    w.begin_arr();
-    for warn in warnings {
-        w.str_val(warn);
-    }
-    w.end_arr();
+    w.str_arr(warnings);
     w.end_obj();
     w.finish()
 }
 
-fn write_range_map(w: &mut JsonOut, m: VrmLookAtRangeMap) {
+fn write_range_map(w: &mut JsonOut, k: &str, m: VrmLookAtRangeMap) {
+    w.key(k);
     w.begin_obj();
-    w.key("input_max_value");
-    w.f32_val(m.input_max_value);
-    w.key("output_scale");
-    w.f32_val(m.output_scale);
+    w.kv_f32("input_max_value", m.input_max_value);
+    w.kv_f32("output_scale", m.output_scale);
     w.end_obj();
 }
 
@@ -1367,57 +1328,32 @@ pub(crate) fn write_core_rig_info(
     let mut w = JsonOut::new();
     w.begin_obj();
     w.key("names");
-    w.begin_arr();
-    for nm in names {
-        w.str_val(nm);
-    }
-    w.end_arr();
+    w.str_arr(names);
     w.key("rotations");
-    w.begin_arr();
-    for &r in rotations {
-        w.f32_val(r);
-    }
-    w.end_arr();
+    w.f32_arr(rotations);
     w.key("humanoid");
     w.begin_obj();
     for (k, &v) in humanoid {
-        w.key(k);
-        w.usize_val(v);
+        w.kv_usize(k, v);
     }
     w.end_obj();
     w.key("expressions");
     w.begin_arr();
     for e in expressions {
         w.begin_obj();
-        w.key("name");
-        w.str_val(&e.name);
-        if let Some(p) = &e.preset {
-            w.key("preset");
-            w.str_val(p);
-        }
-        w.key("is_binary");
-        w.bool_val(e.is_binary);
+        w.kv_str("name", &e.name);
+        w.kv_opt_str("preset", e.preset.as_deref());
+        w.kv_bool("is_binary", e.is_binary);
         if !e.binds.is_empty() {
             w.key("binds");
             w.begin_arr();
             for b in &e.binds {
                 w.begin_obj();
-                if let Some(n) = b.node {
-                    w.key("node");
-                    w.usize_val(n);
-                }
-                if let Some(m) = b.mesh {
-                    w.key("mesh");
-                    w.usize_val(m);
-                }
-                if let Some(g) = b.geometry {
-                    w.key("geometry");
-                    w.usize_val(g);
-                }
-                w.key("index");
-                w.usize_val(b.index);
-                w.key("weight");
-                w.f32_val(b.weight);
+                w.kv_opt_usize("node", b.node);
+                w.kv_opt_usize("mesh", b.mesh);
+                w.kv_opt_usize("geometry", b.geometry);
+                w.kv_usize("index", b.index);
+                w.kv_f32("weight", b.weight);
                 w.end_obj();
             }
             w.end_arr();
@@ -1427,38 +1363,18 @@ pub(crate) fn write_core_rig_info(
             w.begin_arr();
             for mc in &e.material_color_binds {
                 w.begin_obj();
-                if let Some(mi) = mc.material {
-                    w.key("material");
-                    w.usize_val(mi);
-                }
-                if let Some(mn) = &mc.material_name {
-                    w.key("material_name");
-                    w.str_val(mn);
-                }
-                w.key("kind");
-                w.str_val(&mc.kind);
+                w.kv_opt_usize("material", mc.material);
+                w.kv_opt_str("material_name", mc.material_name.as_deref());
+                w.kv_str("kind", &mc.kind);
                 w.key("target_value");
-                w.begin_arr();
-                for &c in &mc.target_value {
-                    w.f32_val(c);
-                }
-                w.end_arr();
+                w.f32_arr(&mc.target_value);
                 w.end_obj();
             }
             w.end_arr();
         }
-        if let Some(ob) = &e.override_blink {
-            w.key("override_blink");
-            w.str_val(ob);
-        }
-        if let Some(ol) = &e.override_look_at {
-            w.key("override_look_at");
-            w.str_val(ol);
-        }
-        if let Some(om) = &e.override_mouth {
-            w.key("override_mouth");
-            w.str_val(om);
-        }
+        w.kv_opt_str("override_blink", e.override_blink.as_deref());
+        w.kv_opt_str("override_look_at", e.override_look_at.as_deref());
+        w.kv_opt_str("override_mouth", e.override_mouth.as_deref());
         w.end_obj();
     }
     w.end_arr();
@@ -1467,48 +1383,28 @@ pub(crate) fn write_core_rig_info(
         None => w.null_val(),
         Some(la) => {
             w.begin_obj();
-            w.key("kind");
-            w.str_val(&la.kind);
+            w.kv_str("kind", &la.kind);
             w.key("offset_from_head");
-            w.begin_arr();
-            for &c in &la.offset_from_head {
-                w.f32_val(c);
-            }
-            w.end_arr();
-            if let Some(b) = la.first_person_bone {
-                w.key("first_person_bone");
-                w.usize_val(b);
-            }
-            w.key("horizontal_inner");
-            write_range_map(&mut w, la.horizontal_inner);
-            w.key("horizontal_outer");
-            write_range_map(&mut w, la.horizontal_outer);
-            w.key("vertical_down");
-            write_range_map(&mut w, la.vertical_down);
-            w.key("vertical_up");
-            write_range_map(&mut w, la.vertical_up);
+            w.f32_arr(&la.offset_from_head);
+            w.kv_opt_usize("first_person_bone", la.first_person_bone);
+            write_range_map(&mut w, "horizontal_inner", la.horizontal_inner);
+            write_range_map(&mut w, "horizontal_outer", la.horizontal_outer);
+            write_range_map(&mut w, "vertical_down", la.vertical_down);
+            write_range_map(&mut w, "vertical_up", la.vertical_up);
             w.end_obj();
         }
     }
     w.key("morph_target_names");
     w.begin_obj();
     for (g, list) in morph_target_names {
-        w.key(&g.to_string());
-        w.begin_arr();
-        for nm in list {
-            w.str_val(nm);
-        }
-        w.end_arr();
+        w.usize_key(*g);
+        w.str_arr(list);
     }
     w.end_obj();
     w.key("bone_worlds");
     w.begin_arr();
     for mat in bone_worlds {
-        w.begin_arr();
-        for &f in mat {
-            w.f32_val(f);
-        }
-        w.end_arr();
+        w.f32_arr(mat);
     }
     w.end_arr();
     w.end_obj();
@@ -1557,8 +1453,23 @@ mod tests {
             }),
             ..Material::default()
         };
-        let mat_json = serde_json::to_string(&mat).unwrap();
-        assert_eq!(parse_material_val(&parse(&mat_json).unwrap()).unwrap(), mat);
+        let mut mat_a2c = mat.clone();
+        mat_a2c.alpha_to_coverage = true;
+        let mat_json = serde_json::to_string(&mat_a2c).unwrap();
+        assert_eq!(
+            parse_material_val(&parse(&mat_json).unwrap()).unwrap(),
+            mat_a2c
+        );
+        let samp = TextureSampler {
+            wrap_u: SamplerWrap::Repeat,
+            wrap_v: SamplerWrap::MirroredRepeat,
+            filter: SamplerFilter::Linear,
+            mipmaps: true,
+            anisotropy: 16,
+            ..TextureSampler::default()
+        };
+        let samp_json = serde_json::to_string(&samp).unwrap();
+        assert_eq!(parse_texture_sampler(&samp_json).unwrap(), samp);
 
         let env = EnvironmentConfig {
             lights: vec![SceneLight::point(

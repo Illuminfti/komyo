@@ -822,6 +822,7 @@ impl Importer<'_> {
             filter,
             is_hdr_rgbm: false,
             mipmaps,
+            anisotropy: 0,
         })
     }
 

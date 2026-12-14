@@ -432,6 +432,7 @@ impl JsonVal {
         }
     }
 
+    #[inline(never)]
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn as_f32(&self) -> Option<f32> {
@@ -439,6 +440,7 @@ impl JsonVal {
         f.is_finite().then_some(f)
     }
 
+    #[inline(never)]
     #[must_use]
     #[allow(
         clippy::cast_possible_truncation,
@@ -453,6 +455,7 @@ impl JsonVal {
         Some(n as usize)
     }
 
+    #[inline(never)]
     #[must_use]
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn as_u32(&self) -> Option<u32> {
@@ -463,6 +466,7 @@ impl JsonVal {
         Some(n as u32)
     }
 
+    #[inline(never)]
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn as_i32(&self) -> Option<i32> {
@@ -474,6 +478,7 @@ impl JsonVal {
         Some(n as i32)
     }
 
+    #[inline(never)]
     #[must_use]
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     pub fn as_i64(&self) -> Option<i64> {
@@ -539,6 +544,25 @@ impl JsonVal {
     pub fn get(&self, key: &str) -> Option<&JsonVal> {
         let entries = self.as_obj()?;
         entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    /// Look up `key` returning `None` for missing or explicit `null` values.
+    #[inline(never)]
+    #[must_use]
+    pub fn opt(&self, key: &str) -> Option<&JsonVal> {
+        self.get(key).filter(|x| !x.is_null())
+    }
+
+    #[inline(never)]
+    #[must_use]
+    pub fn u_or0(&self, key: &str) -> usize {
+        self.get(key).and_then(JsonVal::as_usize).unwrap_or(0)
+    }
+
+    #[inline(never)]
+    #[must_use]
+    pub fn u32_or0(&self, key: &str) -> u32 {
+        self.get(key).and_then(JsonVal::as_u32).unwrap_or(0)
     }
 
     #[inline(never)]
@@ -763,15 +787,24 @@ impl JsonVal {
     }
 
     #[inline(never)]
+    fn fill_opt_f32_arr(&self, key: &str, out: &mut [f32]) -> Result<Option<bool>> {
+        let Some(x) = self.get(key) else {
+            return Ok(None);
+        };
+        if x.is_null() {
+            return Ok(Some(false));
+        }
+        x.fill_f32_arr(out, key)?;
+        Ok(Some(true))
+    }
+
+    #[inline]
     pub fn opt_f32_arr<const N: usize>(&self, key: &str, dst: &mut Option<[f32; N]>) -> Result<()> {
-        if let Some(x) = self.get(key) {
-            *dst = if x.is_null() {
-                None
-            } else {
-                let mut arr = [0.0_f32; N];
-                x.fill_f32_arr(&mut arr, key)?;
-                Some(arr)
-            };
+        let mut arr = [0.0_f32; N];
+        match self.fill_opt_f32_arr(key, &mut arr)? {
+            Some(true) => *dst = Some(arr),
+            Some(false) => *dst = None,
+            None => {}
         }
         Ok(())
     }
@@ -906,6 +939,16 @@ impl JsonOut {
         }
     }
 
+    pub fn usize_key(&mut self, n: usize) {
+        self.before_item();
+        self.buf.push('"');
+        write_u64(&mut self.buf, n as u64);
+        self.buf.push_str("\":");
+        if let Some(flag) = self.need_comma.last_mut() {
+            *flag = false;
+        }
+    }
+
     pub fn null_val(&mut self) {
         self.before_item();
         self.buf.push_str("null");
@@ -939,6 +982,71 @@ impl JsonOut {
     pub fn str_val(&mut self, s: &str) {
         self.before_item();
         write_escaped_str(&mut self.buf, s);
+    }
+
+    #[inline(never)]
+    pub fn kv_str(&mut self, k: &str, s: &str) {
+        self.key(k);
+        self.str_val(s);
+    }
+
+    #[inline(never)]
+    pub fn kv_usize(&mut self, k: &str, n: usize) {
+        self.key(k);
+        self.usize_val(n);
+    }
+
+    #[inline(never)]
+    pub fn kv_f32(&mut self, k: &str, v: f32) {
+        self.key(k);
+        self.f32_val(v);
+    }
+
+    #[inline(never)]
+    pub fn kv_bool(&mut self, k: &str, b: bool) {
+        self.key(k);
+        self.bool_val(b);
+    }
+
+    #[inline(never)]
+    pub fn kv_opt_str(&mut self, k: &str, s: Option<&str>) {
+        if let Some(val) = s {
+            self.kv_str(k, val);
+        }
+    }
+
+    #[inline(never)]
+    pub fn kv_opt_usize(&mut self, k: &str, n: Option<usize>) {
+        if let Some(val) = n {
+            self.kv_usize(k, val);
+        }
+    }
+
+    #[inline(never)]
+    pub fn usize_arr(&mut self, items: &[usize]) {
+        self.begin_arr();
+        for &n in items {
+            self.usize_val(n);
+        }
+        self.end_arr();
+    }
+
+    #[inline(never)]
+    pub fn f32_arr(&mut self, items: &[f32]) {
+        self.begin_arr();
+        for &v in items {
+            self.f32_val(v);
+        }
+        self.end_arr();
+    }
+
+    #[inline(never)]
+    pub fn str_arr(&mut self, items: &[String]) {
+        self.begin_arr();
+        for s in items {
+            self.str_val(s);
+        }
+        self.end_arr();
     }
 
     #[must_use]

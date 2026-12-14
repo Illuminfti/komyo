@@ -7507,31 +7507,31 @@ mod tests {
 
         // 1. Push 3D textures across all 3 formats (Rgba8Unorm, Rgba16Float, Rg32Float).
         let t3d_u8 = r
-            .push_texture_3d(Texture3D {
-                width: 2,
-                height: 2,
-                depth: 2,
-                format: Texture3DFormat::Rgba8Unorm,
-                data: vec![128; 2 * 2 * 2 * 4],
-            })
+            .push_texture_3d(Texture3D::new(
+                2,
+                2,
+                2,
+                Texture3DFormat::Rgba8Unorm,
+                vec![128; 2 * 2 * 2 * 4],
+            ))
             .expect("push Rgba8Unorm 3D");
         let t3d_f16 = r
-            .push_texture_3d(Texture3D {
-                width: 2,
-                height: 2,
-                depth: 2,
-                format: Texture3DFormat::Rgba16Float,
-                data: vec![0; 2 * 2 * 2 * 8],
-            })
+            .push_texture_3d(Texture3D::new(
+                2,
+                2,
+                2,
+                Texture3DFormat::Rgba16Float,
+                vec![0; 2 * 2 * 2 * 8],
+            ))
             .expect("push Rgba16Float 3D");
         let t3d_rg32 = r
-            .push_texture_3d(Texture3D {
-                width: 2,
-                height: 2,
-                depth: 2,
-                format: Texture3DFormat::Rg32Float,
-                data: bytemuck::cast_slice(&[0.5_f32; 2 * 2 * 2 * 2]).to_vec(),
-            })
+            .push_texture_3d(Texture3D::new(
+                2,
+                2,
+                2,
+                Texture3DFormat::Rg32Float,
+                bytemuck::cast_slice(&[0.5_f32; 2 * 2 * 2 * 2]).to_vec(),
+            ))
             .expect("push Rg32Float 3D");
         assert_eq!((t3d_u8, t3d_f16, t3d_rg32), (0, 1, 2));
 
@@ -8170,13 +8170,13 @@ struct VsOut {
             }
         }
         let lut_id = r
-            .push_texture_3d(Texture3D {
-                width: 4,
-                height: 4,
-                depth: 4,
-                format: Texture3DFormat::Rgba8Unorm,
-                data: lut_data,
-            })
+            .push_texture_3d(Texture3D::new(
+                4,
+                4,
+                4,
+                Texture3DFormat::Rgba8Unorm,
+                lut_data,
+            ))
             .expect("push 4x4x4 LUT");
         assert_eq!(lut_id, 0);
 

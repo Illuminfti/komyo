@@ -479,9 +479,22 @@ fn collect_affected_descendants(
         }
     }
 
-    crate::compact_sort_by(&mut descendants, |&a, &b| {
-        (node_depth(a, node_parents), a).cmp(&(node_depth(b, node_parents), b))
-    });
+    let mut i = 1;
+    while i < descendants.len() {
+        let key = descendants[i];
+        let key_d = (node_depth(key, node_parents), key);
+        let mut j = i;
+        while j > 0 {
+            let prev = descendants[j - 1];
+            if (node_depth(prev, node_parents), prev) <= key_d {
+                break;
+            }
+            descendants[j] = prev;
+            j -= 1;
+        }
+        descendants[j] = key;
+        i += 1;
+    }
     descendants
 }
 
@@ -707,15 +720,22 @@ impl SpringBoneSolver {
         node_worlds: &[Mat4],
         node_parents: &[Option<usize>],
     ) -> Self {
-        let mut chains: Vec<ChainState> = config
-            .chains
-            .iter()
-            .filter_map(|chain| build_chain_state(chain, node_worlds, node_parents))
-            .collect();
-        crate::compact_sort_by(&mut chains, |a, b| {
-            node_depth(a.joints[0].joint.node, node_parents)
-                .cmp(&node_depth(b.joints[0].joint.node, node_parents))
-        });
+        let mut chains: Vec<ChainState> = Vec::with_capacity(config.chains.len());
+        for chain in &config.chains {
+            if let Some(st) = build_chain_state(chain, node_worlds, node_parents) {
+                chains.push(st);
+            }
+        }
+        for i in 1..chains.len() {
+            let mut j = i;
+            while j > 0
+                && node_depth(chains[j].joints[0].joint.node, node_parents)
+                    < node_depth(chains[j - 1].joints[0].joint.node, node_parents)
+            {
+                chains.swap(j - 1, j);
+                j -= 1;
+            }
+        }
         let affected_descendants = collect_affected_descendants(&chains, node_parents);
         Self {
             config,
@@ -1968,7 +1988,24 @@ mod parse_raw {
             for group in self.blend_shape_groups {
                 let preset = group
                     .preset_name
-                    .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("unknown"));
+                    .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("unknown"))
+                    .map(|p| match p.to_ascii_lowercase().as_str() {
+                        "joy" => "happy".to_owned(),
+                        "sorrow" => "sad".to_owned(),
+                        "fun" => "relaxed".to_owned(),
+                        "a" => "aa".to_owned(),
+                        "i" => "ih".to_owned(),
+                        "u" => "ou".to_owned(),
+                        "e" => "ee".to_owned(),
+                        "o" => "oh".to_owned(),
+                        "blink_l" => "blinkLeft".to_owned(),
+                        "blink_r" => "blinkRight".to_owned(),
+                        "lookup" => "lookUp".to_owned(),
+                        "lookdown" => "lookDown".to_owned(),
+                        "lookleft" => "lookLeft".to_owned(),
+                        "lookright" => "lookRight".to_owned(),
+                        _ => p,
+                    });
                 let name = if group.name.is_empty() {
                     preset.clone().unwrap_or_default()
                 } else {
@@ -3605,5 +3642,109 @@ mod tests {
         rig.pose(&mut scene, &rots2).unwrap();
         let worlds2 = rig.node_worlds();
         assert!((worlds2[0].w_axis.y - 1.1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn append_sidecar_spring_bones_adds_chains_and_steps_under_gravity() {
+        let mut tri_bin = Vec::new();
+        for p in [[0.0_f32, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0]] {
+            for v in p {
+                tri_bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let base_doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "buffers": [{ "byteLength": tri_bin.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": tri_bin.len() }],
+            "accessors": [{
+                "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                "min": [0.0, 0.0, 0.0], "max": [0.1, 0.1, 0.0]
+            }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "nodes": [
+                { "name": "Hips", "mesh": 0, "translation": [0.0, 0.9, 0.0] }
+            ],
+            "extensions": {
+                "VRMC_vrm": {
+                    "specVersion": "1.0",
+                    "humanoid": { "humanBones": { "hips": { "node": 0 } } }
+                }
+            }
+        });
+        let outfit_doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "buffers": [{ "byteLength": tri_bin.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": tri_bin.len() }],
+            "accessors": [{
+                "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                "min": [0.0, 0.0, 0.0], "max": [0.1, 0.1, 0.0]
+            }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "nodes": [
+                { "name": "Hips", "mesh": 0, "translation": [0.0, 0.9, 0.0], "children": [1] },
+                { "name": "Skirt_01", "translation": [0.0, -0.1, 0.2], "children": [2] },
+                { "name": "Skirt_02", "translation": [0.0, -0.1, 0.2] }
+            ],
+            "extensions": {
+                "VRMC_springBone": {
+                    "specVersion": "1.0",
+                    "colliders": [{ "node": 0, "shape": { "sphere": { "offset": [0.0, 0.0, 0.0], "radius": 0.1 } } }],
+                    "colliderGroups": [{ "colliders": [0] }],
+                    "springs": [{
+                        "name": "outfit_skirt",
+                        "joints": [
+                            { "node": 1, "hitRadius": 0.02, "stiffness": 0.2, "gravityPower": 1.0, "gravityDir": [0.0, -1.0, 0.0], "dragForce": 0.2 },
+                            { "node": 2, "hitRadius": 0.02, "stiffness": 0.2, "gravityPower": 1.0, "gravityDir": [0.0, -1.0, 0.0], "dragForce": 0.2 }
+                        ],
+                        "colliderGroups": [0]
+                    }]
+                }
+            }
+        });
+        let base_bytes = pack(base_doc, tri_bin.clone());
+        let outfit_bytes = pack(outfit_doc, tri_bin);
+        let (mut base_scene, mut base_rig) = rigged_glb(&base_bytes).unwrap();
+        let (_outfit_scene, outfit_rig) = rigged_glb(&outfit_bytes).unwrap();
+        assert!(base_rig.spring_bones_config().is_none());
+        assert!(outfit_rig.spring_bones_config().is_some());
+
+        let mut bone_map = vec![Some(0), None, None];
+        base_rig.append_sidecar_spring_bones(&outfit_rig, &mut bone_map);
+        assert!(
+            bone_map[1].is_some(),
+            "outfit spring joint 1 must be appended and mapped"
+        );
+        assert!(
+            bone_map[2].is_some(),
+            "outfit spring joint 2 must be appended and mapped"
+        );
+        assert!(base_rig.spring_bones_config().is_some());
+
+        let sb_node = bone_map[1].unwrap();
+        let before = base_rig.node_worlds()[sb_node];
+        let mut moved = false;
+        for _ in 0..8 {
+            if base_rig
+                .step_spring_bones(
+                    1.0 / 60.0,
+                    &mut base_scene.instances,
+                    &mut base_scene.geometries,
+                )
+                .unwrap()
+            {
+                moved = true;
+            }
+        }
+        let after = base_rig.node_worlds()[sb_node];
+        assert!(moved, "appended outfit spring bones must simulate");
+        assert!(
+            (before.y_axis - after.y_axis).length() > 1e-3
+                || (before.z_axis - after.z_axis).length() > 1e-3,
+            "gravity must rotate appended outfit skirt bone"
+        );
     }
 }

@@ -100,6 +100,79 @@ fn matrix_js(root: &js_sys::Float32Array) -> Result<glam::Mat4, JsValue> {
     Ok(glam::Mat4::from_cols_array(&arr))
 }
 
+#[inline(never)]
+fn copy_opt_f32_slice(
+    arr: Option<&js_sys::Float32Array>,
+    dst: &mut [f32],
+    msg: &str,
+) -> Result<bool, JsValue> {
+    let Some(a) = arr else {
+        return Ok(false);
+    };
+    if a.length() == 0 {
+        return Ok(false);
+    }
+    if (a.length() as usize) != dst.len() {
+        return Err(err_str(msg));
+    }
+    a.copy_to(dst);
+    Ok(true)
+}
+
+#[inline]
+fn copy_opt_f32_arr<const N: usize>(
+    arr: Option<&js_sys::Float32Array>,
+    msg: &str,
+) -> Result<Option<[f32; N]>, JsValue> {
+    let mut v = [0.0_f32; N];
+    if copy_opt_f32_slice(arr, &mut v, msg)? {
+        Ok(Some(v))
+    } else {
+        Ok(None)
+    }
+}
+
+#[inline(never)]
+fn parse_opt_sampler(
+    sampler_json: Option<&str>,
+    default_mips: bool,
+) -> Result<TextureSampler, JsValue> {
+    match sampler_json {
+        Some(s) if !s.trim().is_empty() => {
+            let mut parsed = parse_texture_sampler(s).map_err(error)?;
+            if !s.contains("\"mipmaps\"") && !parsed.is_hdr_rgbm && default_mips {
+                parsed.mipmaps = true;
+            }
+            Ok(parsed)
+        }
+        _ => Ok(TextureSampler {
+            mipmaps: default_mips,
+            ..TextureSampler::default()
+        }),
+    }
+}
+
+#[inline(never)]
+fn wasm_f32_view(staging: &[f32]) -> Option<js_sys::Float32Array> {
+    let byte_offset = u32::try_from(staging.as_ptr() as usize).ok()?;
+    let length = u32::try_from(staging.len()).ok()?;
+    let mem: js_sys::WebAssembly::Memory = wasm_bindgen::memory().dyn_into().ok()?;
+    Some(js_sys::Float32Array::new_with_byte_offset_and_length(
+        &mem.buffer(),
+        byte_offset,
+        length,
+    ))
+}
+
+#[inline(never)]
+fn usize_to_u32_js(ids: Vec<usize>) -> Result<js_sys::Uint32Array, JsValue> {
+    let mut out = Vec::with_capacity(ids.len());
+    for i in ids {
+        out.push(to_u32(i)?);
+    }
+    Ok(js_sys::Uint32Array::from(out.as_slice()))
+}
+
 fn placeholder_scene() -> Scene {
     Scene {
         geometries: vec![Geometry {
@@ -161,25 +234,23 @@ fn apply_stream_samplers(layout: &str, scene: &mut Scene) -> Result<(), anyhow::
         if idx >= scene.textures.len() {
             break;
         }
-        let wrap_u = item
-            .get("wrap_u")
-            .filter(|x| !x.is_null())
-            .and_then(|x| parse_sampler_wrap(x).ok());
-        let wrap_v = item
-            .get("wrap_v")
-            .filter(|x| !x.is_null())
-            .and_then(|x| parse_sampler_wrap(x).ok());
+        let wrap_u = item.opt("wrap_u").and_then(|x| parse_sampler_wrap(x).ok());
+        let wrap_v = item.opt("wrap_v").and_then(|x| parse_sampler_wrap(x).ok());
         let filter = item
-            .get("filter")
-            .filter(|x| !x.is_null())
+            .opt("filter")
             .and_then(|x| parse_sampler_filter(x).ok());
         let is_hdr_rgbm = item.get("is_hdr_rgbm").and_then(JsonVal::as_bool);
         let mipmaps = item.get("mipmaps").and_then(JsonVal::as_bool);
+        let anisotropy = item
+            .get("anisotropy")
+            .and_then(|x| x.req_u32("anisotropy").ok())
+            .map(|a| u8::try_from(a.min(16)).unwrap_or(16));
         if wrap_u.is_some()
             || wrap_v.is_some()
             || filter.is_some()
             || is_hdr_rgbm.is_some()
             || mipmaps.is_some()
+            || anisotropy.is_some()
         {
             let sampler = TextureSampler {
                 wrap_u: wrap_u.unwrap_or_default(),
@@ -187,6 +258,7 @@ fn apply_stream_samplers(layout: &str, scene: &mut Scene) -> Result<(), anyhow::
                 filter: filter.unwrap_or_default(),
                 is_hdr_rgbm: is_hdr_rgbm.unwrap_or(false),
                 mipmaps: mipmaps.unwrap_or(false),
+                anisotropy: anisotropy.unwrap_or(0),
             };
             scene.set_texture_sampler(idx, sampler)?;
         }
@@ -411,14 +483,7 @@ impl Viewer {
             return None;
         }
         let staging = self.gpu.single_models_staging_mut(count)?;
-        let byte_offset = u32::try_from(staging.as_ptr() as usize).ok()?;
-        let length = u32::try_from(staging.len()).ok()?;
-        let mem: js_sys::WebAssembly::Memory = wasm_bindgen::memory().dyn_into().ok()?;
-        Some(js_sys::Float32Array::new_with_byte_offset_and_length(
-            &mem.buffer(),
-            byte_offset,
-            length,
-        ))
+        wasm_f32_view(staging)
     }
 
     #[wasm_bindgen(js_name = commitTransforms)]
@@ -438,14 +503,7 @@ impl Viewer {
             return None;
         }
         let staging = self.gpu.single_trs_staging_mut(count)?;
-        let byte_offset = u32::try_from(staging.as_ptr() as usize).ok()?;
-        let length = u32::try_from(staging.len()).ok()?;
-        let mem: js_sys::WebAssembly::Memory = wasm_bindgen::memory().dyn_into().ok()?;
-        Some(js_sys::Float32Array::new_with_byte_offset_and_length(
-            &mem.buffer(),
-            byte_offset,
-            length,
-        ))
+        wasm_f32_view(staging)
     }
 
     #[wasm_bindgen(js_name = commitTrs)]
@@ -674,17 +732,8 @@ impl Viewer {
         view: Option<js_sys::Float32Array>,
     ) -> Result<(), JsValue> {
         self.sync_context_state()?;
-        let view_arr = match view {
-            Some(ref arr) if arr.length() > 0 => {
-                if arr.length() != 19 {
-                    return Err(err_str("expected 19 floats for runGraph view"));
-                }
-                let mut v = [0.0_f32; 19];
-                arr.copy_to(&mut v);
-                Some(v)
-            }
-            _ => None,
-        };
+        let view_arr =
+            copy_opt_f32_arr::<19>(view.as_ref(), "expected 19 floats for runGraph view")?;
         self.gpu
             .run_saved_graph(graph_id as usize, seconds, view_arr)
             .map_err(error)
@@ -703,17 +752,8 @@ impl Viewer {
         pass_index: u32,
         view: Option<js_sys::Float32Array>,
     ) -> Result<(), JsValue> {
-        let view_arr = match view {
-            Some(ref arr) if arr.length() > 0 => {
-                if arr.length() != 19 {
-                    return Err(err_str("expected 19 floats for setGraphPassView"));
-                }
-                let mut v = [0.0_f32; 19];
-                arr.copy_to(&mut v);
-                Some(v)
-            }
-            _ => None,
-        };
+        let view_arr =
+            copy_opt_f32_arr::<19>(view.as_ref(), "expected 19 floats for setGraphPassView")?;
         self.gpu
             .set_graph_pass_view(graph_id as usize, pass_index as usize, view_arr)
             .map_err(error)
@@ -943,6 +983,7 @@ impl Viewer {
         self.gpu.pending_shader_compiles()
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     #[wasm_bindgen(js_name = uploadTexture3D)]
     pub fn upload_texture_3d(
         &mut self,
@@ -951,6 +992,7 @@ impl Viewer {
         depth: u32,
         format: &str,
         data: &[u8],
+        sampler_json: Option<String>,
     ) -> Result<u32, JsValue> {
         let fmt = match format.trim().to_ascii_lowercase().as_str() {
             "rgba8" | "rgba8_unorm" | "rgba8unorm" => Texture3DFormat::Rgba8Unorm,
@@ -958,13 +1000,24 @@ impl Viewer {
             "rg32f" | "rg32_float" | "rg32float" => Texture3DFormat::Rg32Float,
             _ => return Err(err_str("unsupported 3D texture format")),
         };
-        let tex = Texture3D {
-            width,
-            height,
-            depth,
-            format: fmt,
-            data: data.to_vec(),
-        };
+        let mut tex = Texture3D::new(width, height, depth, fmt, data.to_vec());
+        if let Some(s) = sampler_json.as_deref()
+            && !s.trim().is_empty()
+        {
+            let v = crate::mini_json::parse(s).map_err(error)?;
+            if let Some(x) = v.opt("wrap_u") {
+                tex.wrap_u = parse_sampler_wrap(x).map_err(error)?;
+            }
+            if let Some(x) = v.opt("wrap_v") {
+                tex.wrap_v = parse_sampler_wrap(x).map_err(error)?;
+            }
+            if let Some(x) = v.opt("wrap_w") {
+                tex.wrap_w = parse_sampler_wrap(x).map_err(error)?;
+            }
+            if let Some(x) = v.opt("filter") {
+                tex.filter = parse_sampler_filter(x).map_err(error)?;
+            }
+        }
         let idx = self.gpu.push_texture_3d(tex).map_err(error)?;
         to_u32(idx)
     }
@@ -1046,39 +1099,12 @@ impl Viewer {
         rotation: Option<js_sys::Float32Array>,
         scale: Option<js_sys::Float32Array>,
     ) -> Result<(), JsValue> {
-        let t = match translation {
-            Some(ref a) if a.length() > 0 => {
-                if a.length() != 3 {
-                    return Err(err_str("expected 3 floats for bone translation"));
-                }
-                let mut v = [0.0_f32; 3];
-                a.copy_to(&mut v);
-                Some(v)
-            }
-            _ => None,
-        };
-        let r = match rotation {
-            Some(ref a) if a.length() > 0 => {
-                if a.length() != 4 {
-                    return Err(err_str("expected 4 floats for bone rotation"));
-                }
-                let mut v = [0.0_f32; 4];
-                a.copy_to(&mut v);
-                Some(v)
-            }
-            _ => None,
-        };
-        let s = match scale {
-            Some(ref a) if a.length() > 0 => {
-                if a.length() != 3 {
-                    return Err(err_str("expected 3 floats for bone scale"));
-                }
-                let mut v = [0.0_f32; 3];
-                a.copy_to(&mut v);
-                Some(v)
-            }
-            _ => None,
-        };
+        let t = copy_opt_f32_arr::<3>(
+            translation.as_ref(),
+            "expected 3 floats for bone translation",
+        )?;
+        let r = copy_opt_f32_arr::<4>(rotation.as_ref(), "expected 4 floats for bone rotation")?;
+        let s = copy_opt_f32_arr::<3>(scale.as_ref(), "expected 3 floats for bone scale")?;
         self.gpu
             .set_actor_bone_trs(actor_id as usize, node_idx as usize, t, r, s)
             .map_err(error)?;
@@ -1116,17 +1142,9 @@ impl Viewer {
             .map(|q| glam::Quat::from_xyzw(q[0], q[1], q[2], q[3]))
             .collect();
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let h_delta = match hips_delta {
-            Some(ref a) if a.length() > 0 => {
-                if a.length() != 3 {
-                    return Err(err_str("expected 3 floats for hips_delta"));
-                }
-                let mut v = [0.0_f32; 3];
-                a.copy_to(&mut v);
-                Some(glam::Vec3::from_array(v))
-            }
-            _ => None,
-        };
+        let h_delta =
+            copy_opt_f32_arr::<3>(hips_delta.as_ref(), "expected 3 floats for hips_delta")?
+                .map(glam::Vec3::from_array);
         self.gpu
             .apply_actor_normalized_pose(
                 actor_id as usize,
@@ -1215,45 +1233,34 @@ impl Viewer {
         replace: bool,
     ) -> Result<(), JsValue> {
         let mut colliders = Vec::new();
-        if let Some(arr) = spheres {
+        for (opt_arr, stride) in [(spheres, 5usize), (capsules, 8usize)] {
+            let Some(arr) = opt_arr else {
+                continue;
+            };
             let flat = arr.to_vec();
-            if !flat.len().is_multiple_of(5) {
-                return Err(err_str("expected 5 floats per sphere collider"));
+            if !flat.len().is_multiple_of(stride) {
+                return Err(err_str("invalid spring collider stride"));
             }
-            for c in flat.chunks_exact(5) {
-                if !c.iter().all(|x| x.is_finite()) || c[0] < 0.0 || c[4] < 0.0 {
-                    return Err(err_str("invalid sphere collider values"));
+            for c in flat.chunks_exact(stride) {
+                let rad = c[stride - 1];
+                if !c.iter().all(|x| x.is_finite()) || c[0] < 0.0 || rad < 0.0 {
+                    return Err(err_str("invalid spring collider values"));
                 }
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let node = c[0] as usize;
-                colliders.push(SpringCollider {
-                    node,
-                    shape: SpringColliderShape::Sphere {
+                let shape = if stride == 5 {
+                    SpringColliderShape::Sphere {
                         offset: [c[1], c[2], c[3]],
-                        radius: c[4],
-                    },
-                });
-            }
-        }
-        if let Some(arr) = capsules {
-            let flat = arr.to_vec();
-            if !flat.len().is_multiple_of(8) {
-                return Err(err_str("expected 8 floats per capsule collider"));
-            }
-            for c in flat.chunks_exact(8) {
-                if !c.iter().all(|x| x.is_finite()) || c[0] < 0.0 || c[7] < 0.0 {
-                    return Err(err_str("invalid capsule collider values"));
-                }
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let node = c[0] as usize;
-                colliders.push(SpringCollider {
-                    node,
-                    shape: SpringColliderShape::Capsule {
+                        radius: rad,
+                    }
+                } else {
+                    SpringColliderShape::Capsule {
                         offset: [c[1], c[2], c[3]],
                         tail: [c[4], c[5], c[6]],
-                        radius: c[7],
-                    },
-                });
+                        radius: rad,
+                    }
+                };
+                colliders.push(SpringCollider { node, shape });
             }
         }
         self.gpu
@@ -1396,11 +1403,7 @@ impl Viewer {
             .gpu
             .attach_outfit_glb(actor_id as usize, bytes, &pre_vec, &bmp_vec)
             .map_err(error)?;
-        let out: Vec<u32> = ids
-            .into_iter()
-            .map(|i| u32::try_from(i).map_err(|_| err_str("instance id overflow")))
-            .collect::<Result<_, _>>()?;
-        Ok(js_sys::Uint32Array::from(out.as_slice()))
+        usize_to_u32_js(ids)
     }
 
     /// Attach a Worker-parsed `KMDL` outfit (`web/pkg-assets` `parseGlbToPacked`) directly onto
@@ -1424,11 +1427,7 @@ impl Viewer {
             .gpu
             .attach_packed_outfit(actor_id as usize, packed_bytes, &bmp_vec)
             .map_err(error)?;
-        let out: Vec<u32> = ids
-            .into_iter()
-            .map(|i| u32::try_from(i).map_err(|_| err_str("instance id overflow")))
-            .collect::<Result<_, _>>()?;
-        Ok(js_sys::Uint32Array::from(out.as_slice()))
+        usize_to_u32_js(ids)
     }
 
     #[wasm_bindgen(js_name = setInstanceState)]
@@ -1455,16 +1454,14 @@ impl Viewer {
 
     #[wasm_bindgen(js_name = setActiveLayerMask)]
     pub fn set_active_layer_mask(&mut self, mask: u32) -> Result<(), JsValue> {
-        let mut env = self.gpu.scene().environment.clone();
-        env.active_layer_mask = mask;
-        self.gpu.set_environment(env).map_err(error)
+        self.gpu.set_active_layer_mask(mask).map_err(error)
     }
 
     #[wasm_bindgen(js_name = setOverrideMaterial)]
     pub fn set_override_material(&mut self, mat_idx: Option<u32>) -> Result<(), JsValue> {
-        let mut env = self.gpu.scene().environment.clone();
-        env.override_material = mat_idx.map(|i| i as usize);
-        self.gpu.set_environment(env).map_err(error)
+        self.gpu
+            .set_override_material(mat_idx.map(|i| i as usize))
+            .map_err(error)
     }
 
     #[wasm_bindgen(js_name = setShadowConfig)]
@@ -1481,22 +1478,33 @@ impl Viewer {
             "ShadowConfig",
         )
         .map_err(error)?;
-        let mut env = self.gpu.scene().environment.clone();
-        if let Some(x) = v.get("auto_update").filter(|x| !x.is_null()) {
-            env.shadow_auto_update = x.req_bool("auto_update").map_err(error)?;
-        }
-        if let Some(x) = v.get("needs_update").filter(|x| !x.is_null()) {
-            env.shadow_needs_update = x.req_bool("needs_update").map_err(error)?;
-        }
-        if v.get("clear_bounds").and_then(JsonVal::as_bool) == Some(true) {
-            env.shadow_bounds = None;
-        } else if let Some(x) = v.get("bounds").filter(|x| !x.is_null()) {
-            env.shadow_bounds = Some(x.req_f32_arr("bounds").map_err(error)?);
-        }
-        if let Some(x) = v.get("cascades").filter(|x| !x.is_null()) {
-            env.shadow_cascades = x.req_u8("cascades").map_err(error)?;
-        }
-        self.gpu.set_environment(env).map_err(error)
+        let auto_update = v
+            .opt("auto_update")
+            .map(|x| x.req_bool("auto_update"))
+            .transpose()
+            .map_err(error)?;
+        let needs_update = v
+            .opt("needs_update")
+            .map(|x| x.req_bool("needs_update"))
+            .transpose()
+            .map_err(error)?;
+        let clear_bounds = v.get("clear_bounds").and_then(JsonVal::as_bool) == Some(true);
+        let bounds = if clear_bounds {
+            None
+        } else {
+            v.opt("bounds")
+                .map(|x| x.req_f32_arr("bounds"))
+                .transpose()
+                .map_err(error)?
+        };
+        let cascades = v
+            .opt("cascades")
+            .map(|x| x.req_u8("cascades"))
+            .transpose()
+            .map_err(error)?;
+        self.gpu
+            .set_shadow_config(auto_update, needs_update, clear_bounds, bounds, cascades)
+            .map_err(error)
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -1508,16 +1516,7 @@ impl Viewer {
         rgba: &[u8],
         sampler_json: Option<String>,
     ) -> Result<u32, JsValue> {
-        let sampler = match sampler_json.as_deref() {
-            Some(s) if !s.trim().is_empty() => {
-                let mut parsed = parse_texture_sampler(s).map_err(error)?;
-                if !s.contains("\"mipmaps\"") && !parsed.is_hdr_rgbm {
-                    parsed.mipmaps = true;
-                }
-                parsed
-            }
-            _ => TextureSampler::linear_mipmapped(),
-        };
+        let sampler = parse_opt_sampler(sampler_json.as_deref(), true)?;
         let idx = self
             .gpu
             .add_texture(
@@ -1655,22 +1654,7 @@ impl Viewer {
         sampler_json: Option<String>,
     ) -> Result<usize, JsValue> {
         let fmt = TextureFormat2D::parse_wire(format).map_err(error)?;
-        let sampler = match sampler_json {
-            Some(ref json) if !json.trim().is_empty() => {
-                let mut parsed = parse_texture_sampler(json).map_err(error)?;
-                if !json.contains("\"mipmaps\"")
-                    && !parsed.is_hdr_rgbm
-                    && fmt != TextureFormat2D::Rgba32f
-                {
-                    parsed.mipmaps = true;
-                }
-                parsed
-            }
-            _ => TextureSampler {
-                mipmaps: fmt != TextureFormat2D::Rgba32f,
-                ..TextureSampler::default()
-            },
-        };
+        let sampler = parse_opt_sampler(sampler_json.as_deref(), fmt != TextureFormat2D::Rgba32f)?;
         self.gpu
             .add_typed_texture(width, height, fmt, data.to_vec(), sampler)
             .map_err(error)
@@ -1725,9 +1709,17 @@ impl Viewer {
     ///
     /// # Errors
     /// Rejects malformed `KTXP` buffers or GPU upload failures.
+    #[allow(clippy::needless_pass_by_value)]
     #[wasm_bindgen(js_name = uploadPretranscodedKtx2)]
-    pub fn upload_pretranscoded_ktx2(&mut self, packed: &[u8]) -> Result<usize, JsValue> {
-        self.gpu.upload_pretranscoded_ktx2(packed).map_err(error)
+    pub fn upload_pretranscoded_ktx2(
+        &mut self,
+        packed: &[u8],
+        sampler_json: Option<String>,
+    ) -> Result<usize, JsValue> {
+        let sampler = parse_opt_sampler(sampler_json.as_deref(), true)?;
+        self.gpu
+            .upload_pretranscoded_ktx2_with_sampler(packed, sampler)
+            .map_err(error)
     }
 
     /// Upload a native GPU `GL_LINES` batch (`7` floats/vertex: `[x, y, z, r, g, b, a]`).

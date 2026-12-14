@@ -270,8 +270,7 @@ pub(super) fn compact_sidecar_binds(
         if is_used {
             ensure!(
                 compact.len() < Rig::GPU_MAX_JOINTS,
-                "sidecar skin references more than {} active joints",
-                Rig::GPU_MAX_JOINTS
+                "sidecar skin exceeds maximum active joints"
             );
             remap[orig] = u8::try_from(compact.len()).expect("<= 256 active joints");
             compact.push(full_binds[orig]);
@@ -630,9 +629,7 @@ impl Skins {
             .context("unknown standalone skin_id")?;
         ensure!(
             raw_mats.len() == skin.matrices.len(),
-            "skin matrix count mismatch: expected {}, got {}",
-            skin.matrices.len(),
-            raw_mats.len()
+            "skin matrix count mismatch"
         );
         for (dst, raw) in skin.matrices.iter_mut().zip(raw_mats) {
             *dst = Mat4::from_cols_array(raw);

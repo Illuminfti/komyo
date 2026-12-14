@@ -408,6 +408,9 @@ pub struct Rig {
     /// triangles in `[body_index_count..]` so 3rd-person renders in 1 draw with zero vertex
     /// duplication and 1st-person hides the head in O(1) via draw-range clamping.
     pub(crate) first_person_head_ranges: Vec<(usize, usize)>,
+    /// `true` when imported from VRM 0.x (`extensions.VRM`), requiring VRM 1.0->0.x
+    /// Y-180 handedness conversion `(-x, y, -z, w)` / `(-tx, ty, -tz)` in normalized posing.
+    pub(crate) is_vrm0: bool,
 }
 
 /// Decode a GLB once and keep reusable rest geometry for live poses.
@@ -439,6 +442,7 @@ impl Rig {
         morph_target_names: SmallMap<usize, Vec<String>>,
         first_person_head_instances: Vec<usize>,
         first_person_head_ranges: Vec<(usize, usize)>,
+        is_vrm0: bool,
         spring_bones: Option<VrmSpringBoneConfig>,
     ) -> Self {
         let mut rig = Self {
@@ -454,6 +458,7 @@ impl Rig {
             morph_target_names,
             first_person_head_instances,
             first_person_head_ranges,
+            is_vrm0,
             ..Self::default()
         };
         rig.finalize();
@@ -622,6 +627,192 @@ impl Rig {
             .find_map(|&(g, cnt)| (g == local_geom).then_some(cnt))
     }
 
+    /// Whether this rig was imported from VRM 0.x (`extensions.VRM`).
+    #[must_use]
+    pub const fn is_vrm0(&self) -> bool {
+        self.is_vrm0
+    }
+
+    /// Parent node index in the authored glTF hierarchy (`None` for roots).
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn node_parent(&self, node: usize) -> Option<usize> {
+        self.node_parents.get(node).copied().flatten()
+    }
+
+    /// Authored rest local transform matrix of `node`.
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn node_local_rest(&self, node: usize) -> Mat4 {
+        let Some(nd) = self.nodes.get(node) else {
+            return Mat4::IDENTITY;
+        };
+        if let Some(m) = nd.matrix {
+            return Mat4::from_cols_array(&m);
+        }
+        let t = Vec3::from_array(nd.translation.unwrap_or([0.0; 3]));
+        let r = Quat::from_array(nd.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0])).normalize();
+        let s = Vec3::from_array(nd.scale.unwrap_or([1.0; 3]));
+        Mat4::from_scale_rotation_translation(s, r, t)
+    }
+
+    /// Optional parsed `VrmSpringBoneConfig` attached to this rig.
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn spring_bones_config(&self) -> Option<&VrmSpringBoneConfig> {
+        self.spring_bones.as_ref()
+    }
+
+    /// Append unmatched outfit `SpringBone` chain/collider nodes onto this live rig (parented to
+    /// their nearest matched actor ancestor) and merge outfit spring chains/colliders into this
+    /// rig's live `SpringBoneSolver`. Updates `bone_map` in place with newly added node indices.
+    #[allow(dead_code, clippy::too_many_lines)]
+    #[inline(never)]
+    pub(crate) fn append_sidecar_spring_bones(
+        &mut self,
+        outfit: &Self,
+        bone_map: &mut [Option<usize>],
+    ) {
+        let Some(outfit_sb) = outfit.spring_bones.as_ref() else {
+            return;
+        };
+        if outfit_sb.chains.is_empty() && outfit_sb.colliders.is_empty() {
+            return;
+        }
+        // Mark all outfit nodes needed by spring chains, centers, or colliders, plus unmatched
+        // ancestors up to the nearest matched actor bone.
+        let on = outfit.nodes.len();
+        let mut needed = vec![false; on];
+        let mut mark_with_ancestors = |mut cur: usize| {
+            let mut hops = 0usize;
+            while cur < on && hops <= on {
+                if bone_map.get(cur).copied().flatten().is_some() || needed[cur] {
+                    break;
+                }
+                needed[cur] = true;
+                let Some(p) = outfit.node_parent(cur) else {
+                    break;
+                };
+                cur = p;
+                hops += 1;
+            }
+        };
+        for col in &outfit_sb.colliders {
+            mark_with_ancestors(col.node);
+        }
+        for ch in &outfit_sb.chains {
+            if let Some(c) = ch.center {
+                mark_with_ancestors(c);
+            }
+            for j in &ch.joints {
+                mark_with_ancestors(j.node);
+            }
+        }
+        // Ensure current pose buffers match current node count before extending.
+        let prev_n = self.nodes.len();
+        if self.current_rotations.len() != 4 * prev_n {
+            self.current_rotations = self.rotations();
+        }
+        if self.current_translations.len() != prev_n {
+            self.current_translations
+                .clone_from(&self.rest_translations);
+        }
+        if self.current_scales.len() != prev_n {
+            self.current_scales.clone_from(&self.rest_scales);
+        }
+        if self.committed_worlds.len() != prev_n {
+            self.committed_worlds.resize(prev_n, Mat4::IDENTITY);
+        }
+        // Walk outfit nodes in topological order (`outfit.order`) so parents are added before children.
+        let fallback_hips = self.humanoid.get("hips").copied().unwrap_or(0);
+        for &(o_idx, o_parent) in &outfit.order {
+            if o_idx >= on || !needed[o_idx] || bone_map[o_idx].is_some() {
+                continue;
+            }
+            let mapped_parent = o_parent
+                .and_then(|p| bone_map.get(p).copied().flatten())
+                .or_else(|| (prev_n > 0).then_some(fallback_hips));
+            let new_idx = self.nodes.len();
+            let lt = outfit.rest_translations[o_idx];
+            let lr = outfit.rest_rotations[o_idx];
+            let ls = outfit.rest_scales[o_idx];
+            let parent_mat = mapped_parent
+                .and_then(|p| self.committed_worlds.get(p).copied())
+                .unwrap_or(Mat4::IDENTITY);
+            let parent_rot = mapped_parent
+                .and_then(|p| self.rest_world_rotations.get(p).copied())
+                .unwrap_or(Quat::IDENTITY);
+            self.nodes.push(outfit.nodes[o_idx].clone());
+            self.order.push((new_idx, mapped_parent));
+            self.node_parents.push(mapped_parent);
+            self.rest_translations.push(lt);
+            self.rest_rotations.push(lr);
+            self.rest_scales.push(ls);
+            self.current_translations.push(lt);
+            self.current_scales.push(ls);
+            self.current_rotations.extend_from_slice(&lr.to_array());
+            self.rest_world_rotations
+                .push((parent_rot * lr).normalize());
+            let world_m = parent_mat * outfit.node_local_rest(o_idx);
+            self.committed_worlds.push(world_m);
+            self.scratch_worlds.push(world_m);
+            bone_map[o_idx] = Some(new_idx);
+        }
+        if self.nodes.len() > prev_n {
+            self.node_cache = build_node_cache(&self.order, &self.nodes);
+            self.overflow_safe =
+                is_overflow_safe(&self.node_cache, &self.palette_list, self.nodes.len());
+        }
+        // Merge outfit colliders and chains into this actor's spring bone config and rebuild solver.
+        let mut merged = self.spring_bones.take().unwrap_or_default();
+        let col_offset = merged.colliders.len();
+        for col in &outfit_sb.colliders {
+            if let Some(mapped_n) = bone_map.get(col.node).copied().flatten() {
+                merged.colliders.push(SpringCollider {
+                    node: mapped_n,
+                    shape: col.shape,
+                });
+            }
+        }
+        for ch in &outfit_sb.chains {
+            let mut joints = Vec::with_capacity(ch.joints.len());
+            for j in &ch.joints {
+                if let Some(mapped_n) = bone_map.get(j.node).copied().flatten() {
+                    let mut nj = *j;
+                    nj.node = mapped_n;
+                    joints.push(nj);
+                }
+            }
+            if joints.is_empty() {
+                continue;
+            }
+            let center = ch.center.and_then(|c| bone_map.get(c).copied().flatten());
+            let mut collider_indices = Vec::with_capacity(ch.collider_indices.len() + col_offset);
+            for &ci in &ch.collider_indices {
+                let mapped = col_offset + ci;
+                if mapped < merged.colliders.len() {
+                    collider_indices.push(mapped);
+                }
+            }
+            // Also include the host actor's body colliders so outfit fabrics collide with the body!
+            for host_ci in 0..col_offset {
+                if !collider_indices.contains(&host_ci) {
+                    collider_indices.push(host_ci);
+                }
+            }
+            merged.chains.push(super::SpringChain {
+                name: ch.name.clone(),
+                joints,
+                collider_indices,
+                center,
+            });
+        }
+        if !merged.is_empty() {
+            self.set_spring_bones(merged);
+            self.reset_spring_bones();
+        }
+    }
+
     /// Rebase material indices inside VRM expression `material_color_binds` when appending into a `World`.
     pub(crate) fn rebase_materials(&mut self, offset: usize) {
         if offset == 0 {
@@ -751,14 +942,21 @@ impl Rig {
             self.current_translations
                 .clone_from(&self.rest_translations);
         }
-        for (&name, &q_norm) in bone_names.iter().zip(norm_quats.iter()) {
-            ensure!(q_norm.is_finite(), "non-finite normalized bone quaternion");
+        for (&name, &q_in) in bone_names.iter().zip(norm_quats.iter()) {
+            ensure!(q_in.is_finite(), "non-finite normalized bone quaternion");
             let Some(&node_id) = self.humanoid.get(name) else {
                 continue;
             };
             if node_id >= n {
                 continue;
             }
+            // VRM 0.x models face -Z (180 deg rotated around Y relative to VRM 1.0 / VRMA +Z):
+            // conjugate by Ry(pi): (x, y, z, w) -> (-x, y, -z, w).
+            let q_norm = if self.is_vrm0 {
+                Quat::from_xyzw(-q_in.x, q_in.y, -q_in.z, q_in.w).normalize()
+            } else {
+                q_in.normalize()
+            };
             let parent_rest_world = self
                 .node_parents
                 .get(node_id)
@@ -771,15 +969,19 @@ impl Rig {
                 .get(node_id)
                 .copied()
                 .unwrap_or(Quat::IDENTITY);
-            let q_raw =
-                (parent_rest_world.inverse() * q_norm.normalize() * bone_rest_world).normalize();
+            let q_raw = (parent_rest_world.inverse() * q_norm * bone_rest_world).normalize();
             self.current_rotations[4 * node_id..4 * node_id + 4].copy_from_slice(&q_raw.to_array());
         }
-        if let Some(delta) = hips_delta {
-            ensure!(delta.is_finite(), "non-finite hips translation delta");
+        if let Some(delta_in) = hips_delta {
+            ensure!(delta_in.is_finite(), "non-finite hips translation delta");
             if let Some(&hips_id) = self.humanoid.get("hips")
                 && hips_id < n
             {
+                let delta = if self.is_vrm0 {
+                    Vec3::new(-delta_in.x, delta_in.y, -delta_in.z)
+                } else {
+                    delta_in
+                };
                 let ratio = if source_hips_height.is_finite() && source_hips_height > 0.05 {
                     self.hips_rest_height / source_hips_height
                 } else {

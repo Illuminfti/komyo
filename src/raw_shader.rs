@@ -969,31 +969,19 @@ impl RawShaderDesc {
         out
     }
 
-    /// Count user-declared `sampler*` uniforms in the fragment shader so 16-unit mobile GPUs can
-    /// preserve all user texture bindings without starving them for optional engine samplers.
+    /// Count user-declared `uniform sampler*` bindings in the fragment shader (stripping `//` and
+    /// `/* */` comments, skipping `#...` lines and function params, and counting comma lists and
+    /// `[N]` arrays) so 16-unit mobile GPUs accurately budget user textures alongside shadows/IBL.
+    #[inline(never)]
     #[must_use]
     pub fn declared_fs_user_samplers(&self) -> usize {
         let src = self.effective_glsl_fs();
-        let mut count = 0usize;
-        for token in src.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-            if matches!(
-                token,
-                "sampler2D"
-                    | "sampler3D"
-                    | "samplerCube"
-                    | "sampler2DArray"
-                    | "isampler2D"
-                    | "usampler2D"
-                    | "sampler2DShadow"
-            ) {
-                count += 1;
-            }
-        }
-        count.max(self.textures.len())
+        count_fs_uniform_samplers(src.as_bytes()).max(self.textures.len())
     }
 
     /// Compute `(allow_shadow_sampler, allow_ibl_sampler)` given hardware `max_texture_units` so
-    /// user textures are never silently dropped onto unit 0 on 16-unit mobile GPUs.
+    /// shadows stay active on 16-unit mobile GPUs whenever `user_units < max_texture_units`, and
+    /// user textures are never silently starved.
     #[must_use]
     pub fn engine_sampler_budget(&self, max_texture_units: u32) -> (bool, bool) {
         let user_units = u32::try_from(self.declared_fs_user_samplers()).unwrap_or(u32::MAX);
@@ -1044,6 +1032,114 @@ impl RawShaderDesc {
         }
         out
     }
+}
+
+#[allow(clippy::too_many_lines)]
+fn count_fs_uniform_samplers(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut paren = 0u32;
+    let mut brace = 0u32;
+    let mut state = 0u8; // 0: start, 1: saw uniform, 2: saw sampler, 3: ignore until ';'
+    let mut cur_arr = 1usize;
+    let mut total = 0usize;
+    while pos < len {
+        let ch = bytes[pos];
+        if ch == b'/' && pos + 1 < len && bytes[pos + 1] == b'/' {
+            pos += 2;
+            while pos < len && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        if ch == b'/' && pos + 1 < len && bytes[pos + 1] == b'*' {
+            pos += 2;
+            while pos + 1 < len && !(bytes[pos] == b'*' && bytes[pos + 1] == b'/') {
+                pos += 1;
+            }
+            pos = (pos + 2).min(len);
+            continue;
+        }
+        if ch == b'#' && paren == 0 && brace == 0 {
+            while pos < len && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        match ch {
+            b'(' => {
+                paren += 1;
+                pos += 1;
+            }
+            b')' => {
+                paren = paren.saturating_sub(1);
+                pos += 1;
+            }
+            b'{' => {
+                brace += 1;
+                state = 0;
+                pos += 1;
+            }
+            b'}' => {
+                brace = brace.saturating_sub(1);
+                state = 0;
+                pos += 1;
+            }
+            b';' if paren == 0 && brace == 0 => {
+                if state == 2 {
+                    total += cur_arr;
+                }
+                state = 0;
+                cur_arr = 1;
+                pos += 1;
+            }
+            b',' if paren == 0 && brace == 0 && state == 2 => {
+                total += cur_arr;
+                cur_arr = 1;
+                pos += 1;
+            }
+            b'[' if paren == 0 && brace == 0 && state == 2 => {
+                pos += 1;
+                let mut val = 0usize;
+                let mut digits = false;
+                while pos < len && bytes[pos] != b']' {
+                    if bytes[pos].is_ascii_digit() {
+                        val = val * 10 + usize::from(bytes[pos] - b'0');
+                        digits = true;
+                    }
+                    pos += 1;
+                }
+                if digits && val > 0 {
+                    cur_arr = val;
+                }
+                if pos < len {
+                    pos += 1;
+                }
+            }
+            _ if paren == 0 && brace == 0 && (ch.is_ascii_alphabetic() || ch == b'_') => {
+                let start = pos;
+                while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                    pos += 1;
+                }
+                let tok = &bytes[start..pos];
+                if state == 0 && tok == b"uniform" {
+                    state = 1;
+                } else if state == 1 {
+                    if tok.starts_with(b"sampler")
+                        || tok.starts_with(b"isampler")
+                        || tok.starts_with(b"usampler")
+                    {
+                        state = 2;
+                        cur_arr = 1;
+                    } else if !matches!(tok, b"lowp" | b"mediump" | b"highp" | b"layout") {
+                        state = 3;
+                    }
+                }
+            }
+            _ => pos += 1,
+        }
+    }
+    total
 }
 
 #[cfg(test)]
@@ -1178,5 +1274,32 @@ mod tests {
         assert!(!fs_mobile.contains("u_komyo_env_map"));
         assert!(fs_mobile.contains("komyo_shadow_factor"));
         assert!(fs_mobile.contains("komyo_ibl_diffuse"));
+    }
+
+    #[test]
+    fn sampler_counter_ignores_comments_and_helper_params_and_handles_lists_and_arrays() {
+        let fs = r"#version 300 es
+precision highp float;
+// uniform sampler2D fake_line_comment;
+/* uniform sampler2D fake_block_comment;
+   sampler3D fake_inside_block; */
+#pragma komyo_shadow
+uniform highp sampler2D featureMap;
+uniform sampler2D rooms, relief, facades;
+uniform sampler2D layers[3];
+vec3 quadrant(sampler2D source, vec2 uv) { return texture(source, uv).rgb; }
+vec4 sampleLettering(sampler2D sheet, vec2 uv) { return texture(sheet, uv); }
+out vec4 o_col;
+void main() { o_col = vec4(quadrant(rooms, vec2(0.5)), 1.0); }
+";
+        let desc = RawShaderDesc {
+            name: "city_art_style".into(),
+            glsl_vs: "#version 300 es\nvoid main(){gl_Position=vec4(0.0);}".into(),
+            glsl_fs: fs.into(),
+            ..RawShaderDesc::default()
+        };
+        // 1 (featureMap) + 3 (rooms, relief, facades) + 3 (layers[3]) = 7 (NOT 11!)
+        assert_eq!(desc.declared_fs_user_samplers(), 7);
+        assert_eq!(desc.engine_sampler_budget(16), (true, true));
     }
 }

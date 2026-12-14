@@ -448,6 +448,7 @@ struct StreamTextureSampler {
     filter: Option<SamplerFilter>,
     is_hdr_rgbm: Option<bool>,
     mipmaps: Option<bool>,
+    anisotropy: Option<u8>,
 }
 
 struct ParticleSlot {
@@ -1336,7 +1337,8 @@ impl Viewer {
         }
     }
     /// Upload a volumetric `Data3DTexture` (`rgba8_unorm`, `rgba16_float`, or `rg32_float`)
-    /// and return its assigned 3D texture index.
+    /// with optional JSON sampler (`{ wrap_u, wrap_v, wrap_w, filter }`) and return its index.
+    #[allow(clippy::needless_pass_by_value)]
     #[wasm_bindgen(js_name=uploadTexture3D)]
     pub fn upload_texture_3d(
         &mut self,
@@ -1345,6 +1347,7 @@ impl Viewer {
         depth: u32,
         format: &str,
         data: &[u8],
+        sampler_json: Option<String>,
     ) -> Result<u32, JsValue> {
         let fmt = match format.trim().to_ascii_lowercase().as_str() {
             "rgba8" | "rgba8_unorm" | "rgba8unorm" => Texture3DFormat::Rgba8Unorm,
@@ -1352,13 +1355,24 @@ impl Viewer {
             "rg32f" | "rg32_float" | "rg32float" => Texture3DFormat::Rg32Float,
             other => return Err(error(format!("unsupported 3D texture format '{other}'"))),
         };
-        let tex = Texture3D {
-            width,
-            height,
-            depth,
-            format: fmt,
-            data: data.to_vec(),
-        };
+        let mut tex = Texture3D::new(width, height, depth, fmt, data.to_vec());
+        if let Some(s) = sampler_json.as_deref()
+            && !s.trim().is_empty()
+        {
+            let v = crate::mini_json::parse(s).map_err(error)?;
+            if let Some(x) = v.get("wrap_u").filter(|x| !x.is_null()) {
+                tex.wrap_u = crate::core_json::parse_sampler_wrap(x).map_err(error)?;
+            }
+            if let Some(x) = v.get("wrap_v").filter(|x| !x.is_null()) {
+                tex.wrap_v = crate::core_json::parse_sampler_wrap(x).map_err(error)?;
+            }
+            if let Some(x) = v.get("wrap_w").filter(|x| !x.is_null()) {
+                tex.wrap_w = crate::core_json::parse_sampler_wrap(x).map_err(error)?;
+            }
+            if let Some(x) = v.get("filter").filter(|x| !x.is_null()) {
+                tex.filter = crate::core_json::parse_sampler_filter(x).map_err(error)?;
+            }
+        }
         let idx = match &mut self.backend {
             Backend::WebGpu { gpu, .. } => gpu.push_texture_3d(tex).map_err(error)?,
             #[cfg(feature = "webgl")]
@@ -2781,6 +2795,7 @@ fn apply_stream_samplers(layout: &str, scene: &mut Scene) -> anyhow::Result<()> 
         && !layout.contains("filter")
         && !layout.contains("is_hdr_rgbm")
         && !layout.contains("mipmaps")
+        && !layout.contains("anisotropy")
     {
         return Ok(());
     }
@@ -2791,6 +2806,7 @@ fn apply_stream_samplers(layout: &str, scene: &mut Scene) -> anyhow::Result<()> 
             && item.filter.is_none()
             && item.is_hdr_rgbm.is_none()
             && item.mipmaps.is_none()
+            && item.anisotropy.is_none()
         {
             continue;
         }
@@ -2800,6 +2816,7 @@ fn apply_stream_samplers(layout: &str, scene: &mut Scene) -> anyhow::Result<()> 
             filter: item.filter.unwrap_or_default(),
             is_hdr_rgbm: item.is_hdr_rgbm.unwrap_or(false),
             mipmaps: item.mipmaps.unwrap_or(false),
+            anisotropy: item.anisotropy.unwrap_or(0).min(16),
         };
         scene.set_texture_sampler(idx, sampler)?;
     }
