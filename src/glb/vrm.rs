@@ -134,6 +134,86 @@ pub struct VrmFirstPersonAnnotation {
     pub mode: VrmFirstPersonMode,
 }
 
+/// Single morph target binding inside a VRM 0.x `blendShapeGroup` or VRM 1.0 `expression`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VrmExpressionBind {
+    /// Authored glTF node index (populated by VRM 1.0 `VRMC_vrm.expressions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<usize>,
+    /// Authored glTF mesh index (populated by VRM 0.x `VRM.blendShapeMaster`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<usize>,
+    /// Resolved Komyo `scene.geometries` index (rebased automatically when mounted in a [`crate::World`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<usize>,
+    /// Morph target index within the target mesh/geometry.
+    pub index: usize,
+    /// Normalized morph target weight in `0.0..=1.0` (VRM 0.x `0..100` scaled by `0.01`).
+    pub weight: f32,
+}
+
+/// Parsed VRM 0.x `blendShapeGroup` or VRM 1.0 `VRMC_vrm.expressions` preset/custom entry.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VrmExpression {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub is_binary: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub binds: Vec<VrmExpressionBind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_blink: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_look_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_mouth: Option<String>,
+}
+
+/// Range-mapping parameters for one VRM eye `lookAt` axis (`inputMaxValue` -> `outputScale` degrees/weight).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VrmLookAtRangeMap {
+    pub input_max_value: f32,
+    pub output_scale: f32,
+}
+
+impl Default for VrmLookAtRangeMap {
+    fn default() -> Self {
+        Self {
+            input_max_value: 90.0,
+            output_scale: 10.0,
+        }
+    }
+}
+
+/// Parsed VRM 0.x `firstPerson.lookAt*` or VRM 1.0 `VRMC_vrm.lookAt` configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VrmLookAtConfig {
+    /// `"bone"` or `"expression"` (`"blendShape"` normalized to `"expression"`).
+    pub kind: String,
+    pub offset_from_head: [f32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_person_bone: Option<usize>,
+    pub horizontal_inner: VrmLookAtRangeMap,
+    pub horizontal_outer: VrmLookAtRangeMap,
+    pub vertical_down: VrmLookAtRangeMap,
+    pub vertical_up: VrmLookAtRangeMap,
+}
+
+impl Default for VrmLookAtConfig {
+    fn default() -> Self {
+        Self {
+            kind: "bone".to_owned(),
+            offset_from_head: [0.0; 3],
+            first_person_bone: None,
+            horizontal_inner: VrmLookAtRangeMap::default(),
+            horizontal_outer: VrmLookAtRangeMap::default(),
+            vertical_down: VrmLookAtRangeMap::default(),
+            vertical_up: VrmLookAtRangeMap::default(),
+        }
+    }
+}
+
 /// Parsed VRM 0.x `VRM.materialProperties` entry for `MToon` material overrides.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VrmLegacyMaterial {
@@ -153,6 +233,8 @@ pub struct VrmMetadata {
     pub first_person: Vec<VrmFirstPersonAnnotation>,
     pub first_person_meshes: Vec<(usize, VrmFirstPersonMode)>,
     pub legacy_materials: Vec<VrmLegacyMaterial>,
+    pub expressions: Vec<VrmExpression>,
+    pub look_at: Option<VrmLookAtConfig>,
 }
 
 impl VrmMetadata {
@@ -1398,6 +1480,230 @@ pub(super) fn expand_legacy_spring_chains(config: &mut VrmSpringBoneConfig, node
 pub(super) struct RawVrm0FirstPerson {
     #[serde(deserialize_with = "bounded::<_, _, 16384>")]
     mesh_annotations: Vec<RawVrm0MeshAnnotation>,
+    first_person_bone: Option<i64>,
+    first_person_bone_offset: Option<Vec3Json>,
+    look_at_type_name: Option<String>,
+    look_at_horizontal_inner: Option<RawVrm0DegreeMap>,
+    look_at_horizontal_outer: Option<RawVrm0DegreeMap>,
+    look_at_vertical_down: Option<RawVrm0DegreeMap>,
+    look_at_vertical_up: Option<RawVrm0DegreeMap>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawVrm0DegreeMap {
+    x_range: Option<f32>,
+    y_range: Option<f32>,
+}
+
+impl RawVrm0DegreeMap {
+    fn to_range_map(&self) -> VrmLookAtRangeMap {
+        let def = VrmLookAtRangeMap::default();
+        let x = self
+            .x_range
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(def.input_max_value);
+        let y = self
+            .y_range
+            .filter(|v| v.is_finite())
+            .unwrap_or(def.output_scale);
+        VrmLookAtRangeMap {
+            input_max_value: x,
+            output_scale: y,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct RawVrm0BlendShapeMaster {
+    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
+    blend_shape_groups: Vec<RawVrm0BlendShapeGroup>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawVrm0BlendShapeGroup {
+    name: String,
+    preset_name: Option<String>,
+    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
+    binds: Vec<RawVrm0BlendShapeBind>,
+    is_binary: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawVrm0BlendShapeBind {
+    mesh: i64,
+    index: i64,
+    weight: f32,
+}
+
+impl RawVrm0BlendShapeMaster {
+    pub(super) fn into_expressions(self) -> Vec<VrmExpression> {
+        let mut out = Vec::with_capacity(self.blend_shape_groups.len());
+        for group in self.blend_shape_groups {
+            let preset = group
+                .preset_name
+                .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("unknown"));
+            let name = if group.name.is_empty() {
+                preset.clone().unwrap_or_default()
+            } else {
+                group.name
+            };
+            if name.is_empty() && preset.is_none() {
+                continue;
+            }
+            let mut binds = Vec::with_capacity(group.binds.len());
+            for b in group.binds {
+                if b.mesh < 0 || b.index < 0 || !b.weight.is_finite() {
+                    continue;
+                }
+                if let (Ok(mesh), Ok(index)) = (usize::try_from(b.mesh), usize::try_from(b.index)) {
+                    binds.push(VrmExpressionBind {
+                        node: None,
+                        mesh: Some(mesh),
+                        geometry: None,
+                        index,
+                        weight: (b.weight * 0.01).clamp(0.0, 1.0),
+                    });
+                }
+            }
+            out.push(VrmExpression {
+                name,
+                preset,
+                is_binary: group.is_binary,
+                binds,
+                override_blink: None,
+                override_look_at: None,
+                override_mouth: None,
+            });
+        }
+        out
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct RawVrm1Expressions {
+    preset: BTreeMap<String, RawVrm1Expression>,
+    custom: BTreeMap<String, RawVrm1Expression>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawVrm1Expression {
+    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
+    morph_target_binds: Vec<RawVrm1MorphBind>,
+    is_binary: bool,
+    override_blink: Option<String>,
+    override_look_at: Option<String>,
+    override_mouth: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawVrm1MorphBind {
+    node: usize,
+    index: usize,
+    weight: f32,
+}
+
+impl RawVrm1Expressions {
+    pub(super) fn into_expressions(self, nodes: usize) -> Vec<VrmExpression> {
+        let mut out = Vec::with_capacity(self.preset.len() + self.custom.len());
+        let mut push_entry = |name: String, preset: Option<String>, raw: RawVrm1Expression| {
+            let mut binds = Vec::with_capacity(raw.morph_target_binds.len());
+            for b in raw.morph_target_binds {
+                if b.node < nodes && b.weight.is_finite() {
+                    binds.push(VrmExpressionBind {
+                        node: Some(b.node),
+                        mesh: None,
+                        geometry: None,
+                        index: b.index,
+                        weight: b.weight.clamp(0.0, 1.0),
+                    });
+                }
+            }
+            out.push(VrmExpression {
+                name,
+                preset,
+                is_binary: raw.is_binary,
+                binds,
+                override_blink: raw.override_blink,
+                override_look_at: raw.override_look_at,
+                override_mouth: raw.override_mouth,
+            });
+        };
+        for (k, v) in self.preset {
+            push_entry(k.clone(), Some(k), v);
+        }
+        for (k, v) in self.custom {
+            push_entry(k, None, v);
+        }
+        out
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct RawVrm1LookAt {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    offset_from_head_bone: Option<[f32; 3]>,
+    range_map_horizontal_inner: Option<RawVrm1RangeMap>,
+    range_map_horizontal_outer: Option<RawVrm1RangeMap>,
+    range_map_vertical_down: Option<RawVrm1RangeMap>,
+    range_map_vertical_up: Option<RawVrm1RangeMap>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawVrm1RangeMap {
+    input_max_value: Option<f32>,
+    output_scale: Option<f32>,
+}
+
+impl RawVrm1RangeMap {
+    fn to_range_map(&self) -> VrmLookAtRangeMap {
+        let def = VrmLookAtRangeMap::default();
+        VrmLookAtRangeMap {
+            input_max_value: self
+                .input_max_value
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(def.input_max_value),
+            output_scale: self
+                .output_scale
+                .filter(|v| v.is_finite())
+                .unwrap_or(def.output_scale),
+        }
+    }
+}
+
+impl RawVrm1LookAt {
+    pub(super) fn into_config(self) -> VrmLookAtConfig {
+        let offset = self
+            .offset_from_head_bone
+            .filter(|v| v.iter().all(|c| c.is_finite()))
+            .unwrap_or([0.0; 3]);
+        VrmLookAtConfig {
+            kind: self.kind.unwrap_or_else(|| "bone".to_owned()),
+            offset_from_head: offset,
+            first_person_bone: None,
+            horizontal_inner: self
+                .range_map_horizontal_inner
+                .map_or_else(VrmLookAtRangeMap::default, |r| r.to_range_map()),
+            horizontal_outer: self
+                .range_map_horizontal_outer
+                .map_or_else(VrmLookAtRangeMap::default, |r| r.to_range_map()),
+            vertical_down: self
+                .range_map_vertical_down
+                .map_or_else(VrmLookAtRangeMap::default, |r| r.to_range_map()),
+            vertical_up: self
+                .range_map_vertical_up
+                .map_or_else(VrmLookAtRangeMap::default, |r| r.to_range_map()),
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -1426,13 +1732,14 @@ fn parse_legacy_first_person_mode(flag: Option<&str>) -> Result<VrmFirstPersonMo
     }
 }
 
-pub(super) type LegacyFirstPersonAnnotations = (
+pub(super) type LegacyFirstPersonParsed = (
     Vec<VrmFirstPersonAnnotation>,
     Vec<(usize, VrmFirstPersonMode)>,
+    Option<VrmLookAtConfig>,
 );
 
 impl RawVrm0FirstPerson {
-    pub(super) fn into_annotations(self, nodes: usize) -> Result<LegacyFirstPersonAnnotations> {
+    pub(super) fn into_annotations(self, nodes: usize) -> Result<LegacyFirstPersonParsed> {
         let mut by_node = Vec::new();
         let mut by_mesh = Vec::new();
         for ann in self.mesh_annotations {
@@ -1454,7 +1761,46 @@ impl RawVrm0FirstPerson {
                 by_mesh.push((mesh_idx, mode));
             }
         }
-        Ok((by_node, by_mesh))
+        let has_look_at = self.look_at_type_name.is_some()
+            || self.first_person_bone.is_some()
+            || self.look_at_horizontal_inner.is_some()
+            || self.look_at_horizontal_outer.is_some()
+            || self.look_at_vertical_down.is_some()
+            || self.look_at_vertical_up.is_some();
+        let look_at = has_look_at.then(|| {
+            let kind = match self.look_at_type_name.as_deref() {
+                Some(s) if s.eq_ignore_ascii_case("blendshape") => "expression".to_owned(),
+                Some(s) if !s.is_empty() => s.to_ascii_lowercase(),
+                _ => "bone".to_owned(),
+            };
+            let first_person_bone = self
+                .first_person_bone
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n < nodes);
+            let offset_from_head = self
+                .first_person_bone_offset
+                .map(Vec3Json::to_array)
+                .filter(|v| v.iter().all(|c| c.is_finite()))
+                .unwrap_or([0.0; 3]);
+            VrmLookAtConfig {
+                kind,
+                offset_from_head,
+                first_person_bone,
+                horizontal_inner: self
+                    .look_at_horizontal_inner
+                    .map_or_else(VrmLookAtRangeMap::default, |m| m.to_range_map()),
+                horizontal_outer: self
+                    .look_at_horizontal_outer
+                    .map_or_else(VrmLookAtRangeMap::default, |m| m.to_range_map()),
+                vertical_down: self
+                    .look_at_vertical_down
+                    .map_or_else(VrmLookAtRangeMap::default, |m| m.to_range_map()),
+                vertical_up: self
+                    .look_at_vertical_up
+                    .map_or_else(VrmLookAtRangeMap::default, |m| m.to_range_map()),
+            }
+        });
+        Ok((by_node, by_mesh, look_at))
     }
 }
 
@@ -2288,5 +2634,147 @@ mod tests {
         assert_eq!(gpu_morph.target_count, 1);
         assert_eq!(gpu_morph.position_deltas.len(), 3);
         assert!((gpu_morph.position_deltas[0][1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn vrm0_parses_blend_shape_master_look_at_target_names_and_uv1() {
+        let (mut doc, mut bin) = triangle();
+        let uv1_off = bin.len();
+        for uv in [[0.25_f32, 0.75], [0.5, 0.25], [1.0, 0.0]] {
+            bin.extend(uv[0].to_le_bytes());
+            bin.extend(uv[1].to_le_bytes());
+        }
+        let delta_off = bin.len();
+        for _ in 0..3 {
+            for val in [0.0_f32, 0.2, 0.0] {
+                bin.extend(val.to_le_bytes());
+            }
+        }
+        let views = doc["bufferViews"].as_array_mut().unwrap();
+        views.push(json!({"buffer": 0, "byteOffset": uv1_off, "byteLength": 24}));
+        views.push(json!({"buffer": 0, "byteOffset": delta_off, "byteLength": 36}));
+        let accessors = doc["accessors"].as_array_mut().unwrap();
+        accessors.push(json!({"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"}));
+        accessors.push(json!({"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC3"}));
+        doc["meshes"][0]["extras"] = json!({"targetNames": ["Fcl_EYE_Close"]});
+        let prim = &mut doc["meshes"][0]["primitives"][0];
+        prim["attributes"]["TEXCOORD_1"] = json!(3);
+        prim["targets"] = json!([{"POSITION": 4}]);
+        doc["extensions"] = json!({
+            "VRM": {
+                "blendShapeMaster": {
+                    "blendShapeGroups": [
+                        {
+                            "name": "Blink",
+                            "presetName": "blink",
+                            "isBinary": true,
+                            "binds": [{"mesh": 0, "index": 0, "weight": 80.0}]
+                        }
+                    ]
+                },
+                "firstPerson": {
+                    "firstPersonBone": 0,
+                    "firstPersonBoneOffset": {"x": 0.0, "y": 0.06, "z": 0.0},
+                    "lookAtTypeName": "Bone",
+                    "lookAtHorizontalInner": {"xRange": 90.0, "yRange": 10.0},
+                    "lookAtHorizontalOuter": {"xRange": 90.0, "yRange": 12.0},
+                    "lookAtVerticalDown": {"xRange": 90.0, "yRange": 8.0},
+                    "lookAtVerticalUp": {"xRange": 90.0, "yRange": 11.0}
+                }
+            }
+        });
+        let bytes = pack(doc, bin);
+        let (scene, rig) = rigged_glb(&bytes).unwrap();
+        scene.validate().unwrap();
+        let blink = rig
+            .expressions()
+            .iter()
+            .find(|e| e.preset.as_deref() == Some("blink"))
+            .expect("blink expression");
+        assert!(blink.is_binary);
+        assert_eq!(blink.binds.len(), 1);
+        assert!((blink.binds[0].weight - 0.8).abs() < 1e-5);
+        assert_eq!(blink.binds[0].geometry, Some(0));
+        let look_at = rig.look_at().expect("lookAt parsed");
+        assert_eq!(look_at.kind, "bone");
+        assert!((look_at.offset_from_head[1] - 0.06).abs() < 1e-6);
+        assert!((look_at.horizontal_outer.output_scale - 12.0).abs() < 1e-5);
+        assert_eq!(
+            rig.morph_target_names().get(&0).map(Vec::as_slice),
+            Some(&["Fcl_EYE_Close".to_string()][..])
+        );
+        let custom = scene
+            .geometry_custom_attrs
+            .first()
+            .expect("custom attrs for geom 0");
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].name, "a_uv1");
+        assert_eq!(custom[0].divisor, 0);
+        assert!((custom[0].data[0][0] - 0.25).abs() < 1e-6);
+        assert!((custom[0].data[0][1] - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn vrm1_parses_expressions_preset_custom_and_look_at() {
+        let (mut doc, mut bin) = triangle();
+        let delta_off = bin.len();
+        for _ in 0..3 {
+            for val in [0.0_f32, 0.1, 0.0] {
+                bin.extend(val.to_le_bytes());
+            }
+        }
+        doc["bufferViews"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"buffer": 0, "byteOffset": delta_off, "byteLength": 36}));
+        doc["accessors"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3"}));
+        doc["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION": 3}]);
+        doc["extensions"] = json!({
+            "VRMC_vrm": {
+                "specVersion": "1.0",
+                "expressions": {
+                    "preset": {
+                        "happy": {
+                            "morphTargetBinds": [{"node": 0, "index": 0, "weight": 0.9}]
+                        }
+                    },
+                    "custom": {
+                        "blush": {
+                            "isBinary": true,
+                            "morphTargetBinds": [{"node": 0, "index": 0, "weight": 1.0}]
+                        }
+                    }
+                },
+                "lookAt": {
+                    "type": "expression",
+                    "offsetFromHeadBone": [0.0, 0.08, 0.02],
+                    "rangeMapHorizontalInner": {"inputMaxValue": 90.0, "outputScale": 1.0},
+                    "rangeMapHorizontalOuter": {"inputMaxValue": 90.0, "outputScale": 1.0},
+                    "rangeMapVerticalDown": {"inputMaxValue": 90.0, "outputScale": 0.7},
+                    "rangeMapVerticalUp": {"inputMaxValue": 90.0, "outputScale": 0.8}
+                }
+            }
+        });
+        let bytes = pack(doc, bin);
+        let (_, rig) = rigged_glb(&bytes).unwrap();
+        let happy = rig
+            .expressions()
+            .iter()
+            .find(|e| e.preset.as_deref() == Some("happy"))
+            .expect("preset happy");
+        assert!((happy.binds[0].weight - 0.9).abs() < 1e-6);
+        let blush = rig
+            .expressions()
+            .iter()
+            .find(|e| e.name == "blush")
+            .expect("custom blush");
+        assert!(blush.is_binary);
+        let look_at = rig.look_at().expect("vrm1 lookAt");
+        assert_eq!(look_at.kind, "expression");
+        assert!((look_at.offset_from_head[2] - 0.02).abs() < 1e-6);
+        assert!((look_at.vertical_up.output_scale - 0.8).abs() < 1e-6);
     }
 }

@@ -13,7 +13,7 @@ use crate::{
     MAX_CUSTOM_VERTEX_ATTRS, MAX_MORPH_TARGETS, MAX_RAW_SHADERS, Material, MorphTargetData,
     RawShaderDesc, RenderGraphCommand, SamplerFilter, SamplerWrap, Scene, SceneMutation,
     SidecarSkinSpec, Texture, Texture3D, Texture3DFormat, TextureSampler, UniformValue, Vertex,
-    World, from_glb, from_streams,
+    VrmExpression, VrmLookAtConfig, World, from_glb, from_streams,
     render::{Camera, View, webgl::WebGl2Renderer},
 };
 use serde::{Deserialize, Serialize, de::DeserializeSeed};
@@ -75,6 +75,8 @@ impl<'de> DeserializeSeed<'de> for MaterialPatchSeed<'_> {
                         "depth_write" => m.depth_write = map.next_value()?,
                         "depth_test" => m.depth_test = map.next_value()?,
                         "depth_func" => m.depth_func = map.next_value()?,
+                        "color_write" => m.color_write = map.next_value()?,
+                        "stencil" => m.stencil = map.next_value()?,
                         "polygon_offset" => m.polygon_offset = map.next_value()?,
                         "render_order" => m.render_order = map.next_value()?,
                         "raw_shader" => m.raw_shader = map.next_value()?,
@@ -116,6 +118,10 @@ struct CoreRigInfo<'a> {
     names: &'a [String],
     rotations: &'a [f32],
     humanoid: &'a std::collections::BTreeMap<String, usize>,
+    expressions: &'a [VrmExpression],
+    look_at: Option<&'a VrmLookAtConfig>,
+    morph_target_names: &'a std::collections::BTreeMap<usize, Vec<String>>,
+    bone_worlds: &'a [[f32; 16]],
 }
 
 const TRANSFORM_CACHE_MAX_FLOATS: usize = 8192;
@@ -515,9 +521,19 @@ impl Viewer {
         vertex_offset: u32,
     ) -> Result<(), JsValue> {
         let data = copy_f32(&mut self.scratch_f32, vertices);
-        self.gpu
-            .update_geometry_vertices(geom_id as usize, data, vertex_offset as usize)
-            .map_err(error)
+        if (vertex_offset & 0x8000_0000) != 0 {
+            self.gpu
+                .update_geometry_pos_normal(
+                    geom_id as usize,
+                    data,
+                    (vertex_offset & 0x7fff_ffff) as usize,
+                )
+                .map_err(error)
+        } else {
+            self.gpu
+                .update_geometry_vertices(geom_id as usize, data, vertex_offset as usize)
+                .map_err(error)
+        }
     }
 
     #[wasm_bindgen(js_name = mutateScene)]
@@ -687,7 +703,8 @@ impl Viewer {
         if s >= MAX_CUSTOM_VERTEX_ATTRS {
             return Err(error("custom vertex attribute slot out of range"));
         }
-        let attr = CustomVertexAttr::from_name_and_data(name, copy_vec4_js(data)?).map_err(error)?;
+        let attr =
+            CustomVertexAttr::from_name_and_data(name, copy_vec4_js(data)?).map_err(error)?;
         self.gpu
             .set_geometry_custom_attr(geom_idx as usize, s, attr)
             .map_err(error)
@@ -738,6 +755,7 @@ impl Viewer {
             needs_update: Option<bool>,
             bounds: Option<[f32; 6]>,
             clear_bounds: Option<bool>,
+            cascades: Option<u8>,
         }
         let cfg: ShadowCfg = serde_json::from_str(config_json).map_err(error)?;
         let mut env = self.gpu.scene().environment.clone();
@@ -751,6 +769,9 @@ impl Viewer {
             env.shadow_bounds = None;
         } else if let Some(b) = cfg.bounds {
             env.shadow_bounds = Some(b);
+        }
+        if let Some(c) = cfg.cascades {
+            env.shadow_cascades = c;
         }
         self.gpu.set_environment(env).map_err(error)
     }
@@ -937,10 +958,15 @@ impl World {
         let rig = self.rig(id).ok_or_else(|| error("actor has no rig"))?;
         let names = rig.names();
         let rotations = rig.rotations();
+        let bone_worlds = self.actor_bone_worlds(id);
         let info = CoreRigInfo {
             names: &names,
             rotations: &rotations,
             humanoid: rig.humanoid(),
+            expressions: rig.expressions(),
+            look_at: rig.look_at(),
+            morph_target_names: rig.morph_target_names(),
+            bone_worlds: &bone_worlds,
         };
         serde_json::to_string(&info).map_err(error)
     }

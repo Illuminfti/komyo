@@ -1,11 +1,11 @@
 //! Reusable hierarchy, skin bindings and staging buffers. No source GLB or
 //! texture bytes are retained by a rig.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, ensure};
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
-use super::vrm::{SpringBoneSolver, VrmSpringBoneConfig};
+use super::vrm::{SpringBoneSolver, VrmExpression, VrmLookAtConfig, VrmSpringBoneConfig};
 use super::{Data, Node, Skin, flat_normal, import};
 use crate::{
     Scene, Vertex,
@@ -356,6 +356,9 @@ pub struct Rig {
     pub(super) rest_translations: Vec<Vec3>,
     pub(super) rest_rotations: Vec<Quat>,
     pub(super) rest_scales: Vec<Vec3>,
+    pub(super) expressions: Vec<VrmExpression>,
+    pub(super) look_at: Option<VrmLookAtConfig>,
+    pub(super) morph_target_names: BTreeMap<usize, Vec<String>>,
 }
 
 /// Decode a GLB once and keep reusable rest geometry for live poses.
@@ -518,6 +521,49 @@ impl Rig {
     #[must_use]
     pub(crate) fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// Parsed VRM 0.x `blendShapeMaster` / VRM 1.0 `VRMC_vrm.expressions` bindings.
+    #[must_use]
+    pub fn expressions(&self) -> &[VrmExpression] {
+        &self.expressions
+    }
+
+    /// Parsed VRM 0.x `firstPerson.lookAt*` / VRM 1.0 `VRMC_vrm.lookAt` configuration.
+    #[must_use]
+    pub fn look_at(&self) -> Option<&VrmLookAtConfig> {
+        self.look_at.as_ref()
+    }
+
+    /// Per-geometry authored morph target names (`mesh.extras.targetNames`), keyed by scene geometry ID.
+    #[must_use]
+    pub fn morph_target_names(&self) -> &BTreeMap<usize, Vec<String>> {
+        &self.morph_target_names
+    }
+
+    /// Latest committed local-to-actor world matrices for every node in authored glTF node order.
+    #[must_use]
+    pub fn node_worlds(&self) -> &[Mat4] {
+        &self.committed_worlds
+    }
+
+    /// Rebase geometry indices inside VRM expressions and `morph_target_names` by `offset`
+    /// when appending this rig into a multi-actor [`crate::World`].
+    pub(crate) fn rebase_geometries(&mut self, offset: usize) {
+        if offset == 0 {
+            return;
+        }
+        for expr in &mut self.expressions {
+            for bind in &mut expr.binds {
+                if let Some(g) = &mut bind.geometry {
+                    *g += offset;
+                }
+            }
+        }
+        let old = std::mem::take(&mut self.morph_target_names);
+        for (g, names) in old {
+            self.morph_target_names.insert(g + offset, names);
+        }
     }
 
     /// Upper bound on source skin IDs addressable in this rig.

@@ -8,9 +8,10 @@ pub use scene::*;
 mod glb;
 pub use glb::{
     DracoPrimitiveInfo, Rig, SpringBoneSolver, SpringChain, SpringCollider, SpringColliderShape,
-    SpringJoint, VrmFirstPersonAnnotation, VrmFirstPersonMode, VrmSpringBoneConfig,
-    decode_index_buffer, decode_index_sequence, decode_vertex_buffer, extract_glb_image_slices,
-    from_glb, from_glb_with_images, from_glb_with_pose, from_glb_with_texture_limit,
+    SpringJoint, VrmExpression, VrmExpressionBind, VrmFirstPersonAnnotation, VrmFirstPersonMode,
+    VrmLookAtConfig, VrmLookAtRangeMap, VrmSpringBoneConfig, decode_index_buffer,
+    decode_index_sequence, decode_vertex_buffer, extract_glb_image_slices, from_glb,
+    from_glb_with_images, from_glb_with_pose, from_glb_with_texture_limit,
     inspect_draco_primitives, rigged_glb, rigged_glb_with_images,
 };
 #[cfg(feature = "extras")]
@@ -45,8 +46,9 @@ pub use raw_shader::{
 };
 pub mod render_graph;
 pub use render_graph::{
-    BlitPostPassDesc, MAX_SAVED_RENDER_GRAPHS, MAX_USER_RENDER_TARGETS, RenderGraphCommand,
-    RenderGraphReceipt, RenderPassDesc, RenderTargetDesc, RenderTargetFormat,
+    BlitPostPassDesc, MAX_MRT_ATTACHMENTS, MAX_READ_PIXELS, MAX_SAVED_RENDER_GRAPHS,
+    MAX_USER_RENDER_TARGETS, RenderGraphCommand, RenderGraphReceipt, RenderPassDesc,
+    RenderTargetDesc, RenderTargetFormat,
 };
 pub mod ktx2;
 pub use ktx2::{

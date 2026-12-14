@@ -2,7 +2,8 @@
 //! extensions without changing authored transforms.
 use super::bounded;
 use super::vrm::{
-    RawVrm0FirstPerson, RawVrm0MaterialProperty, RawVrm0SecondaryAnimation, RawVrm1FirstPerson,
+    RawVrm0BlendShapeMaster, RawVrm0FirstPerson, RawVrm0MaterialProperty,
+    RawVrm0SecondaryAnimation, RawVrm1Expressions, RawVrm1FirstPerson, RawVrm1LookAt,
     RawVrm1SpringBone, VrmMetadata,
 };
 use anyhow::{Result, ensure};
@@ -25,6 +26,7 @@ struct Legacy {
     humanoid: Option<LegacySkeleton>,
     secondary_animation: Option<RawVrm0SecondaryAnimation>,
     first_person: Option<RawVrm0FirstPerson>,
+    blend_shape_master: Option<RawVrm0BlendShapeMaster>,
     #[serde(deserialize_with = "bounded::<_, _, 8192>")]
     material_properties: Vec<RawVrm0MaterialProperty>,
 }
@@ -50,6 +52,8 @@ struct NamedBone {
 struct Modern {
     humanoid: Option<ModernSkeleton>,
     first_person: Option<RawVrm1FirstPerson>,
+    expressions: Option<RawVrm1Expressions>,
+    look_at: Option<RawVrm1LookAt>,
 }
 
 #[derive(Default, Deserialize)]
@@ -98,6 +102,12 @@ impl Extensions {
             if let Some(fp) = v.first_person {
                 meta.first_person = fp.into_annotations(nodes)?;
             }
+            if let Some(expr) = v.expressions {
+                meta.expressions = expr.into_expressions(nodes);
+            }
+            if let Some(la) = v.look_at {
+                meta.look_at = Some(la.into_config());
+            }
         } else if let Some(v) = self.legacy {
             meta.is_vrm = true;
             meta.is_legacy = true;
@@ -108,9 +118,13 @@ impl Extensions {
                 }
             }
             if let Some(fp) = v.first_person {
-                let (by_node, by_mesh) = fp.into_annotations(nodes)?;
+                let (by_node, by_mesh, look_at) = fp.into_annotations(nodes)?;
                 meta.first_person = by_node;
                 meta.first_person_meshes = by_mesh;
+                meta.look_at = look_at;
+            }
+            if let Some(bs) = v.blend_shape_master {
+                meta.expressions = bs.into_expressions();
             }
             if let Some(sec) = v.secondary_animation {
                 meta.spring_bones = sec.into_config(nodes)?;

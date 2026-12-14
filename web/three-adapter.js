@@ -454,6 +454,32 @@ function threeDepthFunc(code) {
   }
 }
 
+function threeStencilFunc(v) {
+  switch (v) {
+    case 512: return 'never';
+    case 513: return 'less';
+    case 514: return 'equal';
+    case 515: return 'less_equal';
+    case 516: return 'greater';
+    case 517: return 'not_equal';
+    case 518: return 'greater_equal';
+    default: return 'always';
+  }
+}
+
+function threeStencilOp(v) {
+  switch (v) {
+    case 0: return 'zero';
+    case 7681: return 'replace';
+    case 7682: return 'increment';
+    case 7683: return 'decrement';
+    case 5386: return 'invert';
+    case 34055: return 'increment_wrap';
+    case 34056: return 'decrement_wrap';
+    default: return 'keep';
+  }
+}
+
 function extractMToon(source) {
   const ud = source?.userData;
   const vrm = ud?.vrmMaterialProperties || null;
@@ -587,7 +613,7 @@ function packTexture3D(tex) {
 }
 
 const STANDARD_VERTEX_ATTRS = new Set([
-  'position', 'normal', 'uv', 'uv1', 'color', 'skinIndex', 'skinWeight', 'tangent',
+  'position', 'normal', 'uv', 'color', 'skinIndex', 'skinWeight', 'tangent',
 ]);
 
 function extractCustomAttrs(geom, sourceIndices, geomId, outEntries, warn) {
@@ -919,6 +945,20 @@ function materials(description, images, warn, canPhysical, rawShaders) {
     };
     if (typeof source.depthWrite === 'boolean' && (isBlended || source.depthWrite === false)) {
       record.depth_write = source.depthWrite;
+    }
+    if (source.colorWrite === false) {
+      record.color_write = false;
+    }
+    if (source.stencilWrite) {
+      record.stencil = {
+        func: threeStencilFunc(source.stencilFunc),
+        reference: Math.max(0, Math.min(255, Math.floor(source.stencilRef || 0))),
+        read_mask: (source.stencilFuncMask ?? 0xff) & 0xff,
+        write_mask: (source.stencilWriteMask ?? 0xff) & 0xff,
+        fail_op: threeStencilOp(source.stencilFail),
+        zfail_op: threeStencilOp(source.stencilZFail),
+        zpass_op: threeStencilOp(source.stencilZPass),
+      };
     }
     if (source.polygonOffset) {
       record.polygon_offset = [
@@ -1583,6 +1623,7 @@ export function importThree(viewer, scene, options) {
             hdr_env_texture: texId,
             hdr_env_intensity: clamp(scene.environmentIntensity ?? 1, 0, 10),
             hdr_env_rotation: Number.isFinite(scene.environmentRotation?.y) ? scene.environmentRotation.y : 0,
+            pmrem_bake: true,
           };
         }
       }

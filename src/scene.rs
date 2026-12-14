@@ -266,6 +266,64 @@ pub enum DepthFunc {
     Never,
 }
 
+/// Stencil comparison function for [`StencilState`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StencilFunc {
+    #[default]
+    Always,
+    Never,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    Equal,
+    NotEqual,
+}
+
+/// Stencil operation performed on test pass or fail in [`StencilState`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StencilOp {
+    #[default]
+    Keep,
+    Zero,
+    Replace,
+    Increment,
+    Decrement,
+    Invert,
+    IncrementWrap,
+    DecrementWrap,
+}
+
+/// Per-material or per-pass stencil test and write configuration (e.g. brows-through-bangs
+/// masking or character/FX isolation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StencilState {
+    pub func: StencilFunc,
+    pub reference: i32,
+    pub read_mask: u32,
+    pub write_mask: u32,
+    pub fail_op: StencilOp,
+    pub zfail_op: StencilOp,
+    pub zpass_op: StencilOp,
+}
+
+impl Default for StencilState {
+    fn default() -> Self {
+        Self {
+            func: StencilFunc::Always,
+            reference: 0,
+            read_mask: 0xff,
+            write_mask: 0xff,
+            fail_op: StencilOp::Keep,
+            zfail_op: StencilOp::Keep,
+            zpass_op: StencilOp::Keep,
+        }
+    }
+}
+
 /// Native `VRMC_materials_mtoon` cel-shading parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -341,6 +399,11 @@ pub struct Material {
     pub depth_write: Option<bool>,
     pub depth_test: bool,
     pub depth_func: DepthFunc,
+    /// When `false`, disables framebuffer color writes (`gl.colorMask(false, false, false, false)`)
+    /// for depth-only prepasses and `fpPartitionDepth` masking.
+    pub color_write: bool,
+    /// Optional per-material stencil test/write configuration (e.g. brows-through-bangs).
+    pub stencil: Option<StencilState>,
     pub polygon_offset: Option<[f32; 2]>,
     pub render_order: i32,
     pub raw_shader: Option<u32>,
@@ -390,6 +453,8 @@ impl Default for Material {
             depth_write: None,
             depth_test: true,
             depth_func: DepthFunc::LessEqual,
+            color_write: true,
+            stencil: None,
             polygon_offset: None,
             render_order: 0,
             raw_shader: None,
@@ -461,6 +526,8 @@ impl Material {
             || !matches!(self.blend_mode, BlendMode::Opaque | BlendMode::Alpha)
             || self.depth_write.is_some()
             || !self.depth_test
+            || !self.color_write
+            || self.stencil.is_some()
             || !matches!(self.depth_func, DepthFunc::LessEqual)
             || self.polygon_offset.is_some()
             || self.render_order != 0
@@ -997,6 +1064,9 @@ pub struct EnvironmentConfig {
     pub shadow_needs_update: bool,
     /// Optional user-controlled texel-snapped ortho shadow bounds `[min_x, max_x, min_y, max_y, near, far]`.
     pub shadow_bounds: Option<[f32; 6]>,
+    /// When `true`, bake a split-sum GGX `PMREM` + `SH9` IBL prefilter at runtime from
+    /// `hdr_env_texture` (or the procedural studio HDR when `hdr_env_texture` is `None`).
+    pub pmrem_bake: bool,
 }
 
 impl Default for EnvironmentConfig {
@@ -1051,6 +1121,7 @@ impl Default for EnvironmentConfig {
             shadow_auto_update: true,
             shadow_needs_update: true,
             shadow_bounds: None,
+            pmrem_bake: false,
         }
     }
 }
@@ -1078,6 +1149,7 @@ impl EnvironmentConfig {
             && self.override_material.is_none()
             && self.shadow_auto_update
             && self.shadow_bounds.is_none()
+            && !self.pmrem_bake
             && !self.needs_finish_pro()
     }
 
@@ -1477,6 +1549,45 @@ pub enum SceneMutation {
         slot: usize,
         attr: CustomVertexAttr,
     },
+    /// Restrict drawing of `geometries[geometry]` to index subrange `[start .. start + count]`
+    /// in O(1) without reallocating buffers (matches `BufferGeometry.setDrawRange`).
+    SetGeometryDrawRange {
+        geometry: usize,
+        start: usize,
+        count: usize,
+    },
+    /// Sub-upload a contiguous slice of indices into `geometries[geometry]` starting at `offset`
+    /// (for frustum-culled arena index streaming like Shibuya `CityIndex`).
+    UpdateGeometryIndices {
+        geometry: usize,
+        offset: usize,
+        indices: Vec<u32>,
+    },
+    /// Compact 6-float (`24 B/vert`: `[px, py, pz, nx, ny, nz]`) streaming position+normal update
+    /// for 120 Hz XPBD cloth/ribbons, preserving UVs and vertex colors untouched.
+    UpdateGeometryPosNormal {
+        geometry: usize,
+        vertex_offset: usize,
+        data: Vec<f32>,
+    },
+    /// Query live committed world-space 4x4 bone socket matrices for `actor_id` (empty `nodes`
+    /// returns all skeleton nodes in order). Results are returned in [`MutationReceipt::bone_worlds`].
+    QueryBoneWorlds {
+        actor_id: usize,
+        nodes: Vec<usize>,
+    },
+    /// Bind a scene `instance` (e.g. weapon, wing, hat) to track a live skeleton bone `node` on
+    /// `actor_id` with an optional local `offset` matrix, updating automatically on every pose/step.
+    AttachInstanceToBone {
+        instance: usize,
+        actor_id: usize,
+        node: usize,
+        offset: Option<[f32; 16]>,
+    },
+    /// Detach `instance` from any bone socket binding.
+    DetachInstanceFromBone {
+        instance: usize,
+    },
 }
 
 enum MaterialOrIndex {
@@ -1510,6 +1621,7 @@ impl<'de> Deserialize<'de> for MaterialOrIndex {
 }
 
 impl<'de> Deserialize<'de> for SceneMutation {
+    #[allow(clippy::too_many_lines)]
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Wire {
@@ -1527,6 +1639,14 @@ impl<'de> Deserialize<'de> for SceneMutation {
             active_count: Option<usize>,
             slot: Option<usize>,
             attr: Option<CustomVertexAttr>,
+            offset: Option<usize>,
+            vertex_offset: Option<usize>,
+            data: Option<Vec<f32>>,
+            actor_id: Option<usize>,
+            nodes: Option<Vec<usize>>,
+            instance: Option<usize>,
+            node: Option<usize>,
+            bone_offset: Option<[f32; 16]>,
         }
         let w = Wire::deserialize(deserializer)?;
         let miss = |f: &'static str| serde::de::Error::missing_field(f);
@@ -1580,6 +1700,34 @@ impl<'de> Deserialize<'de> for SceneMutation {
                 slot: w.slot.ok_or_else(|| miss("slot"))?,
                 attr: w.attr.ok_or_else(|| miss("attr"))?,
             }),
+            "set_geometry_draw_range" => Ok(Self::SetGeometryDrawRange {
+                geometry: w.geometry.ok_or_else(|| miss("geometry"))?,
+                start: w.start.unwrap_or(0),
+                count: w.count.ok_or_else(|| miss("count"))?,
+            }),
+            "update_geometry_indices" => Ok(Self::UpdateGeometryIndices {
+                geometry: w.geometry.ok_or_else(|| miss("geometry"))?,
+                offset: w.offset.unwrap_or(0),
+                indices: w.indices.ok_or_else(|| miss("indices"))?,
+            }),
+            "update_geometry_pos_normal" => Ok(Self::UpdateGeometryPosNormal {
+                geometry: w.geometry.ok_or_else(|| miss("geometry"))?,
+                vertex_offset: w.vertex_offset.unwrap_or(0),
+                data: w.data.ok_or_else(|| miss("data"))?,
+            }),
+            "query_bone_worlds" => Ok(Self::QueryBoneWorlds {
+                actor_id: w.actor_id.ok_or_else(|| miss("actor_id"))?,
+                nodes: w.nodes.unwrap_or_default(),
+            }),
+            "attach_instance_to_bone" => Ok(Self::AttachInstanceToBone {
+                instance: w.instance.ok_or_else(|| miss("instance"))?,
+                actor_id: w.actor_id.ok_or_else(|| miss("actor_id"))?,
+                node: w.node.ok_or_else(|| miss("node"))?,
+                offset: w.bone_offset.or(w.transform),
+            }),
+            "detach_instance_from_bone" => Ok(Self::DetachInstanceFromBone {
+                instance: w.instance.ok_or_else(|| miss("instance"))?,
+            }),
             other => Err(serde::de::Error::custom(format!(
                 "unknown scene mutation op '{other}'"
             ))),
@@ -1591,12 +1739,14 @@ fn default_identity_mat4() -> [f32; 16] {
     Mat4::IDENTITY.to_cols_array()
 }
 
-/// Handles allocated during one [`SceneMutation`] batch.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Handles allocated and socket queries answered during one [`SceneMutation`] batch.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MutationReceipt {
     pub geometry_ids: Vec<usize>,
     pub material_ids: Vec<usize>,
     pub instance_ids: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bone_worlds: Vec<[f32; 16]>,
 }
 
 /// Descriptor for attaching a live GPU-skinned mesh onto either an existing actor skeleton
@@ -2772,6 +2922,83 @@ impl Scene {
         }
     }
 
+    /// Compact 6-float (`[px, py, pz, nx, ny, nz]`) streaming position+normal update for
+    /// `self.geometries[geom_idx]` starting at `vertex_offset`, preserving UVs and vertex colors.
+    ///
+    /// # Errors
+    /// Rejects out-of-range geometry indices, non-6-multiple payloads, out-of-bounds vertex ranges,
+    /// or non-finite values.
+    pub(crate) fn update_geometry_pos_normal(
+        &mut self,
+        geom_idx: usize,
+        values: &[f32],
+        vertex_offset: usize,
+    ) -> Result<(Bounds, bool)> {
+        let geom = self
+            .geometries
+            .get_mut(geom_idx)
+            .ok_or_else(|| anyhow::anyhow!("unknown geometry index"))?;
+        ensure!(
+            values.len().is_multiple_of(6),
+            "compact pos+normal stream must be a multiple of 6 floats"
+        );
+        ensure!(
+            values.iter().all(|v| v.is_finite()),
+            "non-finite pos+normal data"
+        );
+        let vert_n = values.len() / 6;
+        let end = vertex_offset
+            .checked_add(vert_n)
+            .ok_or_else(|| anyhow::anyhow!("vertex offset overflow"))?;
+        ensure!(
+            end <= geom.vertices.len(),
+            "pos+normal sub-upload exceeds geometry vertex count"
+        );
+        for (dst, chunk) in geom.vertices[vertex_offset..end]
+            .iter_mut()
+            .zip(values.chunks_exact(6))
+        {
+            dst.position = [chunk[0], chunk[1], chunk[2]];
+            dst.normal = [chunk[3], chunk[4], chunk[5]];
+        }
+        let all_n = geom
+            .vertices
+            .iter()
+            .all(|v| Vec3::from_array(v.normal).length_squared() >= 1e-16);
+        Ok((geom.bounds(), all_n))
+    }
+
+    /// Sub-upload a contiguous slice of indices into `self.geometries[geom_idx]` starting at
+    /// `offset`, validating that every index stays within the geometry's vertex count.
+    ///
+    /// # Errors
+    /// Rejects out-of-range geometry indices, out-of-bounds ranges, or invalid vertex indices.
+    pub(crate) fn update_geometry_indices(
+        &mut self,
+        geom_idx: usize,
+        offset: usize,
+        indices: &[u32],
+    ) -> Result<()> {
+        let geom = self
+            .geometries
+            .get_mut(geom_idx)
+            .ok_or_else(|| anyhow::anyhow!("unknown geometry index"))?;
+        let end = offset
+            .checked_add(indices.len())
+            .ok_or_else(|| anyhow::anyhow!("index offset overflow"))?;
+        ensure!(
+            end <= geom.indices.len(),
+            "index sub-upload exceeds geometry index count"
+        );
+        let vc = geom.vertices.len();
+        ensure!(
+            indices.iter().all(|&i| (i as usize) < vc),
+            "index outside geometry vertex count"
+        );
+        geom.indices[offset..end].copy_from_slice(indices);
+        Ok(())
+    }
+
     /// Toggle visibility across an instanced range `[start .. start + count]` so `[start .. start + active_count]`
     /// are visible and `[start + active_count .. start + count]` are hidden in O(1).
     ///
@@ -3806,5 +4033,77 @@ mod tests {
         assert!(ortho_grid.tile_has_light(0, 0, 0));
         assert!(!ortho_grid.tile_has_light(0, 0, 3));
         assert!(!ortho_grid.tile_has_light(0, 0, 4));
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn wave19_streaming_pos_normal_indices_stencil_and_mutations() {
+        let mut s = Scene::default();
+        s.geometries.push(Geometry {
+            vertices: vec![
+                Vertex {
+                    position: [0.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [0.25, 0.5],
+                    color: [0.9, 0.8, 0.7, 1.0],
+                },
+                Vertex {
+                    position: [1.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [0.75, 0.5],
+                    color: [0.1, 0.2, 0.3, 1.0],
+                },
+                Vertex {
+                    position: [0.0, 0.0, 1.0],
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [0.5, 1.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                },
+            ],
+            indices: vec![0, 1, 2],
+        });
+        let (bounds, has_normals) = s
+            .update_geometry_pos_normal(0, &[2.0, 3.0, 4.0, 0.0, 0.0, 1.0], 1)
+            .expect("compact pos+normal update");
+        assert!(has_normals);
+        assert!(bounds.half.y >= 1.5);
+        assert_eq!(s.geometries[0].vertices[1].position, [2.0, 3.0, 4.0]);
+        assert_eq!(s.geometries[0].vertices[1].normal, [0.0, 0.0, 1.0]);
+        assert_eq!(s.geometries[0].vertices[1].uv, [0.75, 0.5]);
+        assert_eq!(s.geometries[0].vertices[1].color, [0.1, 0.2, 0.3, 1.0]);
+
+        s.update_geometry_indices(0, 0, &[2, 1, 0])
+            .expect("index sub-upload");
+        assert_eq!(s.geometries[0].indices, [2, 1, 0]);
+        assert!(s.update_geometry_indices(0, 0, &[0, 1, 9]).is_err());
+
+        let m = Material {
+            color_write: false,
+            stencil: Some(StencilState {
+                func: StencilFunc::Equal,
+                reference: 2,
+                zpass_op: StencilOp::Replace,
+                ..StencilState::default()
+            }),
+            ..Material::default()
+        };
+        assert!(m.has_custom_pipeline_state());
+        let json = serde_json::to_string(&m).expect("serialize material");
+        let parsed: Material = serde_json::from_str(&json).expect("deserialize material");
+        assert!(!parsed.color_write);
+        assert_eq!(parsed.stencil, m.stencil);
+
+        let ops: Vec<SceneMutation> = serde_json::from_str(
+            r#"[
+                {"op":"set_geometry_draw_range","geometry":0,"start":0,"count":3},
+                {"op":"update_geometry_indices","geometry":0,"offset":0,"indices":[0,1,2]},
+                {"op":"update_geometry_pos_normal","geometry":0,"vertex_offset":0,"data":[0,0,0,0,1,0]},
+                {"op":"query_bone_worlds","actor_id":0,"nodes":[1,2]},
+                {"op":"attach_instance_to_bone","instance":0,"actor_id":0,"node":1},
+                {"op":"detach_instance_from_bone","instance":0}
+            ]"#,
+        )
+        .expect("parse wave 19 scene mutations");
+        assert_eq!(ops.len(), 6);
     }
 }

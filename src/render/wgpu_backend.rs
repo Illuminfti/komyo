@@ -14,16 +14,17 @@ use super::resources::{
     upload_rgbm_view,
 };
 use super::{Camera, DEPTH, Format, Frame, View, check_size, gpu, skin};
+use crate::hdr::{HdrImage, PMREM_MIPS, generate_studio_hdr};
 use crate::particles::ParticleInstance;
 use crate::{
     Armillary, BlendMode, BlitPostPassDesc, Bounds, CompiledKslMaterial, CompiledKslPost,
     CustomVertexAttr, EnvironmentConfig, FogMode, Geometry, IblPrefilter, Instance, InstanceState,
     LightKind, LineVertex, MAX_CUSTOM_SHADERS, MAX_CUSTOM_VERTEX_ATTRS, MAX_RAW_SHADERS,
-    MAX_SAVED_RENDER_GRAPHS, MAX_USER_RENDER_TARGETS, Material, MorphTargetData, MutationReceipt,
-    RawShaderDesc, RenderGraphCommand, RenderGraphReceipt, RenderPassDesc, RenderTargetDesc, Scene,
-    SceneMutation, SidecarSkinReceipt, SidecarSkinSpec, SkyMode, SplatCloud, SplatGpuInstance,
-    SplatInfo, SpriteInstance, Texture, Texture3D, TextureBindingSource, TextureSampler,
-    UniformValue, Vertex,
+    MAX_READ_PIXELS, MAX_SAVED_RENDER_GRAPHS, MAX_USER_RENDER_TARGETS, Material, MorphTargetData,
+    MutationReceipt, RawShaderDesc, RenderGraphCommand, RenderGraphReceipt, RenderPassDesc,
+    RenderTargetDesc, Scene, SceneMutation, SidecarSkinReceipt, SidecarSkinSpec, SkyMode,
+    SplatCloud, SplatGpuInstance, SplatInfo, SpriteInstance, Texture, Texture3D,
+    TextureBindingSource, TextureSampler, UniformValue, Vertex,
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Vec3};
@@ -525,9 +526,18 @@ impl SplatGpuState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BoneAttachment {
+    instance: usize,
+    actor: usize,
+    bone: usize,
+    local_offset: Mat4,
+}
+
 struct Resident {
     previous: Option<Frame>,
     actors: Vec<crate::world::Actor>,
+    bone_attachments: Vec<BoneAttachment>,
     skins: skin::Skins,
     projected_geoms: Vec<bool>,
     morphs: Vec<Option<MorphGpu>>,
@@ -661,6 +671,7 @@ impl Resident {
             surfaces,
             animation: None,
             actors,
+            bone_attachments: Vec::new(),
             skins,
             projected_geoms,
             morphs,
@@ -669,6 +680,33 @@ impl Resident {
             mega,
             previous: None,
         })
+    }
+
+    fn sync_bone_attachments(&mut self) {
+        if self.bone_attachments.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for att in &self.bone_attachments {
+            if att.instance >= self.scene.instances.len() {
+                continue;
+            }
+            if let Some(actor) = self.actors.get(att.actor)
+                && let Ok(bone_world) = actor.bone_world(att.bone)
+            {
+                let world_m = bone_world * att.local_offset;
+                if crate::affine(world_m) {
+                    self.scene.instances[att.instance].transform = world_m;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.plan.refresh_bounds(&self.scene);
+            self.plan.invalidate_scene_bounds();
+            self.mega.poses_dirty = true;
+            self.previous = None;
+        }
     }
 
     fn ensure_poses_capacity(&mut self, d: &gpu::Device, needed: usize) {
@@ -1089,6 +1127,8 @@ impl Renderer {
         let plan_changed = env.active_layer_mask
             != self.content.scene.environment.active_layer_mask
             || env.override_material != self.content.scene.environment.override_material;
+        let want_pmrem_bake = env.pmrem_bake;
+        let pmrem_tex_idx = env.hdr_env_texture;
         self.content.scene.environment = env;
         if plan_changed {
             let c = &mut self.content;
@@ -1106,6 +1146,15 @@ impl Renderer {
                 .flush_poses(&mut c.actors, &mut c.scene, &mut c.plan);
             c.skins.refresh_all_bounds(&c.actors, &mut c.plan);
             c.rebuild_mega(&self.device, &self.mega_layout);
+        }
+        if want_pmrem_bake {
+            let hdr = if let Some(idx) = pmrem_tex_idx {
+                HdrImage::from_scene_texture(&self.content.scene, idx)
+            } else {
+                generate_studio_hdr(128, 64)
+            };
+            let prefilter = hdr.build_pmrem_atlas(128, 64, PMREM_MIPS);
+            self.set_ibl_prefilter(prefilter)?;
         }
         self.content.previous = None;
         Ok(())
@@ -1467,6 +1516,7 @@ impl Renderer {
                     let key = BlitPipelineKey {
                         format: self.post.format,
                         blend_mode: BlendMode::Opaque,
+                        color_write: true,
                     };
                     let (_, created) =
                         raw_gpu.get_or_create_blit(&self.device, &self.regular.raw_main, key);
@@ -2037,8 +2087,9 @@ impl Renderer {
     ///
     /// # Errors
     /// Rejects invalid dimensions or exceeding [`MAX_USER_RENDER_TARGETS`].
+    #[allow(clippy::needless_pass_by_value)]
     pub fn create_render_target(&mut self, desc: RenderTargetDesc) -> Result<usize> {
-        let rt = UserRenderTarget::new(&self.device, desc, &self.depth_resolve_layout)?;
+        let rt = UserRenderTarget::new(&self.device, &desc, &self.depth_resolve_layout)?;
         let id = if let Some(slot) = self.user_targets.iter().position(Option::is_none) {
             self.user_targets[slot] = Some(rt);
             slot
@@ -2079,6 +2130,7 @@ impl Renderer {
         self.execute_render_graph_cmd(&cmd, screen_out, None, None, &mut receipt)?;
         Ok(receipt)
     }
+    #[allow(clippy::too_many_lines)]
     fn execute_render_graph_cmd(
         &mut self,
         cmd: &RenderGraphCommand,
@@ -2089,11 +2141,42 @@ impl Renderer {
     ) -> Result<()> {
         match cmd {
             RenderGraphCommand::CreateTarget(desc) => {
-                let id = self.create_render_target(*desc)?;
+                let id = self.create_render_target(desc.clone())?;
                 receipt.created_targets.push(id);
             }
             RenderGraphCommand::DestroyTarget { id } => {
                 self.destroy_render_target(*id);
+            }
+            RenderGraphCommand::GenerateMipmap { target, attachment } => {
+                let rt = self
+                    .user_targets
+                    .get(*target)
+                    .and_then(Option::as_ref)
+                    .context("unknown render target id")?;
+                if let Some(att) = *attachment {
+                    ensure!(
+                        att <= rt.extra_color_views.len(),
+                        "render target attachment out of range"
+                    );
+                }
+            }
+            RenderGraphCommand::ReadPixels {
+                target,
+                attachment,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let pixels = self.read_render_target_pixels(
+                    *target,
+                    attachment.unwrap_or(0),
+                    *x,
+                    *y,
+                    *width,
+                    *height,
+                )?;
+                receipt.read_pixels.push(pixels);
             }
             RenderGraphCommand::RenderPass(desc) => {
                 if override_seconds.is_some() || override_view.is_some() {
@@ -2164,6 +2247,120 @@ impl Renderer {
             }
         }
         Ok(())
+    }
+    #[allow(clippy::too_many_lines)]
+    fn read_render_target_pixels(
+        &self,
+        target: Option<usize>,
+        attachment: usize,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        let px_count = (width as usize).saturating_mul(height as usize);
+        ensure!(
+            width > 0 && height > 0 && px_count <= MAX_READ_PIXELS as usize,
+            "read_pixels region invalid or exceeds {MAX_READ_PIXELS} pixels"
+        );
+        let Some(rt_id) = target else {
+            return Ok(vec![0u8; px_count * 4]);
+        };
+        let rt = self
+            .user_targets
+            .get(rt_id)
+            .and_then(Option::as_ref)
+            .context("unknown render target id")?;
+        ensure!(
+            x.saturating_add(width) <= rt.width && y.saturating_add(height) <= rt.height,
+            "read_pixels rectangle exceeds render target bounds"
+        );
+        ensure!(
+            attachment <= rt.extra_color_texs.len(),
+            "read_pixels attachment index out of range"
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let tex = if attachment == 0 {
+                &rt.color_tex
+            } else {
+                &rt.extra_color_texs[attachment - 1]
+            };
+            let tex_fmt = tex.format();
+            let bpp: u32 = match tex_fmt {
+                Format::R8Unorm => 1,
+                Format::R16Float => 2,
+                Format::Rgba8Unorm | Format::Rgba8UnormSrgb | Format::Rg16Float => 4,
+                Format::Rgba16Float | Format::Rg32Float => 8,
+                Format::Rgba32Uint => 16,
+                _ => return Ok(vec![0u8; px_count * 4]),
+            };
+            let row_bytes = width * bpp;
+            let stride = row_bytes.next_multiple_of(gpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let buf = self.device.create_buffer(&gpu::BufferDescriptor {
+                label: Some("read_pixels_staging"),
+                size: u64::from(stride) * u64::from(height),
+                usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&gpu::CommandEncoderDescriptor {
+                    label: Some("read_pixels_copy"),
+                });
+            let mut src = tex.as_image_copy();
+            src.origin = gpu::Origin3d { x, y, z: 0 };
+            encoder.copy_texture_to_buffer(
+                src,
+                gpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: gpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(stride),
+                        rows_per_image: None,
+                    },
+                },
+                gpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            buf.slice(..).map_async(gpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            self.device.poll(gpu::PollType::wait_indefinitely())?;
+            rx.recv()??;
+            let mapped = buf.slice(..).get_mapped_range()?;
+            let mut out = Vec::with_capacity(px_count * 4);
+            for row in mapped.chunks_exact(stride as usize) {
+                let row = &row[..row_bytes as usize];
+                match tex_fmt {
+                    Format::Rgba8Unorm | Format::Rgba8UnormSrgb => out.extend_from_slice(row),
+                    Format::R8Unorm => {
+                        for &red in row {
+                            out.extend_from_slice(&[red, 0, 0, 255]);
+                        }
+                    }
+                    _ => {
+                        for px in row.chunks_exact(bpp as usize) {
+                            let red = px.first().copied().unwrap_or(0);
+                            let green = px.get(1).copied().unwrap_or(0);
+                            let blue = px.get(2).copied().unwrap_or(0);
+                            let alpha = px.get(3).copied().unwrap_or(255);
+                            out.extend_from_slice(&[red, green, blue, alpha]);
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(vec![0u8; px_count * 4])
+        }
     }
     fn execute_render_pass(
         &mut self,
@@ -2471,6 +2668,19 @@ impl Renderer {
                 }),
                 ..Default::default()
             });
+            #[allow(clippy::cast_precision_loss)]
+            if let Some([vx, vy, vw, vh]) = desc.viewport {
+                let vw = vw.min(target_size[0].saturating_sub(vx)).max(1);
+                let vh = vh.min(target_size[1].saturating_sub(vy)).max(1);
+                pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
+            }
+            if let Some([sx, sy, sw, sh]) = desc.scissor {
+                let sw = sw.min(target_size[0].saturating_sub(sx));
+                let sh = sh.min(target_size[1].saturating_sub(sy));
+                if sw > 0 && sh > 0 {
+                    pass.set_scissor_rect(sx, sy, sw, sh);
+                }
+            }
             pass.set_bind_group(2, &self.shadow_group, &[]);
             draw_mesh_batches(
                 &self.device,
@@ -2663,8 +2873,13 @@ impl Renderer {
         };
         if let Some(target_id) = desc.target {
             ensure!(
-                !tex_2d_sources.contains(&TextureBindingSource::RenderTargetColor(target_id)),
-                "BlitPostPass cannot sample RenderTargetColor({target_id}) while writing target {target_id}"
+                !tex_2d_sources.iter().any(|src| matches!(
+                    src,
+                    TextureBindingSource::RenderTargetColor(id)
+                        | TextureBindingSource::RenderTargetAttachment { target: id, .. }
+                        if *id == target_id
+                )),
+                "BlitPostPass cannot sample target {target_id} while writing target {target_id}"
             );
         }
         for &src in &tex_2d_sources {
@@ -2754,6 +2969,7 @@ impl Renderer {
         let key = BlitPipelineKey {
             format: dst_format,
             blend_mode: desc.blend_mode,
+            color_write: desc.color_write.unwrap_or(true),
         };
         let entry = self
             .raw_shaders
@@ -2765,15 +2981,18 @@ impl Renderer {
             .as_mut()
             .context("raw shader has no WGSL module")?;
         let (pipe, _) = raw_gpu.get_or_create_blit(&self.device, &self.regular.raw_main, key);
-        let dst_view = match desc.target {
+        let (dst_view, dst_size) = match desc.target {
             Some(id) => {
-                &self.user_targets[id]
+                let rt = self.user_targets[id]
                     .as_ref()
-                    .context("unknown render target id")?
-                    .color_view
+                    .context("unknown render target id")?;
+                (&rt.color_view, [rt.width, rt.height])
             }
-            None => screen_out
-                .context("BlitPostPass targeting screen requires screen_out TextureView")?,
+            None => (
+                screen_out
+                    .context("BlitPostPass targeting screen requires screen_out TextureView")?,
+                self.targets.size,
+            ),
         };
         let load = desc.clear_color.map_or(gpu::LoadOp::Load, |c| {
             gpu::LoadOp::Clear(gpu::Color {
@@ -2802,6 +3021,19 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
+            #[allow(clippy::cast_precision_loss)]
+            if let Some([vx, vy, vw, vh]) = desc.viewport {
+                let vw = vw.min(dst_size[0].saturating_sub(vx)).max(1);
+                let vh = vh.min(dst_size[1].saturating_sub(vy)).max(1);
+                pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
+            }
+            if let Some([sx, sy, sw, sh]) = desc.scissor {
+                let sw = sw.min(dst_size[0].saturating_sub(sx));
+                let sh = sh.min(dst_size[1].saturating_sub(sy));
+                if sw > 0 && sh > 0 {
+                    pass.set_scissor_rect(sx, sy, sw, sh);
+                }
+            }
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, &self.camera, &[]);
             pass.set_bind_group(1, &immediate_bg, &[]);
@@ -2871,6 +3103,7 @@ impl Renderer {
         let placement = c.actors[id].placement();
         c.skins.sync_sidecar_transforms(id, &mut c.scene, placement);
         c.skins.mark_moved(id);
+        c.sync_bone_attachments();
         c.mega.poses_dirty = true;
         c.plan.invalidate_scene_bounds();
         c.previous = None;
@@ -3159,6 +3392,52 @@ impl Renderer {
         c.previous = None;
         Ok(())
     }
+    /// Stream compact 6-float `[px, py, pz, nx, ny, nz]` vertex position+normal updates
+    /// (preserving UVs and vertex colors) onto `scene.geometries[geom_idx]`.
+    ///
+    /// # Errors
+    /// Rejects out-of-range geometry handles, malformed strides, or non-finite values.
+    pub fn update_geometry_pos_normal(
+        &mut self,
+        geom_idx: usize,
+        values: &[f32],
+        vertex_offset: usize,
+    ) -> Result<()> {
+        let c = &mut self.content;
+        let (new_bounds, _) =
+            c.scene
+                .update_geometry_pos_normal(geom_idx, values, vertex_offset)?;
+        let geom = &c.scene.geometries[geom_idx];
+        let slice = &geom.vertices[vertex_offset..vertex_offset + values.len() / 6];
+        let mesh = &mut c.meshes[geom_idx];
+        if let Some(map) = c.skins.new_to_old(geom_idx) {
+            let reordered: Vec<Vertex> = map.iter().map(|&old| geom.vertices[old]).collect();
+            self.queue
+                .write_buffer(&mesh.vertices, 0, bytemuck::cast_slice(&reordered));
+        } else if mesh.reordered {
+            mesh.restore_indices(&self.device, geom);
+            self.queue
+                .write_buffer(&mesh.vertices, 0, bytemuck::cast_slice(&geom.vertices));
+        } else if !slice.is_empty() {
+            let byte_offset = (vertex_offset * size_of::<Vertex>()) as u64;
+            self.queue
+                .write_buffer(&mesh.vertices, byte_offset, bytemuck::cast_slice(slice));
+        }
+        let bound = if let Some(morph) = c.scene.morph_targets_for(geom_idx) {
+            Bounds {
+                center: new_bounds.center,
+                half: new_bounds.half + morph_pad(Some(morph)),
+            }
+        } else {
+            new_bounds
+        };
+        c.plan.update_bound(geom_idx, bound);
+        if c.mega.covers_geometry(&c.scene, geom_idx) {
+            c.mega.clear();
+        }
+        c.previous = None;
+        Ok(())
+    }
     /// Apply a batch of O(1) structural mutations to the live retained scene graph without
     /// rebuilding unrelated GPU resources or skins.
     ///
@@ -3330,6 +3609,86 @@ impl Renderer {
                     attr,
                 } => {
                     self.set_geometry_custom_attr(geometry, slot, attr)?;
+                }
+                SceneMutation::SetGeometryDrawRange {
+                    geometry,
+                    start,
+                    count,
+                } => {
+                    let c = &mut self.content;
+                    ensure!(geometry < c.meshes.len(), "geometry out of range");
+                    let total = c.meshes[geometry].count as usize;
+                    ensure!(start <= total, "draw range start exceeds index count");
+                    let clamped = count.min(total - start);
+                    c.meshes[geometry].draw_start =
+                        u32::try_from(start).context("draw range start exceeds u32")?;
+                    c.meshes[geometry].draw_count =
+                        u32::try_from(clamped).context("draw range count exceeds u32")?;
+                    if c.mega.covers_geometry(&c.scene, geometry) {
+                        c.mega.clear();
+                    }
+                }
+                SceneMutation::UpdateGeometryIndices {
+                    geometry,
+                    offset,
+                    indices,
+                } => {
+                    let c = &mut self.content;
+                    c.scene
+                        .update_geometry_indices(geometry, offset, &indices)?;
+                    let g = &c.scene.geometries[geometry];
+                    c.meshes[geometry].update_indices(&self.device, &g.indices, g.vertices.len());
+                    if c.mega.covers_geometry(&c.scene, geometry) {
+                        c.mega.clear();
+                    }
+                }
+                SceneMutation::UpdateGeometryPosNormal {
+                    geometry,
+                    vertex_offset,
+                    data,
+                } => {
+                    self.update_geometry_pos_normal(geometry, &data, vertex_offset)?;
+                }
+                SceneMutation::QueryBoneWorlds { actor_id, nodes } => {
+                    let c = &mut self.content;
+                    c.plan.sync_single_models_to_scene(&mut c.scene);
+                    c.skins
+                        .flush_poses(&mut c.actors, &mut c.scene, &mut c.plan);
+                    let act = c.actors.get(actor_id).context("unknown actor")?;
+                    let mats = act.bone_worlds(&nodes)?;
+                    receipt.bone_worlds.extend(mats);
+                }
+                SceneMutation::AttachInstanceToBone {
+                    instance,
+                    actor_id,
+                    node,
+                    offset,
+                } => {
+                    let c = &mut self.content;
+                    ensure!(instance < c.scene.instances.len(), "unknown instance index");
+                    let act = c.actors.get(actor_id).context("unknown actor")?;
+                    let _ = act.bone_world(node)?;
+                    let local_offset = offset.map_or(Mat4::IDENTITY, |m| Mat4::from_cols_array(&m));
+                    ensure!(
+                        crate::affine(local_offset),
+                        "singular or invalid local_offset"
+                    );
+                    c.bone_attachments.retain(|a| a.instance != instance);
+                    c.bone_attachments.push(BoneAttachment {
+                        instance,
+                        actor: actor_id,
+                        bone: node,
+                        local_offset,
+                    });
+                    c.plan.sync_single_models_to_scene(&mut c.scene);
+                    c.skins
+                        .flush_poses(&mut c.actors, &mut c.scene, &mut c.plan);
+                    c.sync_bone_attachments();
+                }
+                SceneMutation::DetachInstanceFromBone { instance } => {
+                    self.content
+                        .bone_attachments
+                        .retain(|a| a.instance != instance);
                 }
             }
         }
@@ -3678,6 +4037,7 @@ impl Renderer {
         let moved = c.actors[actor_id].step_spring_bones(&mut c.scene, dt)?;
         if moved {
             c.skins.mark_actor_dirty(actor_id);
+            c.sync_bone_attachments();
             if !c.skins.active(actor_id)
                 && let Some(rig) = c.actors[actor_id].rig.as_ref()
             {
@@ -4399,7 +4759,13 @@ impl Renderer {
                         .slice(u64::from(range.start) * size_of::<Pose>() as u64..),
                 );
                 pass.set_index_buffer(mesh.solid.slice(..), mesh.format);
-                pass.draw_indexed(0..mesh.count, 0, 0..range.end - range.start);
+                if mesh.draw_count > 0 {
+                    pass.draw_indexed(
+                        mesh.draw_start..mesh.draw_start + mesh.draw_count,
+                        0,
+                        0..range.end - range.start,
+                    );
+                }
             }
         }
         {
@@ -5866,11 +6232,7 @@ fn draw_mesh_batches(
             let uniform_hand = batch_uniform_handedness(batch, &c.plan.poses);
             let state = PipelineStateKey::from_material(base_kind, m, batch.front, uniform_hand);
             let geom_attr_len = c.custom_attrs.get(batch.geometry).map_or(0, Vec::len);
-            let max_slots = if use_skin {
-                3
-            } else {
-                MAX_CUSTOM_VERTEX_ATTRS
-            };
+            let max_slots = if use_skin { 3 } else { MAX_CUSTOM_VERTEX_ATTRS };
             let attr_count = u8::try_from(
                 entry
                     .desc
@@ -5933,7 +6295,13 @@ fn draw_mesh_batches(
                 }
             }
             pass.set_index_buffer(mesh.solid.slice(..), mesh.format);
-            pass.draw_indexed(0..mesh.count, 0, 0..batch.range.end - batch.range.start);
+            if mesh.draw_count > 0 {
+                pass.draw_indexed(
+                    mesh.draw_start..mesh.draw_start + mesh.draw_count,
+                    0,
+                    0..batch.range.end - batch.range.start,
+                );
+            }
             continue;
         }
 
@@ -6006,7 +6374,13 @@ fn draw_mesh_batches(
                         .slice(u64::from(batch.range.start) * size_of::<Pose>() as u64..),
                 );
                 pass.set_index_buffer(mesh.solid.slice(..), mesh.format);
-                pass.draw_indexed(0..mesh.count, 0, 0..batch.range.end - batch.range.start);
+                if mesh.draw_count > 0 {
+                    pass.draw_indexed(
+                        mesh.draw_start..mesh.draw_start + mesh.draw_count,
+                        0,
+                        0..batch.range.end - batch.range.start,
+                    );
+                }
                 continue;
             }
         }
@@ -6105,17 +6479,24 @@ fn draw_mesh_batches(
             c.poses
                 .slice(u64::from(batch.range.start) * size_of::<Pose>() as u64..),
         );
-        let (indices, count, format) = if camera.wireframe {
+        let (indices, start, count, format) = if camera.wireframe {
             (
                 mesh.wire(d, &c.scene.geometries[batch.geometry].indices),
+                0,
                 mesh.count * 2,
                 gpu::IndexFormat::Uint32,
             )
         } else {
-            (&mesh.solid, mesh.count, mesh.format)
+            (&mesh.solid, mesh.draw_start, mesh.draw_count, mesh.format)
         };
         pass.set_index_buffer(indices.slice(..), format);
-        pass.draw_indexed(0..count, 0, 0..batch.range.end - batch.range.start);
+        if count > 0 {
+            pass.draw_indexed(
+                start..start + count,
+                0,
+                0..batch.range.end - batch.range.start,
+            );
+        }
     }
 }
 
@@ -6431,10 +6812,24 @@ fn resolve_raw_2d_view<'a>(
             .get(idx)
             .and_then(Option::as_ref)
             .map_or(black_tex, |rt| {
-                if rt.format == Format::Rg32Float && !float32_filterable {
+                if (rt.format == Format::Rg32Float && !float32_filterable)
+                    || rt.format == Format::Rgba32Uint
+                {
                     black_tex
                 } else {
                     &rt.color_view
+                }
+            }),
+        TextureBindingSource::RenderTargetAttachment { target, attachment } => user_targets
+            .get(target)
+            .and_then(Option::as_ref)
+            .map_or(black_tex, |rt| {
+                if attachment == 0 {
+                    &rt.color_view
+                } else {
+                    rt.extra_color_views
+                        .get(attachment - 1)
+                        .unwrap_or(black_tex)
                 }
             }),
         TextureBindingSource::RenderTargetDepth(idx) => {
@@ -7829,12 +8224,14 @@ struct VsOut {
                             height: 64,
                             format: RenderTargetFormat::Rgba16Float,
                             depth: true,
+                            ..RenderTargetDesc::default()
                         }),
                         RenderGraphCommand::CreateTarget(RenderTargetDesc {
                             width: 64,
                             height: 64,
                             format: RenderTargetFormat::Rgba8Unorm,
                             depth: false,
+                            ..RenderTargetDesc::default()
                         }),
                         RenderGraphCommand::RenderPass(Box::new(RenderPassDesc {
                             target: Some(0),
@@ -7865,6 +8262,7 @@ struct VsOut {
                                 "u_gain".into(),
                                 UniformValue::Float(1.15),
                             )]),
+                            ..BlitPostPassDesc::default()
                         })),
                     ],
                 },
@@ -7881,6 +8279,7 @@ struct VsOut {
                 height: 32,
                 format: RenderTargetFormat::Rg32Float,
                 depth: false,
+                ..RenderTargetDesc::default()
             })
             .expect("create Rg32Float render target");
         let rg32_receipt = r

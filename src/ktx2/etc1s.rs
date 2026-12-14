@@ -11,11 +11,11 @@
 
 use anyhow::{Context, Result, bail, ensure};
 
+use super::CompressedMipLevel;
 use super::uastc::{
     BlockWriter, ETC1_MOD, encode_bc1_block, encode_bc4_alpha_block, encode_eac_alpha_block,
     scatter_4x4,
 };
-use super::CompressedMipLevel;
 
 const HUFF_CODES_ORDER: [usize; 21] = [
     17, 18, 19, 20, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15, 16,
@@ -386,7 +386,10 @@ fn decode_etc1s_slice(
 ) -> Result<Vec<[u8; 8]>> {
     let endpoint_count = dec.endpoints.len();
     let selector_count = dec.selectors.len();
-    ensure!(endpoint_count > 0 && selector_count > 0, "empty BasisLZ codebook");
+    ensure!(
+        endpoint_count > 0 && selector_count > 0,
+        "empty BasisLZ codebook"
+    );
 
     let mut br = BasisBits::new(slice_bytes);
     let mut block_ep_preds = [vec![0_u16; bx], vec![0_u16; bx]];
@@ -491,9 +494,15 @@ fn decode_etc1s_slice(
                 }
                 sel_sym
             };
-            ensure!(sel_idx < selector_count, "BasisLZ selector index out of range");
+            ensure!(
+                sel_idx < selector_count,
+                "BasisLZ selector index out of range"
+            );
 
-            out.push(pack_etc1s_block(dec.endpoints[ep_idx], dec.selectors[sel_idx]));
+            out.push(pack_etc1s_block(
+                dec.endpoints[ep_idx],
+                dec.selectors[sel_idx],
+            ));
         }
     }
 
@@ -547,7 +556,10 @@ pub fn decode_basislz_ktx2(
     for i in 0..image_count {
         let base = 20 + i * 20;
         let flags = read_u32_le(sgd, base)?;
-        ensure!((flags & 0x02) == 0, "BasisLZ video P-frames are unsupported");
+        ensure!(
+            (flags & 0x02) == 0,
+            "BasisLZ video P-frames are unsupported"
+        );
         let rgb_offset = read_u32_le(sgd, base + 4)? as usize;
         let rgb_len = read_u32_le(sgd, base + 8)? as usize;
         let alpha_offset = read_u32_le(sgd, base + 12)? as usize;
@@ -670,7 +682,8 @@ pub fn decode_basislz_ktx2(
 
     // 4. Decode all mip levels.
     let mut levels = Vec::with_capacity(image_count);
-    for (lvl, (&(lvl_off, lvl_len), desc)) in level_ranges.iter().zip(image_descs.iter()).enumerate()
+    for (lvl, (&(lvl_off, lvl_len), desc)) in
+        level_ranges.iter().zip(image_descs.iter()).enumerate()
     {
         let lw = (width >> lvl).max(1);
         let lh = (height >> lvl).max(1);
@@ -751,8 +764,16 @@ pub(crate) fn decode_etc1_block_rgb(blk: [u8; 8]) -> [[u8; 3]; 16] {
         let g1 = (g0 + dg).clamp(0, 31);
         let bl1 = (bl0 + db).clamp(0, 31);
         (
-            [(r0 << 3) | (r0 >> 2), (g0 << 3) | (g0 >> 2), (bl0 << 3) | (bl0 >> 2)],
-            [(r1 << 3) | (r1 >> 2), (g1 << 3) | (g1 >> 2), (bl1 << 3) | (bl1 >> 2)],
+            [
+                (r0 << 3) | (r0 >> 2),
+                (g0 << 3) | (g0 >> 2),
+                (bl0 << 3) | (bl0 >> 2),
+            ],
+            [
+                (r1 << 3) | (r1 >> 2),
+                (g1 << 3) | (g1 >> 2),
+                (bl1 << 3) | (bl1 >> 2),
+            ],
         )
     } else {
         let r0 = ((hi >> 28) & 15) as i32;
@@ -892,7 +913,9 @@ pub fn transcode_etc1s_to_bc1_or_bc3(
         let dst_off = i * dst_stride;
         if dst_bc3 {
             if src_has_alpha {
-                let a_blk: [u8; 8] = bytes[src_off + 8..src_off + 16].try_into().unwrap_or([0; 8]);
+                let a_blk: [u8; 8] = bytes[src_off + 8..src_off + 16]
+                    .try_into()
+                    .unwrap_or([0; 8]);
                 let a_rgb = decode_etc1_block_rgb(a_blk);
                 for k in 0..16 {
                     alphas[k] = a_rgb[k][1];
@@ -931,7 +954,9 @@ pub fn transcode_etc1s_to_bc7(
         let rgb_blk: [u8; 8] = bytes[src_off..src_off + 8].try_into().unwrap_or([0; 8]);
         let (mut rgb_lo, mut rgb_hi, mut w0) = etc1s_endpoints_and_weights(rgb_blk);
         let (mut a_lo, mut a_hi, mut w1) = if src_has_alpha {
-            let a_blk: [u8; 8] = bytes[src_off + 8..src_off + 16].try_into().unwrap_or([0; 8]);
+            let a_blk: [u8; 8] = bytes[src_off + 8..src_off + 16]
+                .try_into()
+                .unwrap_or([0; 8]);
             let (al, ah, aw) = etc1s_endpoints_and_weights(a_blk);
             (al[1], ah[1], aw)
         } else {

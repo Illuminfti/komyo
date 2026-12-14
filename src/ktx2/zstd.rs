@@ -262,10 +262,10 @@ impl FseTable {
             let cur = u32::from(next_state[s]);
             next_state[s] = next_state[s].saturating_add(1);
             let high_bit = 31 - cur.leading_zeros();
-            let num_bits = u8::try_from(u32::from(acc_log).saturating_sub(high_bit))
-                .unwrap_or(0);
-            let baseline = u16::try_from((cur << num_bits).saturating_sub(u32::try_from(size).unwrap_or(0)))
-                .unwrap_or(0);
+            let num_bits = u8::try_from(u32::from(acc_log).saturating_sub(high_bit)).unwrap_or(0);
+            let baseline =
+                u16::try_from((cur << num_bits).saturating_sub(u32::try_from(size).unwrap_or(0)))
+                    .unwrap_or(0);
             entries[i] = FseEntry {
                 symbol: sym,
                 num_bits,
@@ -315,7 +315,10 @@ impl FseTable {
             };
             let prob = value - 1;
             remaining -= if prob < 0 { -prob } else { prob };
-            ensure!(remaining >= 1, "Zstd FSE probability sum exceeded table size");
+            ensure!(
+                remaining >= 1,
+                "Zstd FSE probability sum exceeded table size"
+            );
             norm.push(i16::try_from(prob).context("Zstd FSE prob out of i16")?);
             prev_zero = prob == 0;
             while remaining < threshold {
@@ -445,7 +448,10 @@ impl HuffTable {
         );
         let slice = &data[1..=comp_len];
         let (fse, hdr_len) = FseTable::read_header(slice, 6, 12)?;
-        ensure!(hdr_len < slice.len(), "missing FSE Huffman weight bitstream");
+        ensure!(
+            hdr_len < slice.len(),
+            "missing FSE Huffman weight bitstream"
+        );
         let mut bits = RevBits::new(&slice[hdr_len..])?;
         let mut s1 = bits.read_bits(fse.acc_log)? as usize;
         let mut s2 = bits.read_bits(fse.acc_log)? as usize;
@@ -558,7 +564,10 @@ impl FrameState {
             2 | 3 => {
                 let (hdr_len, streams, regen_size, comp_size) = match size_fmt {
                     0 | 1 => {
-                        ensure!(block.len() >= 3, "truncated Zstd compressed literals header");
+                        ensure!(
+                            block.len() >= 3,
+                            "truncated Zstd compressed literals header"
+                        );
                         let v = u32::from(block[0])
                             | (u32::from(block[1]) << 8)
                             | (u32::from(block[2]) << 16);
@@ -567,14 +576,20 @@ impl FrameState {
                         (3usize, if size_fmt == 0 { 1usize } else { 4 }, regen, comp)
                     }
                     2 => {
-                        ensure!(block.len() >= 4, "truncated Zstd compressed literals header");
+                        ensure!(
+                            block.len() >= 4,
+                            "truncated Zstd compressed literals header"
+                        );
                         let v = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
                         let regen = ((v >> 4) & 0x3FFF) as usize;
                         let comp = ((v >> 18) & 0x3FFF) as usize;
                         (4, 4, regen, comp)
                     }
                     _ => {
-                        ensure!(block.len() >= 5, "truncated Zstd compressed literals header");
+                        ensure!(
+                            block.len() >= 5,
+                            "truncated Zstd compressed literals header"
+                        );
                         let v = u64::from(block[0])
                             | (u64::from(block[1]) << 8)
                             | (u64::from(block[2]) << 16)
@@ -588,7 +603,10 @@ impl FrameState {
                     }
                 };
                 let lit_end = hdr_len + comp_size;
-                ensure!(lit_end <= block.len(), "Zstd compressed literals overrun block");
+                ensure!(
+                    lit_end <= block.len(),
+                    "Zstd compressed literals overrun block"
+                );
                 let mut payload = &block[hdr_len..lit_end];
                 if lit_type == 2 {
                     let (table, used) = HuffTable::read_description(payload)?;
@@ -632,14 +650,14 @@ impl FrameState {
             1..=127 => (usize::from(seq[0]), 1),
             128..=254 => {
                 ensure!(seq.len() >= 2, "truncated Zstd sequence count");
-                (
-                    ((usize::from(seq[0]) - 128) << 8) + usize::from(seq[1]),
-                    2,
-                )
+                (((usize::from(seq[0]) - 128) << 8) + usize::from(seq[1]), 2)
             }
             255 => {
                 ensure!(seq.len() >= 3, "truncated Zstd sequence count");
-                (usize::from(u16::from_le_bytes([seq[1], seq[2]])) + 0x7F00, 3)
+                (
+                    usize::from(u16::from_le_bytes([seq[1], seq[2]])) + 0x7F00,
+                    3,
+                )
             }
         };
 
@@ -651,7 +669,10 @@ impl FrameState {
         ensure!(sp < seq.len(), "missing Zstd compression modes byte");
         let modes = seq[sp];
         sp += 1;
-        ensure!(modes.trailing_zeros() >= 2, "Zstd reserved sequence mode bits non-zero");
+        ensure!(
+            modes.trailing_zeros() >= 2,
+            "Zstd reserved sequence mode bits non-zero"
+        );
         let ll_mode = (modes >> 6) & 3;
         let of_mode = (modes >> 4) & 3;
         let ml_mode = (modes >> 2) & 3;
@@ -725,8 +746,7 @@ impl FrameState {
                 self.rep = [off, self.rep[0], self.rep[1]];
                 off
             } else {
-                let rep_idx =
-                    usize::try_from(offset_val).unwrap_or(0) - 1 + usize::from(ll == 0);
+                let rep_idx = usize::try_from(offset_val).unwrap_or(0) - 1 + usize::from(ll == 0);
                 match rep_idx {
                     0 => self.rep[0],
                     1 => {
@@ -796,7 +816,9 @@ fn load_seq_table(
     match mode {
         0 => FseTable::from_distribution(predef_log, predef_dist),
         1 => {
-            let sym = *slice.first().context("truncated Zstd RLE sequence symbol")?;
+            let sym = *slice
+                .first()
+                .context("truncated Zstd RLE sequence symbol")?;
             *sp += 1;
             Ok(FseTable::from_rle(sym))
         }
@@ -824,12 +846,8 @@ pub fn decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
 
     while pos < input.len() {
         ensure!(pos + 4 <= input.len(), "truncated Zstd frame magic");
-        let magic = u32::from_le_bytes([
-            input[pos],
-            input[pos + 1],
-            input[pos + 2],
-            input[pos + 3],
-        ]);
+        let magic =
+            u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
         // Skippable frame: 0x184D2A50..=0x184D2A5F
         if (magic & 0xFFFF_FFF0) == 0x184D_2A50 {
             ensure!(pos + 8 <= input.len(), "truncated Zstd skippable frame");
@@ -839,7 +857,9 @@ pub fn decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
                 input[pos + 6],
                 input[pos + 7],
             ]) as usize;
-            pos = pos.checked_add(8 + skip).context("Zstd skippable overflow")?;
+            pos = pos
+                .checked_add(8 + skip)
+                .context("Zstd skippable overflow")?;
             ensure!(pos <= input.len(), "Zstd skippable frame overrun");
             continue;
         }

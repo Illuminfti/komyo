@@ -210,6 +210,7 @@ pub(super) struct PipelineStateKey {
     pub depth_write: bool,
     pub depth_test: bool,
     pub depth_func: DepthFunc,
+    pub color_write: bool,
     pub bias_constant: i32,
     pub bias_slope_bits: u32,
 }
@@ -255,8 +256,18 @@ impl PipelineStateKey {
             depth_write: m.effective_depth_write(),
             depth_test: m.depth_test,
             depth_func: m.depth_func,
+            color_write: m.color_write,
             bias_constant,
             bias_slope_bits,
+        }
+    }
+
+    #[must_use]
+    pub const fn gpu_color_writes(self) -> gpu::ColorWrites {
+        if self.color_write {
+            gpu::ColorWrites::ALL
+        } else {
+            gpu::ColorWrites::empty()
         }
     }
 
@@ -480,6 +491,7 @@ pub(super) struct RawPipelineKey {
 pub(super) struct BlitPipelineKey {
     pub format: Format,
     pub blend_mode: BlendMode,
+    pub color_write: bool,
 }
 
 const RAW_BLIT_VS_WGSL: &str = r"struct _KomyoBlitOut {
@@ -614,8 +626,9 @@ impl RawShaderPipeline {
         } else {
             &self.shader
         };
-        let blend = if key.format == Format::Rg32Float
-            && !d.features().contains(gpu::Features::FLOAT32_BLENDABLE)
+        let blend = if key.format == Format::Rgba32Uint
+            || (key.format == Format::Rg32Float
+                && !d.features().contains(gpu::Features::FLOAT32_BLENDABLE))
         {
             None
         } else {
@@ -624,7 +637,11 @@ impl RawShaderPipeline {
         let targets = [Some(gpu::ColorTargetState {
             format: key.format,
             blend,
-            write_mask: gpu::ColorWrites::ALL,
+            write_mask: if key.color_write {
+                gpu::ColorWrites::ALL
+            } else {
+                gpu::ColorWrites::empty()
+            },
         })];
         let pipe = d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
             label: Some("raw_wgsl_blit_pipeline"),
@@ -717,7 +734,7 @@ impl RawShaderPipeline {
         let targets = [Some(gpu::ColorTargetState {
             format: color,
             blend: key.state.gpu_blend_state(),
-            write_mask: gpu::ColorWrites::ALL,
+            write_mask: key.state.gpu_color_writes(),
         })];
         let vs_name = if key.skinned {
             self.vs_skin_entry.as_deref()
@@ -795,6 +812,7 @@ impl RawShaderEntry {
                     } else if matches!(
                         other,
                         TextureBindingSource::RenderTargetColor(_)
+                            | TextureBindingSource::RenderTargetAttachment { .. }
                             | TextureBindingSource::RenderTargetDepth(_)
                             | TextureBindingSource::EngineShadowMap
                             | TextureBindingSource::EngineEnvIbl
@@ -1751,6 +1769,7 @@ impl PostPipelines {
         alpha_blend: bool,
     ) -> &gpu::RenderPipeline {
         let blend_enabled = alpha_blend
+            && format != Format::Rgba32Uint
             && (format != Format::Rg32Float
                 || d.features().contains(gpu::Features::FLOAT32_BLENDABLE));
         let key = (format, blend_enabled);
@@ -2199,7 +2218,10 @@ fn pipeline_with_state(
     let single_target = [Some(gpu::ColorTargetState {
         format: color,
         blend: target_blend,
-        write_mask: gpu::ColorWrites::ALL,
+        write_mask: match custom_state {
+            Some(st) if !post && !shadow && !wboit => st.gpu_color_writes(),
+            _ => gpu::ColorWrites::ALL,
+        },
     })];
     let wboit_targets = [
         Some(gpu::ColorTargetState {

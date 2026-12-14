@@ -217,16 +217,18 @@ impl UniformValue {
     }
 }
 
-/// Source bound to a named `sampler2D` or `sampler3D` uniform in a [`RawShaderDesc`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
-#[serde(tag = "kind", content = "index", rename_all = "snake_case")]
+/// Source bound to a named `sampler2D`, `sampler3D`, or `sampler2DShadow` uniform in a
+/// [`RawShaderDesc`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextureBindingSource {
     /// Scene 2D texture at `scene.textures[index]`.
     Scene2D(usize),
     /// Scene 3D texture (`Data3DTexture`) at `scene.textures_3d[index]`.
     Scene3D(usize),
-    /// User-defined render target color attachment at `render_targets[index]`.
+    /// User-defined render target color attachment `0` at `render_targets[index]`.
     RenderTargetColor(usize),
+    /// User-defined render target MRT color attachment `attachment` (`0..4`) at `render_targets[target]`.
+    RenderTargetAttachment { target: usize, attachment: usize },
     /// User-defined render target depth attachment at `render_targets[index]`.
     RenderTargetDepth(usize),
     /// Live opaque scene color snapshot (refraction / screen-space read).
@@ -241,20 +243,92 @@ pub enum TextureBindingSource {
     EnginePointShadow,
 }
 
+impl Serialize for TextureBindingSource {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match *self {
+            Self::Scene2D(idx) => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("kind", "scene2_d")?;
+                m.serialize_entry("index", &idx)?;
+                m.end()
+            }
+            Self::Scene3D(idx) => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("kind", "scene3_d")?;
+                m.serialize_entry("index", &idx)?;
+                m.end()
+            }
+            Self::RenderTargetColor(idx) => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("kind", "render_target_color")?;
+                m.serialize_entry("index", &idx)?;
+                m.end()
+            }
+            Self::RenderTargetAttachment { target, attachment } => {
+                let mut m = serializer.serialize_map(Some(3))?;
+                m.serialize_entry("kind", "render_target_attachment")?;
+                m.serialize_entry("target", &target)?;
+                m.serialize_entry("attachment", &attachment)?;
+                m.end()
+            }
+            Self::RenderTargetDepth(idx) => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("kind", "render_target_depth")?;
+                m.serialize_entry("index", &idx)?;
+                m.end()
+            }
+            Self::SceneColor => {
+                let mut m = serializer.serialize_map(Some(1))?;
+                m.serialize_entry("kind", "scene_color")?;
+                m.end()
+            }
+            Self::SceneDepth => {
+                let mut m = serializer.serialize_map(Some(1))?;
+                m.serialize_entry("kind", "scene_depth")?;
+                m.end()
+            }
+            Self::EngineShadowMap => {
+                let mut m = serializer.serialize_map(Some(1))?;
+                m.serialize_entry("kind", "engine_shadow_map")?;
+                m.end()
+            }
+            Self::EngineEnvIbl => {
+                let mut m = serializer.serialize_map(Some(1))?;
+                m.serialize_entry("kind", "engine_env_ibl")?;
+                m.end()
+            }
+            Self::EnginePointShadow => {
+                let mut m = serializer.serialize_map(Some(1))?;
+                m.serialize_entry("kind", "engine_point_shadow")?;
+                m.end()
+            }
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for TextureBindingSource {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Wire {
             kind: String,
             index: Option<usize>,
+            target: Option<usize>,
+            attachment: Option<usize>,
         }
         let wire = Wire::deserialize(deserializer)?;
-        let req = |opt: Option<usize>| opt.ok_or_else(|| serde::de::Error::missing_field("index"));
+        let req = |opt: Option<usize>, f: &'static str| {
+            opt.ok_or_else(|| serde::de::Error::missing_field(f))
+        };
         match wire.kind.as_str() {
-            "scene2_d" | "scene_2d" => Ok(Self::Scene2D(req(wire.index)?)),
-            "scene3_d" | "scene_3d" => Ok(Self::Scene3D(req(wire.index)?)),
-            "render_target_color" => Ok(Self::RenderTargetColor(req(wire.index)?)),
-            "render_target_depth" => Ok(Self::RenderTargetDepth(req(wire.index)?)),
+            "scene2_d" | "scene_2d" => Ok(Self::Scene2D(req(wire.index, "index")?)),
+            "scene3_d" | "scene_3d" => Ok(Self::Scene3D(req(wire.index, "index")?)),
+            "render_target_color" => Ok(Self::RenderTargetColor(req(wire.index, "index")?)),
+            "render_target_attachment" => Ok(Self::RenderTargetAttachment {
+                target: req(wire.target.or(wire.index), "target")?,
+                attachment: wire.attachment.unwrap_or(0),
+            }),
+            "render_target_depth" => Ok(Self::RenderTargetDepth(req(wire.index, "index")?)),
             "scene_color" => Ok(Self::SceneColor),
             "scene_depth" => Ok(Self::SceneDepth),
             "engine_shadow_map" => Ok(Self::EngineShadowMap),

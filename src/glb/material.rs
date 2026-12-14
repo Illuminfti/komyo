@@ -522,7 +522,7 @@ impl Importer<'_> {
         let Some(map) = map else { return Ok(None) };
         let tr = map.extensions.transform.as_ref();
         let uv = tr.and_then(|t| t.tex_coord).unwrap_or(map.tex_coord);
-        ensure!(uv == 0, "only TEXCOORD_0 is supported");
+        ensure!(uv <= 1, "only TEXCOORD_0 and TEXCOORD_1 are supported");
         let src = self
             .doc
             .textures
@@ -545,7 +545,7 @@ impl Importer<'_> {
                     .is_some_and(Option::is_none)
             {
                 ensure!(
-                    self.scene.textures.len() < 512,
+                    self.scene.textures.len() < 2048,
                     "too many resident textures"
                 );
                 if let Some(existing_ct) = self.scene.compressed_texture_for(existing).cloned() {

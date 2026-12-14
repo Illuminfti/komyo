@@ -242,10 +242,14 @@ impl CompressedTexture {
                     uastc::transcode_uastc_to_bc7(&lvl.bytes, lvl.width, lvl.height)
                 }
                 (CompressedTextureFormat::BasisUastc, CompressedTextureFormat::Etc2Rgb8) => {
-                    uastc::transcode_uastc_to_etc2(&lvl.bytes, lvl.width, lvl.height, self.srgb, false)
+                    uastc::transcode_uastc_to_etc2(
+                        &lvl.bytes, lvl.width, lvl.height, self.srgb, false,
+                    )
                 }
                 (CompressedTextureFormat::BasisUastc, CompressedTextureFormat::Etc2Rgba8) => {
-                    uastc::transcode_uastc_to_etc2(&lvl.bytes, lvl.width, lvl.height, self.srgb, true)
+                    uastc::transcode_uastc_to_etc2(
+                        &lvl.bytes, lvl.width, lvl.height, self.srgb, true,
+                    )
                 }
                 (CompressedTextureFormat::BasisUastc, CompressedTextureFormat::Bc1Rgba) => {
                     uastc::transcode_uastc_to_bc1_or_bc3(

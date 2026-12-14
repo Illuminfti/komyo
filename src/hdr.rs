@@ -590,6 +590,46 @@ impl HdrImage {
         (self.to_rgbm_texture(), Self::rgbm_sampler())
     }
 
+    /// Reconstruct a linear-light [`HdrImage`] from a scene texture (uncompressed `RGBA8`/`RGBM`
+    /// or lazy `KTX2`), suitable for runtime `PMREM` + `SH9` prefiltering.
+    #[must_use]
+    pub fn from_scene_texture(scene: &crate::Scene, tex_idx: usize) -> Self {
+        let Some(tex) = scene.textures.get(tex_idx) else {
+            return generate_studio_hdr(64, 32);
+        };
+        let decoded_ktx;
+        let (width, height, rgba): (u32, u32, &[u8]) =
+            if let Some(comp) = scene.compressed_texture_for(tex_idx) {
+                decoded_ktx = comp.decode_level0_rgba8();
+                (comp.width, comp.height, &decoded_ktx)
+            } else {
+                (tex.width, tex.height, &tex.rgba)
+            };
+        let count = (width as usize).saturating_mul(height as usize);
+        if width == 0 || height == 0 || rgba.len() < count.saturating_mul(4) {
+            return generate_studio_hdr(64, 32);
+        }
+        let is_rgbm = scene.texture_sampler(tex_idx).is_hdr_rgbm;
+        let mut rgb = Vec::with_capacity(count);
+        for px in rgba[..count * 4].chunks_exact(4) {
+            let lin = if is_rgbm {
+                decode_rgbm_pixel([px[0], px[1], px[2], px[3]])
+            } else {
+                let srgb_to_lin = |c: u8| -> f32 {
+                    let s = f32::from(c) / 255.0;
+                    if s <= 0.04045 {
+                        s / 12.92
+                    } else {
+                        ((s + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                [srgb_to_lin(px[0]), srgb_to_lin(px[1]), srgb_to_lin(px[2])]
+            };
+            rgb.push(lin);
+        }
+        Self { width, height, rgb }
+    }
+
     /// Bilinear equirectangular lookup along world direction `dir` for CPU path tracing.
     ///
     /// Matches GPU equirectangular mapping `u = atan2(d.z, d.x) / (2*PI) + 0.5` (repeat)

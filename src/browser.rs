@@ -507,7 +507,9 @@ fn render_graph_touches_screen(cmd: &RenderGraphCommand) -> bool {
     match cmd {
         RenderGraphCommand::CreateTarget(_)
         | RenderGraphCommand::DestroyTarget { .. }
+        | RenderGraphCommand::GenerateMipmap { .. }
         | RenderGraphCommand::DefineGraph { .. } => false,
+        RenderGraphCommand::ReadPixels { target, .. } => target.is_none(),
         RenderGraphCommand::RunGraph { .. } => true,
         RenderGraphCommand::RenderPass(p) => p.target.is_none(),
         RenderGraphCommand::BlitPostPass(p) => p.target.is_none(),
@@ -1001,6 +1003,9 @@ impl Viewer {
     }
     /// Update a subrange of vertices on one geometry in O(1) (for streaming 120 Hz cloth/ribbons)
     /// without reallocating buffers or invalidating GPU skins.
+    ///
+    /// Set the high bit of `vertex_offset` (`vertex_offset | 0x8000_0000`) to stream compact
+    /// 6-float `[px, py, pz, nx, ny, nz]` updates (preserving UVs and vertex colors).
     #[wasm_bindgen(js_name=updateGeometryVertices)]
     pub fn update_geometry_vertices(
         &mut self,
@@ -1009,14 +1014,28 @@ impl Viewer {
         vertex_offset: u32,
     ) -> Result<(), JsValue> {
         let data = copy_f32(&mut self.scratch_f32, vertices);
+        let compact = (vertex_offset & 0x8000_0000) != 0;
+        let offset = (vertex_offset & 0x7fff_ffff) as usize;
         match &mut self.backend {
-            Backend::WebGpu { gpu, .. } => gpu
-                .update_geometry_vertices(geom_id as usize, data, vertex_offset as usize)
-                .map_err(error)?,
+            Backend::WebGpu { gpu, .. } => {
+                if compact {
+                    gpu.update_geometry_pos_normal(geom_id as usize, data, offset)
+                        .map_err(error)?;
+                } else {
+                    gpu.update_geometry_vertices(geom_id as usize, data, offset)
+                        .map_err(error)?;
+                }
+            }
             #[cfg(feature = "webgl")]
-            Backend::WebGl2(gpu) => gpu
-                .update_geometry_vertices(geom_id as usize, data, vertex_offset as usize)
-                .map_err(error)?,
+            Backend::WebGl2(gpu) => {
+                if compact {
+                    gpu.update_geometry_pos_normal(geom_id as usize, data, offset)
+                        .map_err(error)?;
+                } else {
+                    gpu.update_geometry_vertices(geom_id as usize, data, offset)
+                        .map_err(error)?;
+                }
+            }
         }
         self.bvh = None;
         self.bvh_tlas_dirty = false;
@@ -1354,7 +1373,8 @@ impl Viewer {
         if s >= MAX_CUSTOM_VERTEX_ATTRS {
             return Err(error("custom vertex attribute slot out of range"));
         }
-        let attr = CustomVertexAttr::from_name_and_data(name, copy_vec4_js(data)?).map_err(error)?;
+        let attr =
+            CustomVertexAttr::from_name_and_data(name, copy_vec4_js(data)?).map_err(error)?;
         match &mut self.backend {
             Backend::WebGpu { gpu, .. } => gpu
                 .set_geometry_custom_attr(geom_idx as usize, s, attr)
@@ -1433,6 +1453,7 @@ impl Viewer {
             needs_update: Option<bool>,
             bounds: Option<[f32; 6]>,
             clear_bounds: Option<bool>,
+            cascades: Option<u8>,
         }
         let cfg: ShadowCfg = serde_json::from_str(config_json).map_err(error)?;
         let mut env = backend_scene_ref(&self.backend).environment.clone();
@@ -1446,6 +1467,9 @@ impl Viewer {
             env.shadow_bounds = None;
         } else if let Some(b) = cfg.bounds {
             env.shadow_bounds = Some(b);
+        }
+        if let Some(c) = cfg.cascades {
+            env.shadow_cascades = c;
         }
         match &mut self.backend {
             Backend::WebGpu { gpu, .. } => gpu.set_environment(env).map_err(error),
@@ -3392,12 +3416,23 @@ impl World {
             .map_err(error)?;
         u32::try_from(id).map_err(error)
     }
-    /// Read names, rest rotations and humanoid bindings before mounting.
+    /// Read names, rest rotations, humanoid bindings, VRM expressions, lookAt config,
+    /// morph target names, and rest bone world matrices before mounting.
     /// # Errors
     /// Rejects unknown actors and models without a live rig.
     #[wasm_bindgen(js_name=rigInfo)]
     pub fn rig_info(&self, id: usize) -> Result<String, JsValue> {
         let rig = self.rig(id).ok_or_else(|| error("actor has no rig"))?;
-        Ok(serde_json::json!({"names":rig.names(),"rotations":rig.rotations(),"humanoid":rig.humanoid()}).to_string())
+        let bone_worlds = self.actor_bone_worlds(id);
+        Ok(serde_json::json!({
+            "names": rig.names(),
+            "rotations": rig.rotations(),
+            "humanoid": rig.humanoid(),
+            "expressions": rig.expressions(),
+            "look_at": rig.look_at(),
+            "morph_target_names": rig.morph_target_names(),
+            "bone_worlds": bone_worlds,
+        })
+        .to_string())
     }
 }

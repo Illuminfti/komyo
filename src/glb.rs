@@ -20,8 +20,9 @@ pub(crate) use rig::Skinning;
 use rig::{Binding, Palette};
 pub use rig::{Rig, rigged_glb};
 pub use vrm::{
-    SpringBoneSolver, SpringChain, SpringCollider, SpringColliderShape, SpringJoint,
-    VrmFirstPersonAnnotation, VrmFirstPersonMode, VrmSpringBoneConfig,
+    SpringBoneSolver, SpringChain, SpringCollider, SpringColliderShape, SpringJoint, VrmExpression,
+    VrmExpressionBind, VrmFirstPersonAnnotation, VrmFirstPersonMode, VrmLookAtConfig,
+    VrmLookAtRangeMap, VrmSpringBoneConfig,
 };
 
 #[cfg(test)]
@@ -206,12 +207,21 @@ struct Skin {
     inverse_bind_matrices: Option<usize>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct MeshExtras {
+    #[serde(deserialize_with = "bounded::<_, _, 256>")]
+    target_names: Vec<String>,
+}
+
 #[derive(Deserialize)]
 struct Mesh {
     #[serde(deserialize_with = "bounded::<_, _, 16384>")]
     primitives: Vec<Primitive>,
     #[serde(default, deserialize_with = "bounded::<_, _, 256>")]
     weights: Vec<f32>,
+    #[serde(default)]
+    extras: MeshExtras,
 }
 
 #[derive(Deserialize)]
@@ -411,6 +421,8 @@ struct Attributes {
     normal: Option<usize>,
     #[serde(rename = "TEXCOORD_0")]
     uv: Option<usize>,
+    #[serde(rename = "TEXCOORD_1")]
+    uv1: Option<usize>,
     #[serde(rename = "COLOR_0")]
     color: Option<usize>,
     #[serde(rename = "JOINTS_0")]
@@ -427,6 +439,8 @@ struct Importer<'a> {
     scene: Scene,
     vrm: vrm::VrmMetadata,
     geometries: HashMap<(Attributes, Option<usize>, Option<usize>), usize>,
+    mesh_geometries: HashMap<usize, Vec<usize>>,
+    node_geometries: HashMap<usize, Vec<usize>>,
     rig: Rig,
     palette_normals: HashMap<usize, Vec<Mat3>>,
     retain_rig: bool,
@@ -558,6 +572,7 @@ fn import(
     import_with_images(bytes, max_edge, rotations, retain_rig, predecoded)
 }
 
+#[allow(clippy::too_many_lines)]
 fn import_with_images(
     bytes: &[u8],
     max_edge: u32,
@@ -612,6 +627,8 @@ fn import_with_images(
         scene,
         vrm,
         geometries: HashMap::new(),
+        mesh_geometries: HashMap::new(),
+        node_geometries: HashMap::new(),
         rig: Rig::default(),
         palette_normals: HashMap::new(),
         retain_rig,
@@ -639,14 +656,39 @@ fn import_with_images(
     let Importer {
         scene,
         mut rig,
-        vrm,
+        mut vrm,
+        mesh_geometries,
+        node_geometries,
         predecoded_sources,
         ..
     } = importer;
     PREDECODED_SOURCES.with(|slot| *slot.borrow_mut() = predecoded_sources);
     if retain_rig {
+        for expr in &mut vrm.expressions {
+            for bind in &mut expr.binds {
+                if bind.geometry.is_none() {
+                    let via_node = bind
+                        .node
+                        .and_then(|n| node_geometries.get(&n))
+                        .and_then(|v| v.first().copied());
+                    let via_node_mesh = bind
+                        .node
+                        .and_then(|n| doc.nodes.get(n))
+                        .and_then(|nd| nd.mesh)
+                        .and_then(|m| mesh_geometries.get(&m))
+                        .and_then(|v| v.first().copied());
+                    let via_mesh = bind
+                        .mesh
+                        .and_then(|m| mesh_geometries.get(&m))
+                        .and_then(|v| v.first().copied());
+                    bind.geometry = via_node.or(via_node_mesh).or(via_mesh);
+                }
+            }
+        }
         rig.nodes = doc.nodes;
         rig.humanoid = vrm.humanoid;
+        rig.expressions = vrm.expressions;
+        rig.look_at = vrm.look_at;
         if !vrm.spring_bones.is_empty() {
             let mut spring_bones = vrm.spring_bones;
             if vrm.is_legacy {
@@ -881,7 +923,7 @@ impl Importer<'_> {
         initial_weights: &[f32],
     ) -> Result<usize> {
         ensure!(self.scene.geometries.len() < 16_384, "too many geometries");
-        let (mut geometry, morph) = self.geometry(p, skin, initial_weights)?;
+        let (mut geometry, morph, uv1_attr) = self.geometry(p, skin, initial_weights)?;
         let id = self.scene.geometries.len();
         let mut gpu_morph_data = None;
         if let Some(mut morph_mesh) = morph {
@@ -901,6 +943,17 @@ impl Importer<'_> {
             self.scene.morph_targets.push(morph_mesh);
         }
         self.scene.geometries.push(geometry);
+        if let Some(uv1_data) = uv1_attr {
+            self.scene.set_geometry_custom_attr(
+                id,
+                0,
+                crate::CustomVertexAttr {
+                    name: "a_uv1".to_owned(),
+                    data: uv1_data,
+                    divisor: 0,
+                },
+            )?;
+        }
         if let Some(data) = gpu_morph_data {
             self.scene.set_morph_targets(id, data)?;
         }
@@ -933,15 +986,43 @@ impl Importer<'_> {
                 id
             } else {
                 ensure!(self.scene.geometries.len() < 16_384, "too many geometries");
-                let (geometry, _) = self.geometry(p, skin, &[])?;
+                let (geometry, _, uv1_attr) = self.geometry(p, skin, &[])?;
                 let id = self.scene.geometries.len();
                 self.scene.geometries.push(geometry);
+                if let Some(uv1_data) = uv1_attr {
+                    self.scene.set_geometry_custom_attr(
+                        id,
+                        0,
+                        crate::CustomVertexAttr {
+                            name: "a_uv1".to_owned(),
+                            data: uv1_data,
+                            divisor: 0,
+                        },
+                    )?;
+                }
                 self.geometries.insert(key, id);
                 id
             }
         } else {
             self.add_morphed_geometry(p, skin, initial_weights)?
         };
+        let mg = self.mesh_geometries.entry(mesh_idx).or_default();
+        if !mg.contains(&geometry) {
+            mg.push(geometry);
+        }
+        let ng = self.node_geometries.entry(node).or_default();
+        if !ng.contains(&geometry) {
+            ng.push(geometry);
+        }
+        if self.retain_rig
+            && !p.targets.is_empty()
+            && !self.doc.meshes[mesh_idx].extras.target_names.is_empty()
+        {
+            self.rig
+                .morph_target_names
+                .entry(geometry)
+                .or_insert_with(|| self.doc.meshes[mesh_idx].extras.target_names.clone());
+        }
         self.submitted_indices_left = self
             .submitted_indices_left
             .checked_sub(self.scene.geometries[geometry].indices.len())
@@ -987,17 +1068,19 @@ impl Importer<'_> {
         Ok(())
     }
 
+    #[allow(clippy::type_complexity, clippy::too_many_lines)]
     fn geometry(
         &mut self,
         p: &Primitive,
         skin: Option<usize>,
         initial_weights: &[f32],
-    ) -> Result<(Geometry, Option<MorphTargetMesh>)> {
+    ) -> Result<(Geometry, Option<MorphTargetMesh>, Option<Vec<[f32; 4]>>)> {
         let attributes = p.attributes;
         let position = self.data.elements(attributes.position, "VEC3")?;
         let vertex_count = position.len();
         let normal = checked_attr(&self.data, attributes.normal, "VEC3", vertex_count)?;
         let uv = checked_attr(&self.data, attributes.uv, "VEC2", vertex_count)?;
+        let uv1 = checked_attr(&self.data, attributes.uv1, "VEC2", vertex_count)?;
         let color = checked_attr(&self.data, attributes.color, "COLOR", vertex_count)?;
         let skin_accessors = if let Some(id) = skin {
             ensure!(
@@ -1021,7 +1104,8 @@ impl Importer<'_> {
             &mut self.indices_left,
             &mut self.vertices_left,
         )?;
-        let source_indices = (flat && !p.targets.is_empty()).then(|| indices.clone());
+        let source_indices =
+            (flat && (!p.targets.is_empty() || uv1.is_some())).then(|| indices.clone());
         let count = indices.len();
         let bind_len = if flat { count } else { vertex_count };
         let mut binding = make_binding(
@@ -1079,6 +1163,23 @@ impl Importer<'_> {
         if let Some(binding) = binding {
             self.rig.bindings.push(binding);
         }
+        let uv1_attr = if let Some(uv1_el) = uv1 {
+            let mut out = Vec::with_capacity(vertices.len());
+            if flat && let Some(src) = source_indices.as_deref() {
+                for &idx in src {
+                    let v: [f32; 2] = uv1_el.read(idx as usize)?;
+                    out.push([v[0], v[1], 0.0, 0.0]);
+                }
+            } else {
+                for i in 0..vertex_count {
+                    let v: [f32; 2] = uv1_el.read(i)?;
+                    out.push([v[0], v[1], 0.0, 0.0]);
+                }
+            }
+            Some(out)
+        } else {
+            None
+        };
         let morph = (!p.targets.is_empty())
             .then(|| {
                 self.build_morph_mesh(
@@ -1091,7 +1192,7 @@ impl Importer<'_> {
                 )
             })
             .transpose()?;
-        Ok((Geometry { vertices, indices }, morph))
+        Ok((Geometry { vertices, indices }, morph, uv1_attr))
     }
 
     fn build_morph_mesh(

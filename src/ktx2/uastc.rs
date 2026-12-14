@@ -20,9 +20,7 @@ const ERROR_COLOR: [u8; 4] = [255, 0, 255, 255];
 const W1: [u32; 2] = [0, 64];
 const W2: [u32; 4] = [0, 21, 43, 64];
 const W3: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
-const W4: [u32; 16] = [
-    0, 4, 8, 12, 17, 21, 25, 29, 35, 39, 43, 47, 52, 56, 60, 64,
-];
+const W4: [u32; 16] = [0, 4, 8, 12, 17, 21, 25, 29, 35, 39, 43, 47, 52, 56, 60, 64];
 const W5: [u32; 32] = [
     0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 34, 36, 38, 40, 42, 44, 46, 48, 50,
     52, 54, 56, 58, 60, 62, 64,
@@ -31,9 +29,7 @@ const W5: [u32; 32] = [
 /// BC7 interpolation weight tables (2-, 3-, 4-bit indices -> `0..=64`).
 const BC7_W2: [u32; 4] = [0, 21, 43, 64];
 const BC7_W3: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
-const BC7_W4: [u32; 16] = [
-    0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64,
-];
+const BC7_W4: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
 
 /// UASTC 2-subset anchor indices for modes 2, 4, 9, 16 (`PAT` in `0..30`).
 const ANCHOR_24916: [[u8; 2]; 30] = [
@@ -1177,8 +1173,14 @@ pub fn transcode_uastc_block_to_bc7(blk: &[u8; 16]) -> [u8; 16] {
         // BC7 Mode 1 (2 subsets, RGB6 + subset p-bits, 3-bit weights)
         2 => {
             let (bc7_part, order) = UASTC_BC7_24916[usize::from(p.pat)];
-            let mut ep_lo = [p.ep_lo[usize::from(order[0])], p.ep_lo[usize::from(order[1])]];
-            let mut ep_hi = [p.ep_hi[usize::from(order[0])], p.ep_hi[usize::from(order[1])]];
+            let mut ep_lo = [
+                p.ep_lo[usize::from(order[0])],
+                p.ep_lo[usize::from(order[1])],
+            ];
+            let mut ep_hi = [
+                p.ep_hi[usize::from(order[0])],
+                p.ep_hi[usize::from(order[1])],
+            ];
             let mut w = p.weights0;
             let pmask = BC7_P2[usize::from(bc7_part)];
             let anchor1 = usize::from(BC7_ANCHOR_2[usize::from(bc7_part)]);
@@ -1229,8 +1231,14 @@ pub fn transcode_uastc_block_to_bc7(blk: &[u8; 16]) -> [u8; 16] {
             } else {
                 UASTC_BC7_24916[usize::from(p.pat)]
             };
-            let mut ep_lo = [p.ep_lo[usize::from(order[0])], p.ep_lo[usize::from(order[1])]];
-            let mut ep_hi = [p.ep_hi[usize::from(order[0])], p.ep_hi[usize::from(order[1])]];
+            let mut ep_lo = [
+                p.ep_lo[usize::from(order[0])],
+                p.ep_lo[usize::from(order[1])],
+            ];
+            let mut ep_hi = [
+                p.ep_hi[usize::from(order[0])],
+                p.ep_hi[usize::from(order[1])],
+            ];
             let mut w = p.weights0;
             let pmask = BC7_P2[usize::from(bc7_part)];
             let anchor1 = usize::from(BC7_ANCHOR_2[usize::from(bc7_part)]);
@@ -1319,8 +1327,14 @@ pub fn transcode_uastc_block_to_bc7(blk: &[u8; 16]) -> [u8; 16] {
         // BC7 Mode 7 (2 subsets, RGBA5555 + endpoint p-bits, 2-bit weights)
         9 | 16 => {
             let (bc7_part, order) = UASTC_BC7_24916[usize::from(p.pat)];
-            let mut ep_lo = [p.ep_lo[usize::from(order[0])], p.ep_lo[usize::from(order[1])]];
-            let mut ep_hi = [p.ep_hi[usize::from(order[0])], p.ep_hi[usize::from(order[1])]];
+            let mut ep_lo = [
+                p.ep_lo[usize::from(order[0])],
+                p.ep_lo[usize::from(order[1])],
+            ];
+            let mut ep_hi = [
+                p.ep_hi[usize::from(order[0])],
+                p.ep_hi[usize::from(order[1])],
+            ];
             let mut w = p.weights0;
             let pmask = BC7_P2[usize::from(bc7_part)];
             let anchor1 = usize::from(BC7_ANCHOR_2[usize::from(bc7_part)]);
@@ -1406,7 +1420,13 @@ fn apply_etcbi(block_color: &mut [u8; 3], subblock: usize, limit: i32, bias: u8)
             8 => i32::from(sb && c == 2),
             10 => -2,
             27 => -i32::from(!sb),
-            28 => if sb { -1 } else { 1 },
+            28 => {
+                if sb {
+                    -1
+                } else {
+                    1
+                }
+            }
             29 => i32::from(sb),
             30 => -i32::from(sb),
             31 => i32::from(!sb),
@@ -1453,7 +1473,8 @@ pub(crate) fn encode_eac_alpha_block(alphas: &[u8; 16], table: u8, mult: u8) -> 
     for k in 0..8 {
         pal[k] = (base + EAC_ALPHA_MOD[tbl][k] * m).clamp(0, 255);
     }
-    let mut word = (u64::from(base as u8) << 56) | (u64::from(m as u8) << 52) | (u64::from(tbl as u8) << 48);
+    let mut word =
+        (u64::from(base as u8) << 56) | (u64::from(m as u8) << 52) | (u64::from(tbl as u8) << 48);
     // EAC alpha pixel order is column-major `etc_idx = x * 4 + y`, MSB-first (`a` at bits 47..45).
     for x in 0..4_usize {
         for y in 0..4_usize {
@@ -1499,7 +1520,8 @@ fn transcode_uastc_block_to_etc1(p: &ParsedUastc, pixels: &[[u8; 4]; 16], srgb: 
                 | (u32::from(etc1i & 7) << 2)
         };
         let (msb, lsb) = SEL_TO_ETC1_BITS[usize::from(etc1s & 3)];
-        let lo: u32 = (if msb != 0 { 0xFFFF_0000 } else { 0 }) | (if lsb != 0 { 0x0000_FFFF } else { 0 });
+        let lo: u32 =
+            (if msb != 0 { 0xFFFF_0000 } else { 0 }) | (if lsb != 0 { 0x0000_FFFF } else { 0 });
         return ((u64::from(hi) << 32) | u64::from(lo)).to_be_bytes();
     }
 
@@ -1582,8 +1604,16 @@ fn transcode_uastc_block_to_etc1(p: &ParsedUastc, pixels: &[[u8; 4]; 16], srgb: 
             | (u32::from(p.etci0 & 7) << 5)
             | (u32::from(p.etci1 & 7) << 2)
             | u32::from(flip);
-        let b0 = [(c0[0] << 4) | c0[0], (c0[1] << 4) | c0[1], (c0[2] << 4) | c0[2]];
-        let b1 = [(c1[0] << 4) | c1[0], (c1[1] << 4) | c1[1], (c1[2] << 4) | c1[2]];
+        let b0 = [
+            (c0[0] << 4) | c0[0],
+            (c0[1] << 4) | c0[1],
+            (c0[2] << 4) | c0[2],
+        ];
+        let b1 = [
+            (c1[0] << 4) | c1[0],
+            (c1[1] << 4) | c1[1],
+            (c1[2] << 4) | c1[2],
+        ];
         (hi, [b0, b1])
     };
 
@@ -1682,7 +1712,11 @@ const fn unpack_rgb565(v: u16) -> [i32; 3] {
     let r = ((v >> 11) & 31) as i32;
     let g = ((v >> 5) & 63) as i32;
     let b = (v & 31) as i32;
-    [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)]
+    [
+        (r << 3) | (r >> 2),
+        (g << 2) | (g >> 4),
+        (b << 3) | (b >> 2),
+    ]
 }
 
 /// Encode 16 RGBA8 pixels to an 8-byte opaque BC1 block (4-color mode, bbox + inset + projection).
@@ -1866,7 +1900,9 @@ pub fn decode_bc7_block_rgba8(blk: &[u8; 16]) -> [[u8; 4]; 16] {
     br.pos = mode + 1;
 
     let (ns, pbits_len, rot_len, idx_sel_len, cb, ab, epb, spb, ib0, ib1) = match mode {
-        0 => (3usize, 4u32, 0u32, 0u32, 4u32, 0u32, true, false, 3u32, 0u32),
+        0 => (
+            3usize, 4u32, 0u32, 0u32, 4u32, 0u32, true, false, 3u32, 0u32,
+        ),
         1 => (2, 6, 0, 0, 6, 0, false, true, 3, 0),
         2 => (3, 6, 0, 0, 5, 0, false, false, 2, 0),
         3 => (2, 6, 0, 0, 7, 0, true, false, 2, 0),

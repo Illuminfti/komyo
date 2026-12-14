@@ -31,12 +31,15 @@ pub(super) struct Mesh {
     wire: OnceLock<Buffer>,
     reordered_indices: Option<Vec<u32>>,
     pub count: u32,
+    pub draw_start: u32,
+    pub draw_count: u32,
     pub white: bool,
     pub reordered: bool,
 }
 impl Mesh {
     pub fn new(d: &Device, g: &Geometry) -> Self {
         let (solid, format) = index_buffer(d, &g.indices, g.vertices.len());
+        let count = u32::try_from(g.indices.len()).expect("validated index budget");
         Self {
             vertices: d.create_buffer_init(&util::BufferInitDescriptor {
                 label: None,
@@ -51,8 +54,27 @@ impl Mesh {
                 .vertices
                 .iter()
                 .all(|v| v.color.map(f32::to_bits) == [1f32.to_bits(); 4]),
-            count: u32::try_from(g.indices.len()).expect("validated index budget"),
+            count,
+            draw_start: 0,
+            draw_count: count,
             reordered: false,
+        }
+    }
+
+    pub fn update_indices(&mut self, d: &Device, indices: &[u32], vert_count: usize) {
+        let (solid, format) = index_buffer(d, indices, vert_count);
+        let count = u32::try_from(indices.len()).expect("validated index budget");
+        self.solid = solid;
+        self.format = format;
+        self.wire = OnceLock::new();
+        self.reordered_indices = None;
+        self.reordered = false;
+        self.count = count;
+        if self.draw_start >= count {
+            self.draw_start = 0;
+            self.draw_count = count;
+        } else if self.draw_start.saturating_add(self.draw_count) > count {
+            self.draw_count = count - self.draw_start;
         }
     }
 
@@ -325,8 +347,17 @@ pub(super) struct UserRenderTarget {
     pub format: TextureFormat,
     pub has_depth: bool,
     #[allow(dead_code)]
+    pub has_stencil: bool,
+    #[allow(dead_code)]
+    pub samples: u32,
+    #[allow(dead_code)]
+    pub mipmaps: bool,
+    #[allow(dead_code)]
     pub color_tex: wgpu::Texture,
     pub color_view: TextureView,
+    #[allow(dead_code)]
+    pub extra_color_texs: Vec<wgpu::Texture>,
+    pub extra_color_views: Vec<TextureView>,
     pub msaa_view: TextureView,
     pub depth_msaa_view: TextureView,
     #[allow(dead_code)]
@@ -337,15 +368,34 @@ pub(super) struct UserRenderTarget {
     pub copy_group: Option<BindGroup>,
 }
 
+fn map_rt_format(fmt: RenderTargetFormat, is_gl: bool) -> TextureFormat {
+    match fmt {
+        RenderTargetFormat::Rgba8Unorm => TextureFormat::Rgba8Unorm,
+        RenderTargetFormat::Rgba16Float => TextureFormat::Rgba16Float,
+        RenderTargetFormat::Rg32Float => {
+            if is_gl {
+                TextureFormat::Rgba16Float
+            } else {
+                TextureFormat::Rg32Float
+            }
+        }
+        RenderTargetFormat::R8Unorm => TextureFormat::R8Unorm,
+        RenderTargetFormat::R16Float => TextureFormat::R16Float,
+        RenderTargetFormat::Rg16Float => TextureFormat::Rg16Float,
+        RenderTargetFormat::Rgba32Uint => TextureFormat::Rgba32Uint,
+    }
+}
+
 impl UserRenderTarget {
     /// Allocate a user offscreen render target with 4x MSAA scene rendering support and
-    /// optional resolved `R32Float` depth texture.
+    /// optional resolved `R32Float` depth texture, MRT attachments, and stencil.
     ///
     /// # Errors
     /// Rejects invalid dimensions or targets exceeding the device 2D texture limit.
+    #[allow(clippy::too_many_lines)]
     pub fn new(
         d: &Device,
-        desc: RenderTargetDesc,
+        desc: &RenderTargetDesc,
         depth_resolve_layout: &BindGroupLayout,
     ) -> Result<Self> {
         desc.validate()?;
@@ -355,17 +405,8 @@ impl UserRenderTarget {
             "render target exceeds device texture dimension limit"
         );
         let is_gl = d.adapter_info().backend == wgpu::Backend::Gl;
-        let format = match desc.format {
-            RenderTargetFormat::Rgba8Unorm => TextureFormat::Rgba8Unorm,
-            RenderTargetFormat::Rgba16Float => TextureFormat::Rgba16Float,
-            RenderTargetFormat::Rg32Float => {
-                if is_gl {
-                    TextureFormat::Rgba16Float
-                } else {
-                    TextureFormat::Rg32Float
-                }
-            }
-        };
+        let effective = desc.effective_formats();
+        let format = map_rt_format(effective[0], is_gl);
         let msaa_color = if is_gl {
             TextureFormat::Rgba8Unorm
         } else {
@@ -389,8 +430,28 @@ impl UserRenderTarget {
             view_formats: &[],
         });
         let color_view = color_tex.create_view(&TextureViewDescriptor::default());
+        let mut extra_color_texs = Vec::new();
+        let mut extra_color_views = Vec::new();
+        for &extra_fmt in effective.iter().skip(1) {
+            let wf = map_rt_format(extra_fmt, is_gl);
+            let tex = d.create_texture(&TextureDescriptor {
+                label: Some("user render target mrt color"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: wf,
+                usage: TextureUsages::RENDER_ATTACHMENT
+                    | TextureUsages::TEXTURE_BINDING
+                    | TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&TextureViewDescriptor::default());
+            extra_color_texs.push(tex);
+            extra_color_views.push(view);
+        }
         let msaa_view = image_view(d, [desc.width, desc.height], msaa_color, 4, false);
-        let scratch_resolved_view = (format != msaa_color)
+        let scratch_resolved_view = (format != msaa_color && format != TextureFormat::Rgba32Uint)
             .then(|| image_view(d, [desc.width, desc.height], msaa_color, 1, true));
         let depth_resolve_supported = !is_gl;
         let depth_msaa_view = image_view(
@@ -427,8 +488,13 @@ impl UserRenderTarget {
             height: desc.height,
             format,
             has_depth: desc.depth,
+            has_stencil: desc.stencil,
+            samples: desc.samples,
+            mipmaps: desc.mipmaps,
             color_tex,
             color_view,
+            extra_color_texs,
+            extra_color_views,
             msaa_view,
             depth_msaa_view,
             depth_resolved_tex,

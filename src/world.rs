@@ -51,6 +51,40 @@ pub(crate) struct Actor {
 }
 
 impl Actor {
+    /// Compute world-space 4x4 bone socket matrices (`self.placement() * rig.node_worlds()[node]`)
+    /// for `nodes` (or every node in authored order when `nodes` is empty).
+    ///
+    /// # Errors
+    /// Rejects actors without a rig or out-of-range node indices.
+    pub(crate) fn bone_worlds(&self, nodes: &[usize]) -> Result<Vec<[f32; 16]>> {
+        let rig = self.rig.as_ref().context("actor has no rig")?;
+        let base = self.placement();
+        let worlds = rig.node_worlds();
+        if nodes.is_empty() {
+            Ok(worlds.iter().map(|w| (base * *w).to_cols_array()).collect())
+        } else {
+            let mut out = Vec::with_capacity(nodes.len());
+            for &n in nodes {
+                let w = worlds.get(n).context("bone node index out of range")?;
+                out.push((base * *w).to_cols_array());
+            }
+            Ok(out)
+        }
+    }
+
+    /// Compute the world-space transform of a single skeleton bone `node` on this actor.
+    ///
+    /// # Errors
+    /// Rejects actors without a rig or out-of-range node indices.
+    pub(crate) fn bone_world(&self, node: usize) -> Result<Mat4> {
+        let rig = self.rig.as_ref().context("actor has no rig")?;
+        let w = rig
+            .node_worlds()
+            .get(node)
+            .context("bone node index out of range")?;
+        Ok(self.placement() * *w)
+    }
+
     pub(crate) fn placement(&self) -> Mat4 {
         self.root * self.facing
     }
@@ -407,6 +441,10 @@ impl World {
         let t = dst.textures.len();
         let morph_first = dst.morph_targets.len();
         let morph_end = morph_first + src.morph_targets.len();
+        let mut rig = rig;
+        if let Some(r) = &mut rig {
+            r.rebase_geometries(g);
+        }
         let actor = Actor {
             root,
             facing,
@@ -440,6 +478,10 @@ impl World {
         if !src.gpu_morph_targets.is_empty() {
             dst.gpu_morph_targets.resize(g, None);
             dst.gpu_morph_targets.extend(src.gpu_morph_targets);
+        }
+        if !src.geometry_custom_attrs.is_empty() {
+            dst.geometry_custom_attrs.resize_with(g, Vec::new);
+            dst.geometry_custom_attrs.extend(src.geometry_custom_attrs);
         }
         if dst.environment.is_legacy_default() && !src.environment.is_legacy_default() {
             if let Some(hdr_idx) = &mut src.environment.hdr_env_texture {
@@ -573,6 +615,15 @@ impl World {
     #[must_use]
     pub fn rig(&self, id: usize) -> Option<&Rig> {
         self.actors.get(id)?.rig.as_ref()
+    }
+
+    /// World-space 4x4 rest/current bone socket matrices for actor `id` (`placement * node_worlds[i]`).
+    #[must_use]
+    pub fn actor_bone_worlds(&self, id: usize) -> Vec<[f32; 16]> {
+        self.actors
+            .get(id)
+            .and_then(|a| a.bone_worlds(&[]).ok())
+            .unwrap_or_default()
     }
 
     #[must_use]
