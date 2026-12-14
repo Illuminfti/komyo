@@ -9,8 +9,8 @@ pub const MAX_SCENE_LIGHTS: usize = 128;
 /// Maximum number of world clipping planes supported in [`EnvironmentConfig::clip_planes`].
 pub const MAX_CLIP_PLANES: usize = 4;
 
-/// Maximum number of compiled custom `KSL` or raw material shader slots (`0..128`).
-pub const MAX_CUSTOM_SHADERS: u32 = 128;
+/// Maximum number of compiled custom `KSL` or raw material shader slots (`0..1024`).
+pub const MAX_CUSTOM_SHADERS: u32 = 1024;
 
 /// Maximum number of GPU morph targets per geometry in [`MorphTargetData`].
 pub const MAX_MORPH_TARGETS: usize = 256;
@@ -1213,8 +1213,8 @@ impl EnvironmentConfig {
             "shadow_map_size must be 512, 1024, or 2048"
         );
         ensure!(
-            matches!(self.shadow_cascades, 1 | 3),
-            "shadow_cascades must be 1 or 3"
+            matches!(self.shadow_cascades, 1..=3),
+            "shadow_cascades must be 1, 2, or 3"
         );
         ensure!(
             (4..=64).contains(&self.ssr_max_steps),
@@ -1470,6 +1470,13 @@ pub enum SceneMutation {
         count: usize,
         active_count: usize,
     },
+    /// Attach or replace a per-vertex (`divisor == 0`) or per-instance (`divisor >= 1`)
+    /// custom `vec4` attribute stream on `geometries[geometry]` at `slot` (`0..4`).
+    SetGeometryCustomAttr {
+        geometry: usize,
+        slot: usize,
+        attr: CustomVertexAttr,
+    },
 }
 
 enum MaterialOrIndex {
@@ -1518,6 +1525,8 @@ impl<'de> Deserialize<'de> for SceneMutation {
             start: Option<usize>,
             count: Option<usize>,
             active_count: Option<usize>,
+            slot: Option<usize>,
+            attr: Option<CustomVertexAttr>,
         }
         let w = Wire::deserialize(deserializer)?;
         let miss = |f: &'static str| serde::de::Error::missing_field(f);
@@ -1565,6 +1574,11 @@ impl<'de> Deserialize<'de> for SceneMutation {
                 start: w.start.ok_or_else(|| miss("start"))?,
                 count: w.count.ok_or_else(|| miss("count"))?,
                 active_count: w.active_count.ok_or_else(|| miss("active_count"))?,
+            }),
+            "set_geometry_custom_attr" => Ok(Self::SetGeometryCustomAttr {
+                geometry: w.geometry.ok_or_else(|| miss("geometry"))?,
+                slot: w.slot.ok_or_else(|| miss("slot"))?,
+                attr: w.attr.ok_or_else(|| miss("attr"))?,
             }),
             other => Err(serde::de::Error::custom(format!(
                 "unknown scene mutation op '{other}'"
@@ -2103,11 +2117,45 @@ impl Default for InstanceState {
     }
 }
 
-/// Custom per-vertex `vec4` attribute stream bound at shader locations `13, 14, 15`.
+/// Custom per-vertex (`divisor == 0`) or per-instance (`divisor >= 1`) `vec4` attribute stream
+/// bound at shader locations `13, 14, 15, 11`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CustomVertexAttr {
     pub name: String,
     pub data: Vec<[f32; 4]>,
+    /// Instance attribute divisor (`0` = per-vertex, `1` = per-instance, `N > 1` = advance once
+    /// every `N` instances, matching WebGL 2 `vertexAttribDivisor` / Three.js `meshPerAttribute`).
+    #[serde(default)]
+    pub divisor: u32,
+}
+
+impl CustomVertexAttr {
+    /// Construct a [`CustomVertexAttr`] parsing an optional `@<divisor>` suffix on `raw_name`
+    /// (e.g. `"aDecalMeta@1"` -> `name = "aDecalMeta", divisor = 1`, `"aDust@8"` -> `divisor = 8`,
+    /// plain `"aInkHeadWeight"` -> `divisor = 0`).
+    ///
+    /// # Errors
+    /// Rejects non-numeric or oversized (`> 65535`) divisors or empty base attribute names.
+    pub fn from_name_and_data(raw_name: &str, data: Vec<[f32; 4]>) -> Result<Self> {
+        let (name, divisor) = if let Some((base, suffix)) = raw_name.rsplit_once('@') {
+            let d: u32 = suffix
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid custom attribute divisor '@{suffix}'"))?;
+            ensure!(d <= 65_535, "custom attribute divisor exceeds 65535");
+            (base.to_string(), d)
+        } else {
+            (raw_name.to_string(), 0)
+        };
+        ensure!(
+            !name.is_empty() && name.len() <= 64,
+            "invalid custom vertex attribute name"
+        );
+        Ok(Self {
+            name,
+            data,
+            divisor,
+        })
+    }
 }
 
 /// Texel encoding format for [`Texture3D`] (`Data3DTexture`).
@@ -2345,9 +2393,20 @@ impl Scene {
                     "invalid custom vertex attribute name"
                 );
                 ensure!(
-                    attr.data.len() == vc,
-                    "custom vertex attribute length mismatch"
+                    attr.divisor <= 65_535,
+                    "custom vertex attribute divisor exceeds 65535"
                 );
+                if attr.divisor == 0 {
+                    ensure!(
+                        attr.data.len() == vc,
+                        "custom vertex attribute length mismatch"
+                    );
+                } else {
+                    ensure!(
+                        !attr.data.is_empty() && attr.data.len() <= 1_000_000,
+                        "custom instance attribute length out of range"
+                    );
+                }
                 ensure!(
                     attr.data.iter().flatten().all(|v| v.is_finite()),
                     "non-finite custom vertex attribute"
@@ -2406,10 +2465,12 @@ impl Scene {
             .unwrap_or_else(|| self.materials[self.instances[index].material].render_order)
     }
 
-    /// Attach or replace a named custom per-vertex `vec4` attribute stream on `self.geometries[geom_idx]`.
+    /// Attach or replace a named custom per-vertex (`divisor == 0`) or per-instance
+    /// (`divisor >= 1`) `vec4` attribute stream on `self.geometries[geom_idx]`.
     ///
     /// # Errors
-    /// Rejects invalid geometry index, mismatched vertex count, non-finite values, or exceeding 3 streams.
+    /// Rejects invalid geometry index, mismatched vertex count (for `divisor == 0`),
+    /// empty/oversized instance streams, non-finite values, or exceeding 4 streams.
     pub fn set_geometry_custom_attr(
         &mut self,
         geom_idx: usize,
@@ -2425,11 +2486,22 @@ impl Scene {
             !attr.name.is_empty() && attr.name.len() <= 64,
             "invalid custom vertex attribute name"
         );
-        let vc = self.geometries[geom_idx].vertices.len();
         ensure!(
-            attr.data.len() == vc,
-            "custom vertex attribute length mismatch"
+            attr.divisor <= 65_535,
+            "custom vertex attribute divisor exceeds 65535"
         );
+        let vc = self.geometries[geom_idx].vertices.len();
+        if attr.divisor == 0 {
+            ensure!(
+                attr.data.len() == vc,
+                "custom vertex attribute length mismatch"
+            );
+        } else {
+            ensure!(
+                !attr.data.is_empty() && attr.data.len() <= 1_000_000,
+                "custom instance attribute length out of range"
+            );
+        }
         ensure!(
             attr.data.iter().flatten().all(|v| v.is_finite()),
             "non-finite custom vertex attribute"
@@ -2443,6 +2515,7 @@ impl Scene {
             attrs.push(CustomVertexAttr {
                 name: format!("a_custom{}", attrs.len()),
                 data: vec![[0.0; 4]; vc],
+                divisor: 0,
             });
         }
         attrs[slot] = attr;
@@ -3472,9 +3545,17 @@ mod tests {
         let roundtrip: EnvironmentConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(roundtrip, apex_env);
 
+        // 2-cascade CSM is valid (matches Bunny Brawl 2-cascade stylized lighting).
+        EnvironmentConfig {
+            shadow_cascades: 2,
+            ..EnvironmentConfig::default()
+        }
+        .validate()
+        .unwrap();
+
         for bad_env in [
             EnvironmentConfig {
-                shadow_cascades: 2,
+                shadow_cascades: 4,
                 ..EnvironmentConfig::default()
             },
             EnvironmentConfig {

@@ -215,6 +215,10 @@ pub(super) fn raw_shader_layout(d: &Device) -> BindGroupLayout {
             texture_entry(5, false),
             sampler_entry(6, false),
             texture_3d_entry(7),
+            texture_entry(8, false),
+            texture_entry(9, false),
+            texture_entry(10, false),
+            texture_entry(11, false),
         ],
     )
 }

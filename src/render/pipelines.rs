@@ -472,6 +472,7 @@ pub(super) fn pack_raw_uniforms(
 pub(super) struct RawPipelineKey {
     pub skinned: bool,
     pub custom_attrs: u8,
+    pub custom_attr_instanced: u8,
     pub state: PipelineStateKey,
 }
 
@@ -673,9 +674,10 @@ impl RawShaderPipeline {
         let custom0 = gpu::vertex_attr_array![13=>Float32x4];
         let custom1 = gpu::vertex_attr_array![14=>Float32x4];
         let custom2 = gpu::vertex_attr_array![15=>Float32x4];
-        let custom_attr_arrays = [&custom0[..], &custom1[..], &custom2[..]];
+        let custom3 = gpu::vertex_attr_array![11=>Float32x4];
+        let custom_attr_arrays = [&custom0[..], &custom1[..], &custom2[..], &custom3[..]];
 
-        let mut buffers: Vec<Option<gpu::VertexBufferLayout<'_>>> = Vec::with_capacity(6);
+        let mut buffers: Vec<Option<gpu::VertexBufferLayout<'_>>> = Vec::with_capacity(7);
         buffers.push(Some(gpu::VertexBufferLayout {
             array_stride: size_of::<Vertex>() as u64,
             step_mode: gpu::VertexStepMode::Vertex,
@@ -693,11 +695,21 @@ impl RawShaderPipeline {
                 attributes: &skin_attrs,
             }));
         }
-        let attr_count = usize::from(key.custom_attrs).min(MAX_CUSTOM_VERTEX_ATTRS);
-        for attrs in custom_attr_arrays.iter().take(attr_count) {
+        let max_slots = if key.skinned {
+            3
+        } else {
+            MAX_CUSTOM_VERTEX_ATTRS
+        };
+        let attr_count = usize::from(key.custom_attrs).min(max_slots);
+        for (slot_idx, attrs) in custom_attr_arrays.iter().take(attr_count).enumerate() {
+            let step_mode = if (key.custom_attr_instanced & (1u8 << slot_idx)) != 0 {
+                gpu::VertexStepMode::Instance
+            } else {
+                gpu::VertexStepMode::Vertex
+            };
             buffers.push(Some(gpu::VertexBufferLayout {
                 array_stride: size_of::<[f32; 4]>() as u64,
-                step_mode: gpu::VertexStepMode::Vertex,
+                step_mode,
                 attributes: attrs,
             }));
         }
@@ -761,7 +773,7 @@ impl RawShaderEntry {
     pub fn new(d: &gpu::Device, q: &gpu::Queue, desc: RawShaderDesc) -> Self {
         let hash = desc.source_hash();
         let uniforms = desc.uniforms.clone();
-        let mut tex_2d_sources = Vec::with_capacity(4);
+        let mut tex_2d_sources = Vec::with_capacity(8);
         let mut tex_3d_source = None;
         let mut needs_scene_color = false;
         let mut needs_scene_depth = false;
@@ -784,10 +796,13 @@ impl RawShaderEntry {
                         other,
                         TextureBindingSource::RenderTargetColor(_)
                             | TextureBindingSource::RenderTargetDepth(_)
+                            | TextureBindingSource::EngineShadowMap
+                            | TextureBindingSource::EngineEnvIbl
+                            | TextureBindingSource::EnginePointShadow
                     ) {
                         has_dynamic_targets = true;
                     }
-                    if tex_2d_sources.len() < 4 {
+                    if tex_2d_sources.len() < 8 {
                         tex_2d_sources.push(other);
                     }
                 }

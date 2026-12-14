@@ -601,16 +601,19 @@ function extractCustomAttrs(geom, sourceIndices, geomId, outEntries, warn) {
     if (!name || name.length > 64) continue;
     const a = attrs[name];
     if (!a || typeof a.getX !== 'function' || !a.count) continue;
-    if (names.length >= 3) {
+    if (names.length >= 4) {
       overflow = true;
       continue;
     }
     const slot = names.length;
     names.push(name);
-    const data = new Float32Array(vCount * 4);
+    const isInstanced = Boolean(a.isInstancedBufferAttribute);
+    const divisor = isInstanced ? Math.max(1, Math.min(65535, Math.floor(a.meshPerAttribute || 1))) : 0;
     const itemSize = a.itemSize || 1;
-    for (let i = 0; i < vCount; i++) {
-      const j = sourceIndices[i];
+    const count = isInstanced ? a.count : vCount;
+    const data = new Float32Array(count * 4);
+    for (let i = 0; i < count; i++) {
+      const j = isInstanced ? i : sourceIndices[i];
       const o = i * 4;
       const x = a.getX(j);
       const y = itemSize >= 2 ? a.getY(j) : 0;
@@ -621,10 +624,15 @@ function extractCustomAttrs(geom, sourceIndices, geomId, outEntries, warn) {
       data[o + 2] = Number.isFinite(z) ? z : 0;
       data[o + 3] = Number.isFinite(w) ? w : 0;
     }
-    outEntries.push({ geomId, slot, name, data });
+    outEntries.push({
+      geomId,
+      slot,
+      name: divisor > 0 ? `${name}@${divisor}` : name,
+      data,
+    });
   }
   if (overflow) {
-    warn('At most 3 custom vertex attributes are supported per geometry; extra attributes were ignored.');
+    warn('At most 4 custom vertex/instance attributes are supported per geometry; extra attributes were ignored.');
   }
   return names;
 }
@@ -772,11 +780,17 @@ function extractShaderTextures(uniformsObj, images, registerTexture3D, warn) {
     if (!val || typeof val !== 'object') continue;
     const explicit = val.userData?.komyoBinding;
     if (explicit) {
-      if (count >= 8) {
-        warn('Raw shader exceeded 8 texture bindings; extra textures were ignored.');
+      if (count >= 16) {
+        warn('Raw shader exceeded 16 texture bindings; extra textures were ignored.');
         continue;
       }
-      if (explicit === 'scene_color' || explicit === 'scene_depth') {
+      if (
+        explicit === 'scene_color' ||
+        explicit === 'scene_depth' ||
+        explicit === 'engine_shadow_map' ||
+        explicit === 'engine_env_ibl' ||
+        explicit === 'engine_point_shadow'
+      ) {
         out[name] = { kind: explicit };
         count++;
         continue;
@@ -788,8 +802,8 @@ function extractShaderTextures(uniformsObj, images, registerTexture3D, warn) {
       }
     }
     if (val.isData3DTexture) {
-      if (count >= 8) {
-        warn('Raw shader exceeded 8 texture bindings; extra textures were ignored.');
+      if (count >= 16) {
+        warn('Raw shader exceeded 16 texture bindings; extra textures were ignored.');
         continue;
       }
       const idx = registerTexture3D(val);
@@ -800,8 +814,8 @@ function extractShaderTextures(uniformsObj, images, registerTexture3D, warn) {
       continue;
     }
     if (val.isTexture && !val.isCubeTexture) {
-      if (count >= 8) {
-        warn('Raw shader exceeded 8 texture bindings; extra textures were ignored.');
+      if (count >= 16) {
+        warn('Raw shader exceeded 16 texture bindings; extra textures were ignored.');
         continue;
       }
       const ref = images.reference(val);
@@ -828,7 +842,8 @@ function materials(description, images, warn, canPhysical, rawShaders) {
   return function material(source, tint, i, meshCtx) {
     const r = tint?.getX(i) ?? 1, g = tint?.getY(i) ?? 1, b = tint?.getZ(i) ?? 1;
     const depthMat = meshCtx?.customDepthMaterial || source.customDepthMaterial || null;
-    const rawSlot = (rawShaders && source.isShaderMaterial)
+    const hasKomyoHooks = Boolean(source.userData?.komyoHooks && typeof source.userData.komyoHooks === 'object');
+    const rawSlot = (rawShaders && (source.isShaderMaterial || hasKomyoHooks))
       ? rawShaders.register(source, meshCtx)
       : null;
     const depthSlot = (rawShaders && depthMat?.isShaderMaterial)
@@ -840,7 +855,7 @@ function materials(description, images, warn, canPhysical, rawShaders) {
     const variants = handles.get(source);
     if (variants.has(key)) return variants.get(key);
     const mtoon = extractMToon(source);
-    if (source.isShaderMaterial) {
+    if (source.isShaderMaterial || hasKomyoHooks) {
       if (!rawShaders) {
         warn('Custom shader hooks and node materials are skipped. Only standard material fields are read.');
       }
@@ -1271,38 +1286,55 @@ export function importThree(viewer, scene, options) {
         if (meshCtx?.supportsMorph) entry.desc.supports_morph = true;
         if (meshCtx?.customAttrs?.length) {
           for (const attrName of meshCtx.customAttrs) {
-            if (!entry.desc.custom_attrs.includes(attrName) && entry.desc.custom_attrs.length < 3) {
+            if (!entry.desc.custom_attrs.includes(attrName) && entry.desc.custom_attrs.length < 4) {
               entry.desc.custom_attrs.push(attrName);
             }
           }
         }
         return entry.slot;
       }
-      if (rawShaderEntries.length >= 128) {
-        warn('Scene exceeds 128 raw shader slots; extra ShaderMaterials were skipped.');
+      if (rawShaderEntries.length >= 1024) {
+        warn('Scene exceeds 1024 raw shader slots; extra ShaderMaterials were skipped.');
         return null;
       }
+      const hooksObj = source.userData?.komyoHooks;
+      const isHookSynth = !source.isShaderMaterial && hooksObj && typeof hooksObj === 'object';
       const glslVs = typeof source.vertexShader === 'string' ? source.vertexShader : '';
       const glslFs = typeof source.fragmentShader === 'string' ? source.fragmentShader : '';
-      if (!glslVs.trim() || !glslFs.trim()) {
+      if (!isHookSynth && (!glslVs.trim() || !glslFs.trim())) {
         warn('Skipped ShaderMaterial with empty vertex or fragment shader source.');
         return null;
       }
       const slot = rawShaderEntries.length;
-      const glslKinds = parseGlslUniformKinds(glslVs, glslFs);
-      const uniforms = extractShaderUniforms(source.uniforms, glslKinds, warn);
-      const textures = extractShaderTextures(source.uniforms, images, registerTexture3D, warn);
-      const customAttrs = meshCtx?.customAttrs ? meshCtx.customAttrs.slice(0, 3) : [];
+      const uniformsSrc = isHookSynth ? (source.userData?.komyoUniforms || source.uniforms) : source.uniforms;
+      const glslKinds = parseGlslUniformKinds(
+        isHookSynth ? (hooksObj.vertex_pars || '') : glslVs,
+        isHookSynth ? (hooksObj.fragment_pars || '') : glslFs,
+      );
+      const uniforms = extractShaderUniforms(uniformsSrc, glslKinds, warn);
+      const textures = extractShaderTextures(uniformsSrc, images, registerTexture3D, warn);
+      const customAttrs = meshCtx?.customAttrs ? meshCtx.customAttrs.slice(0, 4) : [];
       const desc = {
         name: source.name || `shader_${slot}`,
-        glsl_vs: glslVs,
-        glsl_fs: glslFs,
+        glsl_vs: isHookSynth ? '' : glslVs,
+        glsl_fs: isHookSynth ? '' : glslFs,
         uniforms,
         textures,
         custom_attrs: customAttrs,
         supports_skinning: Boolean(meshCtx?.supportsSkinning),
         supports_morph: Boolean(meshCtx?.supportsMorph),
       };
+      if (isHookSynth) {
+        desc.base_material = source.userData?.komyoBaseMaterial || (extractMToon(source) ? 'mtoon' : 'pbr');
+        desc.hooks = {
+          vertex_pars: hooksObj.vertex_pars || '',
+          vertex_transform: hooksObj.vertex_transform || '',
+          fragment_pars: hooksObj.fragment_pars || '',
+          fragment_surface: hooksObj.fragment_surface || '',
+          fragment_lighting: hooksObj.fragment_lighting || '',
+          fragment_output: hooksObj.fragment_output || '',
+        };
+      }
       if (typeof source.userData?.wgsl === 'string' && source.userData.wgsl.trim().length > 0) {
         desc.wgsl = source.userData.wgsl;
       }

@@ -687,10 +687,7 @@ impl Viewer {
         if s >= MAX_CUSTOM_VERTEX_ATTRS {
             return Err(error("custom vertex attribute slot out of range"));
         }
-        let attr = CustomVertexAttr {
-            name: name.to_string(),
-            data: copy_vec4_js(data)?,
-        };
+        let attr = CustomVertexAttr::from_name_and_data(name, copy_vec4_js(data)?).map_err(error)?;
         self.gpu
             .set_geometry_custom_attr(geom_idx as usize, s, attr)
             .map_err(error)

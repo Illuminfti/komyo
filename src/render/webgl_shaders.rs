@@ -1497,7 +1497,7 @@ float visibility_csm(vec3 p) {
     float e1 = max(abs(q1.x), abs(q1.y));
     if (e1 < 0.98 && q1.z > 0.0 && q1.z < 1.0) {
         float s1 = sample_shadow_region(q1, vec2(0.5, 0.0), vec2(0.5), 1.35);
-        if (e1 > 0.84) {
+        if (u_clip_shadow.w > 2.5 && e1 > 0.84) {
             vec4 lp2 = u_csm_vp[2] * vec4(p, 1.0);
             vec3 q2 = lp2.xyz / max(lp2.w, 1e-5);
             if (max(abs(q2.x), abs(q2.y)) < 0.98 && q2.z > 0.0 && q2.z < 1.0) {
@@ -1507,10 +1507,12 @@ float visibility_csm(vec3 p) {
         }
         return s1;
     }
-    vec4 lp2 = u_csm_vp[2] * vec4(p, 1.0);
-    vec3 q2 = lp2.xyz / max(lp2.w, 1e-5);
-    if (max(abs(q2.x), abs(q2.y)) < 0.99 && q2.z > 0.0 && q2.z < 1.0) {
-        return sample_shadow_region(q2, vec2(0.0, 0.5), vec2(0.5), 1.8);
+    if (u_clip_shadow.w > 2.5) {
+        vec4 lp2 = u_csm_vp[2] * vec4(p, 1.0);
+        vec3 q2 = lp2.xyz / max(lp2.w, 1e-5);
+        if (max(abs(q2.x), abs(q2.y)) < 0.99 && q2.z > 0.0 && q2.z < 1.0) {
+            return sample_shadow_region(q2, vec2(0.0, 0.5), vec2(0.5), 1.8);
+        }
     }
     return 1.0;
 }

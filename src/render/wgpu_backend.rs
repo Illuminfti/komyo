@@ -814,7 +814,7 @@ pub struct Renderer {
     regular: Pipelines,
     skinned: Pipelines,
     post: PostPipelines,
-    custom_shaders: [Option<KslMaterialPipeline>; MAX_CUSTOM_SHADERS as usize],
+    custom_shaders: Vec<Option<KslMaterialPipeline>>,
     raw_shaders: Vec<Option<RawShaderEntry>>,
     post_shader: Option<KslPostPipeline>,
     splat_pipeline: SplatPipeline,
@@ -1009,8 +1009,8 @@ impl Renderer {
             regular,
             skinned,
             post,
-            custom_shaders: std::array::from_fn(|_| None),
-            raw_shaders: (0..MAX_RAW_SHADERS).map(|_| None).collect(),
+            custom_shaders: Vec::new(),
+            raw_shaders: Vec::new(),
             post_shader: None,
             splat_pipeline,
             splats: None,
@@ -1198,6 +1198,9 @@ impl Renderer {
             slot < MAX_CUSTOM_SHADERS as usize,
             "custom shader slot out of range (max {MAX_CUSTOM_SHADERS})"
         );
+        if self.custom_shaders.len() <= slot {
+            self.custom_shaders.resize_with(slot + 1, || None);
+        }
         if self.custom_shaders[slot]
             .as_ref()
             .is_some_and(|existing| existing.hash == compiled.hash)
@@ -1230,6 +1233,9 @@ impl Renderer {
             "raw shader slot out of range (max {MAX_RAW_SHADERS})"
         );
         desc.validate()?;
+        if self.raw_shaders.len() <= slot {
+            self.raw_shaders.resize_with(slot + 1, || None);
+        }
         let hash = desc.source_hash();
         if let Some(existing) = &mut self.raw_shaders[slot]
             && existing.hash == hash
@@ -1266,8 +1272,10 @@ impl Renderer {
             );
             val.validate()?;
         }
-        let entry = self.raw_shaders[slot]
-            .as_mut()
+        let entry = self
+            .raw_shaders
+            .get_mut(slot)
+            .and_then(Option::as_mut)
             .context("raw shader slot is empty")?;
         entry.update_uniforms(&self.queue, uniforms);
         self.content.previous = None;
@@ -1294,6 +1302,7 @@ impl Renderer {
         let mut mat_has_skinned = vec![false; mat_count];
         let mut mat_has_regular = vec![false; mat_count];
         let mut mat_max_attrs = vec![0usize; mat_count];
+        let mut mat_inst_mask = vec![0u8; mat_count];
         for inst in &self.content.scene.instances {
             let is_skin = self.content.skins.get(inst.geometry).is_some();
             if is_skin {
@@ -1307,10 +1316,12 @@ impl Renderer {
                 .get(inst.geometry)
                 .map_or(0, Vec::len);
             mat_max_attrs[inst.material] = mat_max_attrs[inst.material].max(attr_n);
+            mat_inst_mask[inst.material] |=
+                custom_attr_instanced_mask(&self.content.scene, inst.geometry);
         }
 
-        let mut warmed_raw = [false; MAX_RAW_SHADERS];
-        let mut warmed_ksl = [false; MAX_CUSTOM_SHADERS as usize];
+        let mut warmed_raw = vec![false; self.raw_shaders.len()];
+        let mut warmed_ksl = vec![false; self.custom_shaders.len()];
         for (mat_idx, m) in self.content.scene.materials.iter().enumerate() {
             let base_kind = if m.is_blended() {
                 Kind::Blend
@@ -1334,12 +1345,14 @@ impl Renderer {
                         .min(MAX_CUSTOM_VERTEX_ATTRS),
                 )
                 .unwrap_or(0);
+                let inst_mask = mat_inst_mask[mat_idx];
                 let use_skin = mat_has_skinned[mat_idx] && entry.desc.supports_skinning;
                 let use_reg = mat_has_regular[mat_idx] || !use_skin;
                 if use_reg {
                     let key = RawPipelineKey {
                         skinned: false,
                         custom_attrs: attr_count,
+                        custom_attr_instanced: inst_mask,
                         state,
                     };
                     let (_, created) = raw_gpu.get_or_create(
@@ -1353,7 +1366,8 @@ impl Renderer {
                 if use_skin {
                     let key = RawPipelineKey {
                         skinned: true,
-                        custom_attrs: attr_count,
+                        custom_attrs: attr_count.min(3),
+                        custom_attr_instanced: inst_mask & 0x07,
                         state,
                     };
                     let (_, created) = raw_gpu.get_or_create(
@@ -1437,7 +1451,12 @@ impl Renderer {
                         };
                         let key = RawPipelineKey {
                             skinned: use_skin,
-                            custom_attrs: attr_count,
+                            custom_attrs: if use_skin {
+                                attr_count.min(3)
+                            } else {
+                                attr_count
+                            },
+                            custom_attr_instanced: 0,
                             state: default_state,
                         };
                         let (_, created) =
@@ -2604,8 +2623,10 @@ impl Renderer {
             self.post.format
         };
         let (tex_2d_sources, tex_3d_source) = {
-            let entry = self.raw_shaders[desc.shader_slot]
-                .as_ref()
+            let entry = self
+                .raw_shaders
+                .get(desc.shader_slot)
+                .and_then(Option::as_ref)
                 .context("raw shader slot is empty")?;
             ensure!(
                 entry.gpu.is_some(),
@@ -2615,7 +2636,7 @@ impl Renderer {
             if desc.textures.is_empty() {
                 (entry.tex_2d_sources.clone(), entry.tex_3d_source)
             } else {
-                let mut v2d = Vec::with_capacity(4);
+                let mut v2d = Vec::with_capacity(8);
                 let mut t3d = None;
                 for &src in desc.textures.values() {
                     match src {
@@ -2625,7 +2646,7 @@ impl Renderer {
                             }
                         }
                         other => {
-                            if v2d.len() < 4 {
+                            if v2d.len() < 8 {
                                 v2d.push(other);
                             }
                         }
@@ -2659,8 +2680,10 @@ impl Renderer {
         let temp_uniform_buf = if desc.uniforms.is_empty() {
             None
         } else {
-            let entry = self.raw_shaders[desc.shader_slot]
-                .as_ref()
+            let entry = self
+                .raw_shaders
+                .get(desc.shader_slot)
+                .and_then(Option::as_ref)
                 .context("raw shader slot is empty")?;
             let mut merged = entry.uniforms.clone();
             for (k, v) in &desc.uniforms {
@@ -2680,13 +2703,15 @@ impl Renderer {
             .device
             .features()
             .contains(gpu::Features::FLOAT32_FILTERABLE);
-        let mut views_2d = [&self.black_tex; 4];
-        for (slot_idx, &src) in tex_2d_sources.iter().take(4).enumerate() {
+        let mut views_2d = [&self.black_tex; 8];
+        for (slot_idx, &src) in tex_2d_sources.iter().take(8).enumerate() {
             views_2d[slot_idx] = resolve_raw_2d_view(
                 src,
                 &self.content.surfaces,
+                &self.content.scene,
                 &self.targets,
                 &self.user_targets,
+                self.pmrem_tex.as_ref(),
                 &self.black_tex,
                 float32_filterable,
             );
@@ -2697,8 +2722,10 @@ impl Renderer {
         let uniform_binding = if let Some(buf) = &temp_uniform_buf {
             buf.as_entire_binding()
         } else {
-            let entry = self.raw_shaders[desc.shader_slot]
-                .as_ref()
+            let entry = self
+                .raw_shaders
+                .get(desc.shader_slot)
+                .and_then(Option::as_ref)
                 .context("raw shader slot is empty")?;
             let raw_gpu = entry
                 .gpu
@@ -2718,14 +2745,20 @@ impl Renderer {
                 Binding::TextureView(views_2d[3]),
                 Binding::Sampler(&tex3d.sampler),
                 Binding::TextureView(&tex3d.view),
+                Binding::TextureView(views_2d[4]),
+                Binding::TextureView(views_2d[5]),
+                Binding::TextureView(views_2d[6]),
+                Binding::TextureView(views_2d[7]),
             ],
         );
         let key = BlitPipelineKey {
             format: dst_format,
             blend_mode: desc.blend_mode,
         };
-        let entry = self.raw_shaders[desc.shader_slot]
-            .as_mut()
+        let entry = self
+            .raw_shaders
+            .get_mut(desc.shader_slot)
+            .and_then(Option::as_mut)
             .context("raw shader slot is empty")?;
         let raw_gpu = entry
             .gpu
@@ -3290,6 +3323,13 @@ impl Renderer {
                         c.mega.clear();
                     }
                     c.plan.disable_fast_paths();
+                }
+                SceneMutation::SetGeometryCustomAttr {
+                    geometry,
+                    slot,
+                    attr,
+                } => {
+                    self.set_geometry_custom_attr(geometry, slot, attr)?;
                 }
             }
         }
@@ -4502,13 +4542,15 @@ impl Renderer {
                     );
                 }
             }
-            let mut views_2d = [&self.black_tex; 4];
-            for (slot_idx, &src) in entry.tex_2d_sources.iter().take(4).enumerate() {
+            let mut views_2d = [&self.black_tex; 8];
+            for (slot_idx, &src) in entry.tex_2d_sources.iter().take(8).enumerate() {
                 views_2d[slot_idx] = resolve_raw_2d_view(
                     src,
                     &self.content.surfaces,
+                    &self.content.scene,
                     &self.targets,
                     &self.user_targets,
+                    self.pmrem_tex.as_ref(),
                     &self.black_tex,
                     float32_filterable,
                 );
@@ -4529,6 +4571,10 @@ impl Renderer {
                     Binding::TextureView(views_2d[3]),
                     Binding::Sampler(&tex3d.sampler),
                     Binding::TextureView(&tex3d.view),
+                    Binding::TextureView(views_2d[4]),
+                    Binding::TextureView(views_2d[5]),
+                    Binding::TextureView(views_2d[6]),
+                    Binding::TextureView(views_2d[7]),
                 ],
             ));
             raw_gpu.bind_group_dirty = false;
@@ -4760,10 +4806,8 @@ impl Renderer {
 
                 let mut csm_vp = [Mat4::IDENTITY.to_cols_array_2d(); 3];
                 let mut csm_splits = [0.0, 0.0, 0.0, 1.0];
-                if need_shadow
-                    && c.scene.environment.shadow_cascades == 3
-                    && shadow_light_idx < -0.5
-                {
+                let csm_cascades = c.scene.environment.shadow_cascades;
+                if need_shadow && csm_cascades >= 2 && shadow_light_idx < -0.5 {
                     use_csm = true;
                     let sun = Vec3::from_slice(&frame.sun[..3]);
                     let (vps, splits) = compute_csm_cascades(
@@ -4773,6 +4817,7 @@ impl Renderer {
                         c.extent,
                         sun,
                         (shadow_size / 2).max(1),
+                        csm_cascades,
                     );
                     csm_vp = vps;
                     csm_splits = splits;
@@ -4971,8 +5016,9 @@ impl Renderer {
             pass.set_bind_group(2, &self.shadow_pass_env_group, &[]);
             if use_csm {
                 let half = (shadow_size / 2).max(1);
+                let n_quads = usize::from(c.scene.environment.shadow_cascades.clamp(2, 3));
                 let quads = [(0, 0), (half, 0), (0, half)];
-                for (ci, &(qx, qy)) in quads.iter().enumerate() {
+                for (ci, &(qx, qy)) in quads.iter().take(n_quads).enumerate() {
                     pass.set_viewport(qx as f32, qy as f32, half as f32, half as f32, 0.0, 1.0);
                     pass.set_scissor_rect(qx, qy, half, half);
                     draw_mesh_batches(
@@ -5549,7 +5595,9 @@ fn compute_csm_cascades(
     extent: Bounds,
     sun_in: Vec3,
     quad_res: u32,
+    cascade_count: u8,
 ) -> ([[[f32; 4]; 4]; 3], [f32; 4]) {
+    let n_cascades = usize::from(cascade_count.clamp(2, 3));
     let sun = sun_in.try_normalize().unwrap_or(Vec3::Y);
     let up = if sun.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
     let near_d = unproject(inv_vp, Vec3::new(0.0, 0.0, 0.0))
@@ -5566,9 +5614,9 @@ fn compute_csm_cascades(
 
     let lambda = 0.65_f32;
     let ratio = effective_far / near_d;
-    let mut splits = [near_d, 0.0, 0.0, effective_far];
-    for (i, slot) in splits.iter_mut().enumerate().skip(1).take(2) {
-        let frac = (i as f32) / 3.0;
+    let mut splits = [near_d, effective_far, effective_far, effective_far];
+    for (i, slot) in splits.iter_mut().enumerate().take(n_cascades).skip(1) {
+        let frac = (i as f32) / (n_cascades as f32);
         let c_log = near_d * ratio.powf(frac);
         let c_uni = near_d + (effective_far - near_d) * frac;
         *slot = lambda * c_log + (1.0 - lambda) * c_uni;
@@ -5589,7 +5637,7 @@ fn compute_csm_cascades(
     }
 
     let mut vps = [Mat4::IDENTITY.to_cols_array_2d(); 3];
-    for c in 0..3 {
+    for c in 0..n_cascades {
         let d0 = splits[c];
         let d1 = splits[c + 1];
         let mut corners = [Vec3::ZERO; 8];
@@ -5624,8 +5672,11 @@ fn compute_csm_cascades(
         ) * snapped;
         vps[c] = vp.to_cols_array_2d();
     }
+    if n_cascades == 2 {
+        vps[2] = vps[1];
+    }
 
-    (vps, [splits[1], splits[2], splits[3], 3.0])
+    (vps, [splits[1], splits[2], splits[3], n_cascades as f32])
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -5737,6 +5788,19 @@ enum BoundPipe {
     Raw(usize, RawPipelineKey),
 }
 
+fn custom_attr_instanced_mask(scene: &Scene, geom_idx: usize) -> u8 {
+    let Some(attrs) = scene.geometry_custom_attrs.get(geom_idx) else {
+        return 0;
+    };
+    let mut mask = 0u8;
+    for (slot, attr) in attrs.iter().take(MAX_CUSTOM_VERTEX_ATTRS).enumerate() {
+        if attr.divisor > 0 {
+            mask |= 1u8 << slot;
+        }
+    }
+    mask
+}
+
 #[allow(
     clippy::too_many_arguments,
     clippy::fn_params_excessive_bools,
@@ -5748,7 +5812,7 @@ fn draw_mesh_batches(
     c: &Resident,
     regular: &mut Pipelines,
     skinned: &mut Pipelines,
-    custom_shaders: &mut [Option<KslMaterialPipeline>; MAX_CUSTOM_SHADERS as usize],
+    custom_shaders: &mut [Option<KslMaterialPipeline>],
     raw_shaders: &mut [Option<RawShaderEntry>],
     camera_group: &gpu::BindGroup,
     camera: Camera,
@@ -5802,18 +5866,26 @@ fn draw_mesh_batches(
             let uniform_hand = batch_uniform_handedness(batch, &c.plan.poses);
             let state = PipelineStateKey::from_material(base_kind, m, batch.front, uniform_hand);
             let geom_attr_len = c.custom_attrs.get(batch.geometry).map_or(0, Vec::len);
+            let max_slots = if use_skin {
+                3
+            } else {
+                MAX_CUSTOM_VERTEX_ATTRS
+            };
             let attr_count = u8::try_from(
                 entry
                     .desc
                     .custom_attrs
                     .len()
                     .max(geom_attr_len)
-                    .min(MAX_CUSTOM_VERTEX_ATTRS),
+                    .min(max_slots),
             )
             .unwrap_or(0);
+            let inst_mask = custom_attr_instanced_mask(&c.scene, batch.geometry)
+                & if use_skin { 0x07 } else { 0x0f };
             let raw_key = RawPipelineKey {
                 skinned: use_skin,
                 custom_attrs: attr_count,
+                custom_attr_instanced: inst_mask,
                 state,
             };
             let pipe_layout = if use_skin {
@@ -6342,11 +6414,14 @@ fn draw_particles(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_raw_2d_view<'a>(
     src: TextureBindingSource,
     surfaces: &'a Surfaces,
+    scene: &Scene,
     targets: &'a Targets,
     user_targets: &'a [Option<UserRenderTarget>],
+    pmrem_tex: Option<&'a gpu::TextureView>,
     black_tex: &'a gpu::TextureView,
     float32_filterable: bool,
 ) -> &'a gpu::TextureView {
@@ -6384,7 +6459,18 @@ fn resolve_raw_2d_view<'a>(
                 black_tex
             }
         }
-        TextureBindingSource::Scene3D(_) => black_tex,
+        TextureBindingSource::EngineEnvIbl => pmrem_tex
+            .or_else(|| {
+                scene.environment.hdr_env_texture.and_then(|idx| {
+                    surfaces
+                        .env_view(idx, scene.texture_sampler(idx).is_hdr_rgbm)
+                        .or_else(|| surfaces.srgb_view(idx))
+                })
+            })
+            .unwrap_or(black_tex),
+        TextureBindingSource::Scene3D(_)
+        | TextureBindingSource::EngineShadowMap
+        | TextureBindingSource::EnginePointShadow => black_tex,
     }
 }
 
@@ -6594,12 +6680,27 @@ mod tests {
             extent,
             Vec3::new(-0.4, 0.9, 0.3).normalize(),
             512,
+            3,
         );
         assert!((splits[3] - 3.0).abs() < 1e-5);
         assert!(splits[0] > 0.2 && splits[1] > splits[0] && splits[2] > splits[1]);
         for m in vps {
             let mat = Mat4::from_cols_array_2d(&m);
             assert!(mat.is_finite());
+        }
+        let (vps2, splits2) = compute_csm_cascades(
+            inv_vp,
+            eye,
+            fwd,
+            extent,
+            Vec3::new(-0.4, 0.9, 0.3).normalize(),
+            512,
+            2,
+        );
+        assert!((splits2[3] - 2.0).abs() < 1e-5);
+        assert!(splits2[0] > 0.2 && splits2[1] > splits2[0]);
+        for m in vps2 {
+            assert!(Mat4::from_cols_array_2d(&m).is_finite());
         }
     }
 
@@ -7030,6 +7131,7 @@ mod tests {
             CustomVertexAttr {
                 name: "aInkWeight".into(),
                 data: vec![[1.0, 0.5, 0.25, 1.0]; vcount],
+                divisor: 0,
             },
         )
         .expect("set custom attr 0");
@@ -7102,6 +7204,7 @@ struct VsOut {
                 custom_attrs: vec!["aInkWeight".into()],
                 supports_skinning: false,
                 supports_morph: false,
+                ..RawShaderDesc::default()
             },
         )
         .expect("mount WGSL raw shader at slot 127");

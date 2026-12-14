@@ -233,7 +233,8 @@ fn sample_shadow_pcf(coord: vec2f, ref_z: f32, uv_min: vec2f, uv_max: vec2f, fra
 
 fn visibility_csm(p: vec3f, frag_xy: vec2f) -> f32 {
     let lin_z = max(dot(p - frame.eye.xyz, env.depth_flags.xyz), 0.0);
-    var c = 2u;
+    let max_c = select(1u, 2u, env.csm_splits.w > 2.5);
+    var c = max_c;
     if lin_z < env.csm_splits.x {
         c = 0u;
     } else if lin_z < env.csm_splits.y {
@@ -241,14 +242,14 @@ fn visibility_csm(p: vec3f, frag_xy: vec2f) -> f32 {
     }
     var clip = env.csm_vp[c] * vec4f(p, 1.0);
     var q = clip.xyz / max(clip.w, 1e-5);
-    if c < 2u && (clip.w <= 1e-5 || any(abs(q.xy) >= vec2f(0.98)) || q.z <= 0.0 || q.z >= 1.0) {
+    if c < max_c && (clip.w <= 1e-5 || any(abs(q.xy) >= vec2f(0.98)) || q.z <= 0.0 || q.z >= 1.0) {
         c = c + 1u;
         clip = env.csm_vp[c] * vec4f(p, 1.0);
         q = clip.xyz / max(clip.w, 1e-5);
     }
-    if c < 2u && (clip.w <= 1e-5 || any(abs(q.xy) >= vec2f(0.98)) || q.z <= 0.0 || q.z >= 1.0) {
-        c = 2u;
-        clip = env.csm_vp[2] * vec4f(p, 1.0);
+    if c < max_c && (clip.w <= 1e-5 || any(abs(q.xy) >= vec2f(0.98)) || q.z <= 0.0 || q.z >= 1.0) {
+        c = max_c;
+        clip = env.csm_vp[max_c] * vec4f(p, 1.0);
         q = clip.xyz / max(clip.w, 1e-5);
     }
     let in_bounds = clip.w > 1e-5 && all(abs(q.xy) < vec2f(0.996)) && q.z > 0.0 && q.z < 1.0;
@@ -264,7 +265,7 @@ fn visibility_csm(p: vec3f, frag_xy: vec2f) -> f32 {
 }
 
 fn visibility(p: vec3f, frag_xy: vec2f) -> f32 {
-    if env.csm_splits.w > 2.5 && env.hdr_env_params.w < -0.5 {
+    if env.csm_splits.w > 1.5 && env.hdr_env_params.w < -0.5 {
         return visibility_csm(p, frag_xy);
     }
     let clip = frame.light_vp * vec4f(p, 1.0);
