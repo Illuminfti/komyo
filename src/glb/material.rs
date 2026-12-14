@@ -620,7 +620,7 @@ impl Importer<'_> {
         let buffer_view = image.buffer_view;
         let mime_type = image.mime_type.as_str();
         ensure!(
-            self.scene.textures.len() < 512,
+            self.scene.textures.len() < 2048,
             "too many resident textures"
         );
         let data = self.data.image(buffer_view)?;
@@ -713,11 +713,24 @@ impl Importer<'_> {
                 from_predecoded: false,
             })
         }
+        #[cfg(all(not(feature = "cpu-images"), feature = "webp"))]
+        if format == EmbeddedFormat::WebP {
+            return Ok(DecodedImage::Rgba {
+                texture: decode_via_webp_crate(
+                    data,
+                    self.edge,
+                    &mut self.pixel_budget,
+                    &mut self.held_bytes,
+                    &mut self.scene.warnings,
+                )?,
+                from_predecoded: false,
+            });
+        }
         #[cfg(not(feature = "cpu-images"))]
         {
             let _ = format;
             bail!(
-                "CPU JPEG/WebP/interlaced-PNG decoding is disabled in core-webgl; use KTX2 (KHR_texture_basisu), 8-bit PNG, or browser ImageBitmap (World.addGlbBitmaps)"
+                "CPU JPEG/interlaced-PNG decoding is disabled in core-webgl; use KTX2 (KHR_texture_basisu), WebP (EXT_texture_webp), 8-bit PNG, or browser ImageBitmap (World.addGlbBitmaps)"
             )
         }
     }
@@ -759,7 +772,7 @@ fn decode_ktx2_image(
     pixel_budget: &mut u64,
     held_bytes: &mut usize,
 ) -> Result<DecodedImage> {
-    let decoded = crate::ktx2::decode_ktx2(data)?;
+    let decoded = crate::ktx2::decode_ktx2_lazy(data)?;
     let px_count = u64::from(decoded.texture.width) * u64::from(decoded.texture.height);
     *pixel_budget = pixel_budget
         .checked_sub(px_count)
@@ -774,6 +787,61 @@ fn decode_ktx2_image(
     Ok(DecodedImage::Compressed {
         texture: decoded.texture,
         fallback_rgba: decoded.fallback_rgba,
+    })
+}
+
+#[cfg(all(not(feature = "cpu-images"), feature = "webp"))]
+fn decode_via_webp_crate(
+    data: &[u8],
+    edge: u32,
+    pixel_budget: &mut u64,
+    held_bytes: &mut usize,
+    warnings: &mut Vec<String>,
+) -> Result<Texture> {
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(data))
+        .context("invalid embedded WebP image")?;
+    let (width, height) = decoder.dimensions();
+    ensure!(
+        (1..=4096).contains(&width) && (1..=4096).contains(&height),
+        "WebP image dimensions out of 1..=4096 range"
+    );
+    let px_count = u64::from(width) * u64::from(height);
+    let out_bytes = decoder
+        .output_buffer_size()
+        .context("WebP decoded size overflow")?;
+    ensure!(out_bytes <= 128 << 20, "decoded WebP exceeds 128 MiB");
+    *pixel_budget = pixel_budget
+        .checked_sub(px_count)
+        .context("decoded image budget exceeded")?;
+    let has_alpha = decoder.has_alpha();
+    let mut raw = vec![0_u8; out_bytes];
+    decoder
+        .read_image(&mut raw)
+        .context("failed to decode embedded WebP image")?;
+    let mut rgba = if has_alpha {
+        raw
+    } else {
+        let mut expanded = Vec::with_capacity(usize::try_from(px_count * 4).unwrap_or(0));
+        for px in raw.chunks_exact(3) {
+            expanded.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+        expanded
+    };
+    let (mut out_w, mut out_h) = (width, height);
+    if out_w.max(out_h) > edge {
+        push_warning(
+            warnings,
+            "Large textures were downsampled to the configured size limit",
+        );
+        (rgba, out_w, out_h) = downsample_rgba(rgba, out_w, out_h, edge);
+    }
+    *held_bytes = held_bytes
+        .checked_sub(rgba.len())
+        .context("texture memory budget exceeded")?;
+    Ok(Texture {
+        width: out_w,
+        height: out_h,
+        rgba,
     })
 }
 

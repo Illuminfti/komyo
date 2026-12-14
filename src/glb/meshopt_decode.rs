@@ -1462,7 +1462,8 @@ mod tests {
         assert_eq!(ct.format, CompressedTextureFormat::Bc7Rgba);
         assert!(ct.srgb);
         assert_eq!((ct.width, ct.height), (4, 4));
-        assert_eq!(scene.textures[0].rgba.len(), 4 * 4 * 4);
+        assert!(scene.textures[0].rgba.is_empty());
+        assert_eq!(ct.decode_level0_rgba8().len(), 4 * 4 * 4);
         assert_eq!(scene.texture_samplers.len(), 1);
         assert_eq!(
             scene.texture_sampler(0).filter,

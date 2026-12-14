@@ -518,7 +518,7 @@ fn render_graph_touches_screen(cmd: &RenderGraphCommand) -> bool {
 }
 
 fn error(e: impl std::fmt::Display) -> JsValue {
-    JsValue::from_str(&e.to_string())
+    JsValue::from_str(&format!("{e:#}"))
 }
 
 fn copy_f32<'a>(buf: &'a mut Vec<f32>, src: &js_sys::Float32Array) -> &'a [f32] {

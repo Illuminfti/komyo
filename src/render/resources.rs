@@ -519,7 +519,8 @@ fn map_compressed_format(
         CompressedTextureFormat::Rgba8Unorm
         | CompressedTextureFormat::Rgba16Float
         | CompressedTextureFormat::BasisUastc
-        | CompressedTextureFormat::BasisEtc1s => None,
+        | CompressedTextureFormat::BasisEtc1s
+        | CompressedTextureFormat::BasisEtc1sRgba => None,
     }
 }
 
@@ -596,32 +597,42 @@ fn upload_slot_texture(
     compressed: Option<&CompressedTexture>,
     srgb: bool,
 ) -> UploadedTexture {
-    if let Some(ct) = compressed
-        && let Some(gpu_format) = map_compressed_format(d, ct.format, srgb)
-    {
-        let (bw, bh) = ct.format.block_dims();
-        let base_extent = Extent3d {
-            width: ct.width,
-            height: ct.height,
-            depth_or_array_layers: 1,
+    if let Some(ct) = compressed {
+        let features = d.features();
+        let has_bc = features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let has_etc = features.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2);
+        let transcoded = if ct.format.is_basis_universal() {
+            ct.choose_basis_target(srgb, has_bc, has_bc, has_bc, has_etc)
+                .and_then(|dst| ct.transcode_basis(dst))
+        } else {
+            None
         };
-        let max_mips = base_extent.max_mips(TextureDimension::D2) as usize;
-        let mip_count = ct.levels.len().min(max_mips);
-        let mips_valid = mip_count > 0
-            && ct.width.is_multiple_of(bw)
-            && ct.height.is_multiple_of(bh)
-            && ct
-                .levels
-                .iter()
-                .take(mip_count)
-                .enumerate()
-                .all(|(i, lvl)| {
-                    let lw = (ct.width >> i).max(1);
-                    let lh = (ct.height >> i).max(1);
-                    lvl.bytes.len() >= ct.format.expected_level_bytes(lw, lh)
-                });
-        if mips_valid {
-            return upload_compressed_texture_owned(d, q, ct, gpu_format);
+        let upload_ct = transcoded.as_ref().unwrap_or(ct);
+        if let Some(gpu_format) = map_compressed_format(d, upload_ct.format, srgb) {
+            let (bw, bh) = upload_ct.format.block_dims();
+            let base_extent = Extent3d {
+                width: upload_ct.width,
+                height: upload_ct.height,
+                depth_or_array_layers: 1,
+            };
+            let max_mips = base_extent.max_mips(TextureDimension::D2) as usize;
+            let mip_count = upload_ct.levels.len().min(max_mips);
+            let mips_valid = mip_count > 0
+                && upload_ct.width.is_multiple_of(bw)
+                && upload_ct.height.is_multiple_of(bh)
+                && upload_ct
+                    .levels
+                    .iter()
+                    .take(mip_count)
+                    .enumerate()
+                    .all(|(i, lvl)| {
+                        let lw = (upload_ct.width >> i).max(1);
+                        let lh = (upload_ct.height >> i).max(1);
+                        lvl.bytes.len() >= upload_ct.format.expected_level_bytes(lw, lh)
+                    });
+            if mips_valid {
+                return upload_compressed_texture_owned(d, q, upload_ct, gpu_format);
+            }
         }
     }
     let fallback_format = if srgb {

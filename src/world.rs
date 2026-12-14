@@ -1092,6 +1092,7 @@ mod tests {
             height: 4,
             format: crate::CompressedTextureFormat::Bc7Rgba,
             srgb: true,
+            has_alpha: true,
             levels: vec![crate::CompressedMipLevel {
                 width: 4,
                 height: 4,
@@ -1119,6 +1120,7 @@ mod tests {
             height: 4,
             format: crate::CompressedTextureFormat::Bc1Rgba,
             srgb: false,
+            has_alpha: false,
             levels: vec![crate::CompressedMipLevel {
                 width: 4,
                 height: 4,

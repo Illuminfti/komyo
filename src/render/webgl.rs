@@ -1975,20 +1975,34 @@ impl GlSurfaces {
         };
         if target.is_none() {
             let (tex, w, h, is_compressed) = if let Some(ct) = compressed {
+                let transcoded = if ct.format.is_basis_universal() {
+                    ct.choose_basis_target(
+                        srgb,
+                        self.compressed_caps.bptc,
+                        self.compressed_caps.s3tc,
+                        self.compressed_caps.s3tc_srgb,
+                        self.compressed_caps.etc,
+                    )
+                    .and_then(|dst| ct.transcode_basis(dst))
+                } else {
+                    None
+                };
+                let upload_ct = transcoded.as_ref().unwrap_or(ct);
                 let is_bc = matches!(
-                    ct.format,
+                    upload_ct.format,
                     CompressedTextureFormat::Bc1Rgba
                         | CompressedTextureFormat::Bc3Rgba
                         | CompressedTextureFormat::Bc7Rgba
                 );
-                let dims_ok = !is_bc || (ct.width.is_multiple_of(4) && ct.height.is_multiple_of(4));
+                let dims_ok = !is_bc
+                    || (upload_ct.width.is_multiple_of(4) && upload_ct.height.is_multiple_of(4));
                 if dims_ok
                     && let Some(gl_internal_fmt) =
-                        self.compressed_caps.gl_internal_format(ct.format, srgb)
+                        self.compressed_caps.gl_internal_format(upload_ct.format, srgb)
                 {
                     let handle =
-                        upload_compressed_texture_2d(gl, ct, gl_internal_fmt, sampler, state)?;
-                    (handle, ct.width, ct.height, true)
+                        upload_compressed_texture_2d(gl, upload_ct, gl_internal_fmt, sampler, state)?;
+                    (handle, upload_ct.width, upload_ct.height, true)
                 } else {
                     let src = &scene.textures[index];
                     let expected_rgba = (src.width as usize)
@@ -7569,7 +7583,7 @@ impl WebGl2Renderer {
     /// upload failures.
     #[allow(dead_code)]
     pub fn upload_ktx2(&mut self, bytes: &[u8]) -> Result<usize> {
-        let dec = crate::ktx2::decode_ktx2(bytes)?;
+        let dec = crate::ktx2::decode_ktx2_lazy(bytes)?;
         check_size(
             self.max_texture_size,
             [dec.texture.width, dec.texture.height],

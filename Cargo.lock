@@ -450,6 +450,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "image",
+ "image-webp",
  "js-sys",
  "mimalloc",
  "pollster",

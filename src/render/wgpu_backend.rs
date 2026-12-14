@@ -1997,7 +1997,7 @@ impl Renderer {
     /// Rejects invalid `KTX2` headers, unsupported formats, truncated mip payloads, or
     /// dimensions outside `1..=4096`.
     pub fn upload_ktx2(&mut self, bytes: &[u8]) -> Result<usize> {
-        let dec = crate::ktx2::decode_ktx2(bytes)?;
+        let dec = crate::ktx2::decode_ktx2_lazy(bytes)?;
         let id = self
             .content
             .scene

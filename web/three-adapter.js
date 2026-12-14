@@ -7,7 +7,82 @@
 
 const STRIDE = 12; // xyz, normal, uv, linear rgba
 
+function threeCompressedVkFormat(format, srgb) {
+  switch (format) {
+    case 33776: case 33777: return srgb ? 134 : 133; // BC1 RGBA
+    case 33779: return srgb ? 138 : 137;             // BC3 RGBA
+    case 36492: return srgb ? 146 : 145;             // BC7 UNORM/SRGB
+    case 36493: return 146;                          // BC7 SRGB
+    case 37492: return srgb ? 148 : 147;             // ETC2 RGB8
+    case 37493: return 148;                          // ETC2 SRGB8
+    case 37496: return srgb ? 152 : 151;             // ETC2 RGBA8
+    case 37497: return 152;                          // ETC2 SRGB8_ALPHA8
+    case 37808: return srgb ? 158 : 157;             // ASTC 4x4
+    case 37840: return 158;                          // ASTC 4x4 SRGB
+    default: return 0;
+  }
+}
+
+function packCompressedTextureToKtx2(texture) {
+  if (texture.userData?.ktx2Bytes instanceof Uint8Array && texture.userData.ktx2Bytes.length >= 80) {
+    const img = texture.image || texture.mipmaps?.[0];
+    const width = img?.width || 4;
+    const height = img?.height || 4;
+    return { width, height, ktx2: texture.userData.ktx2Bytes };
+  }
+  const mips = Array.isArray(texture.mipmaps) && texture.mipmaps.length > 0
+    ? texture.mipmaps
+    : (texture.image?.data ? [texture.image] : null);
+  if (!mips || mips.length === 0) return null;
+  const srgb = texture.colorSpace === 'srgb' || texture.encoding === 3001;
+  const vkFormat = threeCompressedVkFormat(texture.format, srgb);
+  if (!vkFormat) return null;
+  const width = mips[0].width;
+  const height = mips[0].height;
+  if (![width, height].every(n => Number.isInteger(n) && n > 0 && n <= 4096)) return null;
+  const levelCount = Math.min(mips.length, 16);
+  const dfdOffset = 80 + levelCount * 24;
+  const dfdLen = 28;
+  let dataOff = (dfdOffset + dfdLen + 15) & ~15;
+  const offsets = [];
+  for (let i = 0; i < levelCount; i++) {
+    const d = mips[i].data;
+    if (!(d instanceof Uint8Array || d instanceof Uint8ClampedArray)) return null;
+    dataOff = (dataOff + 15) & ~15;
+    offsets.push([dataOff, d.byteLength, d]);
+    dataOff += d.byteLength;
+  }
+  const out = new Uint8Array(dataOff);
+  const dv = new DataView(out.buffer);
+  out.set([0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A], 0);
+  dv.setUint32(12, vkFormat, true);
+  dv.setUint32(16, 1, true);
+  dv.setUint32(20, width, true);
+  dv.setUint32(24, height, true);
+  dv.setUint32(36, 1, true);
+  dv.setUint32(40, levelCount, true);
+  dv.setUint32(48, dfdOffset, true);
+  dv.setUint32(52, dfdLen, true);
+  for (let i = 0; i < levelCount; i++) {
+    const [off, len, d] = offsets[i];
+    const e = 80 + i * 24;
+    dv.setUint32(e, off, true);
+    dv.setUint32(e + 8, len, true);
+    dv.setUint32(e + 16, len, true);
+    out.set(d instanceof Uint8Array ? d : new Uint8Array(d.buffer, d.byteOffset, d.byteLength), off);
+  }
+  dv.setUint32(dfdOffset, 28, true);
+  dv.setUint32(dfdOffset + 8, 2, true);
+  dv.setUint32(dfdOffset + 12, 0x00020001, true);
+  return { width, height, ktx2: out };
+}
+
 function pixels(texture) {
+  if (texture.isCompressedTexture) {
+    const packed = packCompressedTextureToKtx2(texture);
+    if (packed) return packed;
+    throw Error('Unsupported compressed texture format; provide KTX2 or BC1/BC3/BC7/ETC2/ASTC mipmaps.');
+  }
   const image = texture.image;
   const width = image?.naturalWidth || image?.width;
   const height = image?.naturalHeight || image?.height;
@@ -17,7 +92,7 @@ function pixels(texture) {
   let data = image.data;
   if (data) {
     if (!(data instanceof Uint8Array || data instanceof Uint8ClampedArray) ||
-        data.length !== width * height * 4 || texture.isCompressedTexture) {
+        data.length !== width * height * 4) {
       throw Error('Only uncompressed RGBA8 data textures are supported.');
     }
   } else {
@@ -101,20 +176,30 @@ function maps(description, warn) {
     const variants = textures.get(tex);
     if (!variants.has(channel)) {
       let image;
-      try { image = pixels(tex); }
+      try {
+      image = pixels(tex);
+      if (image.ktx2) throw Error('Equirectangular HDR environments require uncompressed image data.');
+    }
       catch (error) {
         warn('Skipped texture. ' + error.message);
         variants.set(channel, null);
         return null;
       }
-      const { width, height, rgba } = image;
-      // The metallic/roughness slot multiplies both factors. Leave the absent
-      // channel at one when only one of the source maps was supplied.
-      if (channel !== 'rgba') {
-        for (let i = channel === 'roughness' ? 2 : 1; i < rgba.length; i += 4) rgba[i] = 255;
+      if (image.ktx2) {
+        const entry = textureEntry(image.width, image.height, tex);
+        entry.ktx2_bytes = image.ktx2.length;
+        const texture = pushImage(entry, image.ktx2);
+        variants.set(channel, uvTransform(tex, texture, warn));
+      } else {
+        const { width, height, rgba } = image;
+        // The metallic/roughness slot multiplies both factors. Leave the absent
+        // channel at one when only one of the source maps was supplied.
+        if (channel !== 'rgba') {
+          for (let i = channel === 'roughness' ? 2 : 1; i < rgba.length; i += 4) rgba[i] = 255;
+        }
+        const texture = pushImage(textureEntry(width, height, tex), rgba);
+        variants.set(channel, uvTransform(tex, texture, warn));
       }
-      const texture = pushImage(textureEntry(width, height, tex), rgba);
-      variants.set(channel, uvTransform(tex, texture, warn));
     }
     return variants.get(channel);
   }
@@ -127,6 +212,7 @@ function maps(description, warn) {
     try {
       rImg = pixels(roughTex);
       mImg = pixels(metalTex);
+      if (rImg.ktx2 || mImg.ktx2) throw Error('Separate compressed roughness/metalness packing requires a combined metallicRoughnessMap.');
     } catch (error) {
       warn('Skipped texture. ' + error.message);
       sub.set(metalTex, null);
@@ -164,6 +250,7 @@ function maps(description, warn) {
     try {
       if (baseTex) baseImg = pixels(baseTex);
       alphaImg = pixels(alphaTex);
+      if (baseImg?.ktx2 || alphaImg.ktx2) throw Error('Separate compressed alphaMap packing requires alpha embedded in baseColor.');
     } catch (error) {
       warn('Skipped texture. ' + error.message);
       sub.set(alphaTex, null);
@@ -202,7 +289,10 @@ function maps(description, warn) {
     if (!tex) return null;
     if (equirects.has(tex)) return equirects.get(tex);
     let image;
-    try { image = pixels(tex); }
+    try {
+      image = pixels(tex);
+      if (image.ktx2) throw Error('Equirectangular HDR environments require uncompressed image data.');
+    }
     catch (error) {
       warn('Skipped texture. ' + error.message);
       equirects.set(tex, null);

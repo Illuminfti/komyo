@@ -24,6 +24,8 @@ struct Mesh {
 struct Image {
     width: u32,
     height: u32,
+    #[serde(default)]
+    ktx2_bytes: usize,
 }
 #[derive(Deserialize)]
 struct Placement {
@@ -58,7 +60,7 @@ pub fn from_streams(
     ensure!(
         desc.materials.len() <= 65536
             && desc.geometries.len() <= 65536
-            && desc.textures.len() <= 512,
+            && desc.textures.len() <= 2048,
         "too many resources"
     );
     let mut scene = Scene {
@@ -74,16 +76,27 @@ pub fn from_streams(
             indices: take(&mut indices, mesh.index_count)?.to_vec(),
         });
     }
-    for Image { width, height } in desc.textures {
-        ensure!(
-            (1..=4096).contains(&width) && (1..=4096).contains(&height),
-            "invalid texture size"
-        );
-        scene.textures.push(Texture {
-            width,
-            height,
-            rgba: take(&mut rgba, (width * height * 4) as usize)?.to_vec(),
-        });
+    for Image {
+        width,
+        height,
+        ktx2_bytes,
+    } in desc.textures
+    {
+        if ktx2_bytes > 0 {
+            let raw = take(&mut rgba, ktx2_bytes)?;
+            let ktx = crate::ktx2::decode_ktx2_lazy(raw)?;
+            scene.push_compressed_texture(ktx.texture, ktx.fallback_rgba)?;
+        } else {
+            ensure!(
+                (1..=4096).contains(&width) && (1..=4096).contains(&height),
+                "invalid texture size"
+            );
+            scene.textures.push(Texture {
+                width,
+                height,
+                rgba: take(&mut rgba, (width * height * 4) as usize)?.to_vec(),
+            });
+        }
     }
     ensure!(
         vs.is_empty() && indices.is_empty() && rgba.is_empty(),

@@ -121,7 +121,7 @@ struct CoreRigInfo<'a> {
 const TRANSFORM_CACHE_MAX_FLOATS: usize = 8192;
 
 fn error(e: impl std::fmt::Display) -> JsValue {
-    JsValue::from_str(&e.to_string())
+    JsValue::from_str(&format!("{e:#}"))
 }
 
 fn copy_f32<'a>(scratch: &'a mut Vec<f32>, src: &js_sys::Float32Array) -> &'a [f32] {

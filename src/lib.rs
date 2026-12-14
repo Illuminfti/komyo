@@ -51,7 +51,7 @@ pub use render_graph::{
 pub mod ktx2;
 pub use ktx2::{
     CompressedMipLevel, CompressedTexture, CompressedTextureFormat, Ktx2Decoded,
-    Ktx2Supercompression, decode_ktx2, encode_ktx2,
+    Ktx2Supercompression, decode_ktx2, decode_ktx2_lazy, encode_ktx2,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "extras"))]
 pub mod mcp;
