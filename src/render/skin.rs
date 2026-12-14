@@ -430,11 +430,13 @@ impl Skins {
                         );
                         None
                     } else {
-                        let mut opt_indices = optimize_skinned_vertex_cache(
-                            &scene.geometries[index].indices,
-                            influences,
-                            rest.len(),
-                        );
+                        let mut opt_indices =
+                            super::meshopt::optimize_skinned_vertex_cache_partitioned(
+                                &scene.geometries[index].indices,
+                                influences,
+                                rest.len(),
+                                rig.first_person_body_index_count(geometry),
+                            );
                         let map = optimize_vertex_fetch(&mut opt_indices, rest.len());
                         let reordered_rest: Vec<Vertex> =
                             map.iter().map(|&old| rest[old]).collect();

@@ -328,6 +328,31 @@ pub(crate) fn optimize_vertex_cache(indices: &[u32], vertex_count: usize) -> Vec
     out
 }
 
+/// Optimize a skinned index buffer while preserving an optional `[0..split)` / `[split..)`
+/// triangle partition (used by `VrmFirstPersonMode::Auto` body/head draw-range clamping).
+#[must_use]
+pub(crate) fn optimize_skinned_vertex_cache_partitioned(
+    indices: &[u32],
+    influences: &[Influence],
+    vertex_count: usize,
+    split: Option<usize>,
+) -> Vec<u32> {
+    if let Some(body_cnt) = split
+        && body_cnt > 0
+        && body_cnt < indices.len()
+    {
+        let mut out = optimize_skinned_vertex_cache(&indices[..body_cnt], influences, vertex_count);
+        out.extend(optimize_skinned_vertex_cache(
+            &indices[body_cnt..],
+            influences,
+            vertex_count,
+        ));
+        out
+    } else {
+        optimize_skinned_vertex_cache(indices, influences, vertex_count)
+    }
+}
+
 /// Partition skinned triangles into 4 contiguous buckets by max active bone
 /// count (`1..=4`) so SIMD vertex shaders stay branch-coherent, then run fast
 /// vertex-cache optimization within each bucket. Preserves exact triangle count,
@@ -698,7 +723,9 @@ pub(crate) fn compact_actor_joints(rig: &Rig) -> Option<CompactActorPalette> {
 
     // Group entries sharing the same skeleton node so write_projected_palette
     // computes vp_root * world[node] only once per unique node.
-    entries.sort_unstable_by_key(|&(skin, orig)| (rig.joint_node(skin, orig), skin, orig));
+    crate::compact_sort_by(&mut entries, |&(sa, oa), &(sb, ob)| {
+        (rig.joint_node(sa, oa), sa, oa).cmp(&(rig.joint_node(sb, ob), sb, ob))
+    });
 
     let mut remaps = vec![Vec::new(); skin_slots];
     for (skin, used) in used_per_skin.iter().enumerate() {

@@ -1,21 +1,30 @@
 //! VRM 1.0 (`VRMC_vrm`, `VRMC_springBone`) and VRM 0.x (`VRM`) metadata decoding
 //! plus a pure-Rust Verlet secondary-motion `SpringBoneSolver`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(feature = "glb-parse")]
+use std::collections::BTreeMap;
 
+#[cfg(feature = "glb-parse")]
 use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat4, Quat, Vec3};
+#[cfg(feature = "serde-wire")]
 use serde::{Deserialize, Serialize};
 
-use super::{Node, bounded};
-use crate::{CHAR_LAYER, FIRST_PERSON_LAYER, MToonParams, THIRD_PERSON_LAYER};
+#[cfg(feature = "glb-parse")]
+use super::Node;
+#[cfg(feature = "glb-parse")]
+use crate::MToonParams;
+#[cfg(feature = "glb-parse")]
+use crate::mini_json::JsonVal;
+use crate::{CHAR_LAYER, FIRST_PERSON_LAYER, THIRD_PERSON_LAYER};
 
 const MAX_SUBSTEP_DT: f32 = 1.0 / 15.0;
 const LEAF_TAIL_LENGTH: f32 = 0.07;
 
 /// Collision primitive attached to a skeleton node for VRM `SpringBone` simulation.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize))]
+#[cfg_attr(feature = "serde-wire", serde(tag = "type", rename_all = "snake_case"))]
 pub enum SpringColliderShape {
     Sphere {
         offset: [f32; 3],
@@ -28,6 +37,7 @@ pub enum SpringColliderShape {
     },
 }
 
+#[cfg(feature = "serde-wire")]
 impl<'de> Deserialize<'de> for SpringColliderShape {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -59,14 +69,16 @@ impl<'de> Deserialize<'de> for SpringColliderShape {
 }
 
 /// One `SpringBone` collider bound to a `glTF` node transform.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
 pub struct SpringCollider {
     pub node: usize,
     pub shape: SpringColliderShape,
 }
 
 /// Per-joint physical parameters along a VRM `SpringBone` chain.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
 pub struct SpringJoint {
     pub node: usize,
     pub hit_radius: f32,
@@ -77,7 +89,8 @@ pub struct SpringJoint {
 }
 
 /// One ordered chain of `SpringBone` joints sharing collider references and an optional center frame.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
 pub struct SpringChain {
     pub name: String,
     pub joints: Vec<SpringJoint>,
@@ -86,7 +99,8 @@ pub struct SpringChain {
 }
 
 /// Complete VRM `SpringBone` configuration extracted from VRM 1.0 or VRM 0.x.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
 pub struct VrmSpringBoneConfig {
     pub colliders: Vec<SpringCollider>,
     pub chains: Vec<SpringChain>,
@@ -101,17 +115,18 @@ impl VrmSpringBoneConfig {
 }
 
 /// VRM first-person mesh visibility annotation mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "camelCase"))]
 pub enum VrmFirstPersonMode {
     #[default]
-    #[serde(alias = "Auto")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Auto"))]
     Auto,
-    #[serde(alias = "Both")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Both"))]
     Both,
-    #[serde(alias = "ThirdPersonOnly")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "ThirdPersonOnly"))]
     ThirdPersonOnly,
-    #[serde(alias = "FirstPersonOnly")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "FirstPersonOnly"))]
     FirstPersonOnly,
 }
 
@@ -128,23 +143,34 @@ impl VrmFirstPersonMode {
 }
 
 /// Node-indexed VRM `firstPerson` mesh visibility annotation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
 pub struct VrmFirstPersonAnnotation {
     pub node: usize,
     pub mode: VrmFirstPersonMode,
 }
 
 /// Single morph target binding inside a VRM 0.x `blendShapeGroup` or VRM 1.0 `expression`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
 pub struct VrmExpressionBind {
     /// Authored glTF node index (populated by VRM 1.0 `VRMC_vrm.expressions`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub node: Option<usize>,
     /// Authored glTF mesh index (populated by VRM 0.x `VRM.blendShapeMaster`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub mesh: Option<usize>,
     /// Resolved Komyo `scene.geometries` index (rebased automatically when mounted in a [`crate::World`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub geometry: Option<usize>,
     /// Morph target index within the target mesh/geometry.
     pub index: usize,
@@ -152,26 +178,70 @@ pub struct VrmExpressionBind {
     pub weight: f32,
 }
 
+/// Material color binding inside a VRM 1.0 `expression.materialColorBinds` or VRM 0.x `materialValues`.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+pub struct VrmMaterialColorBind {
+    /// Authored glTF material index (or resolved by material name for VRM 0.x).
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub material: Option<usize>,
+    /// VRM 0.x material name fallback when `material` index is absent.
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub material_name: Option<String>,
+    /// Binding channel (`"color"`, `"emissionColor"`, `"shadeColor"`, `"matcapColor"`, `"rimColor"`, `"outlineColor"`).
+    pub kind: String,
+    /// Target RGBA value applied proportionally to the expression weight.
+    pub target_value: [f32; 4],
+}
+
 /// Parsed VRM 0.x `blendShapeGroup` or VRM 1.0 `VRMC_vrm.expressions` preset/custom entry.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
 pub struct VrmExpression {
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub preset: Option<String>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde-wire", serde(default))]
     pub is_binary: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
     pub binds: Vec<VrmExpressionBind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub material_color_binds: Vec<VrmMaterialColorBind>,
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub override_blink: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub override_look_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub override_mouth: Option<String>,
 }
 
 /// Range-mapping parameters for one VRM eye `lookAt` axis (`inputMaxValue` -> `outputScale` degrees/weight).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
 pub struct VrmLookAtRangeMap {
     pub input_max_value: f32,
     pub output_scale: f32,
@@ -187,12 +257,16 @@ impl Default for VrmLookAtRangeMap {
 }
 
 /// Parsed VRM 0.x `firstPerson.lookAt*` or VRM 1.0 `VRMC_vrm.lookAt` configuration.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
 pub struct VrmLookAtConfig {
     /// `"bone"` or `"expression"` (`"blendShape"` normalized to `"expression"`).
     pub kind: String,
     pub offset_from_head: [f32; 3],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub first_person_bone: Option<usize>,
     pub horizontal_inner: VrmLookAtRangeMap,
     pub horizontal_outer: VrmLookAtRangeMap,
@@ -215,14 +289,18 @@ impl Default for VrmLookAtConfig {
 }
 
 /// Parsed VRM 0.x `VRM.materialProperties` entry for `MToon` material overrides.
+#[cfg(feature = "glb-parse")]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VrmLegacyMaterial {
     pub name: String,
     pub mtoon: Option<MToonParams>,
     pub gi_equalization: Option<f32>,
+    pub shade_texture_index: Option<usize>,
+    pub matcap_texture_index: Option<usize>,
 }
 
 /// Complete VRM 1.0 or VRM 0.x metadata extracted from top-level `glTF` extensions.
+#[cfg(feature = "glb-parse")]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VrmMetadata {
     pub front_yaw: f32,
@@ -237,6 +315,7 @@ pub struct VrmMetadata {
     pub look_at: Option<VrmLookAtConfig>,
 }
 
+#[cfg(feature = "glb-parse")]
 impl VrmMetadata {
     /// Look up a legacy VRM 0.x `materialProperties` entry by material index or name.
     #[must_use]
@@ -400,7 +479,9 @@ fn collect_affected_descendants(
         }
     }
 
-    descendants.sort_unstable_by_key(|&idx| (node_depth(idx, node_parents), idx));
+    crate::compact_sort_by(&mut descendants, |&a, &b| {
+        (node_depth(a, node_parents), a).cmp(&(node_depth(b, node_parents), b))
+    });
     descendants
 }
 
@@ -631,7 +712,10 @@ impl SpringBoneSolver {
             .iter()
             .filter_map(|chain| build_chain_state(chain, node_worlds, node_parents))
             .collect();
-        chains.sort_unstable_by_key(|c| node_depth(c.joints[0].joint.node, node_parents));
+        crate::compact_sort_by(&mut chains, |a, b| {
+            node_depth(a.joints[0].joint.node, node_parents)
+                .cmp(&node_depth(b.joints[0].joint.node, node_parents))
+        });
         let affected_descendants = collect_affected_descendants(&chains, node_parents);
         Self {
             config,
@@ -650,6 +734,40 @@ impl SpringBoneSolver {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.chains.is_empty()
+    }
+
+    /// Replace or append runtime `SpringBone` colliders (e.g. dynamic bust, thigh, or skirt
+    /// sphere/capsule colliders bound to skeleton bone nodes) and wire them into all active chains.
+    pub fn set_colliders(&mut self, colliders: Vec<SpringCollider>, replace: bool) {
+        if replace {
+            self.config.colliders = colliders;
+        } else {
+            self.config.colliders.extend(colliders);
+        }
+        let all_ids: Vec<usize> = (0..self.config.colliders.len()).collect();
+        for chain in &mut self.chains {
+            chain.collider_indices.clone_from(&all_ids);
+        }
+    }
+
+    /// Update external gravity/wind direction and strength across all simulated spring chains.
+    pub fn set_gravity(&mut self, dir: [f32; 3], power: f32) {
+        if !dir.iter().all(|v| v.is_finite()) || !power.is_finite() {
+            return;
+        }
+        let d = Vec3::from_array(dir);
+        let unit = if d.length_squared() > 1e-8 {
+            d.normalize().to_array()
+        } else {
+            [0.0, -1.0, 0.0]
+        };
+        let p = power.max(0.0);
+        for chain in &mut self.chains {
+            for st in &mut chain.joints {
+                st.joint.gravity_dir = unit;
+                st.joint.gravity_power = p;
+            }
+        }
     }
 
     /// Reset all Verlet tail histories to match `node_worlds` (useful after teleports).
@@ -718,6 +836,34 @@ impl SpringBoneSolver {
         let drag_exp = sub_dt * 60.0;
 
         let mut any_updated = false;
+        #[inline]
+        #[allow(clippy::items_after_statements)]
+        fn fast_affine_inverse(mat: Mat4) -> Mat4 {
+            let ax = mat.x_axis.truncate();
+            let ay = mat.y_axis.truncate();
+            let az = mat.z_axis.truncate();
+            let lx = ax.length_squared();
+            let ly = ay.length_squared();
+            let lz = az.length_squared();
+            // Fast orthogonal/rigid inverse (99.9% of VRM skeleton bones): avoids full 4x4 cofactor.
+            if (lx - 1.0).abs() < 1e-4
+                && (ly - 1.0).abs() < 1e-4
+                && (lz - 1.0).abs() < 1e-4
+                && ax.dot(ay).abs() < 1e-4
+                && ay.dot(az).abs() < 1e-4
+                && az.dot(ax).abs() < 1e-4
+            {
+                let tr = mat.w_axis.truncate();
+                let inv_t = Vec3::new(-ax.dot(tr), -ay.dot(tr), -az.dot(tr));
+                return Mat4::from_cols(
+                    glam::Vec4::new(ax.x, ay.x, az.x, 0.0),
+                    glam::Vec4::new(ax.y, ay.y, az.y, 0.0),
+                    glam::Vec4::new(ax.z, ay.z, az.z, 0.0),
+                    inv_t.extend(1.0),
+                );
+            }
+            mat.inverse()
+        }
         for _ in 0..substeps {
             for chain in &mut self.chains {
                 let center_pair = chain.center.and_then(|c| {
@@ -725,7 +871,7 @@ impl SpringBoneSolver {
                     if !world.is_finite() {
                         return None;
                     }
-                    let inv = world.inverse();
+                    let inv = fast_affine_inverse(world);
                     inv.is_finite().then_some((world, inv))
                 });
 
@@ -741,7 +887,7 @@ impl SpringBoneSolver {
                         .and_then(|p| node_worlds.get(p).copied())
                         .filter(Mat4::is_finite)
                         .unwrap_or(Mat4::IDENTITY);
-                    let parent_inv = parent_world.inverse();
+                    let parent_inv = fast_affine_inverse(parent_world);
                     if !parent_inv.is_finite() {
                         continue;
                     }
@@ -788,7 +934,7 @@ impl SpringBoneSolver {
                     } else if drag <= 0.0 {
                         1.0
                     } else {
-                        (1.0 - drag).powf(drag_exp)
+                        crate::fast_powf(1.0 - drag, drag_exp)
                     };
 
                     let inertia = (curr_world - prev_world) * keep_vel;
@@ -924,74 +1070,52 @@ impl SpringBoneSolver {
 
 // === VRM 1.0 and VRM 0.x JSON deserialization ===
 
+#[cfg(feature = "glb-parse")]
 const fn default_one() -> f32 {
     1.0
 }
 
+#[cfg(feature = "glb-parse")]
 const fn default_gravity_dir() -> [f32; 3] {
     [0.0, -1.0, 0.0]
 }
 
+#[cfg(feature = "glb-parse")]
 const fn default_drag_vrm1() -> f32 {
     0.5
 }
 
+#[cfg(feature = "glb-parse")]
 const fn default_drag_vrm0() -> f32 {
     0.4
 }
 
+#[cfg(feature = "glb-parse")]
 #[derive(Clone, Copy)]
 enum Vec3Json {
     Array([f32; 3]),
     Object { x: f32, y: f32, z: f32 },
 }
 
-impl<'de> Deserialize<'de> for Vec3Json {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Vis;
-        impl<'de> serde::de::Visitor<'de> for Vis {
-            type Value = Vec3Json;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("[x, y, z] array or {x, y, z} object")
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let x = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                let y = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                let z = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
-                Ok(Vec3Json::Array([x, y, z]))
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let (mut x, mut y, mut z) = (0.0_f32, 0.0_f32, 0.0_f32);
-                while let Some(k) = map.next_key::<&str>()? {
-                    match k {
-                        "x" => x = map.next_value()?,
-                        "y" => y = map.next_value()?,
-                        "z" => z = map.next_value()?,
-                        _ => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(Vec3Json::Object { x, y, z })
-            }
-        }
-        deserializer.deserialize_any(Vis)
-    }
-}
-
+#[cfg(feature = "glb-parse")]
 impl Vec3Json {
+    fn from_json(v: &JsonVal) -> Result<Self> {
+        if let Some(arr) = v.as_arr() {
+            ensure!(arr.len() == 3, "expected 3 floats in vec3");
+            return Ok(Self::Array([
+                arr[0].req_f32("vec3[0]")?,
+                arr[1].req_f32("vec3[1]")?,
+                arr[2].req_f32("vec3[2]")?,
+            ]));
+        }
+        let _ = v.req_obj("vec3")?;
+        Ok(Self::Object {
+            x: v.get("x").and_then(JsonVal::as_f32).unwrap_or(0.0),
+            y: v.get("y").and_then(JsonVal::as_f32).unwrap_or(0.0),
+            z: v.get("z").and_then(JsonVal::as_f32).unwrap_or(0.0),
+        })
+    }
+
     const fn to_array(self) -> [f32; 3] {
         match self {
             Self::Array(arr) => arr,
@@ -1000,11 +1124,13 @@ impl Vec3Json {
     }
 }
 
+#[cfg(feature = "glb-parse")]
 fn validate_vec3_finite(v: [f32; 3], label: &str) -> Result<[f32; 3]> {
     ensure!(v.iter().all(|c| c.is_finite()), "non-finite {label}");
     Ok(v)
 }
 
+#[cfg(feature = "glb-parse")]
 fn normalize_gravity_dir(raw: [f32; 3]) -> Result<[f32; 3]> {
     let v = validate_vec3_finite(raw, "spring gravityDir")?;
     Ok(Vec3::from_array(v)
@@ -1012,881 +1138,1392 @@ fn normalize_gravity_dir(raw: [f32; 3]) -> Result<[f32; 3]> {
         .map_or([0.0, -1.0, 0.0], |n| n.to_array()))
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct RawVrm1SpringBone {
-    #[serde(deserialize_with = "bounded::<_, _, 4096>")]
-    colliders: Vec<RawVrm1Collider>,
-    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
-    collider_groups: Vec<RawVrm1ColliderGroup>,
-    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
-    springs: Vec<RawVrm1Spring>,
-}
+#[cfg(feature = "glb-parse")]
+#[allow(clippy::wildcard_imports)]
+mod parse_raw {
+    use super::*;
 
-#[derive(Deserialize)]
-struct RawVrm1Collider {
-    node: usize,
-    shape: RawVrm1ColliderShape,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct RawVrm1ColliderShape {
-    sphere: Option<RawVrm1Sphere>,
-    capsule: Option<RawVrm1Capsule>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct RawVrm1Sphere {
-    offset: [f32; 3],
-    radius: f32,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct RawVrm1Capsule {
-    offset: [f32; 3],
-    tail: [f32; 3],
-    radius: f32,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct RawVrm1ColliderGroup {
-    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
-    colliders: Vec<usize>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct RawVrm1Spring {
-    name: String,
-    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
-    joints: Vec<RawVrm1Joint>,
-    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
-    collider_groups: Vec<usize>,
-    center: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawVrm1Joint {
-    node: usize,
-    #[serde(default)]
-    hit_radius: f32,
-    #[serde(default = "default_one")]
-    stiffness: f32,
-    #[serde(default)]
-    gravity_power: f32,
-    #[serde(default = "default_gravity_dir")]
-    gravity_dir: [f32; 3],
-    #[serde(default = "default_drag_vrm1")]
-    drag_force: f32,
-}
-
-fn parse_vrm1_colliders(
-    raw_colliders: Vec<RawVrm1Collider>,
-    nodes: usize,
-) -> Result<Vec<SpringCollider>> {
-    let mut colliders = Vec::with_capacity(raw_colliders.len());
-    for raw in raw_colliders {
-        ensure!(raw.node < nodes, "invalid VRMC_springBone collider node");
-        let shape = if let Some(sphere) = raw.shape.sphere {
-            let offset = validate_vec3_finite(sphere.offset, "sphere collider offset")?;
-            ensure!(
-                sphere.radius.is_finite() && sphere.radius >= 0.0,
-                "invalid sphere collider radius"
-            );
-            SpringColliderShape::Sphere {
-                offset,
-                radius: sphere.radius,
-            }
-        } else if let Some(capsule) = raw.shape.capsule {
-            let offset = validate_vec3_finite(capsule.offset, "capsule collider offset")?;
-            let tail = validate_vec3_finite(capsule.tail, "capsule collider tail")?;
-            ensure!(
-                capsule.radius.is_finite() && capsule.radius >= 0.0,
-                "invalid capsule collider radius"
-            );
-            SpringColliderShape::Capsule {
-                offset,
-                tail,
-                radius: capsule.radius,
-            }
-        } else {
-            bail!("VRMC_springBone collider missing sphere or capsule shape");
-        };
-        colliders.push(SpringCollider {
-            node: raw.node,
-            shape,
-        });
+    #[derive(Default)]
+    pub(in crate::glb) struct RawVrm1SpringBone {
+        colliders: Vec<RawVrm1Collider>,
+        collider_groups: Vec<RawVrm1ColliderGroup>,
+        springs: Vec<RawVrm1Spring>,
     }
-    Ok(colliders)
-}
 
-impl RawVrm1SpringBone {
-    pub(super) fn into_config(self, nodes: usize) -> Result<VrmSpringBoneConfig> {
-        let colliders = parse_vrm1_colliders(self.colliders, nodes)?;
+    struct RawVrm1Collider {
+        node: usize,
+        shape: RawVrm1ColliderShape,
+    }
 
-        for group in &self.collider_groups {
-            for &col_idx in &group.colliders {
-                ensure!(
-                    col_idx < colliders.len(),
-                    "invalid VRMC_springBone collider index"
-                );
-            }
-        }
+    #[derive(Default)]
+    struct RawVrm1ColliderShape {
+        sphere: Option<RawVrm1Sphere>,
+        capsule: Option<RawVrm1Capsule>,
+    }
 
-        let mut chains = Vec::with_capacity(self.springs.len());
-        for spring in self.springs {
-            if let Some(center) = spring.center {
-                ensure!(center < nodes, "invalid VRMC_springBone center node");
-            }
-            let mut collider_indices = Vec::new();
-            for group_idx in spring.collider_groups {
-                let group = self
-                    .collider_groups
-                    .get(group_idx)
-                    .context("invalid VRMC_springBone colliderGroup index")?;
-                for &col_idx in &group.colliders {
-                    if !collider_indices.contains(&col_idx) {
-                        collider_indices.push(col_idx);
-                    }
-                }
-            }
+    #[derive(Default)]
+    struct RawVrm1Sphere {
+        offset: [f32; 3],
+        radius: f32,
+    }
 
-            let mut joints = Vec::with_capacity(spring.joints.len());
-            for j in spring.joints {
-                ensure!(j.node < nodes, "invalid VRMC_springBone joint node");
-                ensure!(
-                    j.hit_radius.is_finite() && j.hit_radius >= 0.0,
-                    "invalid spring joint hitRadius"
-                );
-                ensure!(
-                    j.stiffness.is_finite() && j.stiffness >= 0.0,
-                    "invalid spring joint stiffness"
-                );
-                ensure!(
-                    j.gravity_power.is_finite() && j.gravity_power >= 0.0,
-                    "invalid spring joint gravityPower"
-                );
-                ensure!(j.drag_force.is_finite(), "invalid spring joint dragForce");
-                let gravity_dir = normalize_gravity_dir(j.gravity_dir)?;
-                joints.push(SpringJoint {
-                    node: j.node,
-                    hit_radius: j.hit_radius,
-                    stiffness: j.stiffness,
-                    gravity_power: j.gravity_power,
-                    gravity_dir,
-                    drag_force: j.drag_force.clamp(0.0, 1.0),
+    #[derive(Default)]
+    struct RawVrm1Capsule {
+        offset: [f32; 3],
+        tail: [f32; 3],
+        radius: f32,
+    }
+
+    #[derive(Default)]
+    struct RawVrm1ColliderGroup {
+        colliders: Vec<usize>,
+    }
+
+    #[derive(Default)]
+    struct RawVrm1Spring {
+        name: String,
+        joints: Vec<RawVrm1Joint>,
+        collider_groups: Vec<usize>,
+        center: Option<usize>,
+    }
+
+    struct RawVrm1Joint {
+        node: usize,
+        hit_radius: f32,
+        stiffness: f32,
+        gravity_power: f32,
+        gravity_dir: [f32; 3],
+        drag_force: f32,
+    }
+
+    impl RawVrm1SpringBone {
+        #[allow(clippy::too_many_lines)]
+        pub(in crate::glb) fn from_json(v: &JsonVal) -> Result<Self> {
+            let _ = v.req_obj("VRMC_springBone")?;
+            let mut colliders = Vec::new();
+            for c in v.opt_bounded_arr("colliders", 4096)? {
+                let node = c
+                    .get("node")
+                    .context("collider missing node")?
+                    .req_usize("collider.node")?;
+                let sh = c.get("shape").context("collider missing shape")?;
+                let sphere = sh
+                    .get("sphere")
+                    .filter(|x| !x.is_null())
+                    .map(|s| {
+                        Ok::<_, anyhow::Error>(RawVrm1Sphere {
+                            offset: s
+                                .get("offset")
+                                .filter(|x| !x.is_null())
+                                .map(|x| x.req_f32_arr("sphere.offset"))
+                                .transpose()?
+                                .unwrap_or([0.0; 3]),
+                            radius: s.get("radius").and_then(JsonVal::as_f32).unwrap_or(0.0),
+                        })
+                    })
+                    .transpose()?;
+                let capsule = sh
+                    .get("capsule")
+                    .filter(|x| !x.is_null())
+                    .map(|s| {
+                        Ok::<_, anyhow::Error>(RawVrm1Capsule {
+                            offset: s
+                                .get("offset")
+                                .filter(|x| !x.is_null())
+                                .map(|x| x.req_f32_arr("capsule.offset"))
+                                .transpose()?
+                                .unwrap_or([0.0; 3]),
+                            tail: s
+                                .get("tail")
+                                .filter(|x| !x.is_null())
+                                .map(|x| x.req_f32_arr("capsule.tail"))
+                                .transpose()?
+                                .unwrap_or([0.0; 3]),
+                            radius: s.get("radius").and_then(JsonVal::as_f32).unwrap_or(0.0),
+                        })
+                    })
+                    .transpose()?;
+                colliders.push(RawVrm1Collider {
+                    node,
+                    shape: RawVrm1ColliderShape { sphere, capsule },
                 });
             }
-
-            if !joints.is_empty() {
-                chains.push(SpringChain {
-                    name: spring.name,
+            let mut collider_groups = Vec::new();
+            for g in v.opt_bounded_arr("colliderGroups", 1024)? {
+                let mut cols = Vec::new();
+                for x in g.opt_bounded_arr("colliders", 1024)? {
+                    cols.push(x.req_usize("colliderGroup.collider")?);
+                }
+                collider_groups.push(RawVrm1ColliderGroup { colliders: cols });
+            }
+            let mut springs = Vec::new();
+            for sp in v.opt_bounded_arr("springs", 1024)? {
+                let name = sp
+                    .get("name")
+                    .and_then(JsonVal::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut joints = Vec::new();
+                for j in sp.opt_bounded_arr("joints", 1024)? {
+                    joints.push(RawVrm1Joint {
+                        node: j
+                            .get("node")
+                            .context("spring joint missing node")?
+                            .req_usize("joint.node")?,
+                        hit_radius: j.get("hitRadius").and_then(JsonVal::as_f32).unwrap_or(0.0),
+                        stiffness: j
+                            .get("stiffness")
+                            .and_then(JsonVal::as_f32)
+                            .unwrap_or(default_one()),
+                        gravity_power: j
+                            .get("gravityPower")
+                            .and_then(JsonVal::as_f32)
+                            .unwrap_or(0.0),
+                        gravity_dir: j
+                            .get("gravityDir")
+                            .filter(|x| !x.is_null())
+                            .map(|x| x.req_f32_arr("joint.gravityDir"))
+                            .transpose()?
+                            .unwrap_or(default_gravity_dir()),
+                        drag_force: j
+                            .get("dragForce")
+                            .and_then(JsonVal::as_f32)
+                            .unwrap_or(default_drag_vrm1()),
+                    });
+                }
+                let mut cgs = Vec::new();
+                for x in sp.opt_bounded_arr("colliderGroups", 1024)? {
+                    cgs.push(x.req_usize("spring.colliderGroup")?);
+                }
+                let center = sp
+                    .get("center")
+                    .filter(|x| !x.is_null())
+                    .map(|x| x.req_usize("spring.center"))
+                    .transpose()?;
+                springs.push(RawVrm1Spring {
+                    name,
                     joints,
-                    collider_indices,
-                    center: spring.center,
-                });
-            }
-        }
-
-        Ok(VrmSpringBoneConfig { colliders, chains })
-    }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct RawVrm1FirstPerson {
-    #[serde(deserialize_with = "bounded::<_, _, 16384>")]
-    mesh_annotations: Vec<RawVrm1MeshAnnotation>,
-}
-
-#[derive(Deserialize)]
-struct RawVrm1MeshAnnotation {
-    node: usize,
-    #[serde(rename = "type", default)]
-    mode: VrmFirstPersonMode,
-}
-
-impl RawVrm1FirstPerson {
-    pub(super) fn into_annotations(self, nodes: usize) -> Result<Vec<VrmFirstPersonAnnotation>> {
-        let mut out = Vec::with_capacity(self.mesh_annotations.len());
-        for ann in self.mesh_annotations {
-            ensure!(ann.node < nodes, "invalid VRMC_vrm firstPerson node");
-            out.push(VrmFirstPersonAnnotation {
-                node: ann.node,
-                mode: ann.mode,
-            });
-        }
-        Ok(out)
-    }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct RawVrm0SecondaryAnimation {
-    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
-    bone_groups: Vec<RawVrm0BoneGroup>,
-    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
-    collider_groups: Vec<RawVrm0ColliderGroup>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct RawVrm0BoneGroup {
-    comment: String,
-    #[serde(default = "default_one", alias = "stiffiness")]
-    stiffness: f32,
-    #[serde(default)]
-    gravity_power: f32,
-    gravity_dir: Option<Vec3Json>,
-    #[serde(default = "default_drag_vrm0")]
-    drag_force: f32,
-    center: Option<i64>,
-    #[serde(default)]
-    hit_radius: f32,
-    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
-    bones: Vec<i64>,
-    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
-    collider_groups: Vec<usize>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct RawVrm0ColliderGroup {
-    node: i64,
-    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
-    colliders: Vec<RawVrm0Collider>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct RawVrm0Collider {
-    offset: Option<Vec3Json>,
-    radius: f32,
-}
-
-fn parse_legacy_collider_groups(
-    groups: Vec<RawVrm0ColliderGroup>,
-    nodes: usize,
-) -> Result<(Vec<SpringCollider>, Vec<Vec<usize>>)> {
-    let mut colliders = Vec::new();
-    let mut group_to_colliders: Vec<Vec<usize>> = Vec::with_capacity(groups.len());
-
-    for group in groups {
-        if group.node < 0 {
-            group_to_colliders.push(Vec::new());
-            continue;
-        }
-        let node_idx =
-            usize::try_from(group.node).context("invalid legacy spring collider node")?;
-        ensure!(node_idx < nodes, "invalid legacy spring collider node");
-        let mut indices = Vec::with_capacity(group.colliders.len());
-        for col in group.colliders {
-            let offset = validate_vec3_finite(
-                col.offset.map_or([0.0; 3], Vec3Json::to_array),
-                "legacy collider offset",
-            )?;
-            ensure!(
-                col.radius.is_finite() && col.radius >= 0.0,
-                "invalid legacy collider radius"
-            );
-            let col_idx = colliders.len();
-            colliders.push(SpringCollider {
-                node: node_idx,
-                shape: SpringColliderShape::Sphere {
-                    offset,
-                    radius: col.radius,
-                },
-            });
-            indices.push(col_idx);
-        }
-        group_to_colliders.push(indices);
-    }
-
-    Ok((colliders, group_to_colliders))
-}
-
-impl RawVrm0SecondaryAnimation {
-    pub(super) fn into_config(self, nodes: usize) -> Result<VrmSpringBoneConfig> {
-        let (colliders, group_to_colliders) =
-            parse_legacy_collider_groups(self.collider_groups, nodes)?;
-
-        let mut chains = Vec::with_capacity(self.bone_groups.len());
-        for group in self.bone_groups {
-            ensure!(
-                group.hit_radius.is_finite() && group.hit_radius >= 0.0,
-                "invalid legacy spring hitRadius"
-            );
-            ensure!(
-                group.stiffness.is_finite() && group.stiffness >= 0.0,
-                "invalid legacy spring stiffness"
-            );
-            ensure!(
-                group.gravity_power.is_finite() && group.gravity_power >= 0.0,
-                "invalid legacy spring gravityPower"
-            );
-            ensure!(
-                group.drag_force.is_finite(),
-                "invalid legacy spring dragForce"
-            );
-            let gravity_dir = normalize_gravity_dir(
-                group
-                    .gravity_dir
-                    .map_or(default_gravity_dir(), Vec3Json::to_array),
-            )?;
-            let center = match group.center {
-                Some(c) if c >= 0 => {
-                    let idx = usize::try_from(c).context("invalid legacy spring center node")?;
-                    ensure!(idx < nodes, "invalid legacy spring center node");
-                    Some(idx)
-                }
-                _ => None,
-            };
-
-            let mut collider_indices = Vec::new();
-            for group_idx in group.collider_groups {
-                let mapped = group_to_colliders
-                    .get(group_idx)
-                    .context("invalid legacy spring colliderGroup index")?;
-                for &col_idx in mapped {
-                    if !collider_indices.contains(&col_idx) {
-                        collider_indices.push(col_idx);
-                    }
-                }
-            }
-
-            let mut joints = Vec::with_capacity(group.bones.len());
-            for raw_node in group.bones {
-                if raw_node < 0 {
-                    continue;
-                }
-                let node_idx =
-                    usize::try_from(raw_node).context("invalid legacy spring bone node")?;
-                ensure!(node_idx < nodes, "invalid legacy spring bone node");
-                joints.push(SpringJoint {
-                    node: node_idx,
-                    hit_radius: group.hit_radius,
-                    stiffness: group.stiffness,
-                    gravity_power: group.gravity_power,
-                    gravity_dir,
-                    drag_force: group.drag_force.clamp(0.0, 1.0),
-                });
-            }
-
-            if !joints.is_empty() {
-                chains.push(SpringChain {
-                    name: group.comment,
-                    joints,
-                    collider_indices,
+                    collider_groups: cgs,
                     center,
                 });
             }
+            Ok(Self {
+                colliders,
+                collider_groups,
+                springs,
+            })
         }
-
-        Ok(VrmSpringBoneConfig { colliders, chains })
-    }
-}
-
-/// Expand VRM 0.x `boneGroups` root bone lists along `glTF` node children into
-/// individual spring chains while preserving explicitly authored linear chains.
-pub(super) fn expand_legacy_spring_chains(config: &mut VrmSpringBoneConfig, nodes: &[Node]) {
-    if config.chains.is_empty() || nodes.is_empty() {
-        return;
     }
 
-    let old_chains = std::mem::take(&mut config.chains);
-    let mut expanded = Vec::with_capacity(old_chains.len());
-
-    for chain in old_chains {
-        let mut by_node: HashMap<usize, SpringJoint> = HashMap::with_capacity(chain.joints.len());
-        for &j in &chain.joints {
-            by_node.entry(j.node).or_insert(j);
+    fn parse_vrm1_colliders(
+        raw_colliders: Vec<RawVrm1Collider>,
+        nodes: usize,
+    ) -> Result<Vec<SpringCollider>> {
+        let mut colliders = Vec::with_capacity(raw_colliders.len());
+        for raw in raw_colliders {
+            ensure!(raw.node < nodes, "invalid VRMC_springBone collider node");
+            let shape = if let Some(sphere) = raw.shape.sphere {
+                let offset = validate_vec3_finite(sphere.offset, "sphere collider offset")?;
+                ensure!(
+                    sphere.radius.is_finite() && sphere.radius >= 0.0,
+                    "invalid sphere collider radius"
+                );
+                SpringColliderShape::Sphere {
+                    offset,
+                    radius: sphere.radius,
+                }
+            } else if let Some(capsule) = raw.shape.capsule {
+                let offset = validate_vec3_finite(capsule.offset, "capsule collider offset")?;
+                let tail = validate_vec3_finite(capsule.tail, "capsule collider tail")?;
+                ensure!(
+                    capsule.radius.is_finite() && capsule.radius >= 0.0,
+                    "invalid capsule collider radius"
+                );
+                SpringColliderShape::Capsule {
+                    offset,
+                    tail,
+                    radius: capsule.radius,
+                }
+            } else {
+                bail!("VRMC_springBone collider missing sphere or capsule shape");
+            };
+            colliders.push(SpringCollider {
+                node: raw.node,
+                shape,
+            });
         }
+        Ok(colliders)
+    }
 
-        // Identify nodes within this boneGroup that are direct children of another joint in it.
-        let mut has_parent_in_group: HashSet<usize> = HashSet::new();
-        for &j in &chain.joints {
-            if let Some(node) = nodes.get(j.node) {
-                for &child in &node.children {
-                    if by_node.contains_key(&child) {
-                        has_parent_in_group.insert(child);
-                    }
+    impl RawVrm1SpringBone {
+        pub(in crate::glb) fn into_config(self, nodes: usize) -> Result<VrmSpringBoneConfig> {
+            let colliders = parse_vrm1_colliders(self.colliders, nodes)?;
+
+            for group in &self.collider_groups {
+                for &col_idx in &group.colliders {
+                    ensure!(
+                        col_idx < colliders.len(),
+                        "invalid VRMC_springBone collider index"
+                    );
                 }
             }
-        }
 
-        let mut roots = Vec::new();
-        for &j in &chain.joints {
-            if !has_parent_in_group.contains(&j.node) {
-                roots.push(j);
-            }
-        }
-        if roots.is_empty() {
-            roots.push(chain.joints[0]);
-        }
-
-        let mut visited_global: HashSet<usize> = HashSet::new();
-        for root_joint in roots {
-            let mut pending = vec![root_joint];
-            while let Some(start_joint) = pending.pop() {
-                if !visited_global.insert(start_joint.node) {
-                    continue;
+            let mut chains = Vec::with_capacity(self.springs.len());
+            for spring in self.springs {
+                if let Some(center) = spring.center {
+                    ensure!(center < nodes, "invalid VRMC_springBone center node");
                 }
-                let mut joints = vec![start_joint];
-                let mut cur = start_joint.node;
-                while let Some(node) = nodes.get(cur) {
-                    let next_children: Vec<usize> = node
-                        .children
-                        .iter()
-                        .copied()
-                        .filter(|&c| c < nodes.len() && !visited_global.contains(&c))
-                        .collect();
-                    let Some(&first) = next_children.first() else {
-                        break;
-                    };
-                    for &branch in next_children.iter().skip(1) {
-                        let branch_joint = by_node.get(&branch).copied().unwrap_or(SpringJoint {
-                            node: branch,
-                            ..start_joint
-                        });
-                        pending.push(branch_joint);
+                let mut collider_indices = Vec::new();
+                for group_idx in spring.collider_groups {
+                    let group = self
+                        .collider_groups
+                        .get(group_idx)
+                        .context("invalid VRMC_springBone colliderGroup index")?;
+                    for &col_idx in &group.colliders {
+                        if !collider_indices.contains(&col_idx) {
+                            collider_indices.push(col_idx);
+                        }
                     }
-                    visited_global.insert(first);
-                    let next_joint = by_node.get(&first).copied().unwrap_or(SpringJoint {
-                        node: first,
-                        ..start_joint
+                }
+
+                let mut joints = Vec::with_capacity(spring.joints.len());
+                for j in spring.joints {
+                    ensure!(j.node < nodes, "invalid VRMC_springBone joint node");
+                    ensure!(
+                        j.hit_radius.is_finite() && j.hit_radius >= 0.0,
+                        "invalid spring joint hitRadius"
+                    );
+                    ensure!(
+                        j.stiffness.is_finite() && j.stiffness >= 0.0,
+                        "invalid spring joint stiffness"
+                    );
+                    ensure!(
+                        j.gravity_power.is_finite() && j.gravity_power >= 0.0,
+                        "invalid spring joint gravityPower"
+                    );
+                    ensure!(j.drag_force.is_finite(), "invalid spring joint dragForce");
+                    let gravity_dir = normalize_gravity_dir(j.gravity_dir)?;
+                    joints.push(SpringJoint {
+                        node: j.node,
+                        hit_radius: j.hit_radius,
+                        stiffness: j.stiffness,
+                        gravity_power: j.gravity_power,
+                        gravity_dir,
+                        drag_force: j.drag_force.clamp(0.0, 1.0),
                     });
-                    joints.push(next_joint);
-                    cur = first;
                 }
-                expanded.push(SpringChain {
-                    name: chain.name.clone(),
-                    joints,
-                    collider_indices: chain.collider_indices.clone(),
-                    center: chain.center,
+
+                if !joints.is_empty() {
+                    chains.push(SpringChain {
+                        name: spring.name,
+                        joints,
+                        collider_indices,
+                        center: spring.center,
+                    });
+                }
+            }
+
+            Ok(VrmSpringBoneConfig { colliders, chains })
+        }
+    }
+
+    #[derive(Default)]
+    pub(in crate::glb) struct RawVrm1FirstPerson {
+        mesh_annotations: Vec<RawVrm1MeshAnnotation>,
+    }
+
+    struct RawVrm1MeshAnnotation {
+        node: usize,
+        mode: VrmFirstPersonMode,
+    }
+
+    impl RawVrm1FirstPerson {
+        pub(in crate::glb) fn from_json(v: &JsonVal) -> Result<Self> {
+            let _ = v.req_obj("VRMC_vrm.firstPerson")?;
+            let mut mesh_annotations = Vec::new();
+            for a in v.opt_bounded_arr("meshAnnotations", 16384)? {
+                let node = a
+                    .get("node")
+                    .context("firstPerson annotation missing node")?
+                    .req_usize("firstPerson.node")?;
+                let mode = parse_legacy_first_person_mode(a.get("type").and_then(JsonVal::as_str))?;
+                mesh_annotations.push(RawVrm1MeshAnnotation { node, mode });
+            }
+            Ok(Self { mesh_annotations })
+        }
+
+        pub(in crate::glb) fn into_annotations(
+            self,
+            nodes: usize,
+        ) -> Result<Vec<VrmFirstPersonAnnotation>> {
+            let mut out = Vec::with_capacity(self.mesh_annotations.len());
+            for ann in self.mesh_annotations {
+                ensure!(ann.node < nodes, "invalid VRMC_vrm firstPerson node");
+                out.push(VrmFirstPersonAnnotation {
+                    node: ann.node,
+                    mode: ann.mode,
                 });
             }
+            Ok(out)
         }
     }
 
-    config.chains = expanded;
-}
+    #[derive(Default)]
+    pub(in crate::glb) struct RawVrm0SecondaryAnimation {
+        bone_groups: Vec<RawVrm0BoneGroup>,
+        collider_groups: Vec<RawVrm0ColliderGroup>,
+    }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct RawVrm0FirstPerson {
-    #[serde(deserialize_with = "bounded::<_, _, 16384>")]
-    mesh_annotations: Vec<RawVrm0MeshAnnotation>,
-    first_person_bone: Option<i64>,
-    first_person_bone_offset: Option<Vec3Json>,
-    look_at_type_name: Option<String>,
-    look_at_horizontal_inner: Option<RawVrm0DegreeMap>,
-    look_at_horizontal_outer: Option<RawVrm0DegreeMap>,
-    look_at_vertical_down: Option<RawVrm0DegreeMap>,
-    look_at_vertical_up: Option<RawVrm0DegreeMap>,
-}
+    #[derive(Default)]
+    struct RawVrm0BoneGroup {
+        comment: String,
+        stiffness: f32,
+        gravity_power: f32,
+        gravity_dir: Option<Vec3Json>,
+        drag_force: f32,
+        center: Option<i64>,
+        hit_radius: f32,
+        bones: Vec<i64>,
+        collider_groups: Vec<usize>,
+    }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct RawVrm0DegreeMap {
-    x_range: Option<f32>,
-    y_range: Option<f32>,
-}
+    #[derive(Default)]
+    struct RawVrm0ColliderGroup {
+        node: i64,
+        colliders: Vec<RawVrm0Collider>,
+    }
 
-impl RawVrm0DegreeMap {
-    fn to_range_map(&self) -> VrmLookAtRangeMap {
-        let def = VrmLookAtRangeMap::default();
-        let x = self
-            .x_range
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(def.input_max_value);
-        let y = self
-            .y_range
-            .filter(|v| v.is_finite())
-            .unwrap_or(def.output_scale);
-        VrmLookAtRangeMap {
-            input_max_value: x,
-            output_scale: y,
+    #[derive(Default)]
+    struct RawVrm0Collider {
+        offset: Option<Vec3Json>,
+        radius: f32,
+    }
+
+    impl RawVrm0SecondaryAnimation {
+        pub(in crate::glb) fn from_json(v: &JsonVal) -> Result<Self> {
+            let _ = v.req_obj("VRM.secondaryAnimation")?;
+            let mut bone_groups = Vec::new();
+            for bg in v.opt_bounded_arr("boneGroups", 1024)? {
+                let stiffness = bg
+                    .get("stiffness")
+                    .or_else(|| bg.get("stiffiness"))
+                    .and_then(JsonVal::as_f32)
+                    .unwrap_or(default_one());
+                let mut bones = Vec::new();
+                for b in bg.opt_bounded_arr("bones", 1024)? {
+                    bones.push(b.req_i64("boneGroup.bone")?);
+                }
+                let mut cgs = Vec::new();
+                for c in bg.opt_bounded_arr("colliderGroups", 1024)? {
+                    cgs.push(c.req_usize("boneGroup.colliderGroup")?);
+                }
+                bone_groups.push(RawVrm0BoneGroup {
+                    comment: bg
+                        .get("comment")
+                        .and_then(JsonVal::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    stiffness,
+                    gravity_power: bg
+                        .get("gravityPower")
+                        .and_then(JsonVal::as_f32)
+                        .unwrap_or(0.0),
+                    gravity_dir: bg
+                        .get("gravityDir")
+                        .filter(|x| !x.is_null())
+                        .map(Vec3Json::from_json)
+                        .transpose()?,
+                    drag_force: bg
+                        .get("dragForce")
+                        .and_then(JsonVal::as_f32)
+                        .unwrap_or(default_drag_vrm0()),
+                    center: bg
+                        .get("center")
+                        .filter(|x| !x.is_null())
+                        .map(|x| x.req_i64("boneGroup.center"))
+                        .transpose()?,
+                    hit_radius: bg.get("hitRadius").and_then(JsonVal::as_f32).unwrap_or(0.0),
+                    bones,
+                    collider_groups: cgs,
+                });
+            }
+            let mut collider_groups = Vec::new();
+            for cg in v.opt_bounded_arr("colliderGroups", 1024)? {
+                let mut cols = Vec::new();
+                for c in cg.opt_bounded_arr("colliders", 1024)? {
+                    cols.push(RawVrm0Collider {
+                        offset: c
+                            .get("offset")
+                            .filter(|x| !x.is_null())
+                            .map(Vec3Json::from_json)
+                            .transpose()?,
+                        radius: c.get("radius").and_then(JsonVal::as_f32).unwrap_or(0.0),
+                    });
+                }
+                collider_groups.push(RawVrm0ColliderGroup {
+                    node: cg.get("node").and_then(JsonVal::as_i64).unwrap_or(0),
+                    colliders: cols,
+                });
+            }
+            Ok(Self {
+                bone_groups,
+                collider_groups,
+            })
         }
     }
-}
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct RawVrm0BlendShapeMaster {
-    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
-    blend_shape_groups: Vec<RawVrm0BlendShapeGroup>,
-}
+    fn parse_legacy_collider_groups(
+        groups: Vec<RawVrm0ColliderGroup>,
+        nodes: usize,
+    ) -> Result<(Vec<SpringCollider>, Vec<Vec<usize>>)> {
+        let mut colliders = Vec::new();
+        let mut group_to_colliders: Vec<Vec<usize>> = Vec::with_capacity(groups.len());
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct RawVrm0BlendShapeGroup {
-    name: String,
-    preset_name: Option<String>,
-    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
-    binds: Vec<RawVrm0BlendShapeBind>,
-    is_binary: bool,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct RawVrm0BlendShapeBind {
-    mesh: i64,
-    index: i64,
-    weight: f32,
-}
-
-impl RawVrm0BlendShapeMaster {
-    pub(super) fn into_expressions(self) -> Vec<VrmExpression> {
-        let mut out = Vec::with_capacity(self.blend_shape_groups.len());
-        for group in self.blend_shape_groups {
-            let preset = group
-                .preset_name
-                .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("unknown"));
-            let name = if group.name.is_empty() {
-                preset.clone().unwrap_or_default()
-            } else {
-                group.name
-            };
-            if name.is_empty() && preset.is_none() {
+        for group in groups {
+            if group.node < 0 {
+                group_to_colliders.push(Vec::new());
                 continue;
             }
-            let mut binds = Vec::with_capacity(group.binds.len());
-            for b in group.binds {
-                if b.mesh < 0 || b.index < 0 || !b.weight.is_finite() {
-                    continue;
-                }
-                if let (Ok(mesh), Ok(index)) = (usize::try_from(b.mesh), usize::try_from(b.index)) {
-                    binds.push(VrmExpressionBind {
-                        node: None,
-                        mesh: Some(mesh),
-                        geometry: None,
-                        index,
-                        weight: (b.weight * 0.01).clamp(0.0, 1.0),
-                    });
-                }
-            }
-            out.push(VrmExpression {
-                name,
-                preset,
-                is_binary: group.is_binary,
-                binds,
-                override_blink: None,
-                override_look_at: None,
-                override_mouth: None,
-            });
-        }
-        out
-    }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct RawVrm1Expressions {
-    preset: BTreeMap<String, RawVrm1Expression>,
-    custom: BTreeMap<String, RawVrm1Expression>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct RawVrm1Expression {
-    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
-    morph_target_binds: Vec<RawVrm1MorphBind>,
-    is_binary: bool,
-    override_blink: Option<String>,
-    override_look_at: Option<String>,
-    override_mouth: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct RawVrm1MorphBind {
-    node: usize,
-    index: usize,
-    weight: f32,
-}
-
-impl RawVrm1Expressions {
-    pub(super) fn into_expressions(self, nodes: usize) -> Vec<VrmExpression> {
-        let mut out = Vec::with_capacity(self.preset.len() + self.custom.len());
-        let mut push_entry = |name: String, preset: Option<String>, raw: RawVrm1Expression| {
-            let mut binds = Vec::with_capacity(raw.morph_target_binds.len());
-            for b in raw.morph_target_binds {
-                if b.node < nodes && b.weight.is_finite() {
-                    binds.push(VrmExpressionBind {
-                        node: Some(b.node),
-                        mesh: None,
-                        geometry: None,
-                        index: b.index,
-                        weight: b.weight.clamp(0.0, 1.0),
-                    });
-                }
-            }
-            out.push(VrmExpression {
-                name,
-                preset,
-                is_binary: raw.is_binary,
-                binds,
-                override_blink: raw.override_blink,
-                override_look_at: raw.override_look_at,
-                override_mouth: raw.override_mouth,
-            });
-        };
-        for (k, v) in self.preset {
-            push_entry(k.clone(), Some(k), v);
-        }
-        for (k, v) in self.custom {
-            push_entry(k, None, v);
-        }
-        out
-    }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct RawVrm1LookAt {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    offset_from_head_bone: Option<[f32; 3]>,
-    range_map_horizontal_inner: Option<RawVrm1RangeMap>,
-    range_map_horizontal_outer: Option<RawVrm1RangeMap>,
-    range_map_vertical_down: Option<RawVrm1RangeMap>,
-    range_map_vertical_up: Option<RawVrm1RangeMap>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct RawVrm1RangeMap {
-    input_max_value: Option<f32>,
-    output_scale: Option<f32>,
-}
-
-impl RawVrm1RangeMap {
-    fn to_range_map(&self) -> VrmLookAtRangeMap {
-        let def = VrmLookAtRangeMap::default();
-        VrmLookAtRangeMap {
-            input_max_value: self
-                .input_max_value
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(def.input_max_value),
-            output_scale: self
-                .output_scale
-                .filter(|v| v.is_finite())
-                .unwrap_or(def.output_scale),
-        }
-    }
-}
-
-impl RawVrm1LookAt {
-    pub(super) fn into_config(self) -> VrmLookAtConfig {
-        let offset = self
-            .offset_from_head_bone
-            .filter(|v| v.iter().all(|c| c.is_finite()))
-            .unwrap_or([0.0; 3]);
-        VrmLookAtConfig {
-            kind: self.kind.unwrap_or_else(|| "bone".to_owned()),
-            offset_from_head: offset,
-            first_person_bone: None,
-            horizontal_inner: self
-                .range_map_horizontal_inner
-                .map_or_else(VrmLookAtRangeMap::default, |r| r.to_range_map()),
-            horizontal_outer: self
-                .range_map_horizontal_outer
-                .map_or_else(VrmLookAtRangeMap::default, |r| r.to_range_map()),
-            vertical_down: self
-                .range_map_vertical_down
-                .map_or_else(VrmLookAtRangeMap::default, |r| r.to_range_map()),
-            vertical_up: self
-                .range_map_vertical_up
-                .map_or_else(VrmLookAtRangeMap::default, |r| r.to_range_map()),
-        }
-    }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct RawVrm0MeshAnnotation {
-    mesh: Option<i64>,
-    node: Option<i64>,
-    #[serde(alias = "type")]
-    first_person_flag: Option<String>,
-}
-
-fn parse_legacy_first_person_mode(flag: Option<&str>) -> Result<VrmFirstPersonMode> {
-    let Some(raw) = flag else {
-        return Ok(VrmFirstPersonMode::Auto);
-    };
-    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
-        Ok(VrmFirstPersonMode::Auto)
-    } else if raw.eq_ignore_ascii_case("both") {
-        Ok(VrmFirstPersonMode::Both)
-    } else if raw.eq_ignore_ascii_case("thirdpersononly") {
-        Ok(VrmFirstPersonMode::ThirdPersonOnly)
-    } else if raw.eq_ignore_ascii_case("firstpersononly") {
-        Ok(VrmFirstPersonMode::FirstPersonOnly)
-    } else {
-        bail!("invalid VRM firstPerson mode {raw}");
-    }
-}
-
-pub(super) type LegacyFirstPersonParsed = (
-    Vec<VrmFirstPersonAnnotation>,
-    Vec<(usize, VrmFirstPersonMode)>,
-    Option<VrmLookAtConfig>,
-);
-
-impl RawVrm0FirstPerson {
-    pub(super) fn into_annotations(self, nodes: usize) -> Result<LegacyFirstPersonParsed> {
-        let mut by_node = Vec::new();
-        let mut by_mesh = Vec::new();
-        for ann in self.mesh_annotations {
-            let mode = parse_legacy_first_person_mode(ann.first_person_flag.as_deref())?;
-            if let Some(raw_node) = ann.node
-                && raw_node >= 0
-            {
-                let node_idx = usize::try_from(raw_node).context("invalid VRM firstPerson node")?;
-                ensure!(node_idx < nodes, "invalid VRM firstPerson node");
-                by_node.push(VrmFirstPersonAnnotation {
+            let node_idx =
+                usize::try_from(group.node).context("invalid legacy spring collider node")?;
+            ensure!(node_idx < nodes, "invalid legacy spring collider node");
+            let mut indices = Vec::with_capacity(group.colliders.len());
+            for col in group.colliders {
+                let offset = validate_vec3_finite(
+                    col.offset.map_or([0.0; 3], Vec3Json::to_array),
+                    "legacy collider offset",
+                )?;
+                ensure!(
+                    col.radius.is_finite() && col.radius >= 0.0,
+                    "invalid legacy collider radius"
+                );
+                let col_idx = colliders.len();
+                colliders.push(SpringCollider {
                     node: node_idx,
-                    mode,
+                    shape: SpringColliderShape::Sphere {
+                        offset,
+                        radius: col.radius,
+                    },
+                });
+                indices.push(col_idx);
+            }
+            group_to_colliders.push(indices);
+        }
+
+        Ok((colliders, group_to_colliders))
+    }
+
+    impl RawVrm0SecondaryAnimation {
+        pub(in crate::glb) fn into_config(self, nodes: usize) -> Result<VrmSpringBoneConfig> {
+            let (colliders, group_to_colliders) =
+                parse_legacy_collider_groups(self.collider_groups, nodes)?;
+
+            let mut chains = Vec::with_capacity(self.bone_groups.len());
+            for group in self.bone_groups {
+                ensure!(
+                    group.hit_radius.is_finite() && group.hit_radius >= 0.0,
+                    "invalid legacy spring hitRadius"
+                );
+                ensure!(
+                    group.stiffness.is_finite() && group.stiffness >= 0.0,
+                    "invalid legacy spring stiffness"
+                );
+                ensure!(
+                    group.gravity_power.is_finite() && group.gravity_power >= 0.0,
+                    "invalid legacy spring gravityPower"
+                );
+                ensure!(
+                    group.drag_force.is_finite(),
+                    "invalid legacy spring dragForce"
+                );
+                let gravity_dir = normalize_gravity_dir(
+                    group
+                        .gravity_dir
+                        .map_or(default_gravity_dir(), Vec3Json::to_array),
+                )?;
+                let center = match group.center {
+                    Some(c) if c >= 0 => {
+                        let idx =
+                            usize::try_from(c).context("invalid legacy spring center node")?;
+                        ensure!(idx < nodes, "invalid legacy spring center node");
+                        Some(idx)
+                    }
+                    _ => None,
+                };
+
+                let mut collider_indices = Vec::new();
+                for group_idx in group.collider_groups {
+                    let mapped = group_to_colliders
+                        .get(group_idx)
+                        .context("invalid legacy spring colliderGroup index")?;
+                    for &col_idx in mapped {
+                        if !collider_indices.contains(&col_idx) {
+                            collider_indices.push(col_idx);
+                        }
+                    }
+                }
+
+                let mut joints = Vec::with_capacity(group.bones.len());
+                for raw_node in group.bones {
+                    if raw_node < 0 {
+                        continue;
+                    }
+                    let node_idx =
+                        usize::try_from(raw_node).context("invalid legacy spring bone node")?;
+                    ensure!(node_idx < nodes, "invalid legacy spring bone node");
+                    joints.push(SpringJoint {
+                        node: node_idx,
+                        hit_radius: group.hit_radius,
+                        stiffness: group.stiffness,
+                        gravity_power: group.gravity_power,
+                        gravity_dir,
+                        drag_force: group.drag_force.clamp(0.0, 1.0),
+                    });
+                }
+
+                if !joints.is_empty() {
+                    chains.push(SpringChain {
+                        name: group.comment,
+                        joints,
+                        collider_indices,
+                        center,
+                    });
+                }
+            }
+
+            Ok(VrmSpringBoneConfig { colliders, chains })
+        }
+    }
+
+    /// Expand VRM 0.x `boneGroups` root bone lists along `glTF` node children into
+    /// individual spring chains while preserving explicitly authored linear chains.
+    pub(in crate::glb) fn expand_legacy_spring_chains(
+        config: &mut VrmSpringBoneConfig,
+        nodes: &[Node],
+    ) {
+        if config.chains.is_empty() || nodes.is_empty() {
+            return;
+        }
+
+        let old_chains = std::mem::take(&mut config.chains);
+        let mut expanded = Vec::with_capacity(old_chains.len());
+
+        for chain in old_chains {
+            let mut by_node: Vec<Option<SpringJoint>> = vec![None; nodes.len()];
+            for &j in &chain.joints {
+                if let Some(slot) = by_node.get_mut(j.node)
+                    && slot.is_none()
+                {
+                    *slot = Some(j);
+                }
+            }
+
+            // Identify nodes within this boneGroup that are direct children of another joint in it.
+            let mut has_parent_in_group: Vec<bool> = vec![false; nodes.len()];
+            for &j in &chain.joints {
+                if let Some(node) = nodes.get(j.node) {
+                    for &child in &node.children {
+                        if by_node.get(child).copied().flatten().is_some() {
+                            has_parent_in_group[child] = true;
+                        }
+                    }
+                }
+            }
+
+            let mut roots = Vec::new();
+            for &j in &chain.joints {
+                if !has_parent_in_group.get(j.node).copied().unwrap_or(false) {
+                    roots.push(j);
+                }
+            }
+            if roots.is_empty() {
+                roots.push(chain.joints[0]);
+            }
+
+            let mut visited_global: Vec<bool> = vec![false; nodes.len()];
+            for root_joint in roots {
+                let mut pending = vec![root_joint];
+                while let Some(start_joint) = pending.pop() {
+                    if start_joint.node >= nodes.len() || visited_global[start_joint.node] {
+                        continue;
+                    }
+                    visited_global[start_joint.node] = true;
+                    let mut joints = vec![start_joint];
+                    let mut cur = start_joint.node;
+                    while let Some(node) = nodes.get(cur) {
+                        let next_children: Vec<usize> = node
+                            .children
+                            .iter()
+                            .copied()
+                            .filter(|&c| c < nodes.len() && !visited_global[c])
+                            .collect();
+                        let Some(&first) = next_children.first() else {
+                            break;
+                        };
+                        for &branch in next_children.iter().skip(1) {
+                            let branch_joint = by_node[branch].unwrap_or(SpringJoint {
+                                node: branch,
+                                ..start_joint
+                            });
+                            pending.push(branch_joint);
+                        }
+                        visited_global[first] = true;
+                        let next_joint = by_node[first].unwrap_or(SpringJoint {
+                            node: first,
+                            ..start_joint
+                        });
+                        joints.push(next_joint);
+                        cur = first;
+                    }
+                    expanded.push(SpringChain {
+                        name: chain.name.clone(),
+                        joints,
+                        collider_indices: chain.collider_indices.clone(),
+                        center: chain.center,
+                    });
+                }
+            }
+        }
+
+        config.chains = expanded;
+    }
+
+    #[derive(Default)]
+    pub(in crate::glb) struct RawVrm0FirstPerson {
+        mesh_annotations: Vec<RawVrm0MeshAnnotation>,
+        first_person_bone: Option<i64>,
+        first_person_bone_offset: Option<Vec3Json>,
+        look_at_type_name: Option<String>,
+        look_at_horizontal_inner: Option<RawVrm0DegreeMap>,
+        look_at_horizontal_outer: Option<RawVrm0DegreeMap>,
+        look_at_vertical_down: Option<RawVrm0DegreeMap>,
+        look_at_vertical_up: Option<RawVrm0DegreeMap>,
+    }
+
+    #[derive(Default)]
+    struct RawVrm0DegreeMap {
+        x_range: Option<f32>,
+        y_range: Option<f32>,
+    }
+
+    impl RawVrm0DegreeMap {
+        fn from_json(v: &JsonVal) -> Self {
+            Self {
+                x_range: v.get("xRange").and_then(JsonVal::as_f32),
+                y_range: v.get("yRange").and_then(JsonVal::as_f32),
+            }
+        }
+
+        fn to_range_map(&self) -> VrmLookAtRangeMap {
+            let def = VrmLookAtRangeMap::default();
+            let x = self
+                .x_range
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(def.input_max_value);
+            let y = self
+                .y_range
+                .filter(|v| v.is_finite())
+                .unwrap_or(def.output_scale);
+            VrmLookAtRangeMap {
+                input_max_value: x,
+                output_scale: y,
+            }
+        }
+    }
+
+    impl RawVrm0FirstPerson {
+        pub(in crate::glb) fn from_json(v: &JsonVal) -> Result<Self> {
+            let _ = v.req_obj("VRM.firstPerson")?;
+            let mut mesh_annotations = Vec::new();
+            for a in v.opt_bounded_arr("meshAnnotations", 16384)? {
+                mesh_annotations.push(RawVrm0MeshAnnotation {
+                    mesh: a.get("mesh").and_then(JsonVal::as_i64),
+                    node: a.get("node").and_then(JsonVal::as_i64),
+                    first_person_flag: a
+                        .get("firstPersonFlag")
+                        .or_else(|| a.get("type"))
+                        .and_then(JsonVal::as_str)
+                        .map(str::to_owned),
                 });
             }
-            if let Some(raw_mesh) = ann.mesh
-                && raw_mesh >= 0
-            {
-                let mesh_idx = usize::try_from(raw_mesh).context("invalid VRM firstPerson mesh")?;
-                by_mesh.push((mesh_idx, mode));
+            Ok(Self {
+                mesh_annotations,
+                first_person_bone: v.get("firstPersonBone").and_then(JsonVal::as_i64),
+                first_person_bone_offset: v
+                    .get("firstPersonBoneOffset")
+                    .filter(|x| !x.is_null())
+                    .map(Vec3Json::from_json)
+                    .transpose()?,
+                look_at_type_name: v
+                    .get("lookAtTypeName")
+                    .and_then(JsonVal::as_str)
+                    .map(str::to_owned),
+                look_at_horizontal_inner: v
+                    .get("lookAtHorizontalInner")
+                    .filter(|x| !x.is_null())
+                    .map(RawVrm0DegreeMap::from_json),
+                look_at_horizontal_outer: v
+                    .get("lookAtHorizontalOuter")
+                    .filter(|x| !x.is_null())
+                    .map(RawVrm0DegreeMap::from_json),
+                look_at_vertical_down: v
+                    .get("lookAtVerticalDown")
+                    .filter(|x| !x.is_null())
+                    .map(RawVrm0DegreeMap::from_json),
+                look_at_vertical_up: v
+                    .get("lookAtVerticalUp")
+                    .filter(|x| !x.is_null())
+                    .map(RawVrm0DegreeMap::from_json),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    pub(in crate::glb) struct RawVrm0BlendShapeMaster {
+        blend_shape_groups: Vec<RawVrm0BlendShapeGroup>,
+    }
+
+    #[derive(Default)]
+    struct RawVrm0MaterialValueBind {
+        material_name: String,
+        property_name: String,
+        target_value: Vec<f32>,
+    }
+
+    #[derive(Default)]
+    struct RawVrm0BlendShapeGroup {
+        name: String,
+        preset_name: Option<String>,
+        binds: Vec<RawVrm0BlendShapeBind>,
+        material_values: Vec<RawVrm0MaterialValueBind>,
+        is_binary: bool,
+    }
+
+    #[derive(Default)]
+    struct RawVrm0BlendShapeBind {
+        mesh: i64,
+        index: i64,
+        weight: f32,
+    }
+
+    impl RawVrm0BlendShapeMaster {
+        pub(in crate::glb) fn from_json(v: &JsonVal) -> Result<Self> {
+            let _ = v.req_obj("VRM.blendShapeMaster")?;
+            let mut blend_shape_groups = Vec::new();
+            for g in v.opt_bounded_arr("blendShapeGroups", 1024)? {
+                let mut binds = Vec::new();
+                for b in g.opt_bounded_arr("binds", 1024)? {
+                    binds.push(RawVrm0BlendShapeBind {
+                        mesh: b.get("mesh").and_then(JsonVal::as_i64).unwrap_or(0),
+                        index: b.get("index").and_then(JsonVal::as_i64).unwrap_or(0),
+                        weight: b.get("weight").and_then(JsonVal::as_f32).unwrap_or(0.0),
+                    });
+                }
+                let mut material_values = Vec::new();
+                for mv in g.opt_bounded_arr("materialValues", 1024)? {
+                    let target_value = mv
+                        .get("targetValue")
+                        .and_then(JsonVal::as_arr)
+                        .map(|arr| arr.iter().filter_map(JsonVal::as_f32).collect())
+                        .unwrap_or_default();
+                    material_values.push(RawVrm0MaterialValueBind {
+                        material_name: mv
+                            .get("materialName")
+                            .and_then(JsonVal::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        property_name: mv
+                            .get("propertyName")
+                            .and_then(JsonVal::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        target_value,
+                    });
+                }
+                blend_shape_groups.push(RawVrm0BlendShapeGroup {
+                    name: g
+                        .get("name")
+                        .and_then(JsonVal::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    preset_name: g
+                        .get("presetName")
+                        .and_then(JsonVal::as_str)
+                        .map(str::to_owned),
+                    binds,
+                    material_values,
+                    is_binary: g
+                        .get("isBinary")
+                        .and_then(JsonVal::as_bool)
+                        .unwrap_or(false),
+                });
+            }
+            Ok(Self { blend_shape_groups })
+        }
+    }
+
+    impl RawVrm0BlendShapeMaster {
+        pub(in crate::glb) fn into_expressions(self) -> Vec<VrmExpression> {
+            let mut out = Vec::with_capacity(self.blend_shape_groups.len());
+            for group in self.blend_shape_groups {
+                let preset = group
+                    .preset_name
+                    .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("unknown"));
+                let name = if group.name.is_empty() {
+                    preset.clone().unwrap_or_default()
+                } else {
+                    group.name
+                };
+                if name.is_empty() && preset.is_none() {
+                    continue;
+                }
+                let mut binds = Vec::with_capacity(group.binds.len());
+                for b in group.binds {
+                    if b.mesh < 0 || b.index < 0 || !b.weight.is_finite() {
+                        continue;
+                    }
+                    if let (Ok(mesh), Ok(index)) =
+                        (usize::try_from(b.mesh), usize::try_from(b.index))
+                    {
+                        binds.push(VrmExpressionBind {
+                            node: None,
+                            mesh: Some(mesh),
+                            geometry: None,
+                            index,
+                            weight: (b.weight * 0.01).clamp(0.0, 1.0),
+                        });
+                    }
+                }
+                let mut material_color_binds = Vec::with_capacity(group.material_values.len());
+                for mv in group.material_values {
+                    if mv.material_name.is_empty()
+                        || mv.target_value.len() < 3
+                        || !mv.target_value.iter().all(|v| v.is_finite())
+                    {
+                        continue;
+                    }
+                    let kind = match mv.property_name.as_str() {
+                        "_ShadeColor" => "shadeColor",
+                        "_EmissionColor" => "emissionColor",
+                        "_RimColor" => "rimColor",
+                        "_OutlineColor" => "outlineColor",
+                        _ => "color",
+                    }
+                    .to_owned();
+                    material_color_binds.push(VrmMaterialColorBind {
+                        material: None,
+                        material_name: Some(mv.material_name),
+                        kind,
+                        target_value: [
+                            mv.target_value[0],
+                            mv.target_value[1],
+                            mv.target_value[2],
+                            mv.target_value.get(3).copied().unwrap_or(1.0),
+                        ],
+                    });
+                }
+                out.push(VrmExpression {
+                    name,
+                    preset,
+                    is_binary: group.is_binary,
+                    binds,
+                    material_color_binds,
+                    override_blink: None,
+                    override_look_at: None,
+                    override_mouth: None,
+                });
+            }
+            out
+        }
+    }
+
+    #[derive(Default)]
+    pub(in crate::glb) struct RawVrm1Expressions {
+        preset: Vec<(String, RawVrm1Expression)>,
+        custom: Vec<(String, RawVrm1Expression)>,
+    }
+
+    #[derive(Default)]
+    struct RawVrm1MaterialColorBind {
+        material: usize,
+        kind: String,
+        target_value: [f32; 4],
+    }
+
+    #[derive(Default)]
+    struct RawVrm1Expression {
+        morph_target_binds: Vec<RawVrm1MorphBind>,
+        material_color_binds: Vec<RawVrm1MaterialColorBind>,
+        is_binary: bool,
+        override_blink: Option<String>,
+        override_look_at: Option<String>,
+        override_mouth: Option<String>,
+    }
+
+    #[derive(Default)]
+    struct RawVrm1MorphBind {
+        node: usize,
+        index: usize,
+        weight: f32,
+    }
+
+    impl RawVrm1Expression {
+        fn from_json(v: &JsonVal) -> Result<Self> {
+            let mut morph_target_binds = Vec::new();
+            for b in v.opt_bounded_arr("morphTargetBinds", 1024)? {
+                morph_target_binds.push(RawVrm1MorphBind {
+                    node: b.get("node").and_then(JsonVal::as_usize).unwrap_or(0),
+                    index: b.get("index").and_then(JsonVal::as_usize).unwrap_or(0),
+                    weight: b.get("weight").and_then(JsonVal::as_f32).unwrap_or(0.0),
+                });
+            }
+            let mut material_color_binds = Vec::new();
+            for mc in v.opt_bounded_arr("materialColorBinds", 1024)? {
+                material_color_binds.push(RawVrm1MaterialColorBind {
+                    material: mc.get("material").and_then(JsonVal::as_usize).unwrap_or(0),
+                    kind: mc
+                        .get("type")
+                        .and_then(JsonVal::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    target_value: mc
+                        .get("targetValue")
+                        .and_then(|x| x.req_f32_arr("targetValue").ok())
+                        .unwrap_or([0.0; 4]),
+                });
+            }
+            Ok(Self {
+                morph_target_binds,
+                material_color_binds,
+                is_binary: v
+                    .get("isBinary")
+                    .and_then(JsonVal::as_bool)
+                    .unwrap_or(false),
+                override_blink: v
+                    .get("overrideBlink")
+                    .and_then(JsonVal::as_str)
+                    .map(str::to_owned),
+                override_look_at: v
+                    .get("overrideLookAt")
+                    .and_then(JsonVal::as_str)
+                    .map(str::to_owned),
+                override_mouth: v
+                    .get("overrideMouth")
+                    .and_then(JsonVal::as_str)
+                    .map(str::to_owned),
+            })
+        }
+    }
+
+    impl RawVrm1Expressions {
+        pub(in crate::glb) fn from_json(v: &JsonVal) -> Result<Self> {
+            let _ = v.req_obj("VRMC_vrm.expressions")?;
+            let mut preset = Vec::new();
+            if let Some(p) = v.get("preset").filter(|x| !x.is_null()) {
+                for (k, val) in p.req_obj("expressions.preset")? {
+                    preset.push((k.clone(), RawVrm1Expression::from_json(val)?));
+                }
+            }
+            let mut custom = Vec::new();
+            if let Some(c) = v.get("custom").filter(|x| !x.is_null()) {
+                for (k, val) in c.req_obj("expressions.custom")? {
+                    custom.push((k.clone(), RawVrm1Expression::from_json(val)?));
+                }
+            }
+            Ok(Self { preset, custom })
+        }
+    }
+
+    impl RawVrm1Expressions {
+        pub(in crate::glb) fn into_expressions(self, nodes: usize) -> Vec<VrmExpression> {
+            let mut out = Vec::with_capacity(self.preset.len() + self.custom.len());
+            let mut push_entry = |name: String, preset: Option<String>, raw: RawVrm1Expression| {
+                let mut binds = Vec::with_capacity(raw.morph_target_binds.len());
+                for b in raw.morph_target_binds {
+                    if b.node < nodes && b.weight.is_finite() {
+                        binds.push(VrmExpressionBind {
+                            node: Some(b.node),
+                            mesh: None,
+                            geometry: None,
+                            index: b.index,
+                            weight: b.weight.clamp(0.0, 1.0),
+                        });
+                    }
+                }
+                let material_color_binds = raw
+                    .material_color_binds
+                    .into_iter()
+                    .filter(|mc| mc.target_value.iter().all(|v| v.is_finite()))
+                    .map(|mc| VrmMaterialColorBind {
+                        material: Some(mc.material),
+                        material_name: None,
+                        kind: if mc.kind.is_empty() {
+                            "color".to_owned()
+                        } else {
+                            mc.kind
+                        },
+                        target_value: mc.target_value,
+                    })
+                    .collect();
+                out.push(VrmExpression {
+                    name,
+                    preset,
+                    is_binary: raw.is_binary,
+                    binds,
+                    material_color_binds,
+                    override_blink: raw.override_blink,
+                    override_look_at: raw.override_look_at,
+                    override_mouth: raw.override_mouth,
+                });
+            };
+            for (k, v) in self.preset {
+                push_entry(k.clone(), Some(k), v);
+            }
+            for (k, v) in self.custom {
+                push_entry(k, None, v);
+            }
+            out
+        }
+    }
+
+    #[derive(Default)]
+    pub(in crate::glb) struct RawVrm1LookAt {
+        kind: Option<String>,
+        offset_from_head_bone: Option<[f32; 3]>,
+        range_map_horizontal_inner: Option<RawVrm1RangeMap>,
+        range_map_horizontal_outer: Option<RawVrm1RangeMap>,
+        range_map_vertical_down: Option<RawVrm1RangeMap>,
+        range_map_vertical_up: Option<RawVrm1RangeMap>,
+    }
+
+    #[derive(Default)]
+    struct RawVrm1RangeMap {
+        input_max_value: Option<f32>,
+        output_scale: Option<f32>,
+    }
+
+    impl RawVrm1RangeMap {
+        fn from_json(v: &JsonVal) -> Self {
+            Self {
+                input_max_value: v.get("inputMaxValue").and_then(JsonVal::as_f32),
+                output_scale: v.get("outputScale").and_then(JsonVal::as_f32),
             }
         }
-        let has_look_at = self.look_at_type_name.is_some()
-            || self.first_person_bone.is_some()
-            || self.look_at_horizontal_inner.is_some()
-            || self.look_at_horizontal_outer.is_some()
-            || self.look_at_vertical_down.is_some()
-            || self.look_at_vertical_up.is_some();
-        let look_at = has_look_at.then(|| {
-            let kind = match self.look_at_type_name.as_deref() {
-                Some(s) if s.eq_ignore_ascii_case("blendshape") => "expression".to_owned(),
-                Some(s) if !s.is_empty() => s.to_ascii_lowercase(),
-                _ => "bone".to_owned(),
-            };
-            let first_person_bone = self
-                .first_person_bone
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|&n| n < nodes);
-            let offset_from_head = self
-                .first_person_bone_offset
-                .map(Vec3Json::to_array)
+
+        fn to_range_map(&self) -> VrmLookAtRangeMap {
+            let def = VrmLookAtRangeMap::default();
+            VrmLookAtRangeMap {
+                input_max_value: self
+                    .input_max_value
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(def.input_max_value),
+                output_scale: self
+                    .output_scale
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(def.output_scale),
+            }
+        }
+    }
+
+    impl RawVrm1LookAt {
+        pub(in crate::glb) fn from_json(v: &JsonVal) -> Result<Self> {
+            let _ = v.req_obj("VRMC_vrm.lookAt")?;
+            Ok(Self {
+                kind: v.get("type").and_then(JsonVal::as_str).map(str::to_owned),
+                offset_from_head_bone: v
+                    .get("offsetFromHeadBone")
+                    .filter(|x| !x.is_null())
+                    .map(|x| x.req_f32_arr("lookAt.offsetFromHeadBone"))
+                    .transpose()?,
+                range_map_horizontal_inner: v
+                    .get("rangeMapHorizontalInner")
+                    .filter(|x| !x.is_null())
+                    .map(RawVrm1RangeMap::from_json),
+                range_map_horizontal_outer: v
+                    .get("rangeMapHorizontalOuter")
+                    .filter(|x| !x.is_null())
+                    .map(RawVrm1RangeMap::from_json),
+                range_map_vertical_down: v
+                    .get("rangeMapVerticalDown")
+                    .filter(|x| !x.is_null())
+                    .map(RawVrm1RangeMap::from_json),
+                range_map_vertical_up: v
+                    .get("rangeMapVerticalUp")
+                    .filter(|x| !x.is_null())
+                    .map(RawVrm1RangeMap::from_json),
+            })
+        }
+
+        pub(in crate::glb) fn into_config(self) -> VrmLookAtConfig {
+            let offset = self
+                .offset_from_head_bone
                 .filter(|v| v.iter().all(|c| c.is_finite()))
                 .unwrap_or([0.0; 3]);
             VrmLookAtConfig {
-                kind,
-                offset_from_head,
-                first_person_bone,
+                kind: self.kind.unwrap_or_else(|| "bone".to_owned()),
+                offset_from_head: offset,
+                first_person_bone: None,
                 horizontal_inner: self
-                    .look_at_horizontal_inner
-                    .map_or_else(VrmLookAtRangeMap::default, |m| m.to_range_map()),
+                    .range_map_horizontal_inner
+                    .map_or_else(VrmLookAtRangeMap::default, |r| r.to_range_map()),
                 horizontal_outer: self
-                    .look_at_horizontal_outer
-                    .map_or_else(VrmLookAtRangeMap::default, |m| m.to_range_map()),
+                    .range_map_horizontal_outer
+                    .map_or_else(VrmLookAtRangeMap::default, |r| r.to_range_map()),
                 vertical_down: self
-                    .look_at_vertical_down
-                    .map_or_else(VrmLookAtRangeMap::default, |m| m.to_range_map()),
+                    .range_map_vertical_down
+                    .map_or_else(VrmLookAtRangeMap::default, |r| r.to_range_map()),
                 vertical_up: self
-                    .look_at_vertical_up
-                    .map_or_else(VrmLookAtRangeMap::default, |m| m.to_range_map()),
+                    .range_map_vertical_up
+                    .map_or_else(VrmLookAtRangeMap::default, |r| r.to_range_map()),
             }
-        });
-        Ok((by_node, by_mesh, look_at))
+        }
     }
-}
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct RawVrm0MaterialProperty {
-    name: String,
-    shader: String,
-    float_properties: HashMap<String, f32>,
-    vector_properties: HashMap<String, Vec<f32>>,
-}
-
-fn read_rgb_vector(props: &HashMap<String, Vec<f32>>, key: &str) -> Result<Option<[f32; 3]>> {
-    let Some(vec) = props.get(key) else {
-        return Ok(None);
-    };
-    if vec.len() < 3 {
-        return Ok(None);
+    #[derive(Default)]
+    struct RawVrm0MeshAnnotation {
+        mesh: Option<i64>,
+        node: Option<i64>,
+        first_person_flag: Option<String>,
     }
-    let rgb = [vec[0], vec[1], vec[2]];
-    ensure!(rgb.iter().all(|c| c.is_finite()), "non-finite VRM {key}");
-    Ok(Some(rgb.map(|c| c.max(0.0))))
-}
 
-fn is_legacy_mtoon_shader(shader: &str) -> bool {
-    shader.eq_ignore_ascii_case("VRM/MToon")
-        || shader.eq_ignore_ascii_case("MToon")
-        || shader.ends_with("/MToon")
-        || shader.ends_with("/mtoon")
-}
+    fn parse_legacy_first_person_mode(flag: Option<&str>) -> Result<VrmFirstPersonMode> {
+        let Some(raw) = flag else {
+            return Ok(VrmFirstPersonMode::Auto);
+        };
+        if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+            Ok(VrmFirstPersonMode::Auto)
+        } else if raw.eq_ignore_ascii_case("both") {
+            Ok(VrmFirstPersonMode::Both)
+        } else if raw.eq_ignore_ascii_case("thirdpersononly") {
+            Ok(VrmFirstPersonMode::ThirdPersonOnly)
+        } else if raw.eq_ignore_ascii_case("firstpersononly") {
+            Ok(VrmFirstPersonMode::FirstPersonOnly)
+        } else {
+            bail!("invalid VRM firstPerson mode {raw}");
+        }
+    }
 
-impl RawVrm0MaterialProperty {
-    pub(super) fn into_legacy_material(self) -> Result<VrmLegacyMaterial> {
-        if !is_legacy_mtoon_shader(&self.shader) {
-            return Ok(VrmLegacyMaterial {
-                name: self.name,
-                mtoon: None,
-                gi_equalization: None,
+    pub(in crate::glb) type LegacyFirstPersonParsed = (
+        Vec<VrmFirstPersonAnnotation>,
+        Vec<(usize, VrmFirstPersonMode)>,
+        Option<VrmLookAtConfig>,
+    );
+
+    impl RawVrm0FirstPerson {
+        pub(in crate::glb) fn into_annotations(
+            self,
+            nodes: usize,
+        ) -> Result<LegacyFirstPersonParsed> {
+            let mut by_node = Vec::new();
+            let mut by_mesh = Vec::new();
+            for ann in self.mesh_annotations {
+                let mode = parse_legacy_first_person_mode(ann.first_person_flag.as_deref())?;
+                if let Some(raw_node) = ann.node
+                    && raw_node >= 0
+                {
+                    let node_idx =
+                        usize::try_from(raw_node).context("invalid VRM firstPerson node")?;
+                    ensure!(node_idx < nodes, "invalid VRM firstPerson node");
+                    by_node.push(VrmFirstPersonAnnotation {
+                        node: node_idx,
+                        mode,
+                    });
+                }
+                if let Some(raw_mesh) = ann.mesh
+                    && raw_mesh >= 0
+                {
+                    let mesh_idx =
+                        usize::try_from(raw_mesh).context("invalid VRM firstPerson mesh")?;
+                    by_mesh.push((mesh_idx, mode));
+                }
+            }
+            let has_look_at = self.look_at_type_name.is_some()
+                || self.first_person_bone.is_some()
+                || self.look_at_horizontal_inner.is_some()
+                || self.look_at_horizontal_outer.is_some()
+                || self.look_at_vertical_down.is_some()
+                || self.look_at_vertical_up.is_some();
+            let look_at = has_look_at.then(|| {
+                let kind = match self.look_at_type_name.as_deref() {
+                    Some(s) if s.eq_ignore_ascii_case("blendshape") => "expression".to_owned(),
+                    Some(s) if !s.is_empty() => s.to_ascii_lowercase(),
+                    _ => "bone".to_owned(),
+                };
+                let first_person_bone = self
+                    .first_person_bone
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n < nodes);
+                let offset_from_head = self
+                    .first_person_bone_offset
+                    .map(Vec3Json::to_array)
+                    .filter(|v| v.iter().all(|c| c.is_finite()))
+                    .unwrap_or([0.0; 3]);
+                VrmLookAtConfig {
+                    kind,
+                    offset_from_head,
+                    first_person_bone,
+                    horizontal_inner: self
+                        .look_at_horizontal_inner
+                        .map_or_else(VrmLookAtRangeMap::default, |m| m.to_range_map()),
+                    horizontal_outer: self
+                        .look_at_horizontal_outer
+                        .map_or_else(VrmLookAtRangeMap::default, |m| m.to_range_map()),
+                    vertical_down: self
+                        .look_at_vertical_down
+                        .map_or_else(VrmLookAtRangeMap::default, |m| m.to_range_map()),
+                    vertical_up: self
+                        .look_at_vertical_up
+                        .map_or_else(VrmLookAtRangeMap::default, |m| m.to_range_map()),
+                }
             });
+            Ok((by_node, by_mesh, look_at))
         }
+    }
 
-        let mut params = MToonParams::default();
-        if let Some(shade_color) = read_rgb_vector(&self.vector_properties, "_ShadeColor")? {
-            params.shade_color = shade_color;
-        }
-        if let Some(&shift) = self.float_properties.get("_ShadeShift") {
-            ensure!(shift.is_finite(), "non-finite VRM _ShadeShift");
-            params.shading_shift = shift.clamp(-1.0, 1.0);
-        }
-        if let Some(&toony) = self.float_properties.get("_ShadeToony") {
-            ensure!(toony.is_finite(), "non-finite VRM _ShadeToony");
-            params.shading_toony = toony.clamp(0.0, 1.0);
-        }
-        if let Some(rim_color) = read_rgb_vector(&self.vector_properties, "_RimColor")? {
-            params.rim_color = rim_color;
-        }
-        if let Some(&fresnel) = self.float_properties.get("_RimFresnelPower") {
-            ensure!(fresnel.is_finite(), "non-finite VRM _RimFresnelPower");
-            params.rim_fresnel_power = fresnel.max(0.0);
-        }
-        if let Some(&lift) = self.float_properties.get("_RimLift") {
-            ensure!(lift.is_finite(), "non-finite VRM _RimLift");
-            params.rim_lift = lift;
-        }
-        let outline_mode = self.float_properties.get("_OutlineWidthMode").copied();
-        if let Some(mode) = outline_mode
-            && mode.is_finite()
-            && mode < 0.5
-        {
-            params.outline_width = 0.0;
-        } else if let Some(&width) = self.float_properties.get("_OutlineWidth") {
-            ensure!(width.is_finite(), "non-finite VRM _OutlineWidth");
-            let scaled = if outline_mode.is_some_and(|mode| (mode - 1.0).abs() < 0.5) {
-                width * 0.01
-            } else {
-                width
-            };
-            params.outline_width = scaled.max(0.0);
-        }
-        if let Some(outline_color) = read_rgb_vector(&self.vector_properties, "_OutlineColor")? {
-            params.outline_color = outline_color;
-        }
+    #[derive(Default)]
+    pub(in crate::glb) struct RawVrm0MaterialProperty {
+        name: String,
+        shader: String,
+        float_properties: Vec<(String, f32)>,
+        vector_properties: Vec<(String, Vec<f32>)>,
+        texture_properties: Vec<(String, i64)>,
+    }
 
-        let gi_equalization =
-            if let Some(&indirect) = self.float_properties.get("_IndirectLightIntensity") {
+    impl RawVrm0MaterialProperty {
+        pub(in crate::glb) fn from_json(v: &JsonVal) -> Result<Self> {
+            let _ = v.req_obj("VRM.materialProperty")?;
+            let mut float_properties = Vec::new();
+            if let Some(fp) = v.get("floatProperties").and_then(JsonVal::as_obj) {
+                for (k, val) in fp {
+                    if let Some(f) = val.as_f32() {
+                        float_properties.push((k.clone(), f));
+                    }
+                }
+            }
+            let mut vector_properties = Vec::new();
+            if let Some(vp) = v.get("vectorProperties").and_then(JsonVal::as_obj) {
+                for (k, val) in vp {
+                    if let Some(arr) = val.as_arr() {
+                        vector_properties
+                            .push((k.clone(), arr.iter().filter_map(JsonVal::as_f32).collect()));
+                    }
+                }
+            }
+            let mut texture_properties = Vec::new();
+            if let Some(tp) = v.get("textureProperties").and_then(JsonVal::as_obj) {
+                for (k, val) in tp {
+                    if let Some(i) = val.as_i64() {
+                        texture_properties.push((k.clone(), i));
+                    }
+                }
+            }
+            Ok(Self {
+                name: v
+                    .get("name")
+                    .and_then(JsonVal::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                shader: v
+                    .get("shader")
+                    .and_then(JsonVal::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                float_properties,
+                vector_properties,
+                texture_properties,
+            })
+        }
+    }
+
+    fn prop_get<'a, T>(props: &'a [(String, T)], key: &str) -> Option<&'a T> {
+        props.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    fn read_rgb_vector(props: &[(String, Vec<f32>)], key: &str) -> Result<Option<[f32; 3]>> {
+        let Some(vec) = prop_get(props, key) else {
+            return Ok(None);
+        };
+        if vec.len() < 3 {
+            return Ok(None);
+        }
+        let rgb = [vec[0], vec[1], vec[2]];
+        ensure!(rgb.iter().all(|c| c.is_finite()), "non-finite VRM {key}");
+        Ok(Some(rgb.map(|c| c.max(0.0))))
+    }
+
+    fn is_legacy_mtoon_shader(shader: &str) -> bool {
+        shader.eq_ignore_ascii_case("VRM/MToon")
+            || shader.eq_ignore_ascii_case("MToon")
+            || shader.ends_with("/MToon")
+            || shader.ends_with("/mtoon")
+    }
+
+    impl RawVrm0MaterialProperty {
+        pub(in crate::glb) fn into_legacy_material(self) -> Result<VrmLegacyMaterial> {
+            if !is_legacy_mtoon_shader(&self.shader) {
+                return Ok(VrmLegacyMaterial {
+                    name: self.name,
+                    mtoon: None,
+                    gi_equalization: None,
+                    shade_texture_index: None,
+                    matcap_texture_index: None,
+                });
+            }
+
+            let mut params = MToonParams::default();
+            if let Some(shade_color) = read_rgb_vector(&self.vector_properties, "_ShadeColor")? {
+                params.shade_color = shade_color;
+            }
+            if let Some(&shift) = prop_get(&self.float_properties, "_ShadeShift") {
+                ensure!(shift.is_finite(), "non-finite VRM _ShadeShift");
+                params.shading_shift = shift.clamp(-1.0, 1.0);
+            }
+            if let Some(&toony) = prop_get(&self.float_properties, "_ShadeToony") {
+                ensure!(toony.is_finite(), "non-finite VRM _ShadeToony");
+                params.shading_toony = toony.clamp(0.0, 1.0);
+            }
+            if let Some(rim_color) = read_rgb_vector(&self.vector_properties, "_RimColor")? {
+                params.rim_color = rim_color;
+            }
+            if let Some(&fresnel) = prop_get(&self.float_properties, "_RimFresnelPower") {
+                ensure!(fresnel.is_finite(), "non-finite VRM _RimFresnelPower");
+                params.rim_fresnel_power = fresnel.max(0.0);
+            }
+            if let Some(&lift) = prop_get(&self.float_properties, "_RimLift") {
+                ensure!(lift.is_finite(), "non-finite VRM _RimLift");
+                params.rim_lift = lift;
+            }
+            let outline_mode = prop_get(&self.float_properties, "_OutlineWidthMode").copied();
+            if let Some(mode) = outline_mode
+                && mode.is_finite()
+                && mode < 0.5
+            {
+                params.outline_width = 0.0;
+            } else if let Some(&width) = prop_get(&self.float_properties, "_OutlineWidth") {
+                ensure!(width.is_finite(), "non-finite VRM _OutlineWidth");
+                let scaled = if outline_mode.is_some_and(|mode| (mode - 1.0).abs() < 0.5) {
+                    width * 0.01
+                } else {
+                    width
+                };
+                params.outline_width = scaled.max(0.0);
+            }
+            if let Some(outline_color) = read_rgb_vector(&self.vector_properties, "_OutlineColor")?
+            {
+                params.outline_color = outline_color;
+            }
+            if let Some(&mix_val) = prop_get(&self.float_properties, "_OutlineLightingMix") {
+                ensure!(mix_val.is_finite(), "non-finite VRM _OutlineLightingMix");
+                params.outline_lighting_mix = mix_val.clamp(0.0, 1.0);
+            }
+            let shade_texture_index = prop_get(&self.texture_properties, "_ShadeTexture")
+                .and_then(|&idx| usize::try_from(idx).ok());
+            let matcap_texture_index = prop_get(&self.texture_properties, "_SphereAdd")
+                .and_then(|&idx| usize::try_from(idx).ok());
+
+            let gi_equalization = if let Some(&indirect) =
+                prop_get(&self.float_properties, "_IndirectLightIntensity")
+            {
                 ensure!(
                     indirect.is_finite(),
                     "non-finite VRM _IndirectLightIntensity"
@@ -1896,13 +2533,23 @@ impl RawVrm0MaterialProperty {
                 None
             };
 
-        Ok(VrmLegacyMaterial {
-            name: self.name,
-            mtoon: Some(params),
-            gi_equalization,
-        })
+            Ok(VrmLegacyMaterial {
+                name: self.name,
+                mtoon: Some(params),
+                gi_equalization,
+                shade_texture_index,
+                matcap_texture_index,
+            })
+        }
     }
-}
+} // mod parse_raw
+
+#[cfg(feature = "glb-parse")]
+pub(super) use parse_raw::{
+    RawVrm0BlendShapeMaster, RawVrm0FirstPerson, RawVrm0MaterialProperty,
+    RawVrm0SecondaryAnimation, RawVrm1Expressions, RawVrm1FirstPerson, RawVrm1LookAt,
+    RawVrm1SpringBone, expand_legacy_spring_chains,
+};
 
 #[cfg(test)]
 mod tests {
@@ -2777,5 +3424,186 @@ mod tests {
         assert_eq!(look_at.kind, "expression");
         assert!((look_at.offset_from_head[2] - 0.02).abs() < 1e-6);
         assert!((look_at.vertical_up.output_scale - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn vrm_runtime_expressions_overrides_look_at_trs_and_auto_head_split() {
+        // Skinned 2-triangle mesh: tri 0 bound to hips (node 0), tri 1 bound to head (node 1).
+        let (mut doc, mut bin) = triangle();
+        // Rebuild positions (6 verts), normals (6 verts), indices (6 u16), joints (6 u16x4),
+        // weights (6 f32x4), morph delta (6 vec3), inverseBindMatrices (2 mat4).
+        bin.clear();
+        let pos: [[f32; 3]; 6] = [
+            [-0.5, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [0.0, 0.5, 0.0],
+            [-0.2, 1.4, 0.0],
+            [0.2, 1.4, 0.0],
+            [0.0, 1.7, 0.0],
+        ];
+        let pos_off = bin.len();
+        for p in &pos {
+            for f in p {
+                bin.extend(f.to_le_bytes());
+            }
+        }
+        let nrm_off = bin.len();
+        for _ in 0..6 {
+            for f in [0.0_f32, 0.0, 1.0] {
+                bin.extend(f.to_le_bytes());
+            }
+        }
+        let idx_off = bin.len();
+        for i in 0_u16..6 {
+            bin.extend(i.to_le_bytes());
+        }
+        let jnt_off = bin.len();
+        for v in 0..6 {
+            let j = u16::from(v >= 3);
+            for x in [j, 0, 0, 0] {
+                bin.extend(x.to_le_bytes());
+            }
+        }
+        let wgt_off = bin.len();
+        for _ in 0..6 {
+            for f in [1.0_f32, 0.0, 0.0, 0.0] {
+                bin.extend(f.to_le_bytes());
+            }
+        }
+        let dlt_off = bin.len();
+        for _ in 0..6 {
+            for f in [0.0_f32, 0.05, 0.0] {
+                bin.extend(f.to_le_bytes());
+            }
+        }
+        let ibm_off = bin.len();
+        for _ in 0..2 {
+            for f in glam::Mat4::IDENTITY.to_cols_array() {
+                bin.extend(f.to_le_bytes());
+            }
+        }
+        doc["bufferViews"] = json!([
+            {"buffer": 0, "byteOffset": pos_off, "byteLength": 72},
+            {"buffer": 0, "byteOffset": nrm_off, "byteLength": 72},
+            {"buffer": 0, "byteOffset": idx_off, "byteLength": 12},
+            {"buffer": 0, "byteOffset": jnt_off, "byteLength": 48},
+            {"buffer": 0, "byteOffset": wgt_off, "byteLength": 96},
+            {"buffer": 0, "byteOffset": dlt_off, "byteLength": 72},
+            {"buffer": 0, "byteOffset": ibm_off, "byteLength": 128}
+        ]);
+        doc["accessors"] = json!([
+            {"bufferView": 0, "componentType": 5126, "count": 6, "type": "VEC3", "min": [-0.5, 0.0, 0.0], "max": [0.5, 1.7, 0.0]},
+            {"bufferView": 1, "componentType": 5126, "count": 6, "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"},
+            {"bufferView": 3, "componentType": 5123, "count": 6, "type": "VEC4"},
+            {"bufferView": 4, "componentType": 5126, "count": 6, "type": "VEC4"},
+            {"bufferView": 5, "componentType": 5126, "count": 6, "type": "VEC3"},
+            {"bufferView": 6, "componentType": 5126, "count": 2, "type": "MAT4"}
+        ]);
+        doc["materials"] = json!([{"name": "face", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}}]);
+        doc["meshes"] = json!([{
+            "primitives": [{
+                "attributes": {"POSITION": 0, "NORMAL": 1, "JOINTS_0": 3, "WEIGHTS_0": 4},
+                "indices": 2,
+                "material": 0,
+                "targets": [{"POSITION": 5}, {"POSITION": 5}]
+            }]
+        }]);
+        doc["skins"] = json!([{"inverseBindMatrices": 6, "joints": [0, 1]}]);
+        doc["nodes"] = json!([
+            {"name": "hips", "translation": [0.0, 0.9, 0.0], "children": [1]},
+            {"name": "head", "translation": [0.0, 0.5, 0.0], "children": [2]},
+            {"name": "leftEye", "translation": [-0.03, 0.05, 0.05]},
+            {"name": "body_mesh", "mesh": 0, "skin": 0}
+        ]);
+        doc["scenes"] = json!([{"nodes": [0, 3]}]);
+        doc["extensions"] = json!({
+            "VRMC_vrm": {
+                "specVersion": "1.0",
+                "humanoid": {
+                    "humanBones": {
+                        "hips": {"node": 0},
+                        "head": {"node": 1},
+                        "leftEye": {"node": 2}
+                    }
+                },
+                "firstPerson": {
+                    "meshAnnotations": [{"node": 3, "type": "auto"}]
+                },
+                "expressions": {
+                    "preset": {
+                        "happy": {
+                            "overrideBlink": "block",
+                            "morphTargetBinds": [{"node": 3, "index": 0, "weight": 0.8}],
+                            "materialColorBinds": [{"material": 0, "type": "color", "targetValue": [1.0, 0.5, 0.5, 1.0]}]
+                        },
+                        "blink": {
+                            "morphTargetBinds": [{"node": 3, "index": 1, "weight": 1.0}]
+                        }
+                    }
+                },
+                "lookAt": {
+                    "type": "bone",
+                    "rangeMapHorizontalInner": {"inputMaxValue": 90.0, "outputScale": 10.0},
+                    "rangeMapHorizontalOuter": {"inputMaxValue": 90.0, "outputScale": 10.0},
+                    "rangeMapVerticalDown": {"inputMaxValue": 90.0, "outputScale": 10.0},
+                    "rangeMapVerticalUp": {"inputMaxValue": 90.0, "outputScale": 10.0}
+                }
+            }
+        });
+        let bytes = pack(doc, bin);
+        let (mut scene, mut rig) = rigged_glb(&bytes).unwrap();
+        // Auto first-person partitions indices in-place [body..., head...] with zero extra draws
+        // or duplicated vertex buffers!
+        assert_eq!(scene.instances.len(), 1);
+        assert_eq!(rig.first_person_head_ranges(), &[(0, 3)]);
+        assert_eq!(scene.geometries[0].indices, vec![0, 1, 2, 3, 4, 5]);
+        assert!(scene.morph_targets_for(0).is_some());
+
+        // Expression evaluator: happy blocks blink and emits material 0 base_color override.
+        rig.set_expression_weight("happy", 1.0);
+        rig.set_expression_weight("blink", 1.0);
+        let (geom_weights, mat_binds) = rig.evaluate_expressions();
+        assert_eq!(geom_weights.len(), 1);
+        let w0 = &geom_weights[&0];
+        assert!((w0[0] - 0.8).abs() < 1e-5);
+        assert!(
+            w0.get(1).copied().unwrap_or(0.0).abs() < 1e-5,
+            "overrideBlink=block must suppress blink weight"
+        );
+        assert!(!mat_binds.is_empty());
+        assert!((mat_binds[0].3[1] - 0.5).abs() < 1e-5);
+
+        // LookAt bone mode rotates leftEye bone.
+        let eye_before = rig.current_rotations()[8..12].to_vec();
+        rig.apply_look_at_angles(45.0, 20.0);
+        let eye_after = rig.current_rotations()[8..12].to_vec();
+        assert_ne!(
+            eye_before, eye_after,
+            "LookAt bone mode must rotate eye bone"
+        );
+
+        // Per-bone TRS translation & scale affect world matrix.
+        rig.set_bone_trs(0, Some([0.0, 1.5, 0.0]), None, Some([2.0, 2.0, 2.0]))
+            .unwrap();
+        let rots = rig.current_rotations().to_vec();
+        rig.pose(&mut scene, &rots).unwrap();
+        let worlds = rig.node_worlds();
+        assert!((worlds[0].w_axis.y - 1.5).abs() < 1e-5);
+        assert!((worlds[0].x_axis.length() - 2.0).abs() < 1e-5);
+
+        // Normalized humanoid pose + hips delta scales by hips height.
+        rig.set_normalized_humanoid_pose(
+            &["head"],
+            &[glam::Quat::from_rotation_y(0.5)],
+            Some(glam::Vec3::new(0.0, 0.2, 0.0)),
+            0.9,
+        )
+        .unwrap();
+        let rots2 = rig.current_rotations().to_vec();
+        rig.pose(&mut scene, &rots2).unwrap();
+        let worlds2 = rig.node_worlds();
+        assert!((worlds2[0].w_axis.y - 1.1).abs() < 1e-4);
     }
 }

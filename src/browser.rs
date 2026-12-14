@@ -326,15 +326,19 @@ pub fn add_glb_async(
                         })
                         .collect();
                     let parsed = if rigged {
-                        crate::glb::rigged_glb_with_images_mapped(&raw, placeholders)
-                            .map(|(scene, rig, sources)| ParsedGlbStash {
-                                scene,
-                                rig: Some(rig),
-                                sources,
-                            })
-                            .map_err(error)?
+                        crate::glb::rigged_glb_with_predecoded_mapped(
+                            &raw,
+                            Vec::new(),
+                            placeholders,
+                        )
+                        .map(|(scene, rig, sources)| ParsedGlbStash {
+                            scene,
+                            rig: Some(rig),
+                            sources,
+                        })
+                        .map_err(error)?
                     } else {
-                        crate::glb::from_glb_with_images_mapped(&raw, placeholders)
+                        crate::glb::from_glb_with_predecoded_mapped(&raw, Vec::new(), placeholders)
                             .map(|(scene, sources)| ParsedGlbStash {
                                 scene,
                                 rig: None,
@@ -443,6 +447,7 @@ struct StreamTextureSampler {
     wrap_v: Option<SamplerWrap>,
     filter: Option<SamplerFilter>,
     is_hdr_rgbm: Option<bool>,
+    mipmaps: Option<bool>,
 }
 
 struct ParticleSlot {
@@ -506,6 +511,7 @@ struct MeshOpRequest {
 fn render_graph_touches_screen(cmd: &RenderGraphCommand) -> bool {
     match cmd {
         RenderGraphCommand::CreateTarget(_)
+        | RenderGraphCommand::ResizeTarget { .. }
         | RenderGraphCommand::DestroyTarget { .. }
         | RenderGraphCommand::GenerateMipmap { .. }
         | RenderGraphCommand::DefineGraph { .. } => false,
@@ -1709,8 +1715,14 @@ impl Viewer {
         sampler_json: Option<String>,
     ) -> Result<u32, JsValue> {
         let sampler = match sampler_json.as_deref() {
-            Some(s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(error)?,
-            _ => TextureSampler::default(),
+            Some(s) if !s.trim().is_empty() => {
+                let mut parsed: TextureSampler = serde_json::from_str(s).map_err(error)?;
+                if !s.contains("\"mipmaps\"") && !parsed.is_hdr_rgbm {
+                    parsed.mipmaps = true;
+                }
+                parsed
+            }
+            _ => TextureSampler::linear_mipmapped(),
         };
         let tex = Texture {
             width,
@@ -2765,7 +2777,11 @@ fn invisible_bounds_holder_scene(
 }
 
 fn apply_stream_samplers(layout: &str, scene: &mut Scene) -> anyhow::Result<()> {
-    if !layout.contains("wrap_") && !layout.contains("filter") && !layout.contains("is_hdr_rgbm") {
+    if !layout.contains("wrap_")
+        && !layout.contains("filter")
+        && !layout.contains("is_hdr_rgbm")
+        && !layout.contains("mipmaps")
+    {
         return Ok(());
     }
     let parsed: StreamSamplers = serde_json::from_str(layout)?;
@@ -2774,6 +2790,7 @@ fn apply_stream_samplers(layout: &str, scene: &mut Scene) -> anyhow::Result<()> 
             && item.wrap_v.is_none()
             && item.filter.is_none()
             && item.is_hdr_rgbm.is_none()
+            && item.mipmaps.is_none()
         {
             continue;
         }
@@ -2782,6 +2799,7 @@ fn apply_stream_samplers(layout: &str, scene: &mut Scene) -> anyhow::Result<()> 
             wrap_v: item.wrap_v.unwrap_or_default(),
             filter: item.filter.unwrap_or_default(),
             is_hdr_rgbm: item.is_hdr_rgbm.unwrap_or(false),
+            mipmaps: item.mipmaps.unwrap_or(false),
         };
         scene.set_texture_sampler(idx, sampler)?;
     }

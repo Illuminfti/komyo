@@ -20,10 +20,16 @@ use glam::{Mat4, Quat, Vec3, Vec4};
 use std::ops::Range;
 
 // wasm-bindgen validates numeric enum discriminants by exact JS number equality.
-#[cfg_attr(target_arch = "wasm32", allow(clippy::float_cmp))]
+#[cfg_attr(
+    all(target_arch = "wasm32", feature = "full"),
+    allow(clippy::float_cmp)
+)]
 mod interpolation {
     /// Both modes take the shortest arc, including between opposite signs of a rotation.
-    #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+    #[cfg_attr(
+        all(target_arch = "wasm32", feature = "full"),
+        wasm_bindgen::prelude::wasm_bindgen
+    )]
     #[derive(Clone, Copy, Debug)]
     pub enum RotationInterpolation {
         /// Normalize a linear blend. Angular velocity varies within the interval.
@@ -97,44 +103,44 @@ impl FullPose {
 }
 
 #[derive(Clone, Debug)]
-struct ChannelTrack {
-    times: Range<usize>,
-    values: Range<usize>,
-    interpolation: ClipInterpolation,
+pub(crate) struct ChannelTrack {
+    pub(crate) times: Range<usize>,
+    pub(crate) values: Range<usize>,
+    pub(crate) interpolation: ClipInterpolation,
 }
 
 #[derive(Clone, Debug)]
-struct WeightsTrack {
-    times: Range<usize>,
-    values: Range<usize>,
-    target_count: usize,
-    interpolation: ClipInterpolation,
+pub(crate) struct WeightsTrack {
+    pub(crate) times: Range<usize>,
+    pub(crate) values: Range<usize>,
+    pub(crate) target_count: usize,
+    pub(crate) interpolation: ClipInterpolation,
 }
 
 #[derive(Clone, Debug)]
-struct FullNode {
-    rest_translation: Vec3,
-    rest_rotation: Quat,
-    rest_scale: Vec3,
-    weight_range: Range<usize>,
-    translation: Option<ChannelTrack>,
-    rotation: Option<ChannelTrack>,
-    scale: Option<ChannelTrack>,
-    weights: Option<WeightsTrack>,
+pub(crate) struct FullNode {
+    pub(crate) rest_translation: Vec3,
+    pub(crate) rest_rotation: Quat,
+    pub(crate) rest_scale: Vec3,
+    pub(crate) weight_range: Range<usize>,
+    pub(crate) translation: Option<ChannelTrack>,
+    pub(crate) rotation: Option<ChannelTrack>,
+    pub(crate) scale: Option<ChannelTrack>,
+    pub(crate) weights: Option<WeightsTrack>,
 }
 
 /// Full `glTF` 2.0 TRS and morph-weight animation clip supporting `Step`,
 /// `Linear`, and `CubicSpline` interpolation with zero-allocation sampling.
 #[derive(Clone, Debug)]
 pub struct FullClip {
-    duration: f32,
-    looping: bool,
-    nodes: Vec<FullNode>,
-    rest_weights: Vec<f32>,
-    times: Vec<f32>,
-    vec3_values: Vec<Vec3>,
-    vec4_values: Vec<Vec4>,
-    weight_values: Vec<f32>,
+    pub(crate) duration: f32,
+    pub(crate) looping: bool,
+    pub(crate) nodes: Vec<FullNode>,
+    pub(crate) rest_weights: Vec<f32>,
+    pub(crate) times: Vec<f32>,
+    pub(crate) vec3_values: Vec<Vec3>,
+    pub(crate) vec4_values: Vec<Vec4>,
+    pub(crate) weight_values: Vec<f32>,
 }
 
 #[inline]
@@ -1110,7 +1116,7 @@ impl RotationClip {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "full"))]
 mod browser {
     #[cfg(feature = "extras")]
     use super::RotationInterpolation;

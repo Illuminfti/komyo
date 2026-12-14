@@ -814,3 +814,94 @@ test('supports CubeTexture env/bg, HDR Float/HalfFloat/Red DataTextures, bumpMap
   assert.equal(drawRangeUpdates.length, 1);
   assert.deepEqual(drawRangeUpdates[0], { id: 0, start: 0, count: 3 });
 });
+
+test('pkg-core adapter enables physical PBR, single-draw instanceColor, onBeforeCompile capture and zero-JSON bridges', () => {
+  const rawShaders = [];
+  const rawUniformUpdates = [];
+  const customAttrsEx = [];
+  const rangeVisCalls = [];
+  const geomMorphCalls = [];
+  const target = {
+    upload(json, vertices, indices, rgba, matrices) {
+      this.scene = JSON.parse(json);
+      this.matrices = matrices;
+    },
+    setTransforms() {},
+    setMaterialState() {},
+    setRawShader(slot, json) { rawShaders.push({ slot, desc: JSON.parse(json) }); },
+    setRawShaderUniforms(slot, json) { rawUniformUpdates.push({ slot, uniforms: JSON.parse(json) }); },
+    setGeometryCustomAttr() {},
+    setGeometryCustomAttrEx(geomId, slot, name, data, divisor) {
+      customAttrsEx.push({ geomId, slot, name, len: data.length, divisor });
+    },
+    setInstanceRangeVisible(start, activeCount, cap) {
+      rangeVisCalls.push({ start, activeCount, cap });
+    },
+    setMorphTargets() {},
+    setGeometryMorphWeights(geomId, weights) {
+      geomMorphCalls.push({ geomId, w0: weights[0] });
+    },
+  };
+
+  const scene = new T.Scene();
+
+  // 1) Physical PBR material on pkg-core (no setMaterialPhysical method, only setMaterialState)
+  const physMat = new T.MeshPhysicalMaterial({ color: 0xffffff, clearcoat: 0.9, sheen: 0.5, transmission: 0.4 });
+  const mPhys = new T.Mesh(new T.BoxGeometry(1, 1, 1), physMat);
+  scene.add(mPhys);
+
+  // 2) InstancedMesh with instanceColor stays 1 single material + divisor=1 aInstanceColor attribute
+  const inst = new T.InstancedMesh(new T.BoxGeometry(1, 1, 1), new T.MeshStandardMaterial({ color: 0xffffff }), 4);
+  for (let i = 0; i < 4; i++) {
+    inst.setMatrixAt(i, new T.Matrix4().makeTranslation(i * 2, 0, 0));
+    inst.setColorAt(i, new T.Color(i * 0.25, 0.5, 1.0 - i * 0.25));
+  }
+  scene.add(inst);
+
+  // 3) Material with real onBeforeCompile hook + live uniform
+  const uRim = { value: 0.75 };
+  const obcMat = new T.MeshStandardMaterial({ color: 0xff88cc });
+  obcMat.onBeforeCompile = (shader) => {
+    shader.uniforms.uRim = uRim;
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nuniform float uRim;')
+      .replace('#include <lights_fragment_end>', '#include <lights_fragment_end>\nlit += vec3(uRim * 0.1);');
+  };
+  const mObc = new T.Mesh(new T.BoxGeometry(1, 1, 1), obcMat);
+  scene.add(mObc);
+
+  // 4) Morphed mesh uses unambiguous setGeometryMorphWeights
+  const gMorph = new T.BoxGeometry(1, 1, 1);
+  gMorph.morphAttributes.position = [gMorph.attributes.position.clone()];
+  const mMorph = new T.Mesh(gMorph, new T.MeshStandardMaterial({ color: 0xffffff }));
+  mMorph.morphTargetInfluences = [0.6];
+  scene.add(mMorph);
+
+  const bridge = importThree(target, scene);
+  assert.ok(!bridge.warnings.some(w => /Extra physical layers|Custom shader hooks/i.test(w)),
+    `unexpected warnings: ${bridge.warnings.join('; ')}`);
+  assert.ok(Math.abs(target.scene.materials[0].clearcoat - 0.9) < 1e-5);
+  assert.ok(Math.abs(target.scene.materials[0].transmission - 0.4) < 1e-5);
+
+  // InstancedMesh used 1 shared material for all 4 instances (4 total materials across 4 meshes, not 7!)
+  assert.equal(target.scene.materials.length, 4);
+  assert.equal(customAttrsEx.length, 1);
+  assert.equal(customAttrsEx[0].name, 'aInstanceColor');
+  assert.equal(customAttrsEx[0].divisor, 1);
+  assert.equal(customAttrsEx[0].len, 16);
+
+  // onBeforeCompile captured into raw shader with base_material='pbr' & live uniform
+  const obcShader = rawShaders.find(r => r.desc.hooks?.fragment_pars?.includes('uRim'));
+  assert.ok(obcShader, 'onBeforeCompile hook should register a synthesized raw shader');
+  assert.equal(obcShader.desc.base_material, 'pbr');
+  assert.ok(obcShader.desc.hooks.fragment_lighting.includes('uRim'));
+
+  // Live zero-JSON updates: InstancedMesh.count + onBeforeCompile uniform + morph weight
+  inst.count = 2;
+  uRim.value = 1.5;
+  mMorph.morphTargetInfluences[0] = 0.25;
+  bridge.sync();
+  assert.deepEqual(rangeVisCalls, [{ start: 1, activeCount: 2, cap: 4 }]);
+  assert.ok(rawUniformUpdates.some(u => u.slot === obcShader.slot && Math.abs(u.uniforms.uRim.value - 1.5) < 1e-5));
+  assert.ok(geomMorphCalls.some(c => Math.abs(c.w0 - 0.25) < 1e-5));
+});

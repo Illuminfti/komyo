@@ -88,7 +88,14 @@ pub(super) enum ProgramKind {
     SkinMorphWboitColor = 72,
     SkinMorphPointShadow = 73,
     Point = 74,
+    MToonOutline = 75,
+    MToonOutlineSkin = 76,
+    MToonOutlineMorph = 77,
+    MToonOutlineSkinMorph = 78,
 }
+
+#[cfg(not(feature = "extras"))]
+include!(concat!(env!("OUT_DIR"), "/core_shaders_min.rs"));
 
 fn inject_after_version(src: &str, prefix: &str) -> String {
     if let Some(rest) = src.strip_prefix("#version 300 es\n") {
@@ -98,8 +105,45 @@ fn inject_after_version(src: &str, prefix: &str) -> String {
         out.push_str(rest);
         out
     } else {
-        format!("{prefix}{src}")
+        let mut out = String::with_capacity(prefix.len() + src.len());
+        out.push_str(prefix);
+        out.push_str(src);
+        out
     }
+}
+
+pub(super) const FS_SPEC_STYLIZED: u8 = 1 << 2;
+pub(super) const FS_SPEC_MTOON: u8 = 1 << 3;
+pub(super) const FS_SPEC_AREA_LIGHTS: u8 = 1 << 4;
+pub(super) const FS_SPEC_TILE_LIGHTS: u8 = 1 << 5;
+pub(super) const FS_SPEC_POINT_SHADOW: u8 = 1 << 6;
+pub(super) const VS_SPEC_SKIN_COFACTOR: u8 = 1 << 7;
+pub(super) const FS_SPEC_ALL: u8 = 0x7F;
+
+pub(super) fn fs_spec_defines(mask: u8) -> String {
+    let mut s = String::with_capacity(192);
+    // Keep normal-map & physical extensions always enabled on PBR FS_MAIN (wavefront-coherent
+    // uniform branches) to avoid 4x shader-compile & PSO-switch explosion per material.
+    s.push_str("#define KOMYO_FS_NORMAL_MAP 1\n#define KOMYO_FS_PHYS_EXT 1\n");
+    if (mask & FS_SPEC_STYLIZED) != 0 {
+        s.push_str("#define KOMYO_FS_STYLIZED 1\n");
+    }
+    if (mask & FS_SPEC_MTOON) != 0 {
+        s.push_str("#define KOMYO_FS_MTOON 1\n");
+        if (mask & FS_SPEC_ALL) != FS_SPEC_ALL {
+            s.push_str("#define KOMYO_FS_MTOON_ONLY 1\n");
+        }
+    }
+    if (mask & FS_SPEC_AREA_LIGHTS) != 0 {
+        s.push_str("#define KOMYO_FS_AREA_LIGHTS 1\n");
+    }
+    if (mask & FS_SPEC_TILE_LIGHTS) != 0 {
+        s.push_str("#define KOMYO_FS_TILE_LIGHTS 1\n");
+    }
+    if (mask & FS_SPEC_POINT_SHADOW) != 0 {
+        s.push_str("#define KOMYO_FS_POINT_SHADOW 1\n");
+    }
+    s
 }
 
 #[cfg(feature = "extras")]
@@ -110,7 +154,8 @@ pub(super) fn build_ksl_material_sources(
 ) -> (String, String) {
     let vs_tpl = if skinned { VS_SKIN_KSL } else { VS_MAIN_KSL };
     let vs = vs_tpl.replace("// __KSL_VERTEX_FN__", &compiled.glsl_vertex_fn);
-    let mut defines = String::from("#define KOMYO_KSL 1\n");
+    let mut defines = fs_spec_defines(FS_SPEC_ALL);
+    defines.push_str("#define KOMYO_KSL 1\n");
     if wboit {
         defines.push_str("#define KOMYO_WBOIT 1\n");
     }
@@ -127,7 +172,56 @@ pub(super) fn build_ksl_post_source(compiled: &CompiledKslPost) -> String {
 }
 
 impl ProgramKind {
-    pub const COUNT: usize = 75;
+    pub const COUNT: usize = 79;
+
+    #[must_use]
+    pub const fn uses_fs_main(self) -> bool {
+        matches!(
+            self,
+            Self::Lit
+                | Self::SkinLit
+                | Self::MegaLit
+                | Self::MorphLit
+                | Self::SkinMorphLit
+                | Self::WboitLit
+                | Self::WboitSkinLit
+                | Self::WboitMorphLit
+                | Self::SkinMorphWboit
+                | Self::MToonOutline
+                | Self::MToonOutlineSkin
+                | Self::MToonOutlineMorph
+                | Self::MToonOutlineSkinMorph
+        )
+    }
+
+    #[must_use]
+    pub const fn uses_skin_normal(self) -> bool {
+        matches!(
+            self,
+            Self::SkinLit
+                | Self::SkinLitSimple
+                | Self::SkinLitSimpleTex
+                | Self::WboitSkinLit
+                | Self::SkinMorphLit
+                | Self::SkinMorphWboit
+                | Self::MToonOutlineSkin
+                | Self::MToonOutlineSkinMorph
+        )
+    }
+
+    pub fn sources_with_spec(self, spec_mask: u8) -> (Cow<'static, str>, Cow<'static, str>) {
+        let (mut vs, mut fs) = self.sources();
+        if self.uses_skin_normal() && (spec_mask & VS_SPEC_SKIN_COFACTOR) != 0 {
+            vs = Cow::Owned(inject_after_version(&vs, "#define KOMYO_SKIN_COFACTOR 1\n"));
+        }
+        if self.uses_fs_main() {
+            let defs = fs_spec_defines(spec_mask & FS_SPEC_ALL);
+            if !defs.is_empty() {
+                fs = Cow::Owned(inject_after_version(&fs, &defs));
+            }
+        }
+        (vs, fs)
+    }
 
     #[must_use]
     #[allow(dead_code)]
@@ -155,6 +249,8 @@ impl ProgramKind {
                 | Self::SkinMorphWboit
                 | Self::SkinMorphWboitColor
                 | Self::SkinMorphPointShadow
+                | Self::MToonOutlineSkin
+                | Self::MToonOutlineSkinMorph
         )
     }
 
@@ -177,9 +273,12 @@ impl ProgramKind {
                 | Self::SkinMorphWboit
                 | Self::SkinMorphWboitColor
                 | Self::SkinMorphPointShadow
+                | Self::MToonOutlineMorph
+                | Self::MToonOutlineSkinMorph
         )
     }
 
+    #[cfg(feature = "extras")]
     #[allow(clippy::too_many_lines)]
     pub fn sources(self) -> (Cow<'static, str>, Cow<'static, str>) {
         match self {
@@ -392,12 +491,219 @@ impl ProgramKind {
                 Cow::Borrowed(VS_SKIN_MORPH_POINT_SHADOW),
                 Cow::Borrowed(FS_POINT_SHADOW),
             ),
+            Self::MToonOutline => (
+                Cow::Owned(inject_after_version(
+                    VS_MAIN,
+                    "#define KOMYO_MTOON_OUTLINE 1\n",
+                )),
+                Cow::Owned(inject_after_version(
+                    FS_MAIN,
+                    "#define KOMYO_MTOON_OUTLINE 1\n",
+                )),
+            ),
+            Self::MToonOutlineSkin => (
+                Cow::Owned(inject_after_version(
+                    VS_SKIN,
+                    "#define KOMYO_MTOON_OUTLINE 1\n",
+                )),
+                Cow::Owned(inject_after_version(
+                    FS_MAIN,
+                    "#define KOMYO_MTOON_OUTLINE 1\n",
+                )),
+            ),
+            Self::MToonOutlineMorph => (
+                Cow::Owned(inject_after_version(
+                    VS_MORPH_LIT,
+                    "#define KOMYO_MTOON_OUTLINE 1\n",
+                )),
+                Cow::Owned(inject_after_version(
+                    FS_MAIN,
+                    "#define KOMYO_MTOON_OUTLINE 1\n",
+                )),
+            ),
+            Self::MToonOutlineSkinMorph => (
+                Cow::Owned(inject_after_version(
+                    VS_SKIN_MORPH,
+                    "#define KOMYO_MTOON_OUTLINE 1\n",
+                )),
+                Cow::Owned(inject_after_version(
+                    FS_MAIN,
+                    "#define KOMYO_MTOON_OUTLINE 1\n",
+                )),
+            ),
         }
+    }
+
+    #[cfg(not(feature = "extras"))]
+    pub fn sources(self) -> (Cow<'static, str>, Cow<'static, str>) {
+        // Bit flags: 1=LIT 2=COLOR 4=SHADOW 8=SHADOW_ALPHA 16=POINT_SHADOW 32=SKIN 64=MORPH 128=OUTLINE
+        let (flags, fs): (u8, &'static str) = match self {
+            Self::Line => return (Cow::Borrowed(VS_LINE), Cow::Borrowed(FS_LINE)),
+            Self::Sprite => return (Cow::Borrowed(VS_SPRITE), Cow::Borrowed(FS_SPRITE)),
+            Self::Point => return (Cow::Borrowed(VS_POINT), Cow::Borrowed(FS_POINT)),
+            Self::Color => (2, FS_COLOR),
+            Self::SkinColor => (2 | 32, FS_COLOR),
+            Self::MorphColor => (2 | 64, FS_COLOR),
+            Self::SkinMorphColor => (2 | 32 | 64, FS_COLOR),
+            Self::Lit => (1, FS_MAIN),
+            Self::SkinLit => (1 | 32, FS_MAIN),
+            Self::MorphLit => (1 | 64, FS_MAIN),
+            Self::SkinMorphLit => (1 | 32 | 64, FS_MAIN),
+            Self::ShadowOpaque => (4, FS_SHADOW_OPAQUE),
+            Self::SkinShadowOpaque => (4 | 32, FS_SHADOW_OPAQUE),
+            Self::MorphShadowOpaque => (4 | 64, FS_SHADOW_OPAQUE),
+            Self::SkinMorphShadowOpaque => (4 | 32 | 64, FS_SHADOW_OPAQUE),
+            Self::ShadowAlpha => (4 | 8, FS_SHADOW_ALPHA),
+            Self::SkinShadowAlpha => (4 | 8 | 32, FS_SHADOW_ALPHA),
+            Self::MorphShadowAlpha => (4 | 8 | 64, FS_SHADOW_ALPHA),
+            Self::SkinMorphShadowAlpha => (4 | 8 | 32 | 64, FS_SHADOW_ALPHA),
+            Self::MToonOutline => (1 | 128, FS_MAIN),
+            Self::MToonOutlineSkin => (1 | 32 | 128, FS_MAIN),
+            Self::MToonOutlineMorph => (1 | 64 | 128, FS_MAIN),
+            Self::MToonOutlineSkinMorph => (1 | 32 | 64 | 128, FS_MAIN),
+            _ => return (Cow::Borrowed(VS_FINISH), Cow::Borrowed(FS_FINISH)),
+        };
+        #[allow(clippy::items_after_statements)]
+        const DEFS: [(u8, &str); 8] = [
+            (1, "#define KOMYO_LIT 1\n"),
+            (2, "#define KOMYO_COLOR 1\n"),
+            (4, "#define KOMYO_SHADOW 1\n"),
+            (8, "#define KOMYO_SHADOW_ALPHA 1\n"),
+            (16, "#define KOMYO_POINT_SHADOW 1\n"),
+            (32, "#define KOMYO_SKIN 1\n"),
+            (64, "#define KOMYO_MORPH 1\n"),
+            (128, "#define KOMYO_MTOON_OUTLINE 1\n"),
+        ];
+        let mut d = String::with_capacity(96);
+        for (bit, def) in DEFS {
+            if (flags & bit) != 0 {
+                d.push_str(def);
+            }
+        }
+        let vs = Cow::Owned(inject_after_version(VS_CORE_UBER, &d));
+        let fs_out = if (flags & 128) != 0 {
+            Cow::Owned(inject_after_version(fs, "#define KOMYO_MTOON_OUTLINE 1\n"))
+        } else {
+            Cow::Borrowed(fs)
+        };
+        (vs, fs_out)
     }
 }
 
+// Source template minified at build time into `core_shaders_min.rs` for `not(feature = "extras")`.
+#[cfg(any())]
+const VS_CORE_UBER: &str = r"#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform FrameBlock{mat4 u_vp;mat4 u_light_vp;vec4 u_eye;vec4 u_sun;vec4 u_options;};
+#ifdef KOMYO_SKIN
+layout(std140) uniform JointBlock{vec4 u_joints[768];};
+#endif
+#if defined(KOMYO_MTOON_OUTLINE) || defined(KOMYO_SHADOW_ALPHA)
+layout(std140) uniform MaterialBlock{vec4 u_base;vec4 u_emission;vec4 u_options_m;vec4 u_flags;vec4 u_uv_rows[8];vec4 u_phys0;vec4 u_phys1;vec4 u_phys2;vec4 u_occ_uv[2];vec4 u_phys3;vec4 u_phys4;vec4 u_phys5;vec4 u_stylized;vec4 u_custom_p0;vec4 u_custom_p1;};
+#endif
+#ifdef KOMYO_POINT_SHADOW
+layout(std140) uniform LightsBlock{vec4 u_light_meta;vec4 u_ambient_sky;vec4 u_ambient_gnd;vec4 u_fog_color;vec4 u_fog_params;vec4 u_sky_color;vec4 u_sun_dir;vec4 u_post_params;vec4 u_post_extra;vec4 u_ssao_dof;vec4 u_grade_dof;vec4 u_hdr_env_params;vec4 u_clip_planes[4];vec4 u_clip_shadow;vec4 u_point_shadow_pos;vec4 u_point_shadow_cfg;vec4 u_csm_splits;mat4 u_csm_vp[3];vec4 u_sh9[9];};
+uniform float u_hemi_sign;
+#endif
+#ifdef KOMYO_MORPH
+uniform highp sampler2D u_morph_tex;
+uniform vec4 u_morph_pairs[16];
+uniform ivec4 u_morph_info;
+#endif
+layout(location=0) in vec3 a_pos;
+#ifdef KOMYO_LIT
+layout(location=1) in vec3 a_normal;
+layout(location=8) in vec4 a_nx;
+layout(location=9) in vec4 a_ny;
+layout(location=10) in vec4 a_nz;
+#endif
+#if defined(KOMYO_LIT) || defined(KOMYO_COLOR) || defined(KOMYO_SHADOW_ALPHA)
+layout(location=2) in vec2 a_uv;
+layout(location=3) in vec4 a_color;
+#endif
+layout(location=4) in vec4 a_m0;
+layout(location=5) in vec4 a_m1;
+layout(location=6) in vec4 a_m2;
+layout(location=7) in vec4 a_m3;
+#ifdef KOMYO_SKIN
+layout(location=11) in uvec4 a_joints;
+layout(location=12) in vec4 a_weights;
+#endif
+#if defined(KOMYO_LIT) || defined(KOMYO_COLOR)
+out vec3 v_world;out vec2 v_uv;out vec4 v_color;out float v_handed;
+#ifdef KOMYO_LIT
+out vec3 v_normal;
+#endif
+invariant gl_Position;
+#elif defined(KOMYO_SHADOW_ALPHA)
+out vec3 v_world;out vec2 v_uv;out float v_alpha;
+#elif defined(KOMYO_POINT_SHADOW)
+out vec3 v_world;out vec3 v_rel;out float v_hemi_z;
+#endif
+#ifdef KOMYO_LIT
+vec3 safe_unit(vec3 v){return v*inversesqrt(max(1e-22,dot(v,v)));}
+#endif
+void main(){
+vec3 pos=a_pos;
+#ifdef KOMYO_LIT
+vec3 norm=a_normal;
+#endif
+#ifdef KOMYO_MORPH
+int vc=u_morph_info.x,an=u_morph_info.y,st=u_morph_info.w;
+#ifdef KOMYO_LIT
+int hn=u_morph_info.z;
+#endif
+for(int p=0;p<32;p++){if(p>=an)break;vec4 pr=u_morph_pairs[p>>1];int tid=int((p&1)==0?pr.x:pr.z);float w=(p&1)==0?pr.y:pr.w;int idx=(tid*vc+gl_VertexID)*st;pos+=texelFetch(u_morph_tex,ivec2(idx&1023,idx>>10),0).xyz*w;
+#ifdef KOMYO_LIT
+if(hn>0){int ni=idx+1;norm+=texelFetch(u_morph_tex,ivec2(ni&1023,ni>>10),0).xyz*w;}
+#endif
+}
+#ifdef KOMYO_LIT
+if(hn>0)norm=dot(norm,norm)>1e-12?safe_unit(norm):a_normal;
+#endif
+#endif
+#ifdef KOMYO_SKIN
+int j0=int(a_joints.x)*3;vec4 r0=u_joints[j0],r1=u_joints[j0+1],r2=u_joints[j0+2];
+if(a_weights.y>0.0){int j1=int(a_joints.y)*3;r0=r0*a_weights.x+u_joints[j1]*a_weights.y;r1=r1*a_weights.x+u_joints[j1+1]*a_weights.y;r2=r2*a_weights.x+u_joints[j1+2]*a_weights.y;if(a_weights.z>0.0){int j2=int(a_joints.z)*3;r0+=u_joints[j2]*a_weights.z;r1+=u_joints[j2+1]*a_weights.z;r2+=u_joints[j2+2]*a_weights.z;if(a_weights.w>0.0){int j3=int(a_joints.w)*3;r0+=u_joints[j3]*a_weights.w;r1+=u_joints[j3+1]*a_weights.w;r2+=u_joints[j3+2]*a_weights.w;}}}
+vec4 p4=vec4(pos,1.0);vec3 posed_p=vec3(dot(r0,p4),dot(r1,p4),dot(r2,p4));
+#ifdef KOMYO_LIT
+#ifdef KOMYO_SKIN_COFACTOR
+vec3 ca=vec3(r0.x,r1.x,r2.x),cb=vec3(r0.y,r1.y,r2.y),cc=vec3(r0.z,r1.z,r2.z);vec3 sz=max(max(abs(ca),abs(cb)),abs(cc));float sc=max(max(sz.x,sz.y),sz.z);float dv=sc>0.0?sc:1.0;ca/=dv;cb/=dv;cc/=dv;mat3 cof=mat3(cross(cb,cc),cross(cc,ca),cross(ca,cb));float dt=dot(ca,cof[0]);vec3 nn=dt!=0.0?(cof*norm)*sign(dt):mat3(ca,cb,cc)*norm;float mg=max(max(abs(nn.x),abs(nn.y)),abs(nn.z));vec3 posed_n=mg>0.0?safe_unit(nn/mg):norm;
+#else
+vec3 nn=vec3(dot(r0.xyz,norm),dot(r1.xyz,norm),dot(r2.xyz,norm));vec3 posed_n=dot(nn,nn)>1e-18?safe_unit(nn):norm;
+#endif
+#endif
+#else
+vec3 posed_p=pos;
+#ifdef KOMYO_LIT
+vec3 posed_n=norm;
+#endif
+#endif
+mat4 model=mat4(a_m0,a_m1,a_m2,a_m3);
+vec4 wp=model*vec4(posed_p,1.0);
+#ifdef KOMYO_LIT
+vec3 wn=mat3(a_nx.xyz,a_ny.xyz,a_nz.xyz)*posed_n;
+#ifdef KOMYO_MTOON_OUTLINE
+float wl=length(wn);if(wl>1e-6)wp.xyz+=(wn/wl)*u_phys4.w;
+#endif
+gl_Position=u_vp*wp;v_world=wp.xyz;v_normal=wn;v_uv=a_uv;v_color=a_color;v_handed=sign(dot(cross(a_m0.xyz,a_m1.xyz),a_m2.xyz));
+#elif defined(KOMYO_COLOR)
+gl_Position=u_vp*wp;v_world=wp.xyz;v_uv=a_uv;v_color=a_color;v_handed=sign(dot(cross(a_m0.xyz,a_m1.xyz),a_m2.xyz));
+#elif defined(KOMYO_SHADOW)
+vec4 cl=u_light_vp*wp;cl.z=cl.z*2.0-cl.w;gl_Position=cl;
+#ifdef KOMYO_SHADOW_ALPHA
+v_world=wp.xyz;vec3 q=vec3(a_uv,1.0);v_uv=vec2(dot(u_uv_rows[0].xyz,q),dot(u_uv_rows[1].xyz,q));v_alpha=u_base.a*a_color.a;
+#endif
+#elif defined(KOMYO_POINT_SHADOW)
+vec3 rel=wp.xyz-u_point_shadow_pos.xyz;vec3 pp=vec3(rel.x,rel.y,rel.z*u_hemi_sign);float ln=length(pp);vec3 dr=pp/max(ln,1e-5);float dn=dr.z+1.0;vec2 pa=dn>0.05?(dr.xy/dn):(normalize(dr.xy+vec2(1e-5,0.0))*20.0);float d01=clamp(ln/max(u_point_shadow_cfg.x,0.5),0.0,1.0);gl_Position=vec4(pa*0.98,d01*2.0-1.0,1.0);v_world=wp.xyz;v_rel=rel;v_hemi_z=pp.z;
+#endif
+}
+";
+
 // Single 1x finish pass: reads 1x resolved linear scene via texelFetch and writes
 // exact IEC 61966-2-1 sRGB output + studio backdrop directly to the default canvas.
+#[cfg(feature = "extras")]
 const VS_FINISH: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -424,6 +730,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_FINISH: &str = r"#version 300 es
 precision highp float;
 uniform sampler2D u_scene;
@@ -497,6 +804,7 @@ void main() {
 
 // Projected GPU skinning via RGBA32F texelFetch bone texture (4 cols x active_joints rows).
 // Identity-UV variants skip MaterialBlock UBO loads and dot products completely.
+#[cfg(feature = "extras")]
 const VS_PROJECTED_SKIN1_ID: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -515,6 +823,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_PROJECTED_SKIN1: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -551,6 +860,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_PROJECTED_SKIN1_SOLID: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -566,6 +876,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_PROJECTED_SKIN4_ID: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -597,6 +908,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_PROJECTED_SKIN4: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -646,6 +958,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_PROJECTED_SKIN4_SOLID: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -675,6 +988,7 @@ void main() {
 ";
 
 // Non-projected plain unlit vertex shaders.
+#[cfg(feature = "extras")]
 const VS_OPAQUE: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -716,6 +1030,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_OPAQUE_ID: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -739,6 +1054,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_OPAQUE_SOLID: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -760,6 +1076,7 @@ void main() {
 ";
 
 // Pre-multiplied MVP variants (models_vbo holds gl_vp * model directly: 0-varying solid path).
+#[cfg(feature = "extras")]
 const VS_OPAQUE_SOLID_MVP: &str = r"#version 300 es
 precision highp float;
 layout(location = 0) in vec3 a_pos;
@@ -772,6 +1089,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_OPAQUE_ID_MVP: &str = r"#version 300 es
 precision highp float;
 layout(location = 0) in vec3 a_pos;
@@ -787,6 +1105,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_OPAQUE_MVP: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform MaterialBlock {
@@ -820,6 +1139,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_SKIN_OPAQUE_MVP: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -841,7 +1161,7 @@ layout(std140) uniform MaterialBlock {
     vec4 u_custom_p1;
 };
 layout(std140) uniform JointBlock {
-    mat4 u_joints[256];
+    vec4 u_joints[768];
 };
 layout(location = 0) in vec3 a_pos;
 layout(location = 2) in vec2 a_uv;
@@ -854,22 +1174,34 @@ layout(location = 12) in vec4 a_weights;
 out vec2 v_uv;
 void main() {
     vec4 p4 = vec4(a_pos, 1.0);
-    vec3 posed = (u_joints[int(a_joints.x)] * p4).xyz;
+    int j0 = int(a_joints.x) * 3;
+    vec4 r0 = u_joints[j0], r1 = u_joints[j0 + 1], r2 = u_joints[j0 + 2];
     if (a_weights.y > 0.0) {
-        posed = posed * a_weights.x + (u_joints[int(a_joints.y)] * p4).xyz * a_weights.y;
+        int j1 = int(a_joints.y) * 3;
+        r0 = r0 * a_weights.x + u_joints[j1] * a_weights.y;
+        r1 = r1 * a_weights.x + u_joints[j1 + 1] * a_weights.y;
+        r2 = r2 * a_weights.x + u_joints[j1 + 2] * a_weights.y;
         if (a_weights.z > 0.0) {
-            posed += (u_joints[int(a_joints.z)] * p4).xyz * a_weights.z;
+            int j2 = int(a_joints.z) * 3;
+            r0 += u_joints[j2] * a_weights.z;
+            r1 += u_joints[j2 + 1] * a_weights.z;
+            r2 += u_joints[j2 + 2] * a_weights.z;
             if (a_weights.w > 0.0) {
-                posed += (u_joints[int(a_joints.w)] * p4).xyz * a_weights.w;
+                int j3 = int(a_joints.w) * 3;
+                r0 += u_joints[j3] * a_weights.w;
+                r1 += u_joints[j3 + 1] * a_weights.w;
+                r2 += u_joints[j3 + 2] * a_weights.w;
             }
         }
     }
+    vec3 posed = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
     gl_Position = a_m0 * posed.x + a_m1 * posed.y + a_m2 * posed.z + a_m3;
     vec3 q = vec3(a_uv, 1.0);
     v_uv = vec2(dot(u_uv_rows[0].xyz, q), dot(u_uv_rows[1].xyz, q));
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_SKIN_OPAQUE: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -898,7 +1230,7 @@ layout(std140) uniform MaterialBlock {
     vec4 u_custom_p1;
 };
 layout(std140) uniform JointBlock {
-    mat4 u_joints[256];
+    vec4 u_joints[768];
 };
 layout(location = 0) in vec3 a_pos;
 layout(location = 2) in vec2 a_uv;
@@ -911,17 +1243,28 @@ layout(location = 12) in vec4 a_weights;
 out vec2 v_uv;
 invariant gl_Position;
 void main() {
-    mat4 m = u_joints[int(a_joints.x)];
+    int j0 = int(a_joints.x) * 3;
+    vec4 r0 = u_joints[j0], r1 = u_joints[j0 + 1], r2 = u_joints[j0 + 2];
     if (a_weights.y > 0.0) {
-        m = m * a_weights.x + u_joints[int(a_joints.y)] * a_weights.y;
+        int j1 = int(a_joints.y) * 3;
+        r0 = r0 * a_weights.x + u_joints[j1] * a_weights.y;
+        r1 = r1 * a_weights.x + u_joints[j1 + 1] * a_weights.y;
+        r2 = r2 * a_weights.x + u_joints[j1 + 2] * a_weights.y;
         if (a_weights.z > 0.0) {
-            m += u_joints[int(a_joints.z)] * a_weights.z;
+            int j2 = int(a_joints.z) * 3;
+            r0 += u_joints[j2] * a_weights.z;
+            r1 += u_joints[j2 + 1] * a_weights.z;
+            r2 += u_joints[j2 + 2] * a_weights.z;
             if (a_weights.w > 0.0) {
-                m += u_joints[int(a_joints.w)] * a_weights.w;
+                int j3 = int(a_joints.w) * 3;
+                r0 += u_joints[j3] * a_weights.w;
+                r1 += u_joints[j3 + 1] * a_weights.w;
+                r2 += u_joints[j3 + 2] * a_weights.w;
             }
         }
     }
-    vec3 posed_p = (m * vec4(a_pos, 1.0)).xyz;
+    vec4 p4 = vec4(a_pos, 1.0);
+    vec3 posed_p = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
     mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
     vec4 p = model * vec4(posed_p, 1.0);
     gl_Position = u_vp * p;
@@ -931,6 +1274,7 @@ void main() {
 ";
 
 // Ultra-lean linear-output unlit fragment shaders (hardware SRGB8_ALPHA8 decode).
+#[cfg(feature = "extras")]
 const FS_OPAQUE_RAW: &str = r"#version 300 es
 precision highp float;
 uniform sampler2D u_base_map;
@@ -941,6 +1285,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_OPAQUE: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform MaterialBlock {
@@ -968,6 +1313,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_OPAQUE_SOLID: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform MaterialBlock {
@@ -993,6 +1339,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_CUTOUT: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform MaterialBlock {
@@ -1024,6 +1371,7 @@ void main() {
 ";
 
 // General unlit shaders (vertex colors, emissive, fog, or mirrored single-sided).
+#[cfg(feature = "extras")]
 const VS_COLOR: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -1044,6 +1392,7 @@ out vec3 v_world;
 out vec2 v_uv;
 out vec4 v_color;
 out float v_handed;
+invariant gl_Position;
 void main() {
     mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
     vec4 p = model * vec4(a_pos, 1.0);
@@ -1055,6 +1404,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_SKIN_COLOR: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -1066,7 +1416,7 @@ layout(std140) uniform FrameBlock {
     vec4 u_options;
 };
 layout(std140) uniform JointBlock {
-    mat4 u_joints[256];
+    vec4 u_joints[768];
 };
 layout(location = 0) in vec3 a_pos;
 layout(location = 2) in vec2 a_uv;
@@ -1083,17 +1433,28 @@ out vec4 v_color;
 out float v_handed;
 invariant gl_Position;
 void main() {
-    mat4 m = u_joints[int(a_joints.x)];
+    int j0 = int(a_joints.x) * 3;
+    vec4 r0 = u_joints[j0], r1 = u_joints[j0 + 1], r2 = u_joints[j0 + 2];
     if (a_weights.y > 0.0) {
-        m = m * a_weights.x + u_joints[int(a_joints.y)] * a_weights.y;
+        int j1 = int(a_joints.y) * 3;
+        r0 = r0 * a_weights.x + u_joints[j1] * a_weights.y;
+        r1 = r1 * a_weights.x + u_joints[j1 + 1] * a_weights.y;
+        r2 = r2 * a_weights.x + u_joints[j1 + 2] * a_weights.y;
         if (a_weights.z > 0.0) {
-            m += u_joints[int(a_joints.z)] * a_weights.z;
+            int j2 = int(a_joints.z) * 3;
+            r0 += u_joints[j2] * a_weights.z;
+            r1 += u_joints[j2 + 1] * a_weights.z;
+            r2 += u_joints[j2 + 2] * a_weights.z;
             if (a_weights.w > 0.0) {
-                m += u_joints[int(a_joints.w)] * a_weights.w;
+                int j3 = int(a_joints.w) * 3;
+                r0 += u_joints[j3] * a_weights.w;
+                r1 += u_joints[j3 + 1] * a_weights.w;
+                r2 += u_joints[j3 + 2] * a_weights.w;
             }
         }
     }
-    vec3 posed_p = (m * vec4(a_pos, 1.0)).xyz;
+    vec4 p4 = vec4(a_pos, 1.0);
+    vec3 posed_p = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
     mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
     vec4 p = model * vec4(posed_p, 1.0);
     gl_Position = u_vp * p;
@@ -1104,6 +1465,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_COLOR: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -1217,6 +1579,7 @@ void main() {
 ";
 
 // Full PBR + studio IBL + shadows + Ink shaders (linear output).
+#[cfg(feature = "extras")]
 const VS_MAIN: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -1242,18 +1605,32 @@ out vec3 v_normal;
 out vec2 v_uv;
 out vec4 v_color;
 out float v_handed;
+invariant gl_Position;
+#ifdef KOMYO_MTOON_OUTLINE
+layout(std140) uniform MaterialBlock {
+    vec4 u_base; vec4 u_emission; vec4 u_options_m; vec4 u_flags; vec4 u_uv_rows[8];
+    vec4 u_phys0; vec4 u_phys1; vec4 u_phys2; vec4 u_occ_uv[2]; vec4 u_phys3; vec4 u_phys4;
+    vec4 u_phys5; vec4 u_stylized; vec4 u_custom_p0; vec4 u_custom_p1;
+};
+#endif
 void main() {
     mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
     vec4 p = model * vec4(a_pos, 1.0);
+    vec3 wn = mat3(a_nx.xyz, a_ny.xyz, a_nz.xyz) * a_normal;
+#ifdef KOMYO_MTOON_OUTLINE
+    float wn_len = length(wn);
+    if (wn_len > 1e-6) { p.xyz += (wn / wn_len) * u_phys4.w; }
+#endif
     gl_Position = u_vp * p;
     v_world = p.xyz;
-    v_normal = mat3(a_nx.xyz, a_ny.xyz, a_nz.xyz) * a_normal;
+    v_normal = wn;
     v_uv = a_uv;
     v_color = a_color;
     v_handed = sign(dot(cross(a_m0.xyz, a_m1.xyz), a_m2.xyz));
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_SKIN: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -1265,7 +1642,7 @@ layout(std140) uniform FrameBlock {
     vec4 u_options;
 };
 layout(std140) uniform JointBlock {
-    mat4 u_joints[256];
+    vec4 u_joints[768];
 };
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_normal;
@@ -1286,42 +1663,72 @@ out vec2 v_uv;
 out vec4 v_color;
 out float v_handed;
 invariant gl_Position;
+#ifdef KOMYO_MTOON_OUTLINE
+layout(std140) uniform MaterialBlock {
+    vec4 u_base; vec4 u_emission; vec4 u_options_m; vec4 u_flags; vec4 u_uv_rows[8];
+    vec4 u_phys0; vec4 u_phys1; vec4 u_phys2; vec4 u_occ_uv[2]; vec4 u_phys3; vec4 u_phys4;
+    vec4 u_phys5; vec4 u_stylized; vec4 u_custom_p0; vec4 u_custom_p1;
+};
+#endif
 vec3 safe_unit(vec3 v) { return v * inversesqrt(max(1e-22, dot(v, v))); }
 void main() {
-    mat4 m = u_joints[int(a_joints.x)];
+    int j0 = int(a_joints.x) * 3;
+    vec4 r0 = u_joints[j0], r1 = u_joints[j0 + 1], r2 = u_joints[j0 + 2];
     if (a_weights.y > 0.0) {
-        m = m * a_weights.x + u_joints[int(a_joints.y)] * a_weights.y;
+        int j1 = int(a_joints.y) * 3;
+        r0 = r0 * a_weights.x + u_joints[j1] * a_weights.y;
+        r1 = r1 * a_weights.x + u_joints[j1 + 1] * a_weights.y;
+        r2 = r2 * a_weights.x + u_joints[j1 + 2] * a_weights.y;
         if (a_weights.z > 0.0) {
-            m += u_joints[int(a_joints.z)] * a_weights.z;
+            int j2 = int(a_joints.z) * 3;
+            r0 += u_joints[j2] * a_weights.z;
+            r1 += u_joints[j2 + 1] * a_weights.z;
+            r2 += u_joints[j2 + 2] * a_weights.z;
             if (a_weights.w > 0.0) {
-                m += u_joints[int(a_joints.w)] * a_weights.w;
+                int j3 = int(a_joints.w) * 3;
+                r0 += u_joints[j3] * a_weights.w;
+                r1 += u_joints[j3 + 1] * a_weights.w;
+                r2 += u_joints[j3 + 2] * a_weights.w;
             }
         }
     }
-    vec3 posed_p = (m * vec4(a_pos, 1.0)).xyz;
-    vec3 sizes = max(max(abs(m[0].xyz), abs(m[1].xyz)), abs(m[2].xyz));
+    vec4 p4 = vec4(a_pos, 1.0);
+    vec3 posed_p = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
+#ifdef KOMYO_SKIN_COFACTOR
+    vec3 a = vec3(r0.x, r1.x, r2.x);
+    vec3 b = vec3(r0.y, r1.y, r2.y);
+    vec3 c = vec3(r0.z, r1.z, r2.z);
+    vec3 sizes = max(max(abs(a), abs(b)), abs(c));
     float scale = max(max(sizes.x, sizes.y), sizes.z);
     float divisor = scale > 0.0 ? scale : 1.0;
-    vec3 a = m[0].xyz / divisor;
-    vec3 b = m[1].xyz / divisor;
-    vec3 c = m[2].xyz / divisor;
+    a /= divisor; b /= divisor; c /= divisor;
     mat3 cof = mat3(cross(b, c), cross(c, a), cross(a, b));
     float det = dot(a, cof[0]);
     vec3 n = det != 0.0 ? (cof * a_normal) * sign(det) : mat3(a, b, c) * a_normal;
     float mag = max(max(abs(n.x), abs(n.y)), abs(n.z));
     vec3 posed_n = mag > 0.0 ? safe_unit(n / mag) : a_normal;
+#else
+    vec3 nn = vec3(dot(r0.xyz, a_normal), dot(r1.xyz, a_normal), dot(r2.xyz, a_normal));
+    vec3 posed_n = dot(nn, nn) > 1e-18 ? safe_unit(nn) : a_normal;
+#endif
 
     mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
     vec4 p = model * vec4(posed_p, 1.0);
+    vec3 wn = mat3(a_nx.xyz, a_ny.xyz, a_nz.xyz) * posed_n;
+#ifdef KOMYO_MTOON_OUTLINE
+    float wn_len = length(wn);
+    if (wn_len > 1e-6) { p.xyz += (wn / wn_len) * u_phys4.w; }
+#endif
     gl_Position = u_vp * p;
     v_world = p.xyz;
-    v_normal = mat3(a_nx.xyz, a_ny.xyz, a_nz.xyz) * posed_n;
+    v_normal = wn;
     v_uv = a_uv;
     v_color = a_color;
     v_handed = sign(dot(cross(a_m0.xyz, a_m1.xyz), a_m2.xyz));
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_MAIN: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -1527,6 +1934,7 @@ float visibility_csm(vec3 p, vec3 n_geo, vec3 l_dir) {
     return 1.0;
 }
 
+#ifdef KOMYO_FS_POINT_SHADOW
 float point_visibility(vec3 world_pos, vec3 n, vec3 l_dir) {
     vec3 rel = world_pos - u_point_shadow_pos.xyz;
     float range = max(u_point_shadow_cfg.x, 0.5);
@@ -1553,6 +1961,7 @@ float point_visibility(vec3 world_pos, vec3 n, vec3 l_dir) {
     s += texture(u_point_shadow_map, vec3(clamp(atlas_uv + vec2( 0.5,  0.5) * texel, uv_min, uv_max), ref_z));
     return s * 0.25;
 }
+#endif
 
 vec3 decode_env_texel(vec4 s) {
     vec3 rgb = u_hdr_env_params.x > 1.5 ? (s.rgb * (s.a * 16.0)) : s.rgb;
@@ -1640,6 +2049,7 @@ vec3 eval_hdr_irradiance(vec3 n) {
     vec3 c3 = sample_hdr_env(d * 0.7 - t * 0.357 - b * 0.618);
     return c0 * 0.4 + (c1 + c2 + c3) * 0.2;
 }
+#ifdef KOMYO_FS_STYLIZED
 float hash31_s(vec3 p) {
     p = fract(p * 0.1031);
     p += dot(p, p.yzx + 33.33);
@@ -1668,6 +2078,7 @@ float fbm3d(vec3 p) {
         + noise3d(p * 2.03 + vec3(7.1, 3.7, 5.3)) * 0.25
         + noise3d(p * 4.07 + vec3(19.3, 11.7, 13.1)) * 0.125;
 }
+#endif
 vec3 studio(vec3 r, float blur) {
     float top = smoothstep(0.68 - blur, 0.78 + blur, r.y);
     float strip = smoothstep(0.86 - blur, 0.93 + blur, -r.x) * smoothstep(-0.65, -0.44, r.y);
@@ -1745,11 +2156,14 @@ vec2 env_brdf(float rough, float nv) {
     float a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
     return vec2(-1.04, 1.04) * a004 + r.zw;
 }
+#ifdef KOMYO_FS_PHYS_EXT
 float charlie_d(float rough, float nh) {
     float inv_r = 1.0 / max(rough * rough, 0.01);
     float sin2h = max(1.0 - nh * nh, 0.0078125);
     return (2.0 + inv_r) * pow(sin2h, inv_r * 0.5) / 6.2831853;
 }
+#endif
+#ifndef KOMYO_FS_MTOON_ONLY
 vec3 eval_direct_pbr(
     vec3 n,
     vec3 n_geo,
@@ -1775,15 +2189,22 @@ vec3 eval_direct_pbr(
     vec3 radiance
 ) {
     float nl = clamp(dot(n, l), 0.0, 1.0);
+#ifdef KOMYO_FS_PHYS_EXT
     float cc_nl = clamp(dot(n_geo, l), 0.0, 1.0);
     if (nl <= 0.0 && (cc <= 0.0 || cc_nl <= 0.0)) {
         return vec3(0.0);
     }
+#else
+    if (nl <= 0.0) {
+        return vec3(0.0);
+    }
+#endif
     vec3 h = safe_unit(view + l);
     float nh = clamp(dot(n, h), 0.0, 1.0);
     float vh = clamp(dot(view, h), 0.0, 1.0);
     float distribution;
     float vis;
+#ifdef KOMYO_FS_PHYS_EXT
     if (aniso > 0.01) {
         float th = dot(t_aniso, h);
         float bh = dot(b_aniso, h);
@@ -1805,11 +2226,21 @@ vec3 eval_direct_pbr(
         float k = (rough + 1.0) * (rough + 1.0) * 0.125;
         vis = 0.25 / (mix(nl, 1.0, k) * mix(nv, 1.0, k));
     }
+#else
+    {
+        float a2 = a * a;
+        float den = nh * nh * (a2 - 1.0) + 1.0;
+        distribution = a2 / (3.141593 * den * den + 0.000001);
+        float k = (rough + 1.0) * (rough + 1.0) * 0.125;
+        vis = 0.25 / (mix(nl, 1.0, k) * mix(nv, 1.0, k));
+    }
+#endif
     float ovh = 1.0 - vh;
     float ovh2 = ovh * ovh;
     vec3 fresnel = f0 + (1.0 - f0) * (ovh2 * ovh2 * ovh);
     vec3 spec = distribution * vis * fresnel;
     vec3 out_lobe = (diffuse * (1.0 - fresnel) / 3.141593 + spec) * nl;
+#ifdef KOMYO_FS_PHYS_EXT
     if (has_sheen > 0.5) {
         float sh_d = charlie_d(sheen_rough, nh);
         float sh_v = 1.0 / (4.0 * (nl + nv - nl * nv) + 0.001);
@@ -1828,8 +2259,10 @@ vec3 eval_direct_pbr(
         float cc_spec = cc_dist * cc_vis * f_cc * cc * cc_nl;
         out_lobe = out_lobe * (1.0 - cc * f_cc) + vec3(cc_spec);
     }
+#endif
     return out_lobe * radiance;
 }
+#endif
 vec3 apply_fog(vec3 col, vec3 world_pos) {
     float mode = u_ambient_gnd.w;
     if (mode < 0.5) { return col; }
@@ -1847,6 +2280,7 @@ vec3 apply_fog(vec3 col, vec3 world_pos) {
     return mix(col, u_fog_color.rgb, clamp(factor, 0.0, 1.0));
 }
 
+#if defined(KOMYO_FS_AREA_LIGHTS) && !defined(KOMYO_FS_MTOON_ONLY)
 // Heitz 2016 LTC analytic clipped-quad irradiance + GGX specular for RectAreaLight.
 vec3 integrate_edge_vec(vec3 v1, vec3 v2) {
     float x = dot(v1, v2);
@@ -2044,7 +2478,9 @@ vec3 eval_rect_area_light(
     vec3 spec_col = f0 * brdf.x + brdf.y;
     return (diffuse * diff_ff + spec_col * spec_ff) * (radiance * win);
 }
+#endif
 
+#ifndef KOMYO_FS_MTOON_ONLY
 vec3 eval_scene_light(
     int idx,
     int spot_shadow_idx,
@@ -2098,12 +2534,14 @@ vec3 eval_scene_light(
         }
         float inv_dist = inversesqrt(max(d2, 1e-10));
         vec3 l_dir = to_light * inv_dist;
+#ifdef KOMYO_FS_POINT_SHADOW
         if (idx == point_shadow_idx) {
             atten *= point_visibility(world_pos, n, l_dir);
             if (atten <= 1e-5) {
                 return vec3(0.0);
             }
         }
+#endif
         vec4 r2 = texelFetch(u_light_tex, ivec2(idx, 2), 0);
         vec3 radiance = r2.rgb * (r2.w * atten);
         if (simple_pbr) {
@@ -2127,6 +2565,7 @@ vec3 eval_scene_light(
     }
     vec4 r1 = texelFetch(u_light_tex, ivec2(idx, 1), 0);
     int kind = int(r0.w + 0.5);
+#ifdef KOMYO_FS_AREA_LIGHTS
     if (kind == 3) {
         if (dot(world_pos - r0.xyz, r1.xyz) <= 0.0) {
             return vec3(0.0);
@@ -2141,6 +2580,7 @@ vec3 eval_scene_light(
             r2.rgb * r2.w
         );
     }
+#endif
     vec3 l_dir;
     float atten = 1.0;
     if (kind == 0) {
@@ -2185,6 +2625,7 @@ vec3 eval_scene_light(
         cc, cc_rough, cc_a, sheen_col, has_sheen, sheen_rough, radiance
     );
 }
+#endif
 
 #ifdef KOMYO_KSL
 // __KSL_FRAGMENT_FN__
@@ -2194,6 +2635,7 @@ void main() {
     vec4 albedo = texture(u_base_map, uv_xform(v_uv, 0));
     vec3 color = albedo.rgb * u_base.rgb * v_color.rgb;
     float alpha = u_base.a * v_color.a * albedo.a;
+#ifdef KOMYO_FS_NORMAL_MAP
     vec3 px = vec3(0.0);
     vec3 py = vec3(0.0);
     vec2 tx = vec2(0.0);
@@ -2210,12 +2652,17 @@ void main() {
         ty = dFdy(normal_uv);
         bump = texture(u_normal_map, normal_uv).xyz * 2.0 - 1.0;
     }
+#endif
     vec3 glow = vec3(0.0);
     if (dot(u_emission.xyz, u_emission.xyz) > 0.0) {
         glow = u_emission.xyz * texture(u_emissive_map, uv_xform(v_uv, 6)).rgb;
     }
     vec3 view = safe_unit(u_eye.xyz - v_world);
+#ifdef KOMYO_FS_NORMAL_MAP
     vec3 n = safe_unit(faceted ? cross(py, px) : v_normal);
+#else
+    vec3 n = safe_unit(v_normal);
+#endif
     bool facing = gl_FrontFacing == (v_handed > 0.0);
     if (u_clip_shadow.x > 0.5) {
         for (int i = 0; i < 4; i++) {
@@ -2237,6 +2684,7 @@ void main() {
 #endif
     if (dot(n, view) < 0.0) { n = -n; }
     vec3 n_geo = n;
+#ifdef KOMYO_FS_NORMAL_MAP
     if (u_options_m.w > 0.0) {
         vec3 q = cross(py, n);
         vec3 r = cross(n, px);
@@ -2245,7 +2693,11 @@ void main() {
         float strength = u_emission.w * inversesqrt(max(1e-20, max(dot(tangent, tangent), dot(bitangent, bitangent))));
         n = safe_unit(n * bump.z + strength * (tangent * bump.x + bitangent * bump.y));
     }
+#endif
+#if defined(KOMYO_FS_STYLIZED) || defined(KOMYO_FS_MTOON)
     int style_mode = int(u_phys5.w + 0.5);
+#endif
+#ifdef KOMYO_FS_STYLIZED
     if (style_mode == 4) {
         float cutoff = clamp(u_stylized.x, 0.0, 1.0);
         float n_val = fbm3d(v_world * 3.0 + vec3(0.0, u_stylized.y * 0.15, 0.0));
@@ -2266,6 +2718,8 @@ void main() {
             + cos(wp.y * 6.4 - wp.x * 4.9 + tw * 2.1) * 0.2;
         n = safe_unit(n + vec3(dx, 0.0, dz) * amp);
     }
+#endif
+#ifndef KOMYO_FS_MTOON_ONLY
     float rough = clamp(u_options_m.y, 0.065, 1.0);
     float metal = clamp(u_options_m.x, 0.0, 1.0);
     if (u_flags.w > 0.5) {
@@ -2273,9 +2727,12 @@ void main() {
         rough = clamp(mr.g * u_options_m.y, 0.065, 1.0);
         metal = clamp(mr.b * u_options_m.x, 0.0, 1.0);
     }
+#ifdef KOMYO_FS_STYLIZED
     if (style_mode == 3) {
         rough = min(rough, 0.14);
     }
+#endif
+#endif
 #ifdef KOMYO_KSL
     bool ksl_discard = false;
     ksl_eval_surface(
@@ -2297,13 +2754,15 @@ void main() {
     }
 #endif
     float nv = max(0.001, clamp(dot(n, view), 0.0, 1.0));
+#ifndef KOMYO_FS_MTOON_ONLY
     float a = rough * rough;
+#endif
     bool legacy_lit = u_light_meta.w > 0.5;
     bool has_phys = u_phys2.w > 0.5;
     bool has_hdr = u_hdr_env_params.x > 0.5;
     bool has_pmrem = u_hdr_env_params.x > 2.5;
 
-#ifndef KOMYO_KSL
+#if !defined(KOMYO_KSL) && !defined(KOMYO_FS_MTOON_ONLY)
     if (legacy_lit && !has_phys && !has_hdr) {
         vec3 l = u_sun.xyz;
         vec3 h = safe_unit(view + l);
@@ -2354,12 +2813,15 @@ void main() {
 #endif
 
     float ao = 1.0;
+#ifndef KOMYO_FS_MTOON_ONLY
     if (u_phys2.z > 0.5) {
         vec3 q = vec3(v_uv, 1.0);
         vec2 occ_uv = vec2(dot(u_occ_uv[0].xyz, q), dot(u_occ_uv[1].xyz, q));
         ao = mix(1.0, texture(u_occlusion_map, occ_uv).r, u_phys2.y);
     }
+#endif
 
+#ifdef KOMYO_FS_STYLIZED
     if (style_mode == 1) {
         vec3 l_dir = u_sun.xyz;
         if (!legacy_lit && int(u_light_meta.x + 0.5) > 0) {
@@ -2404,9 +2866,12 @@ void main() {
         emit_fragment(holo_rgb, alpha * holo_alpha, v_world);
         return;
     }
+#endif
 
+#ifdef KOMYO_FS_MTOON
     if (style_mode == 5) {
-        vec3 shade_col = color * u_custom_p0.rgb;
+        vec3 shade_tex = u_flags.w > 0.5 ? texture(u_mr_map, uv_xform(v_uv, 4)).rgb : vec3(1.0);
+        vec3 shade_col = color * u_custom_p0.rgb * shade_tex;
         float shift = u_stylized.z;
         float toony = clamp(u_stylized.w, 0.0, 1.0);
         float feather = max(1.0 - toony, 1e-4);
@@ -2447,9 +2912,11 @@ void main() {
                     float r2_dist = d2 / max(range2, 1e-6);
                     float win = max(1.0 - r2_dist * r2_dist, 0.0);
                     atten = (win * win) / (d2 + 1.0);
+#ifdef KOMYO_FS_POINT_SHADOW
                     if (i == point_shadow_idx) {
                         shadow = point_visibility(v_world, n, l_dir);
                     }
+#endif
                 } else {
                     int kind = int(r0.w + 0.5);
                     if (kind == 0) {
@@ -2510,20 +2977,36 @@ void main() {
         float rim_lift = u_custom_p1.w;
         float rim_dot = clamp(1.0 - nv + rim_lift, 0.0, 1.0);
         vec3 rim_term = rim_dot > 1e-5 ? (u_custom_p1.rgb * pow(rim_dot, rim_power)) : vec3(0.0);
-        vec3 out_mtoon = mtoon_rgb + rim_term + glow;
+        vec3 matcap_term = vec3(0.0);
+        if (u_phys2.z > 0.5) {
+            vec3 view_dir = safe_unit(u_eye.xyz - v_world);
+            vec3 cam_up_ref = abs(view_dir.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+            vec3 cam_r = safe_unit(cross(cam_up_ref, view_dir));
+            vec3 cam_u = cross(view_dir, cam_r);
+            vec2 mc_uv = vec2(dot(cam_r, n), -dot(cam_u, n)) * 0.495 + 0.5;
+            matcap_term = texture(u_occlusion_map, mc_uv).rgb * u_phys5.rgb;
+        }
+        vec3 out_mtoon = mtoon_rgb + rim_term + matcap_term + glow;
+#ifdef KOMYO_MTOON_OUTLINE
+        vec3 outline_col = u_phys4.rgb;
+        out_mtoon = mix(outline_col, outline_col * max(mtoon_rgb, vec3(0.0)), clamp(u_phys3.w, 0.0, 1.0));
+#endif
         if (u_ambient_gnd.w > 0.5) {
             out_mtoon = apply_fog(out_mtoon, v_world);
         }
         emit_fragment(out_mtoon, alpha, v_world);
         return;
     }
+#endif
 
+#ifndef KOMYO_FS_MTOON_ONLY
     float ior = clamp(u_phys0.w, 1.0, 2.5);
     float ior_r = (ior - 1.0) / (ior + 1.0);
     float spec_intensity = clamp(u_phys3.w, 0.0, 2.0);
     vec3 spec_col = max(u_phys5.rgb, vec3(0.0));
     vec3 dielectric_f0 = min(vec3(ior_r * ior_r) * spec_col, vec3(1.0)) * spec_intensity;
     vec3 f0 = mix(dielectric_f0, color, metal);
+#ifdef KOMYO_FS_PHYS_EXT
     float irid = u_phys2.x;
     vec3 irid_tint = vec3(1.0);
     if (irid > 0.0) {
@@ -2566,6 +3049,22 @@ void main() {
     float sheen_rough = clamp(u_phys1.w, 0.04, 1.0);
     float trans = u_phys0.z;
     vec3 diffuse = color * (1.0 - metal) * (1.0 - trans);
+#else
+    float aniso = 0.0;
+    vec3 t_aniso = vec3(1.0, 0.0, 0.0);
+    vec3 b_aniso = vec3(0.0, 0.0, 1.0);
+    float at = a;
+    float ab = a;
+    vec3 refl_n = n;
+    float cc = 0.0;
+    float cc_rough = 0.04;
+    float cc_a = 0.0016;
+    float cc_nv = nv;
+    vec3 sheen_col = vec3(0.0);
+    float has_sheen = 0.0;
+    float sheen_rough = 0.04;
+    vec3 diffuse = color * (1.0 - metal);
+#endif
 
     vec3 result = vec3(0.0);
     vec3 indirect_irr = vec3(0.0);
@@ -2613,12 +3112,17 @@ void main() {
         int spot_shadow_idx = int(floor(u_clip_shadow.z + 0.5));
         int point_shadow_idx = int(floor(u_point_shadow_pos.w + 0.5));
         bool used_dir_shadow = false;
-        bool simple_pbr = (aniso <= 0.01 && has_sheen <= 0.5 && cc <= 0.0);
+        bool simple_pbr = true;
+#ifdef KOMYO_FS_PHYS_EXT
+        simple_pbr = (aniso <= 0.01 && has_sheen <= 0.5 && cc <= 0.0);
+#endif
         float a2 = a * a;
         float k_vis = (rough + 1.0) * (rough + 1.0) * 0.125;
         float inv_nv_vis = 0.25 / mix(nv, 1.0, k_vis);
         vec3 diff_pi = diffuse * (1.0 / 3.141593);
+#ifdef KOMYO_FS_TILE_LIGHTS
         if (light_count <= 8) {
+#endif
             for (int i = 0; i < 8; i++) {
                 if (i >= light_count) { break; }
                 result += eval_scene_light(
@@ -2629,6 +3133,7 @@ void main() {
                     cc, cc_rough, cc_a, sheen_col, has_sheen, sheen_rough
                 );
             }
+#ifdef KOMYO_FS_TILE_LIGHTS
         } else {
             vec2 screen_uv = gl_FragCoord.xy * u_options.xy;
             int tx = clamp(int(screen_uv.x * 24.0), 0, 23);
@@ -2646,7 +3151,12 @@ void main() {
                     int idx = base + b;
                     if (idx < light_count) {
                         vec4 r0 = texelFetch(u_light_tex, ivec2(idx, 0), 0);
-                        if (r0.w < 0.0 && simple_pbr && idx != point_shadow_idx) {
+#ifdef KOMYO_FS_POINT_SHADOW
+                        bool fast_pt = (r0.w < 0.0 && simple_pbr && idx != point_shadow_idx);
+#else
+                        bool fast_pt = (r0.w < 0.0 && simple_pbr);
+#endif
+                        if (fast_pt) {
                             vec3 to_light = r0.xyz - v_world;
                             float d2 = dot(to_light, to_light);
                             float range = -r0.w;
@@ -2688,6 +3198,7 @@ void main() {
                 }
             }
         }
+#endif
         float ibl_i = u_light_meta.y;
         float amb_i = u_ambient_sky.w;
         float eff_ibl = has_hdr ? (ibl_i > 0.0 ? ibl_i : 1.0) : ibl_i;
@@ -2722,6 +3233,7 @@ void main() {
     }
 
     vec3 indirect_diff = indirect_irr * diffuse;
+#ifdef KOMYO_FS_PHYS_EXT
     if (irid > 0.0) {
         indirect_spec *= irid_tint;
     }
@@ -2740,15 +3252,19 @@ void main() {
     if (has_sheen > 0.5) {
         indirect_spec += sheen_col * (onv2 * sqrt(onv)) * mix(0.45, 1.0, sheen_rough) * max(indirect_irr, vec3(0.28));
     }
+#endif
+#ifdef KOMYO_FS_STYLIZED
     if (style_mode == 3) {
         float f_water = 0.02 + 0.98 * onv5;
         vec3 water_refl = eval_ibl_env(reflect(-view, n), 0.04, env_preset) * f_water;
         indirect_spec += water_refl * 0.85;
         indirect_diff *= vec3(0.35, 0.78, 0.92);
     }
+#endif
 
     result += (indirect_diff + indirect_spec) * ao;
 
+#ifdef KOMYO_FS_PHYS_EXT
     if (trans > 0.005) {
         vec3 refr = refract(-view, n, 1.0 / ior);
         if (dot(refr, refr) < 1e-4) {
@@ -2792,17 +3308,20 @@ void main() {
         vec3 refr_col = behind_col * color * absorption * (1.0 - f_glass) * (1.0 - metal) * trans;
         result += refr_col;
     }
+#endif
 
     vec3 final_rgb = result + glow;
     if (u_ambient_gnd.w > 0.5) {
         final_rgb = apply_fog(final_rgb, v_world);
     }
     emit_fragment(final_rgb, alpha, v_world);
+#endif
 }
 ";
 
 // Fast opaque smooth PBR shaders (no discard, early-Z enabled, no dFdx/dFdy,
 // no normal/mr/emissive maps, zero pow/exp, linear output).
+#[cfg(feature = "extras")]
 const VS_LIT_SIMPLE: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -2832,6 +3351,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_LIT_SIMPLE_TEX: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -2882,6 +3402,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_SKIN_LIT_SIMPLE: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -2893,7 +3414,7 @@ layout(std140) uniform FrameBlock {
     vec4 u_options;
 };
 layout(std140) uniform JointBlock {
-    mat4 u_joints[256];
+    vec4 u_joints[768];
 };
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_normal;
@@ -2911,28 +3432,45 @@ out vec3 v_normal;
 invariant gl_Position;
 vec3 safe_unit(vec3 v) { return v * inversesqrt(max(1e-22, dot(v, v))); }
 void main() {
-    mat4 m = u_joints[int(a_joints.x)];
+    int j0 = int(a_joints.x) * 3;
+    vec4 r0 = u_joints[j0], r1 = u_joints[j0 + 1], r2 = u_joints[j0 + 2];
     if (a_weights.y > 0.0) {
-        m = m * a_weights.x + u_joints[int(a_joints.y)] * a_weights.y;
+        int j1 = int(a_joints.y) * 3;
+        r0 = r0 * a_weights.x + u_joints[j1] * a_weights.y;
+        r1 = r1 * a_weights.x + u_joints[j1 + 1] * a_weights.y;
+        r2 = r2 * a_weights.x + u_joints[j1 + 2] * a_weights.y;
         if (a_weights.z > 0.0) {
-            m += u_joints[int(a_joints.z)] * a_weights.z;
+            int j2 = int(a_joints.z) * 3;
+            r0 += u_joints[j2] * a_weights.z;
+            r1 += u_joints[j2 + 1] * a_weights.z;
+            r2 += u_joints[j2 + 2] * a_weights.z;
             if (a_weights.w > 0.0) {
-                m += u_joints[int(a_joints.w)] * a_weights.w;
+                int j3 = int(a_joints.w) * 3;
+                r0 += u_joints[j3] * a_weights.w;
+                r1 += u_joints[j3 + 1] * a_weights.w;
+                r2 += u_joints[j3 + 2] * a_weights.w;
             }
         }
     }
-    vec3 posed_p = (m * vec4(a_pos, 1.0)).xyz;
-    vec3 sizes = max(max(abs(m[0].xyz), abs(m[1].xyz)), abs(m[2].xyz));
+    vec4 p4 = vec4(a_pos, 1.0);
+    vec3 posed_p = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
+#ifdef KOMYO_SKIN_COFACTOR
+    vec3 a = vec3(r0.x, r1.x, r2.x);
+    vec3 b = vec3(r0.y, r1.y, r2.y);
+    vec3 c = vec3(r0.z, r1.z, r2.z);
+    vec3 sizes = max(max(abs(a), abs(b)), abs(c));
     float scale = max(max(sizes.x, sizes.y), sizes.z);
     float divisor = scale > 0.0 ? scale : 1.0;
-    vec3 a = m[0].xyz / divisor;
-    vec3 b = m[1].xyz / divisor;
-    vec3 c = m[2].xyz / divisor;
+    a /= divisor; b /= divisor; c /= divisor;
     mat3 cof = mat3(cross(b, c), cross(c, a), cross(a, b));
     float det = dot(a, cof[0]);
     vec3 n = det != 0.0 ? (cof * a_normal) * sign(det) : mat3(a, b, c) * a_normal;
     float mag = max(max(abs(n.x), abs(n.y)), abs(n.z));
     vec3 posed_n = mag > 0.0 ? safe_unit(n / mag) : a_normal;
+#else
+    vec3 nn = vec3(dot(r0.xyz, a_normal), dot(r1.xyz, a_normal), dot(r2.xyz, a_normal));
+    vec3 posed_n = dot(nn, nn) > 1e-18 ? safe_unit(nn) : a_normal;
+#endif
 
     mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
     vec4 p = model * vec4(posed_p, 1.0);
@@ -2942,6 +3480,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_SKIN_LIT_SIMPLE_TEX: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -2970,7 +3509,7 @@ layout(std140) uniform MaterialBlock {
     vec4 u_custom_p1;
 };
 layout(std140) uniform JointBlock {
-    mat4 u_joints[256];
+    vec4 u_joints[768];
 };
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_normal;
@@ -2990,28 +3529,45 @@ out vec2 v_uv;
 invariant gl_Position;
 vec3 safe_unit(vec3 v) { return v * inversesqrt(max(1e-22, dot(v, v))); }
 void main() {
-    mat4 m = u_joints[int(a_joints.x)];
+    int j0 = int(a_joints.x) * 3;
+    vec4 r0 = u_joints[j0], r1 = u_joints[j0 + 1], r2 = u_joints[j0 + 2];
     if (a_weights.y > 0.0) {
-        m = m * a_weights.x + u_joints[int(a_joints.y)] * a_weights.y;
+        int j1 = int(a_joints.y) * 3;
+        r0 = r0 * a_weights.x + u_joints[j1] * a_weights.y;
+        r1 = r1 * a_weights.x + u_joints[j1 + 1] * a_weights.y;
+        r2 = r2 * a_weights.x + u_joints[j1 + 2] * a_weights.y;
         if (a_weights.z > 0.0) {
-            m += u_joints[int(a_joints.z)] * a_weights.z;
+            int j2 = int(a_joints.z) * 3;
+            r0 += u_joints[j2] * a_weights.z;
+            r1 += u_joints[j2 + 1] * a_weights.z;
+            r2 += u_joints[j2 + 2] * a_weights.z;
             if (a_weights.w > 0.0) {
-                m += u_joints[int(a_joints.w)] * a_weights.w;
+                int j3 = int(a_joints.w) * 3;
+                r0 += u_joints[j3] * a_weights.w;
+                r1 += u_joints[j3 + 1] * a_weights.w;
+                r2 += u_joints[j3 + 2] * a_weights.w;
             }
         }
     }
-    vec3 posed_p = (m * vec4(a_pos, 1.0)).xyz;
-    vec3 sizes = max(max(abs(m[0].xyz), abs(m[1].xyz)), abs(m[2].xyz));
+    vec4 p4 = vec4(a_pos, 1.0);
+    vec3 posed_p = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
+#ifdef KOMYO_SKIN_COFACTOR
+    vec3 a = vec3(r0.x, r1.x, r2.x);
+    vec3 b = vec3(r0.y, r1.y, r2.y);
+    vec3 c = vec3(r0.z, r1.z, r2.z);
+    vec3 sizes = max(max(abs(a), abs(b)), abs(c));
     float scale = max(max(sizes.x, sizes.y), sizes.z);
     float divisor = scale > 0.0 ? scale : 1.0;
-    vec3 a = m[0].xyz / divisor;
-    vec3 b = m[1].xyz / divisor;
-    vec3 c = m[2].xyz / divisor;
+    a /= divisor; b /= divisor; c /= divisor;
     mat3 cof = mat3(cross(b, c), cross(c, a), cross(a, b));
     float det = dot(a, cof[0]);
     vec3 n = det != 0.0 ? (cof * a_normal) * sign(det) : mat3(a, b, c) * a_normal;
     float mag = max(max(abs(n.x), abs(n.y)), abs(n.z));
     vec3 posed_n = mag > 0.0 ? safe_unit(n / mag) : a_normal;
+#else
+    vec3 nn = vec3(dot(r0.xyz, a_normal), dot(r1.xyz, a_normal), dot(r2.xyz, a_normal));
+    vec3 posed_n = dot(nn, nn) > 1e-18 ? safe_unit(nn) : a_normal;
+#endif
 
     mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
     vec4 p = model * vec4(posed_p, 1.0);
@@ -3023,6 +3579,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_LIT_SIMPLE: &str = r"#version 300 es
 precision highp float;
 precision highp sampler2DShadow;
@@ -3123,6 +3680,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_LIT_SIMPLE_TEX: &str = r"#version 300 es
 precision highp float;
 precision highp sampler2DShadow;
@@ -3226,6 +3784,7 @@ void main() {
 ";
 
 // Wireframe shaders (linear output).
+#[cfg(feature = "extras")]
 const VS_WIRE: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -3249,6 +3808,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_SKIN_WIRE: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -3260,7 +3820,7 @@ layout(std140) uniform FrameBlock {
     vec4 u_options;
 };
 layout(std140) uniform JointBlock {
-    mat4 u_joints[256];
+    vec4 u_joints[768];
 };
 layout(location = 0) in vec3 a_pos;
 layout(location = 3) in vec4 a_color;
@@ -3273,22 +3833,34 @@ layout(location = 12) in vec4 a_weights;
 out vec3 v_color;
 void main() {
     vec4 p4 = vec4(a_pos, 1.0);
-    vec3 posed = (u_joints[int(a_joints.x)] * p4).xyz;
+    int j0 = int(a_joints.x) * 3;
+    vec4 r0 = u_joints[j0], r1 = u_joints[j0 + 1], r2 = u_joints[j0 + 2];
     if (a_weights.y > 0.0) {
-        posed = posed * a_weights.x + (u_joints[int(a_joints.y)] * p4).xyz * a_weights.y;
+        int j1 = int(a_joints.y) * 3;
+        r0 = r0 * a_weights.x + u_joints[j1] * a_weights.y;
+        r1 = r1 * a_weights.x + u_joints[j1 + 1] * a_weights.y;
+        r2 = r2 * a_weights.x + u_joints[j1 + 2] * a_weights.y;
         if (a_weights.z > 0.0) {
-            posed += (u_joints[int(a_joints.z)] * p4).xyz * a_weights.z;
+            int j2 = int(a_joints.z) * 3;
+            r0 += u_joints[j2] * a_weights.z;
+            r1 += u_joints[j2 + 1] * a_weights.z;
+            r2 += u_joints[j2 + 2] * a_weights.z;
             if (a_weights.w > 0.0) {
-                posed += (u_joints[int(a_joints.w)] * p4).xyz * a_weights.w;
+                int j3 = int(a_joints.w) * 3;
+                r0 += u_joints[j3] * a_weights.w;
+                r1 += u_joints[j3 + 1] * a_weights.w;
+                r2 += u_joints[j3 + 2] * a_weights.w;
             }
         }
     }
+    vec3 posed = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
     mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
     gl_Position = u_vp * (model * vec4(posed, 1.0));
     v_color = a_color.rgb;
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_WIRE: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform MaterialBlock {
@@ -3317,6 +3889,7 @@ void main() {
 ";
 
 // Shadow pass shaders (remap [0, 1] u_light_vp clip Z to [-1, 1] WebGL NDC).
+#[cfg(feature = "extras")]
 const VS_SHADOW_OPAQUE: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -3339,6 +3912,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_SHADOW_ALPHA: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -3388,6 +3962,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_SKIN_SHADOW_OPAQUE: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -3399,7 +3974,7 @@ layout(std140) uniform FrameBlock {
     vec4 u_options;
 };
 layout(std140) uniform JointBlock {
-    mat4 u_joints[256];
+    vec4 u_joints[768];
 };
 layout(location = 0) in vec3 a_pos;
 layout(location = 4) in vec4 a_m0;
@@ -3410,16 +3985,27 @@ layout(location = 11) in uvec4 a_joints;
 layout(location = 12) in vec4 a_weights;
 void main() {
     vec4 p4 = vec4(a_pos, 1.0);
-    vec3 posed = (u_joints[int(a_joints.x)] * p4).xyz;
+    int j0 = int(a_joints.x) * 3;
+    vec4 r0 = u_joints[j0], r1 = u_joints[j0 + 1], r2 = u_joints[j0 + 2];
     if (a_weights.y > 0.0) {
-        posed = posed * a_weights.x + (u_joints[int(a_joints.y)] * p4).xyz * a_weights.y;
+        int j1 = int(a_joints.y) * 3;
+        r0 = r0 * a_weights.x + u_joints[j1] * a_weights.y;
+        r1 = r1 * a_weights.x + u_joints[j1 + 1] * a_weights.y;
+        r2 = r2 * a_weights.x + u_joints[j1 + 2] * a_weights.y;
         if (a_weights.z > 0.0) {
-            posed += (u_joints[int(a_joints.z)] * p4).xyz * a_weights.z;
+            int j2 = int(a_joints.z) * 3;
+            r0 += u_joints[j2] * a_weights.z;
+            r1 += u_joints[j2 + 1] * a_weights.z;
+            r2 += u_joints[j2 + 2] * a_weights.z;
             if (a_weights.w > 0.0) {
-                posed += (u_joints[int(a_joints.w)] * p4).xyz * a_weights.w;
+                int j3 = int(a_joints.w) * 3;
+                r0 += u_joints[j3] * a_weights.w;
+                r1 += u_joints[j3 + 1] * a_weights.w;
+                r2 += u_joints[j3 + 2] * a_weights.w;
             }
         }
     }
+    vec3 posed = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
     mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
     vec4 clip = u_light_vp * (model * vec4(posed, 1.0));
     clip.z = clip.z * 2.0 - clip.w;
@@ -3427,6 +4013,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_SKIN_SHADOW_ALPHA: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -3455,7 +4042,7 @@ layout(std140) uniform MaterialBlock {
     vec4 u_custom_p1;
 };
 layout(std140) uniform JointBlock {
-    mat4 u_joints[256];
+    vec4 u_joints[768];
 };
 layout(location = 0) in vec3 a_pos;
 layout(location = 2) in vec2 a_uv;
@@ -3471,16 +4058,27 @@ out vec2 v_uv;
 out float v_alpha;
 void main() {
     vec4 p4 = vec4(a_pos, 1.0);
-    vec3 posed = (u_joints[int(a_joints.x)] * p4).xyz;
+    int j0 = int(a_joints.x) * 3;
+    vec4 r0 = u_joints[j0], r1 = u_joints[j0 + 1], r2 = u_joints[j0 + 2];
     if (a_weights.y > 0.0) {
-        posed = posed * a_weights.x + (u_joints[int(a_joints.y)] * p4).xyz * a_weights.y;
+        int j1 = int(a_joints.y) * 3;
+        r0 = r0 * a_weights.x + u_joints[j1] * a_weights.y;
+        r1 = r1 * a_weights.x + u_joints[j1 + 1] * a_weights.y;
+        r2 = r2 * a_weights.x + u_joints[j1 + 2] * a_weights.y;
         if (a_weights.z > 0.0) {
-            posed += (u_joints[int(a_joints.z)] * p4).xyz * a_weights.z;
+            int j2 = int(a_joints.z) * 3;
+            r0 += u_joints[j2] * a_weights.z;
+            r1 += u_joints[j2 + 1] * a_weights.z;
+            r2 += u_joints[j2 + 2] * a_weights.z;
             if (a_weights.w > 0.0) {
-                posed += (u_joints[int(a_joints.w)] * p4).xyz * a_weights.w;
+                int j3 = int(a_joints.w) * 3;
+                r0 += u_joints[j3] * a_weights.w;
+                r1 += u_joints[j3 + 1] * a_weights.w;
+                r2 += u_joints[j3 + 2] * a_weights.w;
             }
         }
     }
+    vec3 posed = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
     mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
     vec4 wp = model * vec4(posed, 1.0);
     vec4 clip = u_light_vp * wp;
@@ -3493,11 +4091,13 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_SHADOW_OPAQUE: &str = r"#version 300 es
 precision highp float;
 void main() {}
 ";
 
+#[cfg(feature = "extras")]
 const FS_SHADOW_ALPHA: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform MaterialBlock {
@@ -3555,6 +4155,7 @@ void main() {
 ";
 
 // Dual-Kawase HDR bloom fullscreen vertex and fragment shaders (lazy-allocated only when bloom > 0).
+#[cfg(feature = "extras")]
 const VS_FULLSCREEN: &str = r"#version 300 es
 precision highp float;
 out vec2 v_uv;
@@ -3568,6 +4169,7 @@ void main() {
 
 // Minimal fullscreen triangle vertex shader used by `BlitPostPass` when a raw shader
 // does not declare custom `gl_VertexID` fullscreen vertex logic.
+#[cfg(feature = "extras")]
 pub(super) const VS_BLIT_POST: &str = r"#version 300 es
 precision highp float;
 out vec2 v_uv;
@@ -3578,6 +4180,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_BLOOM_EXTRACT: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform LightsBlock {
@@ -3628,6 +4231,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_BLOOM_DOWN: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform LightsBlock {
@@ -3666,6 +4270,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_BLOOM_UP: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform LightsBlock {
@@ -3709,6 +4314,7 @@ void main() {
 
 // Extended FinishPro pass: procedural sky dome, Dual-Kawase HDR bloom composite,
 // ACES/AgX/Khronos PBR Neutral/Reinhard tonemappers, exposure, CA, and vignette.
+#[cfg(feature = "extras")]
 const VS_FINISH_PRO: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -3743,6 +4349,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_FINISH_PRO: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -4386,6 +4993,7 @@ void main() {
 ";
 
 // Native GPU line-list shaders (28-byte LineVertex: vec3 pos + vec4 color).
+#[cfg(feature = "extras")]
 const VS_LINE: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -4404,6 +5012,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_LINE: &str = r"#version 300 es
 precision highp float;
 in vec4 v_color;
@@ -4415,6 +5024,7 @@ void main() {
 ";
 
 // Native GPU instanced textured billboard sprite shaders (48-byte SpriteInstance).
+#[cfg(feature = "extras")]
 const VS_SPRITE: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -4444,6 +5054,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_SPRITE: &str = r"#version 300 es
 precision highp float;
 uniform sampler2D u_base_map;
@@ -4458,6 +5069,7 @@ void main() {
 ";
 
 // Native GPU point-cloud shaders (32-byte PointVertex: vec3 pos, float size, vec4 color).
+#[cfg(feature = "extras")]
 const VS_POINT: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform FrameBlock {
@@ -4477,6 +5089,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_POINT: &str = r"#version 300 es
 precision highp float;
 in vec4 v_color;
@@ -4586,7 +5199,7 @@ layout(std140) uniform MaterialBlock {
     vec4 u_custom_p1;
 };
 layout(std140) uniform JointBlock {
-    mat4 u_joints[256];
+    vec4 u_joints[768];
 };
 uniform float u_time;
 layout(location = 0) in vec3 a_pos;
@@ -4611,28 +5224,45 @@ out float v_handed;
 vec3 safe_unit(vec3 v) { return v * inversesqrt(max(1e-22, dot(v, v))); }
 // __KSL_VERTEX_FN__
 void main() {
-    mat4 m = u_joints[int(a_joints.x)];
+    int j0 = int(a_joints.x) * 3;
+    vec4 r0 = u_joints[j0], r1 = u_joints[j0 + 1], r2 = u_joints[j0 + 2];
     if (a_weights.y > 0.0) {
-        m = m * a_weights.x + u_joints[int(a_joints.y)] * a_weights.y;
+        int j1 = int(a_joints.y) * 3;
+        r0 = r0 * a_weights.x + u_joints[j1] * a_weights.y;
+        r1 = r1 * a_weights.x + u_joints[j1 + 1] * a_weights.y;
+        r2 = r2 * a_weights.x + u_joints[j1 + 2] * a_weights.y;
         if (a_weights.z > 0.0) {
-            m += u_joints[int(a_joints.z)] * a_weights.z;
+            int j2 = int(a_joints.z) * 3;
+            r0 += u_joints[j2] * a_weights.z;
+            r1 += u_joints[j2 + 1] * a_weights.z;
+            r2 += u_joints[j2 + 2] * a_weights.z;
             if (a_weights.w > 0.0) {
-                m += u_joints[int(a_joints.w)] * a_weights.w;
+                int j3 = int(a_joints.w) * 3;
+                r0 += u_joints[j3] * a_weights.w;
+                r1 += u_joints[j3 + 1] * a_weights.w;
+                r2 += u_joints[j3 + 2] * a_weights.w;
             }
         }
     }
-    vec3 posed_p = (m * vec4(a_pos, 1.0)).xyz;
-    vec3 sizes = max(max(abs(m[0].xyz), abs(m[1].xyz)), abs(m[2].xyz));
+    vec4 p4 = vec4(a_pos, 1.0);
+    vec3 posed_p = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
+#ifdef KOMYO_SKIN_COFACTOR
+    vec3 a = vec3(r0.x, r1.x, r2.x);
+    vec3 b = vec3(r0.y, r1.y, r2.y);
+    vec3 c = vec3(r0.z, r1.z, r2.z);
+    vec3 sizes = max(max(abs(a), abs(b)), abs(c));
     float scale = max(max(sizes.x, sizes.y), sizes.z);
     float divisor = scale > 0.0 ? scale : 1.0;
-    vec3 a = m[0].xyz / divisor;
-    vec3 b = m[1].xyz / divisor;
-    vec3 c = m[2].xyz / divisor;
+    a /= divisor; b /= divisor; c /= divisor;
     mat3 cof = mat3(cross(b, c), cross(c, a), cross(a, b));
     float det = dot(a, cof[0]);
     vec3 n = det != 0.0 ? (cof * a_normal) * sign(det) : mat3(a, b, c) * a_normal;
     float mag = max(max(abs(n.x), abs(n.y)), abs(n.z));
     vec3 posed_n = mag > 0.0 ? safe_unit(n / mag) : a_normal;
+#else
+    vec3 nn = vec3(dot(r0.xyz, a_normal), dot(r1.xyz, a_normal), dot(r2.xyz, a_normal));
+    vec3 posed_n = dot(nn, nn) > 1e-18 ? safe_unit(nn) : a_normal;
+#endif
 
     mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
     vec3 world0 = (model * vec4(posed_p, 1.0)).xyz;
@@ -4651,6 +5281,7 @@ void main() {
 ";
 
 // Automatic Mega-Buffer batching vertex shaders (per-vertex a_draw_id -> RGBA32F 7xN matrix texture).
+#[cfg(feature = "extras")]
 const VS_MEGA_LIT: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -4692,6 +5323,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_MEGA_COLOR: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -4727,6 +5359,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_MEGA_WIRE: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -4753,6 +5386,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_MEGA_SHADOW_OPAQUE: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -4778,6 +5412,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_MEGA_SHADOW_ALPHA: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -4832,6 +5467,7 @@ void main() {
 
 // GPU Morph Targets vertex shaders (resident RGBA32F delta texture indexed by gl_VertexID,
 // up to 256 targets with up to 32 simultaneously active sparse (target_idx, weight) pairs).
+#[cfg(feature = "extras")]
 const VS_MORPH_LIT: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -4861,6 +5497,13 @@ out vec3 v_normal;
 out vec2 v_uv;
 out vec4 v_color;
 out float v_handed;
+#ifdef KOMYO_MTOON_OUTLINE
+layout(std140) uniform MaterialBlock {
+    vec4 u_base; vec4 u_emission; vec4 u_options_m; vec4 u_flags; vec4 u_uv_rows[8];
+    vec4 u_phys0; vec4 u_phys1; vec4 u_phys2; vec4 u_occ_uv[2]; vec4 u_phys3; vec4 u_phys4;
+    vec4 u_phys5; vec4 u_stylized; vec4 u_custom_p0; vec4 u_custom_p1;
+};
+#endif
 void main() {
     vec3 pos = a_pos;
     vec3 norm = a_normal;
@@ -4882,15 +5525,21 @@ void main() {
     }
     mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
     vec4 p = model * vec4(pos, 1.0);
+    vec3 wn = mat3(a_nx.xyz, a_ny.xyz, a_nz.xyz) * norm;
+#ifdef KOMYO_MTOON_OUTLINE
+    float wn_len = length(wn);
+    if (wn_len > 1e-6) { p.xyz += (wn / wn_len) * u_phys4.w; }
+#endif
     gl_Position = u_vp * p;
     v_world = p.xyz;
-    v_normal = mat3(a_nx.xyz, a_ny.xyz, a_nz.xyz) * norm;
+    v_normal = wn;
     v_uv = a_uv;
     v_color = a_color;
     v_handed = sign(dot(cross(a_m0.xyz, a_m1.xyz), a_m2.xyz));
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_MORPH_COLOR: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -4938,6 +5587,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_MORPH_SHADOW_OPAQUE: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -4975,6 +5625,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_MORPH_SHADOW_ALPHA: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -5040,6 +5691,7 @@ void main() {
 ";
 
 // Simultaneous GPU Skinning + 256 Sparse GPU Morph Targets vertex shaders.
+#[cfg(feature = "extras")]
 const VS_SKIN_MORPH: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -5051,7 +5703,7 @@ layout(std140) uniform FrameBlock {
     vec4 u_options;
 };
 layout(std140) uniform JointBlock {
-    mat4 u_joints[256];
+    vec4 u_joints[768];
 };
 uniform highp sampler2D u_morph_tex;
 uniform vec4 u_morph_pairs[16];
@@ -5075,6 +5727,13 @@ out vec2 v_uv;
 out vec4 v_color;
 out float v_handed;
 invariant gl_Position;
+#ifdef KOMYO_MTOON_OUTLINE
+layout(std140) uniform MaterialBlock {
+    vec4 u_base; vec4 u_emission; vec4 u_options_m; vec4 u_flags; vec4 u_uv_rows[8];
+    vec4 u_phys0; vec4 u_phys1; vec4 u_phys2; vec4 u_occ_uv[2]; vec4 u_phys3; vec4 u_phys4;
+    vec4 u_phys5; vec4 u_stylized; vec4 u_custom_p0; vec4 u_custom_p1;
+};
+#endif
 vec3 safe_unit(vec3 v) { return v * inversesqrt(max(1e-22, dot(v, v))); }
 void main() {
     vec3 pos = a_pos;
@@ -5099,40 +5758,63 @@ void main() {
         norm = dot(norm, norm) > 1e-12 ? safe_unit(norm) : a_normal;
     }
 
-    mat4 m = u_joints[int(a_joints.x)];
+    int j0 = int(a_joints.x) * 3;
+    vec4 r0 = u_joints[j0], r1 = u_joints[j0 + 1], r2 = u_joints[j0 + 2];
     if (a_weights.y > 0.0) {
-        m = m * a_weights.x + u_joints[int(a_joints.y)] * a_weights.y;
+        int j1 = int(a_joints.y) * 3;
+        r0 = r0 * a_weights.x + u_joints[j1] * a_weights.y;
+        r1 = r1 * a_weights.x + u_joints[j1 + 1] * a_weights.y;
+        r2 = r2 * a_weights.x + u_joints[j1 + 2] * a_weights.y;
         if (a_weights.z > 0.0) {
-            m += u_joints[int(a_joints.z)] * a_weights.z;
+            int j2 = int(a_joints.z) * 3;
+            r0 += u_joints[j2] * a_weights.z;
+            r1 += u_joints[j2 + 1] * a_weights.z;
+            r2 += u_joints[j2 + 2] * a_weights.z;
             if (a_weights.w > 0.0) {
-                m += u_joints[int(a_joints.w)] * a_weights.w;
+                int j3 = int(a_joints.w) * 3;
+                r0 += u_joints[j3] * a_weights.w;
+                r1 += u_joints[j3 + 1] * a_weights.w;
+                r2 += u_joints[j3 + 2] * a_weights.w;
             }
         }
     }
-    vec3 posed_p = (m * vec4(pos, 1.0)).xyz;
-    vec3 sizes = max(max(abs(m[0].xyz), abs(m[1].xyz)), abs(m[2].xyz));
+    vec4 p4 = vec4(pos, 1.0);
+    vec3 posed_p = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
+#ifdef KOMYO_SKIN_COFACTOR
+    vec3 a = vec3(r0.x, r1.x, r2.x);
+    vec3 b = vec3(r0.y, r1.y, r2.y);
+    vec3 c = vec3(r0.z, r1.z, r2.z);
+    vec3 sizes = max(max(abs(a), abs(b)), abs(c));
     float scale = max(max(sizes.x, sizes.y), sizes.z);
     float divisor = scale > 0.0 ? scale : 1.0;
-    vec3 a = m[0].xyz / divisor;
-    vec3 b = m[1].xyz / divisor;
-    vec3 c = m[2].xyz / divisor;
+    a /= divisor; b /= divisor; c /= divisor;
     mat3 cof = mat3(cross(b, c), cross(c, a), cross(a, b));
     float det = dot(a, cof[0]);
     vec3 n = det != 0.0 ? (cof * norm) * sign(det) : mat3(a, b, c) * norm;
     float mag = max(max(abs(n.x), abs(n.y)), abs(n.z));
     vec3 posed_n = mag > 0.0 ? safe_unit(n / mag) : norm;
+#else
+    vec3 nn = vec3(dot(r0.xyz, norm), dot(r1.xyz, norm), dot(r2.xyz, norm));
+    vec3 posed_n = dot(nn, nn) > 1e-18 ? safe_unit(nn) : norm;
+#endif
 
     mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
     vec4 wp = model * vec4(posed_p, 1.0);
+    vec3 wn = mat3(a_nx.xyz, a_ny.xyz, a_nz.xyz) * posed_n;
+#ifdef KOMYO_MTOON_OUTLINE
+    float wn_len = length(wn);
+    if (wn_len > 1e-6) { wp.xyz += (wn / wn_len) * u_phys4.w; }
+#endif
     gl_Position = u_vp * wp;
     v_world = wp.xyz;
-    v_normal = mat3(a_nx.xyz, a_ny.xyz, a_nz.xyz) * posed_n;
+    v_normal = wn;
     v_uv = a_uv;
     v_color = a_color;
     v_handed = sign(dot(cross(a_m0.xyz, a_m1.xyz), a_m2.xyz));
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_SKIN_MORPH_COLOR: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -5144,7 +5826,7 @@ layout(std140) uniform FrameBlock {
     vec4 u_options;
 };
 layout(std140) uniform JointBlock {
-    mat4 u_joints[256];
+    vec4 u_joints[768];
 };
 uniform highp sampler2D u_morph_tex;
 uniform vec4 u_morph_pairs[16];
@@ -5176,16 +5858,27 @@ void main() {
         pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
     }
     vec4 p4 = vec4(pos, 1.0);
-    vec3 posed = (u_joints[int(a_joints.x)] * p4).xyz;
+    int j0 = int(a_joints.x) * 3;
+    vec4 r0 = u_joints[j0], r1 = u_joints[j0 + 1], r2 = u_joints[j0 + 2];
     if (a_weights.y > 0.0) {
-        posed = posed * a_weights.x + (u_joints[int(a_joints.y)] * p4).xyz * a_weights.y;
+        int j1 = int(a_joints.y) * 3;
+        r0 = r0 * a_weights.x + u_joints[j1] * a_weights.y;
+        r1 = r1 * a_weights.x + u_joints[j1 + 1] * a_weights.y;
+        r2 = r2 * a_weights.x + u_joints[j1 + 2] * a_weights.y;
         if (a_weights.z > 0.0) {
-            posed += (u_joints[int(a_joints.z)] * p4).xyz * a_weights.z;
+            int j2 = int(a_joints.z) * 3;
+            r0 += u_joints[j2] * a_weights.z;
+            r1 += u_joints[j2 + 1] * a_weights.z;
+            r2 += u_joints[j2 + 2] * a_weights.z;
             if (a_weights.w > 0.0) {
-                posed += (u_joints[int(a_joints.w)] * p4).xyz * a_weights.w;
+                int j3 = int(a_joints.w) * 3;
+                r0 += u_joints[j3] * a_weights.w;
+                r1 += u_joints[j3 + 1] * a_weights.w;
+                r2 += u_joints[j3 + 2] * a_weights.w;
             }
         }
     }
+    vec3 posed = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
     mat4 model = mat4(a_m0, a_m1, a_m2, a_m3);
     vec4 wp = model * vec4(posed, 1.0);
     gl_Position = u_vp * wp;
@@ -5196,6 +5889,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_SKIN_MORPH_SHADOW_OPAQUE: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -5207,7 +5901,7 @@ layout(std140) uniform FrameBlock {
     vec4 u_options;
 };
 layout(std140) uniform JointBlock {
-    mat4 u_joints[256];
+    vec4 u_joints[768];
 };
 uniform highp sampler2D u_morph_tex;
 uniform vec4 u_morph_pairs[16];
@@ -5233,22 +5927,34 @@ void main() {
         pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
     }
     vec4 p4 = vec4(pos, 1.0);
-    vec3 posed = (u_joints[int(a_joints.x)] * p4).xyz;
+    int j0 = int(a_joints.x) * 3;
+    vec4 r0 = u_joints[j0], r1 = u_joints[j0 + 1], r2 = u_joints[j0 + 2];
     if (a_weights.y > 0.0) {
-        posed = posed * a_weights.x + (u_joints[int(a_joints.y)] * p4).xyz * a_weights.y;
+        int j1 = int(a_joints.y) * 3;
+        r0 = r0 * a_weights.x + u_joints[j1] * a_weights.y;
+        r1 = r1 * a_weights.x + u_joints[j1 + 1] * a_weights.y;
+        r2 = r2 * a_weights.x + u_joints[j1 + 2] * a_weights.y;
         if (a_weights.z > 0.0) {
-            posed += (u_joints[int(a_joints.z)] * p4).xyz * a_weights.z;
+            int j2 = int(a_joints.z) * 3;
+            r0 += u_joints[j2] * a_weights.z;
+            r1 += u_joints[j2 + 1] * a_weights.z;
+            r2 += u_joints[j2 + 2] * a_weights.z;
             if (a_weights.w > 0.0) {
-                posed += (u_joints[int(a_joints.w)] * p4).xyz * a_weights.w;
+                int j3 = int(a_joints.w) * 3;
+                r0 += u_joints[j3] * a_weights.w;
+                r1 += u_joints[j3 + 1] * a_weights.w;
+                r2 += u_joints[j3 + 2] * a_weights.w;
             }
         }
     }
+    vec3 posed = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
     vec4 clip = u_light_vp * (mat4(a_m0, a_m1, a_m2, a_m3) * vec4(posed, 1.0));
     clip.z = clip.z * 2.0 - clip.w;
     gl_Position = clip;
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_SKIN_MORPH_SHADOW_ALPHA: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -5277,7 +5983,7 @@ layout(std140) uniform MaterialBlock {
     vec4 u_custom_p1;
 };
 layout(std140) uniform JointBlock {
-    mat4 u_joints[256];
+    vec4 u_joints[768];
 };
 uniform highp sampler2D u_morph_tex;
 uniform vec4 u_morph_pairs[16];
@@ -5308,16 +6014,27 @@ void main() {
         pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
     }
     vec4 p4 = vec4(pos, 1.0);
-    vec3 posed = (u_joints[int(a_joints.x)] * p4).xyz;
+    int j0 = int(a_joints.x) * 3;
+    vec4 r0 = u_joints[j0], r1 = u_joints[j0 + 1], r2 = u_joints[j0 + 2];
     if (a_weights.y > 0.0) {
-        posed = posed * a_weights.x + (u_joints[int(a_joints.y)] * p4).xyz * a_weights.y;
+        int j1 = int(a_joints.y) * 3;
+        r0 = r0 * a_weights.x + u_joints[j1] * a_weights.y;
+        r1 = r1 * a_weights.x + u_joints[j1 + 1] * a_weights.y;
+        r2 = r2 * a_weights.x + u_joints[j1 + 2] * a_weights.y;
         if (a_weights.z > 0.0) {
-            posed += (u_joints[int(a_joints.z)] * p4).xyz * a_weights.z;
+            int j2 = int(a_joints.z) * 3;
+            r0 += u_joints[j2] * a_weights.z;
+            r1 += u_joints[j2 + 1] * a_weights.z;
+            r2 += u_joints[j2 + 2] * a_weights.z;
             if (a_weights.w > 0.0) {
-                posed += (u_joints[int(a_joints.w)] * p4).xyz * a_weights.w;
+                int j3 = int(a_joints.w) * 3;
+                r0 += u_joints[j3] * a_weights.w;
+                r1 += u_joints[j3 + 1] * a_weights.w;
+                r2 += u_joints[j3 + 2] * a_weights.w;
             }
         }
     }
+    vec3 posed = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
     vec4 wp = mat4(a_m0, a_m1, a_m2, a_m3) * vec4(posed, 1.0);
     vec4 clip = u_light_vp * wp;
     clip.z = clip.z * 2.0 - clip.w;
@@ -5330,6 +6047,7 @@ void main() {
 ";
 
 // Dual-paraboloid omnidirectional point-light shadow pass shaders (front+back hemispheres).
+#[cfg(feature = "extras")]
 const VS_POINT_SHADOW: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform LightsBlock {
@@ -5378,11 +6096,12 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_SKIN_POINT_SHADOW: &str = r"#version 300 es
 precision highp float;
 precision highp int;
 layout(std140) uniform JointBlock {
-    mat4 u_joints[256];
+    vec4 u_joints[768];
 };
 layout(std140) uniform LightsBlock {
     vec4 u_light_meta;
@@ -5418,16 +6137,27 @@ out vec3 v_rel;
 out float v_hemi_z;
 void main() {
     vec4 p4 = vec4(a_pos, 1.0);
-    vec3 posed = (u_joints[int(a_joints.x)] * p4).xyz;
+    int j0 = int(a_joints.x) * 3;
+    vec4 r0 = u_joints[j0], r1 = u_joints[j0 + 1], r2 = u_joints[j0 + 2];
     if (a_weights.y > 0.0) {
-        posed = posed * a_weights.x + (u_joints[int(a_joints.y)] * p4).xyz * a_weights.y;
+        int j1 = int(a_joints.y) * 3;
+        r0 = r0 * a_weights.x + u_joints[j1] * a_weights.y;
+        r1 = r1 * a_weights.x + u_joints[j1 + 1] * a_weights.y;
+        r2 = r2 * a_weights.x + u_joints[j1 + 2] * a_weights.y;
         if (a_weights.z > 0.0) {
-            posed += (u_joints[int(a_joints.z)] * p4).xyz * a_weights.z;
+            int j2 = int(a_joints.z) * 3;
+            r0 += u_joints[j2] * a_weights.z;
+            r1 += u_joints[j2 + 1] * a_weights.z;
+            r2 += u_joints[j2 + 2] * a_weights.z;
             if (a_weights.w > 0.0) {
-                posed += (u_joints[int(a_joints.w)] * p4).xyz * a_weights.w;
+                int j3 = int(a_joints.w) * 3;
+                r0 += u_joints[j3] * a_weights.w;
+                r1 += u_joints[j3 + 1] * a_weights.w;
+                r2 += u_joints[j3 + 2] * a_weights.w;
             }
         }
     }
+    vec3 posed = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
     vec3 wp = (mat4(a_m0, a_m1, a_m2, a_m3) * vec4(posed, 1.0)).xyz;
     vec3 rel = wp - u_point_shadow_pos.xyz;
     vec3 p = vec3(rel.x, rel.y, rel.z * u_hemi_sign);
@@ -5443,6 +6173,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_MEGA_POINT_SHADOW: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -5495,6 +6226,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_MORPH_POINT_SHADOW: &str = r"#version 300 es
 precision highp float;
 precision highp int;
@@ -5559,11 +6291,12 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const VS_SKIN_MORPH_POINT_SHADOW: &str = r"#version 300 es
 precision highp float;
 precision highp int;
 layout(std140) uniform JointBlock {
-    mat4 u_joints[256];
+    vec4 u_joints[768];
 };
 layout(std140) uniform LightsBlock {
     vec4 u_light_meta;
@@ -5614,16 +6347,27 @@ void main() {
         pos += texelFetch(u_morph_tex, ivec2(idx & 1023, idx >> 10), 0).xyz * w;
     }
     vec4 p4 = vec4(pos, 1.0);
-    vec3 posed = (u_joints[int(a_joints.x)] * p4).xyz;
+    int j0 = int(a_joints.x) * 3;
+    vec4 r0 = u_joints[j0], r1 = u_joints[j0 + 1], r2 = u_joints[j0 + 2];
     if (a_weights.y > 0.0) {
-        posed = posed * a_weights.x + (u_joints[int(a_joints.y)] * p4).xyz * a_weights.y;
+        int j1 = int(a_joints.y) * 3;
+        r0 = r0 * a_weights.x + u_joints[j1] * a_weights.y;
+        r1 = r1 * a_weights.x + u_joints[j1 + 1] * a_weights.y;
+        r2 = r2 * a_weights.x + u_joints[j1 + 2] * a_weights.y;
         if (a_weights.z > 0.0) {
-            posed += (u_joints[int(a_joints.z)] * p4).xyz * a_weights.z;
+            int j2 = int(a_joints.z) * 3;
+            r0 += u_joints[j2] * a_weights.z;
+            r1 += u_joints[j2 + 1] * a_weights.z;
+            r2 += u_joints[j2 + 2] * a_weights.z;
             if (a_weights.w > 0.0) {
-                posed += (u_joints[int(a_joints.w)] * p4).xyz * a_weights.w;
+                int j3 = int(a_joints.w) * 3;
+                r0 += u_joints[j3] * a_weights.w;
+                r1 += u_joints[j3 + 1] * a_weights.w;
+                r2 += u_joints[j3 + 2] * a_weights.w;
             }
         }
     }
+    vec3 posed = vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));
     vec3 wp = (mat4(a_m0, a_m1, a_m2, a_m3) * vec4(posed, 1.0)).xyz;
     vec3 rel = wp - u_point_shadow_pos.xyz;
     vec3 p = vec3(rel.x, rel.y, rel.z * u_hemi_sign);
@@ -5639,6 +6383,7 @@ void main() {
 }
 ";
 
+#[cfg(feature = "extras")]
 const FS_POINT_SHADOW: &str = r"#version 300 es
 precision highp float;
 layout(std140) uniform LightsBlock {
@@ -5789,6 +6534,7 @@ void main() {
 ";
 
 // Weighted Blended OIT (McGuire-Bavoil log-revealage single-blend composite pass).
+#[cfg(feature = "extras")]
 const FS_WBOIT_COMPOSITE: &str = r"#version 300 es
 precision highp float;
 uniform sampler2D u_scene;

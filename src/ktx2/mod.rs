@@ -6,12 +6,18 @@
 //! `KHR_texture_basisu` directly while WebGL 2 and WebGPU transcode Basis Universal payloads
 //! straight to the host GPU's native block-compressed format and upload all mip levels to VRAM.
 
+#[cfg(feature = "ktx2-transcode")]
 pub mod etc1s;
+#[cfg(feature = "ktx2-transcode")]
 pub mod uastc;
+#[cfg(feature = "ktx2-transcode")]
 pub mod zstd;
 
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(any(feature = "glb-parse", feature = "ktx2-transcode", feature = "extras"))]
+use anyhow::{Context, bail};
+use anyhow::{Result, ensure};
 
+#[cfg(feature = "ktx2-transcode")]
 use self::uastc::{EAC_ALPHA_MOD, scatter_4x4};
 
 /// Standard 12-byte KTX2 file identifier (`«KTX 20»\r\n\x1a\n`).
@@ -231,6 +237,7 @@ impl CompressedTexture {
     /// `BasisEtc1sRgba`) into a directly uploadable hardware block format (`Bc7Rgba`, `Bc3Rgba`,
     /// `Bc1Rgba`, `Etc2Rgb8`, or `Etc2Rgba8`).
     #[must_use]
+    #[cfg(feature = "ktx2-transcode")]
     pub fn transcode_basis(&self, target: CompressedTextureFormat) -> Option<Self> {
         if !self.format.is_basis_universal() {
             return None;
@@ -321,6 +328,12 @@ impl CompressedTexture {
         })
     }
 
+    #[must_use]
+    #[cfg(not(feature = "ktx2-transcode"))]
+    pub fn transcode_basis(&self, _target: CompressedTextureFormat) -> Option<Self> {
+        None
+    }
+
     /// Decode level 0 to uncompressed 8-bit RGBA fallback pixels (used when a host GPU
     /// lacks the native compressed texture extension/feature).
     #[must_use]
@@ -337,21 +350,32 @@ impl CompressedTexture {
                 out
             }
             CompressedTextureFormat::Rgba16Float => decode_rgba16f_to_rgba8(&lvl.bytes, w, h),
+            #[cfg(feature = "ktx2-transcode")]
             CompressedTextureFormat::Bc1Rgba => decode_bc1_rgba8(&lvl.bytes, w, h),
+            #[cfg(feature = "ktx2-transcode")]
             CompressedTextureFormat::Bc3Rgba => decode_bc3_rgba8(&lvl.bytes, w, h),
+            #[cfg(feature = "ktx2-transcode")]
             CompressedTextureFormat::Bc7Rgba => uastc::decode_bc7_rgba8(&lvl.bytes, w, h),
+            #[cfg(feature = "ktx2-transcode")]
             CompressedTextureFormat::Etc2Rgb8 => decode_etc2_rgba8(&lvl.bytes, w, h, false),
+            #[cfg(feature = "ktx2-transcode")]
             CompressedTextureFormat::Etc2Rgba8 => decode_etc2_rgba8(&lvl.bytes, w, h, true),
+            #[cfg(feature = "ktx2-transcode")]
             CompressedTextureFormat::Astc4x4Rgba => decode_astc4x4_rgba8(&lvl.bytes, w, h),
+            #[cfg(feature = "ktx2-transcode")]
             CompressedTextureFormat::BasisUastc => {
                 uastc::decode_uastc_rgba8(&lvl.bytes, w, h, self.srgb)
             }
+            #[cfg(feature = "ktx2-transcode")]
             CompressedTextureFormat::BasisEtc1s => {
                 etc1s::decode_etc1s_rgba8(&lvl.bytes, w, h, false)
             }
+            #[cfg(feature = "ktx2-transcode")]
             CompressedTextureFormat::BasisEtc1sRgba => {
                 etc1s::decode_etc1s_rgba8(&lvl.bytes, w, h, true)
             }
+            #[cfg(not(feature = "ktx2-transcode"))]
+            _ => vec![255_u8; w * h * 4],
         }
     }
 }
@@ -374,6 +398,7 @@ pub struct Ktx2Decoded {
     pub fallback_rgba: Vec<u8>,
 }
 
+#[cfg(any(feature = "glb-parse", feature = "ktx2-transcode", feature = "extras"))]
 fn read_u32(bytes: &[u8], off: usize) -> Result<u32> {
     let slice = bytes
         .get(off..off + 4)
@@ -381,6 +406,7 @@ fn read_u32(bytes: &[u8], off: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(slice.try_into()?))
 }
 
+#[cfg(any(feature = "glb-parse", feature = "ktx2-transcode", feature = "extras"))]
 fn read_u64(bytes: &[u8], off: usize) -> Result<u64> {
     let slice = bytes
         .get(off..off + 8)
@@ -396,6 +422,7 @@ fn read_u64(bytes: &[u8], off: usize) -> Result<u64> {
 ///
 /// # Errors
 /// Rejects invalid magic, unsupported Vulkan formats, truncated level ranges, or corrupt streams.
+#[cfg(any(feature = "glb-parse", feature = "ktx2-transcode", feature = "extras"))]
 pub fn decode_ktx2(bytes: &[u8]) -> Result<Ktx2Decoded> {
     let mut dec = decode_ktx2_lazy(bytes)?;
     dec.fallback_rgba = dec.texture.decode_level0_rgba8();
@@ -408,6 +435,7 @@ pub fn decode_ktx2(bytes: &[u8]) -> Result<Ktx2Decoded> {
 ///
 /// # Errors
 /// Rejects invalid magic, unsupported Vulkan formats, truncated level ranges, or corrupt streams.
+#[cfg(any(feature = "glb-parse", feature = "ktx2-transcode", feature = "extras"))]
 #[allow(clippy::too_many_lines)]
 pub fn decode_ktx2_lazy(bytes: &[u8]) -> Result<Ktx2Decoded> {
     ensure!(bytes.len() >= 80, "KTX2 buffer shorter than 80-byte header");
@@ -449,6 +477,7 @@ pub fn decode_ktx2_lazy(bytes: &[u8]) -> Result<Ktx2Decoded> {
         other => bail!("unsupported KTX2 supercompression scheme {other}"),
     };
 
+    #[allow(unused_mut)]
     let (mut format, srgb, mut has_alpha) =
         resolve_ktx2_format(vk_format, bytes, dfd_offset, dfd_length)?;
 
@@ -466,23 +495,34 @@ pub fn decode_ktx2_lazy(bytes: &[u8]) -> Result<Ktx2Decoded> {
         level_uncomp.push(uncompressed_length);
     }
 
+    #[cfg(not(feature = "ktx2-transcode"))]
+    let _ = (sgd_offset, sgd_length);
     let levels = if supercompression == Ktx2Supercompression::BasisLz {
-        let (decoded_levels, slice_alpha) = etc1s::decode_basislz_ktx2(
-            bytes,
-            width,
-            height,
-            level_count,
-            sgd_offset,
-            sgd_length,
-            &level_ranges,
-        )?;
-        has_alpha = slice_alpha;
-        format = if slice_alpha {
-            CompressedTextureFormat::BasisEtc1sRgba
-        } else {
-            CompressedTextureFormat::BasisEtc1s
-        };
-        decoded_levels
+        #[cfg(feature = "ktx2-transcode")]
+        {
+            let (decoded_levels, slice_alpha) = etc1s::decode_basislz_ktx2(
+                bytes,
+                width,
+                height,
+                level_count,
+                sgd_offset,
+                sgd_length,
+                &level_ranges,
+            )?;
+            has_alpha = slice_alpha;
+            format = if slice_alpha {
+                CompressedTextureFormat::BasisEtc1sRgba
+            } else {
+                CompressedTextureFormat::BasisEtc1s
+            };
+            decoded_levels
+        }
+        #[cfg(not(feature = "ktx2-transcode"))]
+        {
+            bail!(
+                "BasisLZ KTX2 requires worker pretranscoding (pkg-ktx2 transcodeKtx2 -> uploadPretranscodedKtx2 / addGlbWithMedia)"
+            );
+        }
     } else {
         let mut out_levels = Vec::with_capacity(level_count as usize);
         for lvl in 0..level_count {
@@ -509,15 +549,25 @@ pub fn decode_ktx2_lazy(bytes: &[u8]) -> Result<Ktx2Decoded> {
                     out
                 }
                 Ktx2Supercompression::Zstd => {
-                    let out = zstd::decompress(raw_slice, uncompressed_length)?;
-                    if uncompressed_length > 0 {
-                        ensure!(
-                            out.len() == uncompressed_length,
-                            "KTX2 zstd level {lvl} length mismatch ({} != {uncompressed_length})",
-                            out.len()
+                    #[cfg(feature = "ktx2-transcode")]
+                    {
+                        let out = zstd::decompress(raw_slice, uncompressed_length)?;
+                        if uncompressed_length > 0 {
+                            ensure!(
+                                out.len() == uncompressed_length,
+                                "KTX2 zstd level {lvl} length mismatch ({} != {uncompressed_length})",
+                                out.len()
+                            );
+                        }
+                        out
+                    }
+                    #[cfg(not(feature = "ktx2-transcode"))]
+                    {
+                        let _ = uncompressed_length;
+                        bail!(
+                            "Zstd KTX2 requires worker pretranscoding (pkg-ktx2 transcodeKtx2 -> uploadPretranscodedKtx2 / addGlbWithMedia)"
                         );
                     }
-                    out
                 }
                 Ktx2Supercompression::BasisLz => unreachable!(),
             };
@@ -547,6 +597,7 @@ pub fn decode_ktx2_lazy(bytes: &[u8]) -> Result<Ktx2Decoded> {
     })
 }
 
+#[cfg(any(feature = "glb-parse", feature = "ktx2-transcode", feature = "extras"))]
 fn resolve_ktx2_format(
     vk_format: u32,
     bytes: &[u8],
@@ -621,6 +672,7 @@ fn resolve_ktx2_format(
 
 /// Build a minimal uncompressed or block-compressed KTX2 binary file (used for unit tests
 /// and procedural asset generation).
+#[cfg(any(feature = "glb-parse", feature = "ktx2-transcode", feature = "extras"))]
 #[must_use]
 pub fn encode_ktx2(width: u32, height: u32, vk_format: u32, levels: &[&[u8]]) -> Vec<u8> {
     let level_count = levels.len().max(1);
@@ -667,6 +719,7 @@ pub fn encode_ktx2(width: u32, height: u32, vk_format: u32, levels: &[&[u8]]) ->
 /// Binary magic header for stateless Worker-pretranscoded KTX2 buffers (`KTXP`).
 pub const KTXP_MAGIC: [u8; 4] = *b"KTXP";
 
+#[cfg(feature = "ktx2-transcode")]
 const fn format_to_ktxp_id(fmt: CompressedTextureFormat) -> Option<u8> {
     match fmt {
         CompressedTextureFormat::Rgba8Unorm => Some(0),
@@ -706,6 +759,7 @@ const fn ktxp_id_to_format(id: u8) -> Option<CompressedTextureFormat> {
 ///
 /// # Errors
 /// Rejects malformed KTX2 containers or unknown target format strings.
+#[cfg(feature = "ktx2-transcode")]
 pub fn transcode_ktx2_packed(bytes: &[u8], target: &str) -> Result<Vec<u8>> {
     let ct = decode_ktx2_lazy(bytes)?.texture;
     let t = target.trim().to_ascii_lowercase();
@@ -793,16 +847,13 @@ pub fn unpack_pretranscoded_ktx2(packed: &[u8]) -> Result<CompressedTexture> {
     );
     let width = u32::from_le_bytes([packed[4], packed[5], packed[6], packed[7]]);
     let height = u32::from_le_bytes([packed[8], packed[9], packed[10], packed[11]]);
-    let format = ktxp_id_to_format(packed[12])
-        .ok_or_else(|| anyhow::anyhow!("unknown KTXP format id {}", packed[12]))?;
+    let format =
+        ktxp_id_to_format(packed[12]).ok_or_else(|| anyhow::anyhow!("unknown KTXP format id"))?;
     let flags = packed[13];
     let srgb = (flags & 1) != 0;
     let has_alpha = (flags & 2) != 0;
     let level_count = usize::from(u16::from_le_bytes([packed[14], packed[15]]));
-    ensure!(
-        (1..=16).contains(&level_count),
-        "invalid KTXP level count {level_count}"
-    );
+    ensure!((1..=16).contains(&level_count), "invalid KTXP level count");
     let mut pos = 16usize;
     let mut levels = Vec::with_capacity(level_count);
     for _ in 0..level_count {
@@ -850,6 +901,7 @@ pub fn unpack_pretranscoded_ktx2(packed: &[u8]) -> Result<CompressedTexture> {
 // Minimal RFC 1950/1951 Zlib / Deflate Inflater (zero external crates)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(feature = "glb-parse", feature = "ktx2-transcode", feature = "extras"))]
 struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -857,6 +909,7 @@ struct BitReader<'a> {
     bit_cnt: u32,
 }
 
+#[cfg(any(feature = "glb-parse", feature = "ktx2-transcode", feature = "extras"))]
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self {
@@ -899,11 +952,13 @@ impl<'a> BitReader<'a> {
     }
 }
 
+#[cfg(any(feature = "glb-parse", feature = "ktx2-transcode", feature = "extras"))]
 struct Huff {
     counts: [u16; 16],
     syms: Vec<u16>,
 }
 
+#[cfg(any(feature = "glb-parse", feature = "ktx2-transcode", feature = "extras"))]
 impl Huff {
     fn build(lengths: &[u8]) -> Result<Self> {
         let mut counts = [0_u16; 16];
@@ -959,6 +1014,7 @@ impl Huff {
     }
 }
 
+#[cfg(any(feature = "glb-parse", feature = "ktx2-transcode", feature = "extras"))]
 pub(crate) fn inflate_zlib(data: &[u8], hint: usize) -> Result<Vec<u8>> {
     ensure!(data.len() >= 6, "truncated zlib stream");
     let cmf = data[0];
@@ -972,6 +1028,7 @@ pub(crate) fn inflate_zlib(data: &[u8], hint: usize) -> Result<Vec<u8>> {
     inflate_raw(&data[2..data.len() - 4], hint)
 }
 
+#[cfg(any(feature = "glb-parse", feature = "ktx2-transcode", feature = "extras"))]
 #[allow(clippy::too_many_lines)]
 fn inflate_raw(data: &[u8], hint: usize) -> Result<Vec<u8>> {
     const LEN_BASE: [u16; 29] = [
@@ -1130,188 +1187,201 @@ fn decode_rgba16f_to_rgba8(bytes: &[u8], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
-fn rgb565(v: u16) -> [u8; 3] {
-    let r = ((v >> 11) & 31) as u8;
-    let g = ((v >> 5) & 63) as u8;
-    let b = (v & 31) as u8;
-    [
-        (r << 3) | (r >> 2),
-        (g << 2) | (g >> 4),
-        (b << 3) | (b >> 2),
-    ]
-}
+#[cfg(feature = "ktx2-transcode")]
+mod sw_blocks {
+    use super::{EAC_ALPHA_MOD, etc1s, scatter_4x4};
 
-fn decode_bc1_block(blk: &[u8], dst: &mut [[u8; 4]; 16], has_alpha: bool) {
-    let c0 = u16::from_le_bytes([blk[0], blk[1]]);
-    let c1 = u16::from_le_bytes([blk[2], blk[3]]);
-    let p0 = rgb565(c0);
-    let p1 = rgb565(c1);
-    let mut pal = [[0_u8; 4]; 4];
-    pal[0] = [p0[0], p0[1], p0[2], 255];
-    pal[1] = [p1[0], p1[1], p1[2], 255];
-    if c0 > c1 || !has_alpha {
-        for ch in 0..3 {
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                pal[2][ch] = ((2 * u16::from(p0[ch]) + u16::from(p1[ch]) + 1) / 3) as u8;
-                pal[3][ch] = ((u16::from(p0[ch]) + 2 * u16::from(p1[ch]) + 1) / 3) as u8;
-            }
-        }
-        pal[2][3] = 255;
-        pal[3][3] = 255;
-    } else {
-        for ch in 0..3 {
-            pal[2][ch] = u8::midpoint(p0[ch], p1[ch]);
-        }
-        pal[2][3] = 255;
-        pal[3] = [0, 0, 0, 0];
+    fn rgb565(v: u16) -> [u8; 3] {
+        let r = ((v >> 11) & 31) as u8;
+        let g = ((v >> 5) & 63) as u8;
+        let b = (v & 31) as u8;
+        [
+            (r << 3) | (r >> 2),
+            (g << 2) | (g >> 4),
+            (b << 3) | (b >> 2),
+        ]
     }
-    let idx = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
-    for (i, px) in dst.iter_mut().enumerate() {
-        *px = pal[((idx >> (i * 2)) & 3) as usize];
-    }
-}
 
-fn decode_bc1_rgba8(bytes: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let mut out = vec![0_u8; w * h * 4];
-    let bx = w.div_ceil(4);
-    let by = h.div_ceil(4);
-    let mut block = [[0_u8; 4]; 16];
-    for ty in 0..by {
-        for tx in 0..bx {
-            let off = (ty * bx + tx) * 8;
-            if off + 8 > bytes.len() {
-                continue;
-            }
-            decode_bc1_block(&bytes[off..off + 8], &mut block, true);
-            scatter_4x4(&block, &mut out, w, h, tx * 4, ty * 4);
-        }
-    }
-    out
-}
-
-fn decode_bc3_rgba8(bytes: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let mut out = vec![0_u8; w * h * 4];
-    let bx = w.div_ceil(4);
-    let by = h.div_ceil(4);
-    let mut block = [[0_u8; 4]; 16];
-    for ty in 0..by {
-        for tx in 0..bx {
-            let off = (ty * bx + tx) * 16;
-            if off + 16 > bytes.len() {
-                continue;
-            }
-            decode_bc1_block(&bytes[off + 8..off + 16], &mut block, false);
-            let a0 = bytes[off];
-            let a1 = bytes[off + 1];
-            let mut apal = [0_u8; 8];
-            apal[0] = a0;
-            apal[1] = a1;
-            if a0 > a1 {
-                for k in 1..=6_u16 {
-                    #[allow(clippy::cast_possible_truncation)]
-                    {
-                        apal[usize::from(k) + 1] =
-                            (((7 - k) * u16::from(a0) + k * u16::from(a1) + 3) / 7) as u8;
-                    }
+    fn decode_bc1_block(blk: &[u8], dst: &mut [[u8; 4]; 16], has_alpha: bool) {
+        let c0 = u16::from_le_bytes([blk[0], blk[1]]);
+        let c1 = u16::from_le_bytes([blk[2], blk[3]]);
+        let p0 = rgb565(c0);
+        let p1 = rgb565(c1);
+        let mut pal = [[0_u8; 4]; 4];
+        pal[0] = [p0[0], p0[1], p0[2], 255];
+        pal[1] = [p1[0], p1[1], p1[2], 255];
+        if c0 > c1 || !has_alpha {
+            for ch in 0..3 {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    pal[2][ch] = ((2 * u16::from(p0[ch]) + u16::from(p1[ch]) + 1) / 3) as u8;
+                    pal[3][ch] = ((u16::from(p0[ch]) + 2 * u16::from(p1[ch]) + 1) / 3) as u8;
                 }
-            } else {
-                for k in 1..=4_u16 {
-                    #[allow(clippy::cast_possible_truncation)]
-                    {
-                        apal[usize::from(k) + 1] =
-                            (((5 - k) * u16::from(a0) + k * u16::from(a1) + 2) / 5) as u8;
-                    }
+            }
+            pal[2][3] = 255;
+            pal[3][3] = 255;
+        } else {
+            for ch in 0..3 {
+                pal[2][ch] = u8::midpoint(p0[ch], p1[ch]);
+            }
+            pal[2][3] = 255;
+            pal[3] = [0, 0, 0, 0];
+        }
+        let idx = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+        for (i, px) in dst.iter_mut().enumerate() {
+            *px = pal[((idx >> (i * 2)) & 3) as usize];
+        }
+    }
+
+    pub(super) fn decode_bc1_rgba8(bytes: &[u8], w: usize, h: usize) -> Vec<u8> {
+        let mut out = vec![0_u8; w * h * 4];
+        let bx = w.div_ceil(4);
+        let by = h.div_ceil(4);
+        let mut block = [[0_u8; 4]; 16];
+        for ty in 0..by {
+            for tx in 0..bx {
+                let off = (ty * bx + tx) * 8;
+                if off + 8 > bytes.len() {
+                    continue;
                 }
-                apal[6] = 0;
-                apal[7] = 255;
+                decode_bc1_block(&bytes[off..off + 8], &mut block, true);
+                scatter_4x4(&block, &mut out, w, h, tx * 4, ty * 4);
             }
-            let mut abits = 0_u64;
-            for b in 0..6 {
-                abits |= u64::from(bytes[off + 2 + b]) << (b * 8);
-            }
-            for (i, px) in block.iter_mut().enumerate() {
-                px[3] = apal[((abits >> (i * 3)) & 7) as usize];
-            }
-            scatter_4x4(&block, &mut out, w, h, tx * 4, ty * 4);
         }
+        out
     }
-    out
-}
 
-fn decode_eac_alpha_block(blk: [u8; 8]) -> [u8; 16] {
-    let word = u64::from_be_bytes(blk);
-    let base = i32::from(blk[0]);
-    let mult = i32::from((blk[1] >> 4) & 15);
-    let tbl = usize::from(blk[1] & 15);
-    let mut out = [255_u8; 16];
-    for x in 0..4_usize {
-        for y in 0..4_usize {
-            #[allow(clippy::cast_possible_truncation)]
-            let etc_idx = (x * 4 + y) as u32;
-            let idx = ((word >> (45 - etc_idx * 3)) & 7) as usize;
-            let m = EAC_ALPHA_MOD[tbl][idx];
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            {
-                out[y * 4 + x] = (base + m * mult).clamp(0, 255) as u8;
+    pub(super) fn decode_bc3_rgba8(bytes: &[u8], w: usize, h: usize) -> Vec<u8> {
+        let mut out = vec![0_u8; w * h * 4];
+        let bx = w.div_ceil(4);
+        let by = h.div_ceil(4);
+        let mut block = [[0_u8; 4]; 16];
+        for ty in 0..by {
+            for tx in 0..bx {
+                let off = (ty * bx + tx) * 16;
+                if off + 16 > bytes.len() {
+                    continue;
+                }
+                decode_bc1_block(&bytes[off + 8..off + 16], &mut block, false);
+                let a0 = bytes[off];
+                let a1 = bytes[off + 1];
+                let mut apal = [0_u8; 8];
+                apal[0] = a0;
+                apal[1] = a1;
+                if a0 > a1 {
+                    for k in 1..=6_u16 {
+                        #[allow(clippy::cast_possible_truncation)]
+                        {
+                            apal[usize::from(k) + 1] =
+                                (((7 - k) * u16::from(a0) + k * u16::from(a1) + 3) / 7) as u8;
+                        }
+                    }
+                } else {
+                    for k in 1..=4_u16 {
+                        #[allow(clippy::cast_possible_truncation)]
+                        {
+                            apal[usize::from(k) + 1] =
+                                (((5 - k) * u16::from(a0) + k * u16::from(a1) + 2) / 5) as u8;
+                        }
+                    }
+                    apal[6] = 0;
+                    apal[7] = 255;
+                }
+                let mut abits = 0_u64;
+                for b in 0..6 {
+                    abits |= u64::from(bytes[off + 2 + b]) << (b * 8);
+                }
+                for (i, px) in block.iter_mut().enumerate() {
+                    px[3] = apal[((abits >> (i * 3)) & 7) as usize];
+                }
+                scatter_4x4(&block, &mut out, w, h, tx * 4, ty * 4);
             }
         }
+        out
     }
-    out
-}
 
-fn decode_etc2_rgba8(bytes: &[u8], width: usize, height: usize, has_alpha: bool) -> Vec<u8> {
-    let mut out = vec![255_u8; width * height * 4];
-    let bx = width.div_ceil(4);
-    let by = height.div_ceil(4);
-    let stride = if has_alpha { 16 } else { 8 };
-    let mut block = [[255_u8; 4]; 16];
-    for ty in 0..by {
-        for tx in 0..bx {
-            let off = (ty * bx + tx) * stride;
-            if off + stride > bytes.len() {
-                continue;
+    fn decode_eac_alpha_block(blk: [u8; 8]) -> [u8; 16] {
+        let word = u64::from_be_bytes(blk);
+        let base = i32::from(blk[0]);
+        let mult = i32::from((blk[1] >> 4) & 15);
+        let tbl = usize::from(blk[1] & 15);
+        let mut out = [255_u8; 16];
+        for x in 0..4_usize {
+            for y in 0..4_usize {
+                #[allow(clippy::cast_possible_truncation)]
+                let etc_idx = (x * 4 + y) as u32;
+                let idx = ((word >> (45 - etc_idx * 3)) & 7) as usize;
+                let m = EAC_ALPHA_MOD[tbl][idx];
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    out[y * 4 + x] = (base + m * mult).clamp(0, 255) as u8;
+                }
             }
-            let rgb_off = if has_alpha { off + 8 } else { off };
-            let rgb_blk: [u8; 8] = bytes[rgb_off..rgb_off + 8].try_into().unwrap_or([0; 8]);
-            let rgb = etc1s::decode_etc1_block_rgb(rgb_blk);
-            let alphas = if has_alpha {
-                let a_blk: [u8; 8] = bytes[off..off + 8].try_into().unwrap_or([0; 8]);
-                decode_eac_alpha_block(a_blk)
-            } else {
-                [255_u8; 16]
-            };
-            for i in 0..16 {
-                block[i] = [rgb[i][0], rgb[i][1], rgb[i][2], alphas[i]];
-            }
-            scatter_4x4(&block, &mut out, width, height, tx * 4, ty * 4);
         }
+        out
     }
-    out
-}
 
-fn decode_astc4x4_rgba8(bytes: &[u8], width: usize, height: usize) -> Vec<u8> {
-    let mut out = vec![255_u8; width * height * 4];
-    let bx = width.div_ceil(4);
-    let by = height.div_ceil(4);
-    let mut block = [[255_u8; 4]; 16];
-    for ty in 0..by {
-        for tx in 0..bx {
-            let off = (ty * bx + tx) * 16;
-            if off + 16 > bytes.len() {
-                continue;
+    pub(super) fn decode_etc2_rgba8(
+        bytes: &[u8],
+        width: usize,
+        height: usize,
+        has_alpha: bool,
+    ) -> Vec<u8> {
+        let mut out = vec![255_u8; width * height * 4];
+        let bx = width.div_ceil(4);
+        let by = height.div_ceil(4);
+        let stride = if has_alpha { 16 } else { 8 };
+        let mut block = [[255_u8; 4]; 16];
+        for ty in 0..by {
+            for tx in 0..bx {
+                let off = (ty * bx + tx) * stride;
+                if off + stride > bytes.len() {
+                    continue;
+                }
+                let rgb_off = if has_alpha { off + 8 } else { off };
+                let rgb_blk: [u8; 8] = bytes[rgb_off..rgb_off + 8].try_into().unwrap_or([0; 8]);
+                let rgb = etc1s::decode_etc1_block_rgb(rgb_blk);
+                let alphas = if has_alpha {
+                    let a_blk: [u8; 8] = bytes[off..off + 8].try_into().unwrap_or([0; 8]);
+                    decode_eac_alpha_block(a_blk)
+                } else {
+                    [255_u8; 16]
+                };
+                for i in 0..16 {
+                    block[i] = [rgb[i][0], rgb[i][1], rgb[i][2], alphas[i]];
+                }
+                scatter_4x4(&block, &mut out, width, height, tx * 4, ty * 4);
             }
-            let blk = &bytes[off..off + 16];
-            if blk[0] == 0xFC && (blk[1] & 0x01) == 0x01 {
-                block.fill([blk[9], blk[11], blk[13], blk[15]]);
-            } else {
-                block.fill([blk[8], blk[10], blk[12], 255]);
-            }
-            scatter_4x4(&block, &mut out, width, height, tx * 4, ty * 4);
         }
+        out
     }
-    out
-}
+
+    pub(super) fn decode_astc4x4_rgba8(bytes: &[u8], width: usize, height: usize) -> Vec<u8> {
+        let mut out = vec![255_u8; width * height * 4];
+        let bx = width.div_ceil(4);
+        let by = height.div_ceil(4);
+        let mut block = [[255_u8; 4]; 16];
+        for ty in 0..by {
+            for tx in 0..bx {
+                let off = (ty * bx + tx) * 16;
+                if off + 16 > bytes.len() {
+                    continue;
+                }
+                let blk = &bytes[off..off + 16];
+                if blk[0] == 0xFC && (blk[1] & 0x01) == 0x01 {
+                    block.fill([blk[9], blk[11], blk[13], blk[15]]);
+                } else {
+                    block.fill([blk[8], blk[10], blk[12], 255]);
+                }
+                scatter_4x4(&block, &mut out, width, height, tx * 4, ty * 4);
+            }
+        }
+        out
+    }
+} // mod sw_blocks
+
+#[cfg(feature = "ktx2-transcode")]
+use sw_blocks::{decode_astc4x4_rgba8, decode_bc1_rgba8, decode_bc3_rgba8, decode_etc2_rgba8};
 
 #[cfg(test)]
 mod tests {

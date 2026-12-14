@@ -5,10 +5,11 @@
 //! vertex attributes, and deterministically expands optional `#pragma komyo_*`
 //! helper directives while allowing raw standalone `#version 300 es` / WGSL code.
 
+use crate::SmallMap;
 use anyhow::{Result, ensure};
+#[cfg(feature = "serde-wire")]
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 
 /// Maximum number of raw shader slots (`0..1024`), matching [`crate::MAX_CUSTOM_SHADERS`].
 pub const MAX_RAW_SHADERS: usize = 1024;
@@ -21,8 +22,12 @@ pub const MAX_CUSTOM_VERTEX_ATTRS: usize = 4;
 pub const MAX_RAW_SHADER_TEXTURES: usize = 16;
 
 /// Typed custom uniform value passed to a raw GLSL/WGSL shader program.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize))]
+#[cfg_attr(
+    feature = "serde-wire",
+    serde(tag = "type", content = "value", rename_all = "snake_case")
+)]
 pub enum UniformValue {
     Float(f32),
     Int(i32),
@@ -34,6 +39,7 @@ pub enum UniformValue {
     Vec4Array(Vec<[f32; 4]>),
 }
 
+#[cfg(feature = "serde-wire")]
 enum UniformPayload {
     NumF(f32),
     NumI(i32),
@@ -41,6 +47,7 @@ enum UniformPayload {
     Vec4s(Vec<[f32; 4]>),
 }
 
+#[cfg(feature = "serde-wire")]
 impl<'de> Deserialize<'de> for UniformPayload {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct PayVis;
@@ -141,11 +148,12 @@ impl<'de> Deserialize<'de> for UniformPayload {
     }
 }
 
+#[cfg(feature = "serde-wire")]
 impl<'de> Deserialize<'de> for UniformValue {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
+        #[cfg_attr(feature = "serde-wire", derive(Deserialize))]
         struct Wire {
-            #[serde(rename = "type")]
+            #[cfg_attr(feature = "serde-wire", serde(rename = "type"))]
             kind: String,
             value: UniformPayload,
         }
@@ -243,6 +251,7 @@ pub enum TextureBindingSource {
     EnginePointShadow,
 }
 
+#[cfg(feature = "serde-wire")]
 impl Serialize for TextureBindingSource {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
@@ -307,9 +316,10 @@ impl Serialize for TextureBindingSource {
     }
 }
 
+#[cfg(feature = "serde-wire")]
 impl<'de> Deserialize<'de> for TextureBindingSource {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
+        #[cfg_attr(feature = "serde-wire", derive(Deserialize))]
         struct Wire {
             kind: String,
             index: Option<usize>,
@@ -344,8 +354,9 @@ impl<'de> Deserialize<'de> for TextureBindingSource {
 /// Composable `onBeforeCompile`-style GLSL 300 es injection hooks layered onto a built-in
 /// `"pbr"` or `"mtoon"` base material template when [`RawShaderDesc::glsl_vs`] /
 /// [`RawShaderDesc::glsl_fs`] are omitted.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(default, deny_unknown_fields))]
 pub struct ShaderHooks {
     /// Extra vertex shader declarations (uniforms, varyings, helper functions).
     pub vertex_pars: String,
@@ -381,7 +392,7 @@ impl ShaderHooks {
     /// # Errors
     /// Rejects oversized hook strings.
     pub fn validate(&self) -> Result<()> {
-        for (label, src) in [
+        for (_label, src) in [
             ("vertex_pars", &self.vertex_pars),
             ("vertex_transform", &self.vertex_transform),
             ("fragment_pars", &self.fragment_pars),
@@ -389,10 +400,7 @@ impl ShaderHooks {
             ("fragment_lighting", &self.fragment_lighting),
             ("fragment_output", &self.fragment_output),
         ] {
-            ensure!(
-                src.len() <= 65_536,
-                "shader hook '{label}' exceeds 64 KiB limit"
-            );
+            ensure!(src.len() <= 65_536, "shader hook exceeds 64 KiB limit");
         }
         Ok(())
     }
@@ -400,8 +408,9 @@ impl ShaderHooks {
 
 /// Unrestricted programmable shader program descriptor (`GLSL 300 es` + optional `WGSL`,
 /// or composable `base_material` + `hooks` synthesis).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(default, deny_unknown_fields))]
 pub struct RawShaderDesc {
     pub name: String,
     /// Raw `GLSL 300 es` vertex shader source (supports `#pragma komyo_frame`,
@@ -420,9 +429,9 @@ pub struct RawShaderDesc {
     /// Optional `onBeforeCompile`-style hook snippets injected into the synthesized template.
     pub hooks: Option<ShaderHooks>,
     /// Initial named custom uniforms (`u_name -> UniformValue`).
-    pub uniforms: BTreeMap<String, UniformValue>,
+    pub uniforms: SmallMap<String, UniformValue>,
     /// Named `sampler2D` / `sampler3D` / `sampler2DShadow` texture bindings (up to 16).
-    pub textures: BTreeMap<String, TextureBindingSource>,
+    pub textures: SmallMap<String, TextureBindingSource>,
     /// Ordered custom vertex/instance attribute names mapped to locations `13, 14, 15, 11`.
     pub custom_attrs: Vec<String>,
     /// When `true`, bind `a_joints` (11) & `a_weights` (12) + `u_bone_tex` automatically.
@@ -431,6 +440,10 @@ pub struct RawShaderDesc {
     pub supports_morph: bool,
 }
 
+#[cfg(all(feature = "webgl", not(feature = "extras")))]
+include!(concat!(env!("OUT_DIR"), "/core_raw_pragmas_min.rs"));
+
+#[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
 /// Standard `FrameBlock` UBO + instanced vertex attributes injected for `#pragma komyo_frame`.
 const GLSL_PRAGMA_FRAME_VS: &str = r"layout(std140) uniform FrameBlock {
     mat4 u_vp;
@@ -453,6 +466,7 @@ layout(location = 10) in vec4 a_nz;
 mat4 komyo_model_matrix() { return mat4(a_m0, a_m1, a_m2, a_m3); }
 mat3 komyo_normal_matrix() { return mat3(a_nx.xyz, a_ny.xyz, a_nz.xyz); }";
 
+#[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
 /// Standard `FrameBlock` UBO injected for `#pragma komyo_frame` in fragment shaders.
 const GLSL_PRAGMA_FRAME_FS: &str = r"layout(std140) uniform FrameBlock {
     mat4 u_vp;
@@ -462,6 +476,7 @@ const GLSL_PRAGMA_FRAME_FS: &str = r"layout(std140) uniform FrameBlock {
     vec4 u_options;
 };";
 
+#[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
 /// Standard `LightsBlock` UBO injected for `#pragma komyo_lights`.
 const GLSL_PRAGMA_LIGHTS: &str = r"layout(std140) uniform LightsBlock {
     vec4 u_light_meta;
@@ -485,6 +500,7 @@ const GLSL_PRAGMA_LIGHTS: &str = r"layout(std140) uniform LightsBlock {
     vec4 u_sh9[9];
 };";
 
+#[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
 /// Skinned bone texture helper injected for `#pragma komyo_skin`.
 const GLSL_PRAGMA_SKIN_ON: &str = r"layout(location = 11) in uvec4 a_joints;
 layout(location = 12) in vec4 a_weights;
@@ -499,14 +515,23 @@ mat4 komyo_bone_mat(uint j) {
     );
 }
 mat4 komyo_skin_matrix() {
-    return komyo_bone_mat(a_joints.x) * a_weights.x
-         + komyo_bone_mat(a_joints.y) * a_weights.y
-         + komyo_bone_mat(a_joints.z) * a_weights.z
-         + komyo_bone_mat(a_joints.w) * a_weights.w;
+    mat4 m = komyo_bone_mat(a_joints.x);
+    if (a_weights.y > 0.0) {
+        m = m * a_weights.x + komyo_bone_mat(a_joints.y) * a_weights.y;
+        if (a_weights.z > 0.0) {
+            m += komyo_bone_mat(a_joints.z) * a_weights.z;
+            if (a_weights.w > 0.0) {
+                m += komyo_bone_mat(a_joints.w) * a_weights.w;
+            }
+        }
+    }
+    return m;
 }";
 
+#[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
 const GLSL_PRAGMA_SKIN_OFF: &str = r"mat4 komyo_skin_matrix() { return mat4(1.0); }";
 
+#[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
 /// Custom vertex / per-instance attribute bindings injected for `#pragma komyo_custom_attrs`
 /// on non-skinned meshes (`location = 13, 14, 15, 11`).
 const GLSL_PRAGMA_CUSTOM_ATTRS_STATIC: &str = r"layout(location = 13) in vec4 a_custom0;
@@ -514,6 +539,7 @@ layout(location = 14) in vec4 a_custom1;
 layout(location = 15) in vec4 a_custom2;
 layout(location = 11) in vec4 a_custom3;";
 
+#[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
 /// Custom vertex attribute bindings injected for `#pragma komyo_custom_attrs` on skinned meshes
 /// (location `11` is reserved for `a_joints`, so `a_custom3` falls back to zero).
 const GLSL_PRAGMA_CUSTOM_ATTRS_SKINNED: &str = r"layout(location = 13) in vec4 a_custom0;
@@ -521,6 +547,7 @@ layout(location = 14) in vec4 a_custom1;
 layout(location = 15) in vec4 a_custom2;
 const vec4 a_custom3 = vec4(0.0);";
 
+#[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
 /// Engine 1/2/3-cascade CSM directional shadow sampler & 5-tap PCF helper injected for
 /// `#pragma komyo_shadow` (requires `#pragma komyo_frame` and `#pragma komyo_lights`).
 const GLSL_PRAGMA_SHADOW: &str = r"uniform highp sampler2DShadow u_komyo_shadow_map;
@@ -594,20 +621,14 @@ float komyo_shadow_factor_biased(vec3 p, vec3 n) {
     return komyo_shadow_factor(pb);
 }";
 
-/// Engine SH9 diffuse irradiance + PMREM/equirect specular IBL helper injected for
-/// `#pragma komyo_ibl` (requires `#pragma komyo_lights`).
-const GLSL_PRAGMA_IBL: &str = r"uniform sampler2D u_komyo_env_map;
-vec3 komyo_rot_env_dir(vec3 d) {
+#[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
+/// Shared UBO-only SH9 diffuse irradiance helper used by both sampled and sampler-free IBL.
+const GLSL_PRAGMA_IBL_SH9: &str = r"vec3 komyo_rot_env_dir(vec3 d) {
     float rot = u_hdr_env_params.z;
     if (abs(rot) < 1e-5) { return d; }
     float c = cos(rot);
     float s = sin(rot);
     return vec3(d.x * c - d.z * s, d.y, d.x * s + d.z * c);
-}
-vec2 komyo_equirect_uv(vec3 d) {
-    float u = atan(d.z, d.x) / 6.28318530718 + 0.5 + u_hdr_env_params.z / 6.28318530718;
-    float v = acos(clamp(d.y, -1.0, 1.0)) / 3.14159265359;
-    return vec2(u, v);
 }
 vec3 komyo_sample_sh9(vec3 n) {
     vec3 d = normalize(komyo_rot_env_dir(n));
@@ -625,6 +646,15 @@ vec3 komyo_sample_sh9(vec3 n) {
     }
     vec3 hemi = mix(u_ambient_gnd.rgb, u_ambient_sky.rgb, d.y * 0.5 + 0.5);
     return hemi * max(u_ambient_sky.w, 0.35);
+}";
+
+#[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
+/// PMREM/equirect specular IBL sampler extension appended after `GLSL_PRAGMA_IBL_SH9`.
+const GLSL_PRAGMA_IBL_TEX: &str = r"uniform sampler2D u_komyo_env_map;
+vec2 komyo_equirect_uv(vec3 d) {
+    float u = atan(d.z, d.x) / 6.28318530718 + 0.5 + u_hdr_env_params.z / 6.28318530718;
+    float v = acos(clamp(d.y, -1.0, 1.0)) / 3.14159265359;
+    return vec2(u, v);
 }
 vec3 komyo_sample_ibl(vec3 dir, float rough) {
     vec3 d = normalize(dir);
@@ -654,6 +684,19 @@ vec3 komyo_sample_ibl(vec3 dir, float rough) {
     return komyo_sample_sh9(d) * max(u_light_meta.y, 0.5);
 }";
 
+/// Sampler-free fallback for `#pragma komyo_shadow` when a shader already consumes all
+/// available `MAX_TEXTURE_IMAGE_UNITS` on 16-unit mobile GPUs.
+#[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
+const GLSL_PRAGMA_SHADOW_OFF: &str = r"float komyo_shadow_factor(vec3 p) { return 1.0; }
+float komyo_shadow_factor_biased(vec3 p, vec3 n) { return 1.0; }";
+
+/// Sampler-free UBO-only specular IBL fallback appended after `GLSL_PRAGMA_IBL_SH9`.
+#[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
+const GLSL_PRAGMA_IBL_FALLBACK: &str = r"vec3 komyo_sample_ibl(vec3 dir, float rough) {
+    return komyo_sample_sh9(dir) * max(u_light_meta.y, 0.5);
+}";
+
+#[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
 /// Sparse GPU morph target helper injected for `#pragma komyo_morph` (supports up to 256 targets,
 /// 32 active simultaneous blendshapes packed into `u_morph_pairs[16]`).
 const GLSL_PRAGMA_MORPH_ON: &str = r"uniform highp sampler2D u_morph_tex;
@@ -678,7 +721,18 @@ void komyo_apply_morph(inout vec3 pos, inout vec3 norm) {
     }
 }";
 
+#[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
 const GLSL_PRAGMA_MORPH_OFF: &str = r"void komyo_apply_morph(inout vec3 pos, inout vec3 norm) {}";
+
+#[inline(never)]
+fn concat_strs(parts: &[&str]) -> String {
+    let cap: usize = parts.iter().map(|p| p.len()).sum();
+    let mut out = String::with_capacity(cap);
+    for p in parts {
+        out.push_str(p);
+    }
+    out
+}
 
 impl RawShaderDesc {
     /// Returns `true` when this descriptor synthesizes vertex and/or fragment shaders from
@@ -698,7 +752,7 @@ impl RawShaderDesc {
         if let Some(base) = &self.base_material {
             ensure!(
                 matches!(base.as_str(), "pbr" | "mtoon"),
-                "unsupported base_material '{base}' (expected 'pbr' or 'mtoon')"
+                "unsupported base_material (expected 'pbr' or 'mtoon')"
             );
         }
         if let Some(hooks) = &self.hooks {
@@ -728,11 +782,11 @@ impl RawShaderDesc {
         }
         ensure!(
             self.textures.len() <= MAX_RAW_SHADER_TEXTURES,
-            "raw shader exceeds {MAX_RAW_SHADER_TEXTURES} texture bindings"
+            "raw shader exceeds maximum texture bindings"
         );
         ensure!(
             self.custom_attrs.len() <= MAX_CUSTOM_VERTEX_ATTRS,
-            "raw shader exceeds {MAX_CUSTOM_VERTEX_ATTRS} custom vertex attributes"
+            "raw shader exceeds maximum custom vertex attributes"
         );
         for (name, val) in &self.uniforms {
             ensure!(
@@ -765,40 +819,13 @@ impl RawShaderDesc {
         let h = self.hooks.as_ref();
         let v_pars = h.map_or("", |x| x.vertex_pars.as_str());
         let v_xform = h.map_or("", |x| x.vertex_transform.as_str());
-        Cow::Owned(format!(
-            "#version 300 es\n\
-             #pragma komyo_frame\n\
-             #pragma komyo_lights\n\
-             #pragma komyo_skin\n\
-             #pragma komyo_morph\n\
-             #pragma komyo_custom_attrs\n\
-             uniform float u_time;\n\
-             out vec3 v_world_pos;\n\
-             out vec3 v_world_normal;\n\
-             out vec2 v_uv;\n\
-             out vec4 v_color;\n\
-             {v_pars}\n\
-             void main() {{\n\
-                 vec3 pos = a_pos;\n\
-                 vec3 norm = a_normal;\n\
-                 komyo_apply_morph(pos, norm);\n\
-                 mat4 sm = komyo_skin_matrix();\n\
-                 vec4 lp = sm * vec4(pos, 1.0);\n\
-                 vec3 ln = mat3(sm) * norm;\n\
-                 mat4 mm = komyo_model_matrix();\n\
-                 vec3 world_pos = (mm * lp).xyz;\n\
-                 vec3 n_raw = komyo_normal_matrix() * ln;\n\
-                 vec3 world_normal = dot(n_raw, n_raw) > 1e-10 ? normalize(n_raw) : vec3(0.0, 1.0, 0.0);\n\
-                 vec2 uv = a_uv;\n\
-                 vec4 vcolor = a_color;\n\
-                 {v_xform}\n\
-                 v_world_pos = world_pos;\n\
-                 v_world_normal = world_normal;\n\
-                 v_uv = uv;\n\
-                 v_color = vcolor;\n\
-                 gl_Position = u_vp * vec4(world_pos, 1.0);\n\
-             }}\n"
-        ))
+        Cow::Owned(concat_strs(&[
+            "#version 300 es\n#pragma komyo_frame\n#pragma komyo_lights\n#pragma komyo_skin\n#pragma komyo_morph\n#pragma komyo_custom_attrs\nuniform float u_time;out vec3 v_world_pos;out vec3 v_world_normal;out vec2 v_uv;out vec4 v_color;\n",
+            v_pars,
+            "\nvoid main(){vec3 pos=a_pos;vec3 norm=a_normal;komyo_apply_morph(pos, norm);mat4 sm=komyo_skin_matrix();vec4 lp=sm*vec4(pos,1.0);vec3 ln=mat3(sm)*norm;mat4 mm=komyo_model_matrix();vec3 world_pos=(mm*lp).xyz;vec3 n_raw=komyo_normal_matrix()*ln;vec3 world_normal=dot(n_raw,n_raw)>1e-10?normalize(n_raw):vec3(0.0,1.0,0.0);vec2 uv=a_uv;vec4 vcolor=a_color;\n",
+            v_xform,
+            "\nv_world_pos=world_pos;v_world_normal=world_normal;v_uv=uv;v_color=vcolor;gl_Position=u_vp*vec4(world_pos,1.0);}\n",
+        ]))
     }
 
     /// Effective fragment GLSL source (explicit `glsl_fs` when provided, else hook-synthesized
@@ -815,93 +842,23 @@ impl RawShaderDesc {
         let f_light = h.map_or("", |x| x.fragment_lighting.as_str());
         let f_out = h.map_or("", |x| x.fragment_output.as_str());
         let lighting_body = if is_mtoon {
-            r"    vec3 shade_col = u_custom_p0.rgb * albedo;
-    float shift = u_stylized.y;
-    float toony = clamp(u_stylized.z, 0.0, 1.0);
-    float feather = max((1.0 - toony) * 0.5, 0.001);
-    float nl = dot(N, L);
-    float ramp = clamp((nl + shift + feather) / (2.0 * feather), 0.0, 1.0);
-    vec3 direct = mix(shade_col, albedo, ramp * shadow) * sun_rad;
-    vec3 gi = komyo_sample_sh9(N) * shade_col;
-    float rim_pow = max(u_custom_p0.w, 0.001);
-    float rim_dot = clamp(1.0 - nv + u_custom_p1.w, 0.0, 1.0);
-    vec3 rim = rim_dot > 1e-5 ? (u_custom_p1.rgb * pow(rim_dot, rim_pow)) : vec3(0.0);
-    vec3 lit = direct + gi + rim + emissive;"
+            "vec3 shade_col=u_custom_p0.rgb*albedo;float shift=u_stylized.y;float toony=clamp(u_stylized.z,0.0,1.0);float feather=max((1.0-toony)*0.5,0.001);float nl=dot(N,L);float ramp=clamp((nl+shift+feather)/(2.0*feather),0.0,1.0);vec3 direct=mix(shade_col,albedo,ramp*shadow)*sun_rad;vec3 gi=komyo_sample_sh9(N)*shade_col;float rim_pow=max(u_custom_p0.w,0.001);float rim_dot=clamp(1.0-nv+u_custom_p1.w,0.0,1.0);vec3 rim=rim_dot>1e-5?(u_custom_p1.rgb*pow(rim_dot,rim_pow)):vec3(0.0);vec3 lit=direct+gi+rim+emissive;"
         } else {
-            r"    vec3 f0 = mix(vec3(0.04), albedo, metallic);
-    vec3 diff_albedo = albedo * (1.0 - metallic);
-    float nl = max(dot(N, L), 0.0);
-    vec3 H = normalize(V + L);
-    float nh = max(dot(N, H), 0.0);
-    float vh = max(dot(V, H), 0.0);
-    float a = roughness * roughness;
-    float a2 = a * a;
-    float denom = nh * nh * (a2 - 1.0) + 1.0;
-    float D = a2 / (3.14159265 * denom * denom + 1e-6);
-    float k = (roughness + 1.0) * (roughness + 1.0) * 0.125;
-    float vis = 0.25 / (mix(nl, 1.0, k) * mix(nv, 1.0, k) + 1e-5);
-    float ovh = 1.0 - vh;
-    vec3 F = f0 + (1.0 - f0) * (ovh * ovh * ovh * ovh * ovh);
-    vec3 direct = ((diff_albedo * (1.0 - F) / 3.14159265) + D * vis * F) * (nl * shadow * sun_rad);
-    vec3 R = reflect(-V, N);
-    vec3 ibl_diff = komyo_sample_sh9(N) * diff_albedo;
-    vec3 ibl_spec = komyo_sample_ibl(R, roughness) * (f0 + (max(vec3(1.0 - roughness), f0) - f0) * pow(1.0 - nv, 5.0));
-    vec3 lit = direct + ibl_diff + ibl_spec + emissive;"
+            "vec3 f0=mix(vec3(0.04),albedo,metallic);vec3 diff_albedo=albedo*(1.0-metallic);float nl=max(dot(N,L),0.0);vec3 H=normalize(V+L);float nh=max(dot(N,H),0.0);float vh=max(dot(V,H),0.0);float a=roughness*roughness;float a2=a*a;float denom=nh*nh*(a2-1.0)+1.0;float D=a2/(3.14159265*denom*denom+1e-6);float k=(roughness+1.0)*(roughness+1.0)*0.125;float vis=0.25/(mix(nl,1.0,k)*mix(nv,1.0,k)+1e-5);float ovh=1.0-vh;vec3 F=f0+(1.0-f0)*(ovh*ovh*ovh*ovh*ovh);vec3 direct=((diff_albedo*(1.0-F)/3.14159265)+D*vis*F)*(nl*shadow*sun_rad);vec3 R=reflect(-V,N);vec3 ibl_diff=komyo_sample_sh9(N)*diff_albedo;vec3 ibl_spec=komyo_sample_ibl(R,roughness)*(f0+(max(vec3(1.0-roughness),f0)-f0)*pow(1.0-nv,5.0));vec3 lit=direct+ibl_diff+ibl_spec+emissive;"
         };
-        Cow::Owned(format!(
-            "#version 300 es\n\
-             precision highp float;\n\
-             #pragma komyo_frame\n\
-             #pragma komyo_lights\n\
-             #pragma komyo_shadow\n\
-             #pragma komyo_ibl\n\
-             layout(std140) uniform MaterialBlock {{\n\
-                 vec4 u_base;\n\
-                 vec4 u_emission;\n\
-                 vec4 u_options_m;\n\
-                 vec4 u_flags;\n\
-                 vec4 u_uv_rows[8];\n\
-                 vec4 u_phys0;\n\
-                 vec4 u_phys1;\n\
-                 vec4 u_phys2;\n\
-                 vec4 u_occ_uv[2];\n\
-                 vec4 u_phys3;\n\
-                 vec4 u_phys4;\n\
-                 vec4 u_phys5;\n\
-                 vec4 u_stylized;\n\
-                 vec4 u_custom_p0;\n\
-                 vec4 u_custom_p1;\n\
-             }};\n\
-             uniform float u_time;\n\
-             in vec3 v_world_pos;\n\
-             in vec3 v_world_normal;\n\
-             in vec2 v_uv;\n\
-             in vec4 v_color;\n\
-             out vec4 o_col;\n\
-             {f_pars}\n\
-             void main() {{\n\
-                 vec3 albedo = u_base.rgb * v_color.rgb;\n\
-                 float alpha = u_base.a * v_color.a;\n\
-                 vec3 normal = normalize(v_world_normal);\n\
-                 float metallic = clamp(u_options_m.x, 0.0, 1.0);\n\
-                 float roughness = clamp(u_options_m.y, 0.04, 1.0);\n\
-                 vec3 emissive = u_emission.rgb;\n\
-                 {f_surf}\n\
-                 if (u_options_m.z > 0.0 && alpha < u_options_m.z) {{ discard; }}\n\
-                 vec3 N = normalize(normal);\n\
-                 if (!gl_FrontFacing) {{ N = -N; }}\n\
-                 vec3 V = normalize(u_eye.xyz - v_world_pos);\n\
-                 float nv = max(dot(N, V), 1e-4);\n\
-                 vec3 L = normalize(dot(u_sun.xyz, u_sun.xyz) > 1e-6 ? u_sun.xyz : u_sun_dir.xyz);\n\
-                 float sun_rad = max(u_sun.w, 1.0);\n\
-                 float shadow = komyo_shadow_factor_biased(v_world_pos, N);\n\
-             {lighting_body}\n\
-                 {f_light}\n\
-                 vec4 out_color = vec4(lit, alpha);\n\
-                 {f_out}\n\
-                 o_col = out_color;\n\
-             }}\n"
-        ))
+        Cow::Owned(concat_strs(&[
+            "#version 300 es\nprecision highp float;\n#pragma komyo_frame\n#pragma komyo_lights\n#pragma komyo_shadow\n#pragma komyo_ibl\nlayout(std140) uniform MaterialBlock{vec4 u_base;vec4 u_emission;vec4 u_options_m;vec4 u_flags;vec4 u_uv_rows[8];vec4 u_phys0;vec4 u_phys1;vec4 u_phys2;vec4 u_occ_uv[2];vec4 u_phys3;vec4 u_phys4;vec4 u_phys5;vec4 u_stylized;vec4 u_custom_p0;vec4 u_custom_p1;};uniform float u_time;in vec3 v_world_pos;in vec3 v_world_normal;in vec2 v_uv;in vec4 v_color;out vec4 o_col;\n",
+            f_pars,
+            "\nvoid main(){vec3 albedo=u_base.rgb*v_color.rgb;float alpha=u_base.a*v_color.a;vec3 normal=normalize(v_world_normal);float metallic=clamp(u_options_m.x,0.0,1.0);float roughness=clamp(u_options_m.y,0.04,1.0);vec3 emissive=u_emission.rgb;\n",
+            f_surf,
+            "\nif(u_options_m.z>0.0&&alpha<u_options_m.z){discard;}vec3 N=normalize(normal);if(!gl_FrontFacing){N=-N;}vec3 V=normalize(u_eye.xyz-v_world_pos);float nv=max(dot(N,V),1e-4);vec3 L=normalize(dot(u_sun.xyz,u_sun.xyz)>1e-6?u_sun.xyz:u_sun_dir.xyz);float sun_rad=max(u_sun.w,1.0);float shadow=komyo_shadow_factor_biased(v_world_pos,N);\n",
+            lighting_body,
+            "\n",
+            f_light,
+            "\nvec4 out_color=vec4(lit,alpha);\n",
+            f_out,
+            "\no_col=out_color;}\n",
+        ]))
     }
 
     /// Returns `true` when the fragment shader requests `#pragma komyo_shadow` or binds
@@ -1012,14 +969,79 @@ impl RawShaderDesc {
         out
     }
 
+    /// Count user-declared `sampler*` uniforms in the fragment shader so 16-unit mobile GPUs can
+    /// preserve all user texture bindings without starving them for optional engine samplers.
+    #[must_use]
+    pub fn declared_fs_user_samplers(&self) -> usize {
+        let src = self.effective_glsl_fs();
+        let mut count = 0usize;
+        for token in src.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if matches!(
+                token,
+                "sampler2D"
+                    | "sampler3D"
+                    | "samplerCube"
+                    | "sampler2DArray"
+                    | "isampler2D"
+                    | "usampler2D"
+                    | "sampler2DShadow"
+            ) {
+                count += 1;
+            }
+        }
+        count.max(self.textures.len())
+    }
+
+    /// Compute `(allow_shadow_sampler, allow_ibl_sampler)` given hardware `max_texture_units` so
+    /// user textures are never silently dropped onto unit 0 on 16-unit mobile GPUs.
+    #[must_use]
+    pub fn engine_sampler_budget(&self, max_texture_units: u32) -> (bool, bool) {
+        let user_units = u32::try_from(self.declared_fs_user_samplers()).unwrap_or(u32::MAX);
+        let remaining = max_texture_units.saturating_sub(user_units);
+        let wants_shadow = self.uses_engine_shadow();
+        let allow_shadow = !wants_shadow || remaining >= 1;
+        let used_by_shadow = u32::from(wants_shadow && allow_shadow);
+        let allow_ibl = !self.uses_engine_ibl() || remaining > used_by_shadow;
+        (allow_shadow, allow_ibl)
+    }
+
     /// Expand optional `#pragma komyo_*` directives in the fragment shader.
     #[must_use]
     pub fn preprocess_glsl_fs(&self) -> String {
+        self.preprocess_glsl_fs_with_budget(true, true)
+    }
+
+    /// Expand optional `#pragma komyo_*` directives in the fragment shader, degrading engine
+    /// shadow/IBL samplers to UBO-only fallbacks when `allow_*_sampler` is `false`.
+    #[must_use]
+    pub fn preprocess_glsl_fs_with_budget(
+        &self,
+        allow_shadow_sampler: bool,
+        allow_ibl_sampler: bool,
+    ) -> String {
         let src = self.effective_glsl_fs();
         let mut out = src.replace("#pragma komyo_frame", GLSL_PRAGMA_FRAME_FS);
         out = out.replace("#pragma komyo_lights", GLSL_PRAGMA_LIGHTS);
-        out = out.replace("#pragma komyo_shadow", GLSL_PRAGMA_SHADOW);
-        out = out.replace("#pragma komyo_ibl", GLSL_PRAGMA_IBL);
+        out = out.replace(
+            "#pragma komyo_shadow",
+            if allow_shadow_sampler {
+                GLSL_PRAGMA_SHADOW
+            } else {
+                GLSL_PRAGMA_SHADOW_OFF
+            },
+        );
+        if out.contains("#pragma komyo_ibl") {
+            let ibl = concat_strs(&[
+                GLSL_PRAGMA_IBL_SH9,
+                "\n",
+                if allow_ibl_sampler {
+                    GLSL_PRAGMA_IBL_TEX
+                } else {
+                    GLSL_PRAGMA_IBL_FALLBACK
+                },
+            ]);
+            out = out.replace("#pragma komyo_ibl", &ibl);
+        }
         out
     }
 }
@@ -1027,6 +1049,7 @@ impl RawShaderDesc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn raw_shader_validation_and_pragma_expansion() {
@@ -1124,5 +1147,36 @@ mod tests {
             ..RawShaderDesc::default()
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn mobile_16_unit_sampler_budget_preserves_all_16_user_samplers() {
+        let mut fs = String::from(
+            "#version 300 es\nprecision highp float;\n#pragma komyo_frame\n#pragma komyo_shadow\n#pragma komyo_ibl\n",
+        );
+        let mut textures = BTreeMap::new();
+        for i in 0..16 {
+            use std::fmt::Write as _;
+            let _ = writeln!(fs, "uniform sampler2D u_tex{i};");
+            textures.insert(format!("u_tex{i}"), TextureBindingSource::Scene2D(i));
+        }
+        fs.push_str("out vec4 o_col; void main(){ o_col = vec4(komyo_shadow_factor(vec3(0.0)), komyo_ibl_diffuse(vec3(0.0,1.0,0.0))); }\n");
+        let desc = RawShaderDesc {
+            name: "shibuya_16".into(),
+            glsl_vs: "#version 300 es\nvoid main(){gl_Position=vec4(0.0);}".into(),
+            glsl_fs: fs,
+            textures,
+            ..RawShaderDesc::default()
+        };
+        desc.validate().unwrap();
+        assert_eq!(desc.declared_fs_user_samplers(), 16);
+        assert_eq!(desc.engine_sampler_budget(16), (false, false));
+        assert_eq!(desc.engine_sampler_budget(17), (true, false));
+        assert_eq!(desc.engine_sampler_budget(32), (true, true));
+        let fs_mobile = desc.preprocess_glsl_fs_with_budget(false, false);
+        assert!(!fs_mobile.contains("u_komyo_shadow_map"));
+        assert!(!fs_mobile.contains("u_komyo_env_map"));
+        assert!(fs_mobile.contains("komyo_shadow_factor"));
+        assert!(fs_mobile.contains("komyo_ibl_diffuse"));
     }
 }

@@ -2,742 +2,1155 @@
 //! Keep geometry, images and texture decoding out of this path and leave
 //! regular scene imports independent of animation data.
 
-use super::{Accessor, Asset, Buffer, Data, Node, Rig, SUPPORTED, View, bounded, data};
-use crate::clip::{ClipInterpolation, FullClip, RotationClip, RotationInterpolation};
-use anyhow::{Context, Result, bail, ensure};
-use glam::{Quat, Vec3, Vec4};
-use serde::Deserialize;
+use super::Rig;
+#[cfg(feature = "glb-parse")]
+use super::{Accessor, Asset, Buffer, Data, Node, SUPPORTED, View, data};
+use crate::clip::FullClip;
+#[cfg(feature = "glb-parse")]
+use crate::clip::{ClipInterpolation, RotationClip, RotationInterpolation};
+#[cfg(feature = "glb-parse")]
+use crate::mini_json::{JsonVal, parse_slice as parse_json_slice};
+use anyhow::Result;
+#[cfg(feature = "glb-parse")]
+use anyhow::{Context, bail, ensure};
+#[cfg(feature = "glb-parse")]
+use glam::Vec4;
+use glam::{Quat, Vec3};
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AnimationDocument {
-    asset: Asset,
-    #[serde(default, deserialize_with = "bounded::<_, _, 256>")]
-    extensions_required: Vec<String>,
-    #[serde(deserialize_with = "bounded::<_, _, 1>")]
-    buffers: Vec<Buffer>,
-    #[serde(deserialize_with = "bounded::<_, _, 131072>")]
-    buffer_views: Vec<View>,
-    #[serde(deserialize_with = "bounded::<_, _, 131072>")]
-    accessors: Vec<Accessor>,
-    #[serde(deserialize_with = "bounded::<_, _, 65536>")]
-    nodes: Vec<Node>,
-    #[serde(deserialize_with = "bounded::<_, _, 1024>")]
-    animations: Vec<Animation>,
-}
+#[cfg(feature = "glb-parse")]
+#[allow(clippy::wildcard_imports)]
+mod glb_parse_anim {
+    use super::*;
 
-#[derive(Deserialize)]
-struct Animation {
-    #[serde(deserialize_with = "bounded::<_, _, 65536>")]
-    channels: Vec<Channel>,
-    #[serde(deserialize_with = "bounded::<_, _, 65536>")]
-    samplers: Vec<Sampler>,
-}
+    struct AnimationDocument {
+        asset: Asset,
+        extensions_required: Vec<String>,
+        buffers: Vec<Buffer>,
+        buffer_views: Vec<View>,
+        accessors: Vec<Accessor>,
+        nodes: Vec<Node>,
+        animations: Vec<Animation>,
+    }
 
-#[derive(Deserialize)]
-struct Channel {
-    sampler: usize,
-    target: Target,
-}
+    struct Animation {
+        channels: Vec<Channel>,
+        samplers: Vec<Sampler>,
+    }
 
-#[derive(Deserialize)]
-struct Target {
-    node: Option<usize>,
-    path: String,
-}
+    struct Channel {
+        sampler: usize,
+        target: Target,
+    }
 
-#[derive(Deserialize)]
-struct Sampler {
-    input: usize,
-    output: usize,
-    #[serde(default)]
-    interpolation: Interpolation,
-}
+    struct Target {
+        node: Option<usize>,
+        path: String,
+    }
 
-#[derive(Default, Deserialize)]
-enum Interpolation {
-    #[default]
-    #[serde(rename = "LINEAR")]
-    Linear,
-    #[serde(other)]
-    Unsupported,
-}
+    struct Sampler {
+        input: usize,
+        output: usize,
+        interpolation: Interpolation,
+    }
 
-impl RotationClip {
-    /// Decode one zero-based animation from a self-contained GLB without
-    /// importing geometry or textures. Use the same model for playback.
-    /// Input times are float seconds, outputs are float or normalized integer
-    /// XYZW rotations. glTF LINEAR rotation tracks use shortest-arc slerp.
-    ///
-    /// # Errors
-    /// Rejects invalid clip data, duplicate or matrix-node targets, nonrotation
-    /// channels, non-LINEAR interpolation, zero duration or sparse accessors.
-    /// In addition to the GLB size limits, the decoder accepts at most 1,024
-    /// animations and 1,000,000 keys across the selected animation's tracks.
-    pub fn from_glb(bytes: &[u8], index: usize, looping: bool) -> Result<Self> {
-        let (json, bin) = data::split(bytes)?;
-        let json_str = std::str::from_utf8(json).context("invalid UTF-8 in animation JSON")?;
-        let doc: AnimationDocument =
-            serde_json::from_str(json_str).context("invalid animation JSON")?;
-        ensure!(doc.asset.version == "2.0", "expected glTF 2.0");
-        for name in &doc.extensions_required {
-            ensure!(
-                name.len() <= 256 && SUPPORTED.contains(&name.as_str()),
-                "unsupported required GLB extension"
-            );
+    #[derive(Default)]
+    enum Interpolation {
+        #[default]
+        Linear,
+        Unsupported,
+    }
+
+    impl Channel {
+        pub(super) fn from_json(v: &JsonVal) -> Result<Self> {
+            let _ = v.req_obj("channel")?;
+            let t = v.get("target").context("channel missing target")?;
+            let _ = t.req_obj("channel.target")?;
+            Ok(Self {
+                sampler: v
+                    .get("sampler")
+                    .context("channel missing sampler")?
+                    .req_usize("channel.sampler")?,
+                target: Target {
+                    node: t
+                        .get("node")
+                        .filter(|x| !x.is_null())
+                        .map(|x| x.req_usize("target.node"))
+                        .transpose()?,
+                    path: t
+                        .get("path")
+                        .context("target missing path")?
+                        .req_str("target.path")?
+                        .to_owned(),
+                },
+            })
         }
-        let animation = doc
-            .animations
-            .get(index)
-            .context("animation index out of range")?;
-        ensure!(!animation.channels.is_empty(), "empty animation");
-        let data = Data::new(bin, &doc.buffers, &doc.buffer_views, &doc.accessors)?;
+    }
 
-        // Charge reused samplers once per target, before allocating key storage.
+    impl AnimationDocument {
+        pub(super) fn from_json(v: &JsonVal) -> Result<Self> {
+            let _ = v.req_obj("animationDoc")?;
+            let asset = Asset::from_json(v.get("asset").context("missing asset")?)?;
+            let mut extensions_required = Vec::new();
+            for e in v.opt_bounded_arr("extensionsRequired", 256)? {
+                extensions_required.push(e.req_str("extensionsRequired")?.to_owned());
+            }
+            let mut buffers = Vec::new();
+            for b in v.req_bounded_arr("buffers", 1)? {
+                buffers.push(Buffer::from_json(b)?);
+            }
+            let mut buffer_views = Vec::new();
+            for bv in v.req_bounded_arr("bufferViews", 131_072)? {
+                buffer_views.push(View::from_json(bv)?);
+            }
+            let mut accessors = Vec::new();
+            for ac in v.req_bounded_arr("accessors", 131_072)? {
+                accessors.push(Accessor::from_json(ac)?);
+            }
+            let mut nodes = Vec::new();
+            for nd in v.req_bounded_arr("nodes", 65_536)? {
+                nodes.push(Node::from_json(nd)?);
+            }
+            let mut animations = Vec::new();
+            for an in v.req_bounded_arr("animations", 1024)? {
+                let mut channels = Vec::new();
+                for ch in an.req_bounded_arr("channels", 65_536)? {
+                    channels.push(Channel::from_json(ch)?);
+                }
+                let mut samplers = Vec::new();
+                for sp in an.req_bounded_arr("samplers", 65_536)? {
+                    let interp = match sp.get("interpolation").and_then(JsonVal::as_str) {
+                        None | Some("LINEAR") => Interpolation::Linear,
+                        Some(_) => Interpolation::Unsupported,
+                    };
+                    samplers.push(Sampler {
+                        input: sp
+                            .get("input")
+                            .context("sampler missing input")?
+                            .req_usize("sampler.input")?,
+                        output: sp
+                            .get("output")
+                            .context("sampler missing output")?
+                            .req_usize("sampler.output")?,
+                        interpolation: interp,
+                    });
+                }
+                animations.push(Animation { channels, samplers });
+            }
+            Ok(Self {
+                asset,
+                extensions_required,
+                buffers,
+                buffer_views,
+                accessors,
+                nodes,
+                animations,
+            })
+        }
+    }
+
+    impl RotationClip {
+        /// Decode one zero-based animation from a self-contained GLB without
+        /// importing geometry or textures. Use the same model for playback.
+        /// Input times are float seconds, outputs are float or normalized integer
+        /// XYZW rotations. glTF LINEAR rotation tracks use shortest-arc slerp.
+        ///
+        /// # Errors
+        /// Rejects invalid clip data, duplicate or matrix-node targets, nonrotation
+        /// channels, non-LINEAR interpolation, zero duration or sparse accessors.
+        /// In addition to the GLB size limits, the decoder accepts at most 1,024
+        /// animations and 1,000,000 keys across the selected animation's tracks.
+        pub fn from_glb(bytes: &[u8], index: usize, looping: bool) -> Result<Self> {
+            let (json, bin) = data::split(bytes)?;
+            let val = parse_json_slice(json).context("invalid animation JSON")?;
+            let doc = AnimationDocument::from_json(&val).context("invalid animation JSON")?;
+            ensure!(doc.asset.version == "2.0", "expected glTF 2.0");
+            for name in &doc.extensions_required {
+                ensure!(
+                    name.len() <= 256 && SUPPORTED.contains(&name.as_str()),
+                    "unsupported required GLB extension"
+                );
+            }
+            let animation = doc
+                .animations
+                .get(index)
+                .context("animation index out of range")?;
+            ensure!(!animation.channels.is_empty(), "empty animation");
+            let data = Data::new(bin, &doc.buffers, &doc.buffer_views, &doc.accessors)?;
+
+            // Charge reused samplers once per target, before allocating key storage.
+            let mut keys_left = 1_000_000_usize;
+            let mut duration = 0.0_f32;
+            let mut tracks = Vec::with_capacity(animation.channels.len());
+            for channel in &animation.channels {
+                ensure!(
+                    channel.target.path == "rotation",
+                    "only rotation channels are supported"
+                );
+                let id = channel
+                    .target
+                    .node
+                    .context("missing animation target node")?;
+                let node = doc.nodes.get(id).context("invalid animation target node")?;
+                ensure!(node.matrix.is_none(), "cannot animate a matrix node");
+                let sampler = animation
+                    .samplers
+                    .get(channel.sampler)
+                    .context("invalid animation sampler")?;
+                ensure!(
+                    matches!(sampler.interpolation, Interpolation::Linear),
+                    "only LINEAR rotation interpolation is supported"
+                );
+                let input = data.elements(sampler.input, "TIME")?;
+                let output = data.elements(sampler.output, "ROTATION")?;
+                ensure!(input.len() == output.len(), "animation key count mismatch");
+                keys_left = keys_left
+                    .checked_sub(input.len())
+                    .context("animation key budget exceeded")?;
+                duration = duration.max(input.read::<1>(input.len() - 1)?[0]);
+                tracks.push((id, input, output));
+            }
+
+            let rig = Rig {
+                nodes: doc.nodes,
+                ..Rig::default()
+            };
+            let mut clip = Self::new(&rig.rotations(), duration, looping)?;
+            let mut times = Vec::new();
+            let mut rotations = Vec::new();
+            for (id, input, output) in tracks {
+                times.clear();
+                rotations.clear();
+                times.reserve(input.len());
+                rotations.reserve(input.len());
+                for i in 0..input.len() {
+                    times.push(input.read::<1>(i)?[0]);
+                    rotations.push(output.read::<4>(i)?);
+                }
+                clip.add_track(
+                    id,
+                    &times,
+                    rotations.as_flattened(),
+                    RotationInterpolation::Slerp,
+                )?;
+            }
+            Ok(clip)
+        }
+    }
+
+    struct FullAnimationDocument {
+        asset: Asset,
+        extensions_required: Vec<String>,
+        buffers: Vec<RawBuffer>,
+        buffer_views: Vec<RawView>,
+        accessors: Vec<RawAccessor>,
+        nodes: Vec<FullAnimNode>,
+        meshes: Vec<FullAnimMesh>,
+        animations: Vec<FullAnimation>,
+    }
+
+    struct RawBuffer {
+        byte_length: usize,
+        uri: Option<String>,
+    }
+
+    struct RawView {
+        buffer: usize,
+        byte_offset: usize,
+        byte_length: usize,
+        byte_stride: Option<usize>,
+    }
+
+    struct RawAccessor {
+        buffer_view: Option<usize>,
+        byte_offset: usize,
+        component_type: u32,
+        count: usize,
+        shape: String,
+        normalized: bool,
+        sparse: Option<()>,
+    }
+
+    #[derive(Default)]
+    struct FullAnimNode {
+        mesh: Option<usize>,
+        matrix: Option<[f32; 16]>,
+        translation: Option<[f32; 3]>,
+        rotation: Option<[f32; 4]>,
+        scale: Option<[f32; 3]>,
+        weights: Vec<f32>,
+    }
+
+    #[derive(Default)]
+    struct FullAnimMesh {
+        primitives: Vec<FullAnimPrimitive>,
+        weights: Vec<f32>,
+    }
+
+    #[derive(Default)]
+    struct FullAnimPrimitive {
+        targets: Vec<()>,
+    }
+
+    struct FullAnimation {
+        channels: Vec<Channel>,
+        samplers: Vec<FullSampler>,
+    }
+
+    struct FullSampler {
+        input: usize,
+        output: usize,
+        interpolation: FullInterpolation,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    enum FullInterpolation {
+        Step,
+        #[default]
+        Linear,
+        CubicSpline,
+        Unsupported,
+    }
+
+    impl FullAnimationDocument {
+        #[allow(clippy::too_many_lines)]
+        pub(super) fn from_json(v: &JsonVal) -> Result<Self> {
+            let _ = v.req_obj("fullAnimDoc")?;
+            let asset = Asset::from_json(v.get("asset").context("missing asset")?)?;
+            let mut extensions_required = Vec::new();
+            for e in v.opt_bounded_arr("extensionsRequired", 256)? {
+                extensions_required.push(e.req_str("extensionsRequired")?.to_owned());
+            }
+            let mut buffers = Vec::new();
+            for b in v.req_bounded_arr("buffers", 1)? {
+                buffers.push(RawBuffer {
+                    byte_length: b
+                        .get("byteLength")
+                        .context("buffer missing byteLength")?
+                        .req_usize("buffer.byteLength")?,
+                    uri: b.get("uri").and_then(JsonVal::as_str).map(str::to_owned),
+                });
+            }
+            let mut buffer_views = Vec::new();
+            for bv in v.req_bounded_arr("bufferViews", 131_072)? {
+                buffer_views.push(RawView {
+                    buffer: bv
+                        .get("buffer")
+                        .context("bufferView missing buffer")?
+                        .req_usize("bufferView.buffer")?,
+                    byte_offset: bv
+                        .get("byteOffset")
+                        .and_then(JsonVal::as_usize)
+                        .unwrap_or(0),
+                    byte_length: bv
+                        .get("byteLength")
+                        .context("bufferView missing byteLength")?
+                        .req_usize("bufferView.byteLength")?,
+                    byte_stride: bv.get("byteStride").and_then(JsonVal::as_usize),
+                });
+            }
+            let mut accessors = Vec::new();
+            for ac in v.req_bounded_arr("accessors", 131_072)? {
+                accessors.push(RawAccessor {
+                    buffer_view: ac.get("bufferView").and_then(JsonVal::as_usize),
+                    byte_offset: ac
+                        .get("byteOffset")
+                        .and_then(JsonVal::as_usize)
+                        .unwrap_or(0),
+                    component_type: ac
+                        .get("componentType")
+                        .context("accessor missing componentType")?
+                        .req_u32("accessor.componentType")?,
+                    count: ac
+                        .get("count")
+                        .context("accessor missing count")?
+                        .req_usize("accessor.count")?,
+                    shape: ac
+                        .get("type")
+                        .context("accessor missing type")?
+                        .req_str("accessor.type")?
+                        .to_owned(),
+                    normalized: ac
+                        .get("normalized")
+                        .and_then(JsonVal::as_bool)
+                        .unwrap_or(false),
+                    sparse: ac.get("sparse").filter(|x| !x.is_null()).map(|_| ()),
+                });
+            }
+            let mut nodes = Vec::new();
+            for nd in v.req_bounded_arr("nodes", 65_536)? {
+                let mut weights = Vec::new();
+                for w in nd.opt_bounded_arr("weights", 256)? {
+                    weights.push(w.req_f32("node.weight")?);
+                }
+                nodes.push(FullAnimNode {
+                    mesh: nd.get("mesh").and_then(JsonVal::as_usize),
+                    matrix: nd
+                        .get("matrix")
+                        .filter(|x| !x.is_null())
+                        .map(|x| x.req_f32_arr("node.matrix"))
+                        .transpose()?,
+                    translation: nd
+                        .get("translation")
+                        .filter(|x| !x.is_null())
+                        .map(|x| x.req_f32_arr("node.translation"))
+                        .transpose()?,
+                    rotation: nd
+                        .get("rotation")
+                        .filter(|x| !x.is_null())
+                        .map(|x| x.req_f32_arr("node.rotation"))
+                        .transpose()?,
+                    scale: nd
+                        .get("scale")
+                        .filter(|x| !x.is_null())
+                        .map(|x| x.req_f32_arr("node.scale"))
+                        .transpose()?,
+                    weights,
+                });
+            }
+            let mut meshes = Vec::new();
+            for ms in v.opt_bounded_arr("meshes", 16_384)? {
+                let mut primitives = Vec::new();
+                for p in ms.opt_bounded_arr("primitives", 16_384)? {
+                    let targets = vec![(); p.opt_bounded_arr("targets", 256)?.len()];
+                    primitives.push(FullAnimPrimitive { targets });
+                }
+                let mut weights = Vec::new();
+                for w in ms.opt_bounded_arr("weights", 256)? {
+                    weights.push(w.req_f32("mesh.weight")?);
+                }
+                meshes.push(FullAnimMesh {
+                    primitives,
+                    weights,
+                });
+            }
+            let mut animations = Vec::new();
+            for an in v.opt_bounded_arr("animations", 1024)? {
+                let mut channels = Vec::new();
+                for ch in an.req_bounded_arr("channels", 65_536)? {
+                    channels.push(Channel::from_json(ch)?);
+                }
+                let mut samplers = Vec::new();
+                for sp in an.req_bounded_arr("samplers", 65_536)? {
+                    let interp = match sp.get("interpolation").and_then(JsonVal::as_str) {
+                        None | Some("LINEAR") => FullInterpolation::Linear,
+                        Some("STEP") => FullInterpolation::Step,
+                        Some("CUBICSPLINE") => FullInterpolation::CubicSpline,
+                        Some(_) => FullInterpolation::Unsupported,
+                    };
+                    samplers.push(FullSampler {
+                        input: sp
+                            .get("input")
+                            .context("sampler missing input")?
+                            .req_usize("sampler.input")?,
+                        output: sp
+                            .get("output")
+                            .context("sampler missing output")?
+                            .req_usize("sampler.output")?,
+                        interpolation: interp,
+                    });
+                }
+                animations.push(FullAnimation { channels, samplers });
+            }
+            Ok(Self {
+                asset,
+                extensions_required,
+                buffers,
+                buffer_views,
+                accessors,
+                nodes,
+                meshes,
+                animations,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum AnimAccessorKind {
+        Time,
+        Vec3,
+        Rotation,
+        Weights,
+    }
+
+    struct AnimData<'a> {
+        bytes: &'a [u8],
+        views: &'a [RawView],
+        accessors: &'a [RawAccessor],
+    }
+
+    struct AnimElements<'a> {
+        src: &'a [u8],
+        count: usize,
+        component_type: u32,
+        normalized: bool,
+        width: usize,
+        dimensions: usize,
+    }
+
+    impl<'a> AnimData<'a> {
+        fn new(
+            bin: &'a [u8],
+            buffers: &[RawBuffer],
+            views: &'a [RawView],
+            accessors: &'a [RawAccessor],
+        ) -> Result<Self> {
+            let [buffer] = buffers else {
+                bail!("expected a single embedded buffer");
+            };
+            ensure!(buffer.uri.is_none(), "external buffers are unsupported");
+            let bytes = bin
+                .get(..buffer.byte_length)
+                .context("truncated binary buffer")?;
+            ensure!(bin.len() - bytes.len() < 4, "invalid binary padding");
+            Ok(Self {
+                bytes,
+                views,
+                accessors,
+            })
+        }
+
+        fn elements(&self, index: usize, kind: AnimAccessorKind) -> Result<AnimElements<'a>> {
+            let accessor = self
+                .accessors
+                .get(index)
+                .context("invalid accessor index")?;
+            ensure!(
+                accessor.sparse.is_none(),
+                "sparse accessors are unsupported"
+            );
+            ensure!(accessor.count > 0, "empty animation accessor");
+            let view_idx = accessor.buffer_view.context("missing buffer view")?;
+            let view = self
+                .views
+                .get(view_idx)
+                .context("invalid buffer view index")?;
+            ensure!(view.buffer == 0, "external buffer view");
+            ensure!(
+                view.byte_stride.is_none(),
+                "animation accessor must be tightly packed"
+            );
+            let width = match accessor.component_type {
+                5120 | 5121 => 1,
+                5122 | 5123 => 2,
+                5126 => 4,
+                _ => bail!("invalid animation component type"),
+            };
+            let (expected_shape, dimensions, allow_packed) = match kind {
+                AnimAccessorKind::Time => ("SCALAR", 1, false),
+                AnimAccessorKind::Vec3 => ("VEC3", 3, false),
+                AnimAccessorKind::Rotation => ("VEC4", 4, true),
+                AnimAccessorKind::Weights => ("SCALAR", 1, true),
+            };
+            ensure!(
+                accessor.shape == expected_shape,
+                "unexpected animation accessor type"
+            );
+            let is_float = accessor.component_type == 5126 && !accessor.normalized;
+            let is_packed = allow_packed
+                && matches!(accessor.component_type, 5120..=5123)
+                && accessor.normalized;
+            ensure!(
+                (is_float || is_packed)
+                    && view.byte_offset.is_multiple_of(width)
+                    && accessor.byte_offset.is_multiple_of(width),
+                "invalid animation accessor format"
+            );
+            let view_bytes = self
+                .bytes
+                .get(view.byte_offset..)
+                .and_then(|slice| slice.get(..view.byte_length))
+                .context("buffer view outside binary buffer")?;
+            let elem_bytes = width * dimensions;
+            let total_bytes = accessor
+                .count
+                .checked_mul(elem_bytes)
+                .context("animation accessor size overflow")?;
+            let src = view_bytes
+                .get(accessor.byte_offset..)
+                .and_then(|slice| slice.get(..total_bytes))
+                .context("truncated animation accessor")?;
+            Ok(AnimElements {
+                src,
+                count: accessor.count,
+                component_type: accessor.component_type,
+                normalized: accessor.normalized,
+                width,
+                dimensions,
+            })
+        }
+    }
+
+    impl AnimElements<'_> {
+        fn len(&self) -> usize {
+            self.count
+        }
+
+        fn component(&self, elem: usize, comp: usize) -> Result<f32> {
+            let offset = (elem * self.dimensions + comp) * self.width;
+            let bytes = &self.src[offset..offset + self.width];
+            let val = match self.component_type {
+                5120 => {
+                    let raw = f32::from(i8::from_le_bytes([bytes[0]]));
+                    if self.normalized {
+                        (raw / 127.0).max(-1.0)
+                    } else {
+                        raw
+                    }
+                }
+                5121 => f32::from(bytes[0]) / if self.normalized { 255.0 } else { 1.0 },
+                5122 => {
+                    let raw = f32::from(i16::from_le_bytes(bytes.try_into()?));
+                    if self.normalized {
+                        (raw / 32767.0).max(-1.0)
+                    } else {
+                        raw
+                    }
+                }
+                5123 => {
+                    f32::from(u16::from_le_bytes(bytes.try_into()?))
+                        / if self.normalized { 65535.0 } else { 1.0 }
+                }
+                5126 => f32::from_le_bytes(bytes.try_into()?),
+                _ => bail!("invalid animation component"),
+            };
+            ensure!(val.is_finite(), "non-finite animation value");
+            Ok(val)
+        }
+
+        fn read_scalar(&self, elem: usize) -> Result<f32> {
+            self.component(elem, 0)
+        }
+
+        fn read_vec3(&self, elem: usize) -> Result<Vec3> {
+            Ok(Vec3::new(
+                self.component(elem, 0)?,
+                self.component(elem, 1)?,
+                self.component(elem, 2)?,
+            ))
+        }
+
+        fn read_vec4(&self, elem: usize) -> Result<Vec4> {
+            Ok(Vec4::new(
+                self.component(elem, 0)?,
+                self.component(elem, 1)?,
+                self.component(elem, 2)?,
+                self.component(elem, 3)?,
+            ))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ParsedKind {
+        Translation,
+        Rotation,
+        Scale,
+        Weights(usize),
+    }
+
+    struct ParsedChannel<'a> {
+        node: usize,
+        kind: ParsedKind,
+        interpolation: ClipInterpolation,
+        input: AnimElements<'a>,
+        output: AnimElements<'a>,
+    }
+
+    fn mesh_morph_count(doc: &FullAnimationDocument, node: &FullAnimNode) -> usize {
+        if let Some(mesh_idx) = node.mesh
+            && let Some(mesh) = doc.meshes.get(mesh_idx)
+        {
+            let prim_targets = mesh.primitives.first().map_or(0, |p| p.targets.len());
+            if prim_targets > 0 {
+                return prim_targets;
+            }
+            if !mesh.weights.is_empty() {
+                return mesh.weights.len();
+            }
+        }
+        node.weights.len()
+    }
+
+    fn parse_channel_output<'a>(
+        doc: &FullAnimationDocument,
+        node: &FullAnimNode,
+        path: &str,
+        output_idx: usize,
+        key_count: usize,
+        factor: usize,
+        data: &AnimData<'a>,
+    ) -> Result<(ParsedKind, AnimElements<'a>)> {
+        match path {
+            "translation" => {
+                ensure!(node.matrix.is_none(), "cannot animate a matrix node");
+                let out = data.elements(output_idx, AnimAccessorKind::Vec3)?;
+                ensure!(
+                    key_count.checked_mul(factor) == Some(out.len()),
+                    "animation key count mismatch"
+                );
+                Ok((ParsedKind::Translation, out))
+            }
+            "rotation" => {
+                ensure!(node.matrix.is_none(), "cannot animate a matrix node");
+                let out = data.elements(output_idx, AnimAccessorKind::Rotation)?;
+                ensure!(
+                    key_count.checked_mul(factor) == Some(out.len()),
+                    "animation key count mismatch"
+                );
+                Ok((ParsedKind::Rotation, out))
+            }
+            "scale" => {
+                ensure!(node.matrix.is_none(), "cannot animate a matrix node");
+                let out = data.elements(output_idx, AnimAccessorKind::Vec3)?;
+                ensure!(
+                    key_count.checked_mul(factor) == Some(out.len()),
+                    "animation key count mismatch"
+                );
+                Ok((ParsedKind::Scale, out))
+            }
+            "weights" => {
+                let out = data.elements(output_idx, AnimAccessorKind::Weights)?;
+                let denom = key_count
+                    .checked_mul(factor)
+                    .context("animation key count overflow")?;
+                ensure!(
+                    denom > 0 && out.len().is_multiple_of(denom),
+                    "animation morph weight count mismatch"
+                );
+                let target_count = out.len() / denom;
+                ensure!(
+                    (1..=256).contains(&target_count),
+                    "invalid morph target count"
+                );
+                let mesh_count = mesh_morph_count(doc, node);
+                if mesh_count > 0 {
+                    ensure!(
+                        target_count == mesh_count,
+                        "animation morph target count mismatch"
+                    );
+                }
+                Ok((ParsedKind::Weights(target_count), out))
+            }
+            _ => bail!("unsupported animation channel path"),
+        }
+    }
+
+    fn parse_full_channels<'a>(
+        doc: &FullAnimationDocument,
+        animation: &FullAnimation,
+        data: &AnimData<'a>,
+    ) -> Result<(Vec<ParsedChannel<'a>>, f32)> {
         let mut keys_left = 1_000_000_usize;
         let mut duration = 0.0_f32;
-        let mut tracks = Vec::with_capacity(animation.channels.len());
+        let mut parsed = Vec::with_capacity(animation.channels.len());
+
         for channel in &animation.channels {
-            ensure!(
-                channel.target.path == "rotation",
-                "only rotation channels are supported"
-            );
-            let id = channel
-                .target
-                .node
-                .context("missing animation target node")?;
-            let node = doc.nodes.get(id).context("invalid animation target node")?;
-            ensure!(node.matrix.is_none(), "cannot animate a matrix node");
+            let Some(node_id) = channel.target.node else {
+                continue;
+            };
+            let node = doc
+                .nodes
+                .get(node_id)
+                .context("invalid animation target node")?;
             let sampler = animation
                 .samplers
                 .get(channel.sampler)
                 .context("invalid animation sampler")?;
-            ensure!(
-                matches!(sampler.interpolation, Interpolation::Linear),
-                "only LINEAR rotation interpolation is supported"
-            );
-            let input = data.elements(sampler.input, "TIME")?;
-            let output = data.elements(sampler.output, "ROTATION")?;
-            ensure!(input.len() == output.len(), "animation key count mismatch");
-            keys_left = keys_left
-                .checked_sub(input.len())
-                .context("animation key budget exceeded")?;
-            duration = duration.max(input.read::<1>(input.len() - 1)?[0]);
-            tracks.push((id, input, output));
-        }
-
-        let rig = Rig {
-            nodes: doc.nodes,
-            ..Rig::default()
-        };
-        let mut clip = Self::new(&rig.rotations(), duration, looping)?;
-        let mut times = Vec::new();
-        let mut rotations = Vec::new();
-        for (id, input, output) in tracks {
-            times.clear();
-            rotations.clear();
-            times.reserve(input.len());
-            rotations.reserve(input.len());
-            for i in 0..input.len() {
-                times.push(input.read::<1>(i)?[0]);
-                rotations.push(output.read::<4>(i)?);
-            }
-            clip.add_track(
-                id,
-                &times,
-                rotations.as_flattened(),
-                RotationInterpolation::Slerp,
+            let interpolation = match sampler.interpolation {
+                FullInterpolation::Step => ClipInterpolation::Step,
+                FullInterpolation::Linear => ClipInterpolation::Linear,
+                FullInterpolation::CubicSpline => ClipInterpolation::CubicSpline,
+                FullInterpolation::Unsupported => bail!("unsupported animation interpolation"),
+            };
+            let factor = if interpolation == ClipInterpolation::CubicSpline {
+                3
+            } else {
+                1
+            };
+            let input = data.elements(sampler.input, AnimAccessorKind::Time)?;
+            let key_count = input.len();
+            let (kind, output) = parse_channel_output(
+                doc,
+                node,
+                channel.target.path.as_str(),
+                sampler.output,
+                key_count,
+                factor,
+                data,
             )?;
+            keys_left = keys_left
+                .checked_sub(output.len())
+                .context("animation key budget exceeded")?;
+            duration = duration.max(input.read_scalar(key_count - 1)?);
+            parsed.push(ParsedChannel {
+                node: node_id,
+                kind,
+                interpolation,
+                input,
+                output,
+            });
         }
-        Ok(clip)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FullAnimationDocument {
-    asset: Asset,
-    #[serde(default, deserialize_with = "bounded::<_, _, 256>")]
-    extensions_required: Vec<String>,
-    #[serde(deserialize_with = "bounded::<_, _, 1>")]
-    buffers: Vec<RawBuffer>,
-    #[serde(deserialize_with = "bounded::<_, _, 131072>")]
-    buffer_views: Vec<RawView>,
-    #[serde(deserialize_with = "bounded::<_, _, 131072>")]
-    accessors: Vec<RawAccessor>,
-    #[serde(deserialize_with = "bounded::<_, _, 65536>")]
-    nodes: Vec<FullAnimNode>,
-    #[serde(default, deserialize_with = "bounded::<_, _, 16384>")]
-    meshes: Vec<FullAnimMesh>,
-    #[serde(default, deserialize_with = "bounded::<_, _, 1024>")]
-    animations: Vec<FullAnimation>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawBuffer {
-    byte_length: usize,
-    uri: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawView {
-    buffer: usize,
-    #[serde(default)]
-    byte_offset: usize,
-    byte_length: usize,
-    byte_stride: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawAccessor {
-    buffer_view: Option<usize>,
-    #[serde(default)]
-    byte_offset: usize,
-    component_type: u32,
-    count: usize,
-    #[serde(rename = "type")]
-    shape: String,
-    #[serde(default)]
-    normalized: bool,
-    sparse: Option<serde::de::IgnoredAny>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct FullAnimNode {
-    mesh: Option<usize>,
-    matrix: Option<[f32; 16]>,
-    translation: Option<[f32; 3]>,
-    rotation: Option<[f32; 4]>,
-    scale: Option<[f32; 3]>,
-    #[serde(deserialize_with = "bounded::<_, _, 256>")]
-    weights: Vec<f32>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct FullAnimMesh {
-    #[serde(deserialize_with = "bounded::<_, _, 16384>")]
-    primitives: Vec<FullAnimPrimitive>,
-    #[serde(deserialize_with = "bounded::<_, _, 256>")]
-    weights: Vec<f32>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct FullAnimPrimitive {
-    #[serde(deserialize_with = "bounded::<_, _, 256>")]
-    targets: Vec<serde::de::IgnoredAny>,
-}
-
-#[derive(Deserialize)]
-struct FullAnimation {
-    #[serde(deserialize_with = "bounded::<_, _, 65536>")]
-    channels: Vec<Channel>,
-    #[serde(deserialize_with = "bounded::<_, _, 65536>")]
-    samplers: Vec<FullSampler>,
-}
-
-#[derive(Deserialize)]
-struct FullSampler {
-    input: usize,
-    output: usize,
-    #[serde(default)]
-    interpolation: FullInterpolation,
-}
-
-#[derive(Clone, Copy, Default, Deserialize)]
-enum FullInterpolation {
-    #[serde(rename = "STEP")]
-    Step,
-    #[default]
-    #[serde(rename = "LINEAR")]
-    Linear,
-    #[serde(rename = "CUBICSPLINE")]
-    CubicSpline,
-    #[serde(other)]
-    Unsupported,
-}
-
-#[derive(Clone, Copy)]
-enum AnimAccessorKind {
-    Time,
-    Vec3,
-    Rotation,
-    Weights,
-}
-
-struct AnimData<'a> {
-    bytes: &'a [u8],
-    views: &'a [RawView],
-    accessors: &'a [RawAccessor],
-}
-
-struct AnimElements<'a> {
-    src: &'a [u8],
-    count: usize,
-    component_type: u32,
-    normalized: bool,
-    width: usize,
-    dimensions: usize,
-}
-
-impl<'a> AnimData<'a> {
-    fn new(
-        bin: &'a [u8],
-        buffers: &[RawBuffer],
-        views: &'a [RawView],
-        accessors: &'a [RawAccessor],
-    ) -> Result<Self> {
-        let [buffer] = buffers else {
-            bail!("expected a single embedded buffer");
-        };
-        ensure!(buffer.uri.is_none(), "external buffers are unsupported");
-        let bytes = bin
-            .get(..buffer.byte_length)
-            .context("truncated binary buffer")?;
-        ensure!(bin.len() - bytes.len() < 4, "invalid binary padding");
-        Ok(Self {
-            bytes,
-            views,
-            accessors,
-        })
+        ensure!(!parsed.is_empty(), "empty animation");
+        Ok((parsed, duration))
     }
 
-    fn elements(&self, index: usize, kind: AnimAccessorKind) -> Result<AnimElements<'a>> {
-        let accessor = self
-            .accessors
-            .get(index)
-            .context("invalid accessor index")?;
-        ensure!(
-            accessor.sparse.is_none(),
-            "sparse accessors are unsupported"
-        );
-        ensure!(accessor.count > 0, "empty animation accessor");
-        let view_idx = accessor.buffer_view.context("missing buffer view")?;
-        let view = self
-            .views
-            .get(view_idx)
-            .context("invalid buffer view index")?;
-        ensure!(view.buffer == 0, "external buffer view");
-        ensure!(
-            view.byte_stride.is_none(),
-            "animation accessor must be tightly packed"
-        );
-        let width = match accessor.component_type {
-            5120 | 5121 => 1,
-            5122 | 5123 => 2,
-            5126 => 4,
-            _ => bail!("invalid animation component type"),
-        };
-        let (expected_shape, dimensions, allow_packed) = match kind {
-            AnimAccessorKind::Time => ("SCALAR", 1, false),
-            AnimAccessorKind::Vec3 => ("VEC3", 3, false),
-            AnimAccessorKind::Rotation => ("VEC4", 4, true),
-            AnimAccessorKind::Weights => ("SCALAR", 1, true),
-        };
-        ensure!(
-            accessor.shape == expected_shape,
-            "unexpected animation accessor type"
-        );
-        let is_float = accessor.component_type == 5126 && !accessor.normalized;
-        let is_packed =
-            allow_packed && matches!(accessor.component_type, 5120..=5123) && accessor.normalized;
-        ensure!(
-            (is_float || is_packed)
-                && view.byte_offset.is_multiple_of(width)
-                && accessor.byte_offset.is_multiple_of(width),
-            "invalid animation accessor format"
-        );
-        let view_bytes = self
-            .bytes
-            .get(view.byte_offset..)
-            .and_then(|slice| slice.get(..view.byte_length))
-            .context("buffer view outside binary buffer")?;
-        let elem_bytes = width * dimensions;
-        let total_bytes = accessor
-            .count
-            .checked_mul(elem_bytes)
-            .context("animation accessor size overflow")?;
-        let src = view_bytes
-            .get(accessor.byte_offset..)
-            .and_then(|slice| slice.get(..total_bytes))
-            .context("truncated animation accessor")?;
-        Ok(AnimElements {
-            src,
-            count: accessor.count,
-            component_type: accessor.component_type,
-            normalized: accessor.normalized,
-            width,
-            dimensions,
-        })
-    }
-}
-
-impl AnimElements<'_> {
-    fn len(&self) -> usize {
-        self.count
-    }
-
-    fn component(&self, elem: usize, comp: usize) -> Result<f32> {
-        let offset = (elem * self.dimensions + comp) * self.width;
-        let bytes = &self.src[offset..offset + self.width];
-        let val = match self.component_type {
-            5120 => {
-                let raw = f32::from(i8::from_le_bytes([bytes[0]]));
-                if self.normalized {
-                    (raw / 127.0).max(-1.0)
-                } else {
-                    raw
-                }
-            }
-            5121 => f32::from(bytes[0]) / if self.normalized { 255.0 } else { 1.0 },
-            5122 => {
-                let raw = f32::from(i16::from_le_bytes(bytes.try_into()?));
-                if self.normalized {
-                    (raw / 32767.0).max(-1.0)
-                } else {
-                    raw
-                }
-            }
-            5123 => {
-                f32::from(u16::from_le_bytes(bytes.try_into()?))
-                    / if self.normalized { 65535.0 } else { 1.0 }
-            }
-            5126 => f32::from_le_bytes(bytes.try_into()?),
-            _ => bail!("invalid animation component"),
-        };
-        ensure!(val.is_finite(), "non-finite animation value");
-        Ok(val)
-    }
-
-    fn read_scalar(&self, elem: usize) -> Result<f32> {
-        self.component(elem, 0)
-    }
-
-    fn read_vec3(&self, elem: usize) -> Result<Vec3> {
-        Ok(Vec3::new(
-            self.component(elem, 0)?,
-            self.component(elem, 1)?,
-            self.component(elem, 2)?,
-        ))
-    }
-
-    fn read_vec4(&self, elem: usize) -> Result<Vec4> {
-        Ok(Vec4::new(
-            self.component(elem, 0)?,
-            self.component(elem, 1)?,
-            self.component(elem, 2)?,
-            self.component(elem, 3)?,
-        ))
-    }
-}
-
-#[derive(Clone, Copy)]
-enum ParsedKind {
-    Translation,
-    Rotation,
-    Scale,
-    Weights(usize),
-}
-
-struct ParsedChannel<'a> {
-    node: usize,
-    kind: ParsedKind,
-    interpolation: ClipInterpolation,
-    input: AnimElements<'a>,
-    output: AnimElements<'a>,
-}
-
-fn mesh_morph_count(doc: &FullAnimationDocument, node: &FullAnimNode) -> usize {
-    if let Some(mesh_idx) = node.mesh
-        && let Some(mesh) = doc.meshes.get(mesh_idx)
-    {
-        let prim_targets = mesh.primitives.first().map_or(0, |p| p.targets.len());
-        if prim_targets > 0 {
-            return prim_targets;
-        }
-        if !mesh.weights.is_empty() {
-            return mesh.weights.len();
-        }
-    }
-    node.weights.len()
-}
-
-fn parse_channel_output<'a>(
-    doc: &FullAnimationDocument,
-    node: &FullAnimNode,
-    path: &str,
-    output_idx: usize,
-    key_count: usize,
-    factor: usize,
-    data: &AnimData<'a>,
-) -> Result<(ParsedKind, AnimElements<'a>)> {
-    match path {
-        "translation" => {
-            ensure!(node.matrix.is_none(), "cannot animate a matrix node");
-            let out = data.elements(output_idx, AnimAccessorKind::Vec3)?;
-            ensure!(
-                key_count.checked_mul(factor) == Some(out.len()),
-                "animation key count mismatch"
-            );
-            Ok((ParsedKind::Translation, out))
-        }
-        "rotation" => {
-            ensure!(node.matrix.is_none(), "cannot animate a matrix node");
-            let out = data.elements(output_idx, AnimAccessorKind::Rotation)?;
-            ensure!(
-                key_count.checked_mul(factor) == Some(out.len()),
-                "animation key count mismatch"
-            );
-            Ok((ParsedKind::Rotation, out))
-        }
-        "scale" => {
-            ensure!(node.matrix.is_none(), "cannot animate a matrix node");
-            let out = data.elements(output_idx, AnimAccessorKind::Vec3)?;
-            ensure!(
-                key_count.checked_mul(factor) == Some(out.len()),
-                "animation key count mismatch"
-            );
-            Ok((ParsedKind::Scale, out))
-        }
-        "weights" => {
-            let out = data.elements(output_idx, AnimAccessorKind::Weights)?;
-            let denom = key_count
-                .checked_mul(factor)
-                .context("animation key count overflow")?;
-            ensure!(
-                denom > 0 && out.len().is_multiple_of(denom),
-                "animation morph weight count mismatch"
-            );
-            let target_count = out.len() / denom;
-            ensure!(
-                (1..=256).contains(&target_count),
-                "invalid morph target count"
-            );
-            let mesh_count = mesh_morph_count(doc, node);
-            if mesh_count > 0 {
+    impl FullClip {
+        /// Decode one zero-based `glTF` 2.0 animation from a self-contained GLB.
+        /// Supports `STEP`, `LINEAR`, and `CUBICSPLINE` interpolation across
+        /// `translation`, `rotation`, `scale`, and `weights` channels.
+        ///
+        /// # Errors
+        /// Rejects invalid GLB framing, unsupported required extensions, out-of-range
+        /// clip indices, matrix-node TRS targets, unsupported paths or interpolations,
+        /// budget violations, zero duration, or sparse accessors.
+        pub fn from_glb(bytes: &[u8], clip_index: usize, looping: bool) -> Result<Self> {
+            let (json, bin) = data::split(bytes)?;
+            let val = parse_json_slice(json).context("invalid animation JSON")?;
+            let doc = FullAnimationDocument::from_json(&val).context("invalid animation JSON")?;
+            ensure!(doc.asset.version == "2.0", "expected glTF 2.0");
+            for name in &doc.extensions_required {
                 ensure!(
-                    target_count == mesh_count,
-                    "animation morph target count mismatch"
+                    name.len() <= 256 && SUPPORTED.contains(&name.as_str()),
+                    "unsupported required GLB extension"
                 );
             }
-            Ok((ParsedKind::Weights(target_count), out))
+            let animation = doc
+                .animations
+                .get(clip_index)
+                .context("animation index out of range")?;
+            ensure!(!animation.channels.is_empty(), "empty animation");
+            ensure!(!doc.nodes.is_empty(), "GLB has no nodes");
+
+            let anim_data = AnimData::new(bin, &doc.buffers, &doc.buffer_views, &doc.accessors)?;
+            let (channels, duration) = parse_full_channels(&doc, animation, &anim_data)?;
+
+            let mut rest_t = Vec::with_capacity(doc.nodes.len());
+            let mut rest_r = Vec::with_capacity(doc.nodes.len());
+            let mut rest_s = Vec::with_capacity(doc.nodes.len());
+            for node in &doc.nodes {
+                if node.matrix.is_some() {
+                    rest_t.push(Vec3::ZERO);
+                    rest_r.push(Quat::IDENTITY);
+                    rest_s.push(Vec3::ONE);
+                } else {
+                    rest_t.push(node.translation.map_or(Vec3::ZERO, Vec3::from_array));
+                    rest_r.push(node.rotation.map_or(Quat::IDENTITY, Quat::from_array));
+                    rest_s.push(node.scale.map_or(Vec3::ONE, Vec3::from_array));
+                }
+            }
+            let mut clip = Self::new(&rest_t, &rest_r, &rest_s, duration, looping)?;
+            register_rest_morph_weights(&doc, &channels, &mut clip)?;
+            populate_full_tracks(channels, &mut clip)?;
+            Ok(clip)
         }
-        _ => bail!("unsupported animation channel path"),
     }
+
+    fn register_rest_morph_weights(
+        doc: &FullAnimationDocument,
+        channels: &[ParsedChannel<'_>],
+        clip: &mut FullClip,
+    ) -> Result<()> {
+        // Register rest morph weights for all morphed nodes in deterministic node order
+        // so separate clips from the same GLB share identical weight layouts for crossfade.
+        let mut node_target_counts = vec![0usize; doc.nodes.len()];
+        for (node_idx, node) in doc.nodes.iter().enumerate() {
+            node_target_counts[node_idx] = mesh_morph_count(doc, node);
+        }
+        for chan in channels {
+            if let ParsedKind::Weights(count) = chan.kind
+                && node_target_counts[chan.node] == 0
+            {
+                node_target_counts[chan.node] = count;
+            }
+        }
+        let mut rest_w_buf = Vec::new();
+        for (node_idx, &count) in node_target_counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            rest_w_buf.clear();
+            rest_w_buf.resize(count, 0.0);
+            let node = &doc.nodes[node_idx];
+            let source_weights = if !node.weights.is_empty() {
+                node.weights.as_slice()
+            } else if let Some(mesh_idx) = node.mesh
+                && let Some(mesh) = doc.meshes.get(mesh_idx)
+                && !mesh.weights.is_empty()
+            {
+                mesh.weights.as_slice()
+            } else {
+                &[]
+            };
+            let copy_len = source_weights.len().min(count);
+            rest_w_buf[..copy_len].copy_from_slice(&source_weights[..copy_len]);
+            clip.set_node_rest_weights(node_idx, &rest_w_buf)?;
+        }
+        Ok(())
+    }
+
+    fn populate_full_tracks(channels: Vec<ParsedChannel<'_>>, clip: &mut FullClip) -> Result<()> {
+        let mut times = Vec::new();
+        let mut vec3s = Vec::new();
+        let mut vec4s = Vec::new();
+        let mut weights = Vec::new();
+        for chan in channels {
+            times.clear();
+            times.reserve(chan.input.len());
+            for idx in 0..chan.input.len() {
+                times.push(chan.input.read_scalar(idx)?);
+            }
+            match chan.kind {
+                ParsedKind::Translation => {
+                    vec3s.clear();
+                    vec3s.reserve(chan.output.len());
+                    for idx in 0..chan.output.len() {
+                        vec3s.push(chan.output.read_vec3(idx)?);
+                    }
+                    clip.add_translation_track(chan.node, &times, &vec3s, chan.interpolation)?;
+                }
+                ParsedKind::Rotation => {
+                    vec4s.clear();
+                    vec4s.reserve(chan.output.len());
+                    for idx in 0..chan.output.len() {
+                        vec4s.push(chan.output.read_vec4(idx)?);
+                    }
+                    clip.add_rotation_track(chan.node, &times, &vec4s, chan.interpolation)?;
+                }
+                ParsedKind::Scale => {
+                    vec3s.clear();
+                    vec3s.reserve(chan.output.len());
+                    for idx in 0..chan.output.len() {
+                        vec3s.push(chan.output.read_vec3(idx)?);
+                    }
+                    clip.add_scale_track(chan.node, &times, &vec3s, chan.interpolation)?;
+                }
+                ParsedKind::Weights(target_count) => {
+                    weights.clear();
+                    weights.reserve(chan.output.len());
+                    for idx in 0..chan.output.len() {
+                        weights.push(chan.output.read_scalar(idx)?);
+                    }
+                    clip.add_weights_track(
+                        chan.node,
+                        &times,
+                        &weights,
+                        target_count,
+                        chan.interpolation,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[derive(Default)]
+    pub(super) struct VrmaDocument {
+        pub(super) nodes: Vec<Node>,
+        pub(super) extensions: VrmaDocExtensions,
+    }
+
+    #[derive(Default)]
+    pub(super) struct VrmaDocExtensions {
+        pub(super) vrma: Option<VrmaExt>,
+    }
+
+    #[derive(Default)]
+    pub(super) struct VrmaExt {
+        pub(super) humanoid: Option<VrmaHumanoid>,
+    }
+
+    #[derive(Default)]
+    pub(super) struct VrmaHumanoid {
+        pub(super) human_bones: std::collections::BTreeMap<String, VrmaBoneRef>,
+    }
+
+    pub(super) struct VrmaBoneRef {
+        pub(super) node: usize,
+    }
+
+    impl VrmaDocument {
+        pub(super) fn from_json(v: &JsonVal) -> Result<Self> {
+            let _ = v.req_obj("VRMA")?;
+            let mut nodes = Vec::new();
+            for nd in v.opt_bounded_arr("nodes", 65_536)? {
+                nodes.push(Node::from_json(nd)?);
+            }
+            let vrma = v
+                .get("extensions")
+                .and_then(|e| e.get("VRMC_vrm_animation"))
+                .filter(|x| !x.is_null())
+                .map(|ext| {
+                    let humanoid = ext
+                        .get("humanoid")
+                        .filter(|x| !x.is_null())
+                        .map(|h| {
+                            let mut human_bones = std::collections::BTreeMap::new();
+                            if let Some(hb) = h.get("humanBones").filter(|x| !x.is_null()) {
+                                for (k, val) in hb.req_obj("VRMA.humanBones")? {
+                                    let node = val
+                                        .get("node")
+                                        .context("VRMA bone missing node")?
+                                        .req_usize("VRMA.bone.node")?;
+                                    human_bones.insert(k.clone(), VrmaBoneRef { node });
+                                }
+                            }
+                            Ok::<_, anyhow::Error>(VrmaHumanoid { human_bones })
+                        })
+                        .transpose()?;
+                    Ok::<_, anyhow::Error>(VrmaExt { humanoid })
+                })
+                .transpose()?;
+            Ok(Self {
+                nodes,
+                extensions: VrmaDocExtensions { vrma },
+            })
+        }
+    }
+} // mod glb_parse_anim
+
+/// Decoded VRM 1.0 animation (`VRMC_vrm_animation` / `.vrma`) retargetable onto any VRM [`Rig`]
+/// via VRM normalized humanoid bone space.
+#[derive(Clone)]
+pub struct VrmaClip {
+    pub(crate) clip: FullClip,
+    pub(crate) human_bones: Vec<(String, usize)>,
+    pub(crate) rest_world_rotations: Vec<Quat>,
+    pub(crate) rest_hips_translation: Vec3,
+    pub(crate) hips_node: Option<usize>,
+    pub(crate) source_hips_height: f32,
+    pub(crate) node_parents: Vec<Option<usize>>,
 }
 
-fn parse_full_channels<'a>(
-    doc: &FullAnimationDocument,
-    animation: &FullAnimation,
-    data: &AnimData<'a>,
-) -> Result<(Vec<ParsedChannel<'a>>, f32)> {
-    let mut keys_left = 1_000_000_usize;
-    let mut duration = 0.0_f32;
-    let mut parsed = Vec::with_capacity(animation.channels.len());
-
-    for channel in &animation.channels {
-        let Some(node_id) = channel.target.node else {
-            continue;
-        };
-        let node = doc
-            .nodes
-            .get(node_id)
-            .context("invalid animation target node")?;
-        let sampler = animation
-            .samplers
-            .get(channel.sampler)
-            .context("invalid animation sampler")?;
-        let interpolation = match sampler.interpolation {
-            FullInterpolation::Step => ClipInterpolation::Step,
-            FullInterpolation::Linear => ClipInterpolation::Linear,
-            FullInterpolation::CubicSpline => ClipInterpolation::CubicSpline,
-            FullInterpolation::Unsupported => bail!("unsupported animation interpolation"),
-        };
-        let factor = if interpolation == ClipInterpolation::CubicSpline {
-            3
-        } else {
-            1
-        };
-        let input = data.elements(sampler.input, AnimAccessorKind::Time)?;
-        let key_count = input.len();
-        let (kind, output) = parse_channel_output(
-            doc,
-            node,
-            channel.target.path.as_str(),
-            sampler.output,
-            key_count,
-            factor,
-            data,
-        )?;
-        keys_left = keys_left
-            .checked_sub(output.len())
-            .context("animation key budget exceeded")?;
-        duration = duration.max(input.read_scalar(key_count - 1)?);
-        parsed.push(ParsedChannel {
-            node: node_id,
-            kind,
-            interpolation,
-            input,
-            output,
-        });
-    }
-    ensure!(!parsed.is_empty(), "empty animation");
-    Ok((parsed, duration))
-}
-
-impl FullClip {
-    /// Decode one zero-based `glTF` 2.0 animation from a self-contained GLB.
-    /// Supports `STEP`, `LINEAR`, and `CUBICSPLINE` interpolation across
-    /// `translation`, `rotation`, `scale`, and `weights` channels.
+impl VrmaClip {
+    /// Decode one `VRMC_vrm_animation` clip from a `.vrma` GLB buffer.
     ///
     /// # Errors
-    /// Rejects invalid GLB framing, unsupported required extensions, out-of-range
-    /// clip indices, matrix-node TRS targets, unsupported paths or interpolations,
-    /// budget violations, zero duration, or sparse accessors.
+    /// Rejects malformed GLBs, missing `VRMC_vrm_animation` metadata, or invalid animation tracks.
+    #[cfg(feature = "glb-parse")]
     pub fn from_glb(bytes: &[u8], clip_index: usize, looping: bool) -> Result<Self> {
-        let (json, bin) = data::split(bytes)?;
-        let json_str = std::str::from_utf8(json).context("invalid UTF-8 in animation JSON")?;
-        let doc: FullAnimationDocument =
-            serde_json::from_str(json_str).context("invalid animation JSON")?;
-        ensure!(doc.asset.version == "2.0", "expected glTF 2.0");
-        for name in &doc.extensions_required {
-            ensure!(
-                name.len() <= 256 && SUPPORTED.contains(&name.as_str()),
-                "unsupported required GLB extension"
-            );
-        }
-        let animation = doc
-            .animations
-            .get(clip_index)
-            .context("animation index out of range")?;
-        ensure!(!animation.channels.is_empty(), "empty animation");
-        ensure!(!doc.nodes.is_empty(), "GLB has no nodes");
-
-        let anim_data = AnimData::new(bin, &doc.buffers, &doc.buffer_views, &doc.accessors)?;
-        let (channels, duration) = parse_full_channels(&doc, animation, &anim_data)?;
-
-        let mut rest_t = Vec::with_capacity(doc.nodes.len());
-        let mut rest_r = Vec::with_capacity(doc.nodes.len());
-        let mut rest_s = Vec::with_capacity(doc.nodes.len());
-        for node in &doc.nodes {
-            if node.matrix.is_some() {
-                rest_t.push(Vec3::ZERO);
-                rest_r.push(Quat::IDENTITY);
-                rest_s.push(Vec3::ONE);
-            } else {
-                rest_t.push(node.translation.map_or(Vec3::ZERO, Vec3::from_array));
-                rest_r.push(node.rotation.map_or(Quat::IDENTITY, Quat::from_array));
-                rest_s.push(node.scale.map_or(Vec3::ONE, Vec3::from_array));
-            }
-        }
-        let mut clip = Self::new(&rest_t, &rest_r, &rest_s, duration, looping)?;
-        register_rest_morph_weights(&doc, &channels, &mut clip)?;
-        populate_full_tracks(channels, &mut clip)?;
-        Ok(clip)
-    }
-}
-
-fn register_rest_morph_weights(
-    doc: &FullAnimationDocument,
-    channels: &[ParsedChannel<'_>],
-    clip: &mut FullClip,
-) -> Result<()> {
-    // Register rest morph weights for all morphed nodes in deterministic node order
-    // so separate clips from the same GLB share identical weight layouts for crossfade.
-    let mut node_target_counts = vec![0usize; doc.nodes.len()];
-    for (node_idx, node) in doc.nodes.iter().enumerate() {
-        node_target_counts[node_idx] = mesh_morph_count(doc, node);
-    }
-    for chan in channels {
-        if let ParsedKind::Weights(count) = chan.kind
-            && node_target_counts[chan.node] == 0
-        {
-            node_target_counts[chan.node] = count;
-        }
-    }
-    let mut rest_w_buf = Vec::new();
-    for (node_idx, &count) in node_target_counts.iter().enumerate() {
-        if count == 0 {
-            continue;
-        }
-        rest_w_buf.clear();
-        rest_w_buf.resize(count, 0.0);
-        let node = &doc.nodes[node_idx];
-        let source_weights = if !node.weights.is_empty() {
-            node.weights.as_slice()
-        } else if let Some(mesh_idx) = node.mesh
-            && let Some(mesh) = doc.meshes.get(mesh_idx)
-            && !mesh.weights.is_empty()
-        {
-            mesh.weights.as_slice()
-        } else {
-            &[]
-        };
-        let copy_len = source_weights.len().min(count);
-        rest_w_buf[..copy_len].copy_from_slice(&source_weights[..copy_len]);
-        clip.set_node_rest_weights(node_idx, &rest_w_buf)?;
-    }
-    Ok(())
-}
-
-fn populate_full_tracks(channels: Vec<ParsedChannel<'_>>, clip: &mut FullClip) -> Result<()> {
-    let mut times = Vec::new();
-    let mut vec3s = Vec::new();
-    let mut vec4s = Vec::new();
-    let mut weights = Vec::new();
-    for chan in channels {
-        times.clear();
-        times.reserve(chan.input.len());
-        for idx in 0..chan.input.len() {
-            times.push(chan.input.read_scalar(idx)?);
-        }
-        match chan.kind {
-            ParsedKind::Translation => {
-                vec3s.clear();
-                vec3s.reserve(chan.output.len());
-                for idx in 0..chan.output.len() {
-                    vec3s.push(chan.output.read_vec3(idx)?);
+        let clip = FullClip::from_glb(bytes, clip_index, looping)?;
+        let (json, _) = data::split(bytes)?;
+        let val = parse_json_slice(json).context("invalid VRMA JSON")?;
+        let doc = glb_parse_anim::VrmaDocument::from_json(&val).context("invalid VRMA JSON")?;
+        let raw_bones = doc
+            .extensions
+            .vrma
+            .and_then(|e| e.humanoid)
+            .map(|h| h.human_bones)
+            .context("GLB lacks VRMC_vrm_animation humanoid bone mapping")?;
+        ensure!(!raw_bones.is_empty(), "VRMA has no humanoid bones");
+        let n = doc.nodes.len();
+        let mut node_parents = vec![None; n];
+        for (parent_id, node) in doc.nodes.iter().enumerate() {
+            for &child in &node.children {
+                if child < n {
+                    node_parents[child] = Some(parent_id);
                 }
-                clip.add_translation_track(chan.node, &times, &vec3s, chan.interpolation)?;
-            }
-            ParsedKind::Rotation => {
-                vec4s.clear();
-                vec4s.reserve(chan.output.len());
-                for idx in 0..chan.output.len() {
-                    vec4s.push(chan.output.read_vec4(idx)?);
-                }
-                clip.add_rotation_track(chan.node, &times, &vec4s, chan.interpolation)?;
-            }
-            ParsedKind::Scale => {
-                vec3s.clear();
-                vec3s.reserve(chan.output.len());
-                for idx in 0..chan.output.len() {
-                    vec3s.push(chan.output.read_vec3(idx)?);
-                }
-                clip.add_scale_track(chan.node, &times, &vec3s, chan.interpolation)?;
-            }
-            ParsedKind::Weights(target_count) => {
-                weights.clear();
-                weights.reserve(chan.output.len());
-                for idx in 0..chan.output.len() {
-                    weights.push(chan.output.read_scalar(idx)?);
-                }
-                clip.add_weights_track(
-                    chan.node,
-                    &times,
-                    &weights,
-                    target_count,
-                    chan.interpolation,
-                )?;
             }
         }
+        let mut rest_world_rotations = vec![Quat::IDENTITY; n];
+        let mut rest_world_pos = vec![Vec3::ZERO; n];
+        // Simple iterative depth pass to compute rest world rotations & positions.
+        let mut visited = vec![false; n];
+        for _ in 0..n.max(1) {
+            let mut progress = false;
+            for i in 0..n {
+                if visited[i] {
+                    continue;
+                }
+                let ready = node_parents[i].is_none_or(|p| visited[p]);
+                if ready {
+                    let lr =
+                        Quat::from_array(doc.nodes[i].rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]))
+                            .normalize();
+                    let lt = Vec3::from_array(doc.nodes[i].translation.unwrap_or([0.0; 3]));
+                    if let Some(p) = node_parents[i] {
+                        rest_world_rotations[i] = (rest_world_rotations[p] * lr).normalize();
+                        rest_world_pos[i] = rest_world_pos[p] + rest_world_rotations[p] * lt;
+                    } else {
+                        rest_world_rotations[i] = lr;
+                        rest_world_pos[i] = lt;
+                    }
+                    visited[i] = true;
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        let mut human_bones = Vec::with_capacity(raw_bones.len());
+        let mut hips_node = None;
+        for (name, bref) in raw_bones {
+            if bref.node < n {
+                if name == "hips" {
+                    hips_node = Some(bref.node);
+                }
+                human_bones.push((name, bref.node));
+            }
+        }
+        let rest_hips_translation = hips_node.map_or(Vec3::ZERO, |h| {
+            Vec3::from_array(doc.nodes[h].translation.unwrap_or([0.0; 3]))
+        });
+        let source_hips_height = hips_node
+            .map(|h| rest_world_pos[h].y.abs())
+            .filter(|&y| y.is_finite() && y > 0.05)
+            .unwrap_or(1.0);
+        Ok(Self {
+            clip,
+            human_bones,
+            rest_world_rotations,
+            rest_hips_translation,
+            hips_node,
+            source_hips_height,
+            node_parents,
+        })
     }
-    Ok(())
+
+    /// Clip duration in seconds.
+    #[must_use]
+    pub fn duration(&self) -> f32 {
+        self.clip.duration()
+    }
+
+    /// Sample normalized humanoid bone rotations and hips translation delta at `seconds` and
+    /// apply them directly onto `target_rig`.
+    ///
+    /// # Errors
+    /// Rejects invalid bone pose transfers.
+    pub fn sample_into_rig(&self, seconds: f32, target_rig: &mut Rig) -> Result<()> {
+        let mut sampled =
+            crate::clip::FullPose::new(self.clip.node_count(), self.clip.weight_count());
+        self.clip.sample(seconds, &mut sampled)?;
+        let mut names: Vec<&str> = Vec::with_capacity(self.human_bones.len());
+        let mut quats: Vec<Quat> = Vec::with_capacity(self.human_bones.len());
+        for (name, node_id) in &self.human_bones {
+            let Some(&raw_q) = sampled.rotations.get(*node_id) else {
+                continue;
+            };
+            let parent_rw = self
+                .node_parents
+                .get(*node_id)
+                .copied()
+                .flatten()
+                .and_then(|p| self.rest_world_rotations.get(p).copied())
+                .unwrap_or(Quat::IDENTITY);
+            let bone_rw = self
+                .rest_world_rotations
+                .get(*node_id)
+                .copied()
+                .unwrap_or(Quat::IDENTITY);
+            let q_norm = (parent_rw * raw_q.normalize() * bone_rw.inverse()).normalize();
+            names.push(name.as_str());
+            quats.push(q_norm);
+        }
+        let hips_delta = self.hips_node.and_then(|h| {
+            sampled
+                .translations
+                .get(h)
+                .map(|&t| t - self.rest_hips_translation)
+        });
+        target_rig.set_normalized_humanoid_pose(&names, &quats, hips_delta, self.source_hips_height)
+    }
 }
 
 #[cfg(test)]
@@ -1020,5 +1433,43 @@ mod tests {
         bad_doc["nodes"][0] = json!({"matrix": Mat4::IDENTITY.to_cols_array()});
         bad_doc["animations"][0]["channels"][0]["target"]["path"] = json!("translation");
         assert!(FullClip::from_glb(&pack(bad_doc, bin), 0, false).is_err());
+    }
+
+    #[test]
+    fn vrma_clip_retargets_normalized_humanoid_rotation_and_hips() {
+        let (mut doc, bin) = animated();
+        doc["nodes"] = json!([{"name": "hips", "translation": [0.0, 1.0, 0.0]}]);
+        doc["extensions"] = json!({
+            "VRMC_vrm_animation": {
+                "specVersion": "1.0",
+                "humanoid": {
+                    "humanBones": {
+                        "hips": {"node": 0}
+                    }
+                }
+            }
+        });
+        let vrma_bytes = pack(doc.clone(), bin.clone());
+        let vrma = super::VrmaClip::from_glb(&vrma_bytes, 0, true).unwrap();
+        assert!((vrma.duration() - 2.0).abs() < 1e-5);
+
+        let mut target_doc = doc;
+        target_doc["nodes"] = json!([{"name": "hips", "mesh": 0, "translation": [0.0, 0.8, 0.0]}]);
+        target_doc["extensions"] = json!({
+            "VRMC_vrm": {
+                "specVersion": "1.0",
+                "humanoid": {
+                    "humanBones": {
+                        "hips": {"node": 0}
+                    }
+                }
+            }
+        });
+        let target_bytes = pack(target_doc, bin);
+        let (_, mut target_rig) = rigged_glb(&target_bytes).unwrap();
+        vrma.sample_into_rig(1.0, &mut target_rig).unwrap();
+        let rots = target_rig.current_rotations();
+        let q = Quat::from_slice(&rots[0..4]);
+        assert!((q * Vec3::X).abs_diff_eq((Vec3::X + Vec3::Y).normalize(), 1e-4));
     }
 }

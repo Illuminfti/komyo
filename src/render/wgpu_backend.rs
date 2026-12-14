@@ -2144,6 +2144,22 @@ impl Renderer {
                 let id = self.create_render_target(desc.clone())?;
                 receipt.created_targets.push(id);
             }
+            RenderGraphCommand::ResizeTarget { id, width, height } => {
+                let mut desc = self
+                    .user_targets
+                    .get(*id)
+                    .and_then(Option::as_ref)
+                    .context("unknown render target id")?
+                    .desc
+                    .clone();
+                desc.width = *width;
+                desc.height = *height;
+                desc.validate()?;
+                let replacement =
+                    UserRenderTarget::new(&self.device, &desc, &self.depth_resolve_layout)?;
+                self.user_targets[*id] = Some(replacement);
+                self.mark_raw_bind_groups_dirty();
+            }
             RenderGraphCommand::DestroyTarget { id } => {
                 self.destroy_render_target(*id);
             }

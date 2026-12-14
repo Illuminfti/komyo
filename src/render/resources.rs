@@ -342,6 +342,7 @@ pub(super) fn image_view(
 }
 
 pub(super) struct UserRenderTarget {
+    pub desc: RenderTargetDesc,
     pub width: u32,
     pub height: u32,
     pub format: TextureFormat,
@@ -484,6 +485,7 @@ impl UserRenderTarget {
                 (None, None, None)
             };
         Ok(Self {
+            desc: desc.clone(),
             width: desc.width,
             height: desc.height,
             format,

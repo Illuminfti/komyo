@@ -1,13 +1,30 @@
+#![cfg_attr(
+    all(
+        feature = "assets-worker",
+        not(feature = "full"),
+        not(feature = "webgl")
+    ),
+    allow(dead_code)
+)]
 //! Reusable hierarchy, skin bindings and staging buffers. No source GLB or
 //! texture bytes are retained by a rig.
-use std::collections::{BTreeMap, HashMap};
+use crate::SmallMap;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
-use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
+#[cfg(feature = "glb-parse")]
+use anyhow::Context;
+use anyhow::{Result, ensure};
+#[cfg(feature = "glb-parse")]
+use glam::Vec4;
+use glam::{Mat3, Mat4, Quat, Vec3};
 
-use super::vrm::{SpringBoneSolver, VrmExpression, VrmLookAtConfig, VrmSpringBoneConfig};
-use super::{Data, Node, Skin, flat_normal, import};
+use super::Node;
+use super::flat_normal;
+use super::vrm::{
+    SpringBoneSolver, SpringCollider, VrmExpression, VrmLookAtConfig, VrmSpringBoneConfig,
+};
+#[cfg(feature = "glb-parse")]
+use super::{Data, Skin, import};
 use crate::{
     Scene, Vertex,
     motion::{self, Influence},
@@ -18,14 +35,15 @@ const NO_MATRIX: u32 = u32::MAX;
 const OVERFLOW_SAFE_BOUND: f64 = 1e30;
 
 #[derive(Clone)]
-pub(super) struct Palette {
-    binds: Vec<(usize, Mat4)>,
-    pub matrices: Vec<Mat4>,
-    staged: Vec<Mat4>,
+pub(crate) struct Palette {
+    pub(crate) binds: Vec<(usize, Mat4)>,
+    pub(crate) matrices: Vec<Mat4>,
+    pub(crate) staged: Vec<Mat4>,
 }
 
 impl Palette {
-    pub fn new(
+    #[cfg(feature = "glb-parse")]
+    pub(super) fn new(
         source: &Skin,
         worlds: &[Option<Mat4>],
         data: &Data<'_>,
@@ -66,6 +84,7 @@ impl Palette {
         Ok(palette)
     }
 
+    #[cfg(feature = "glb-parse")]
     fn stage(&mut self, worlds: &[Option<Mat4>]) -> Result<()> {
         for (&(id, bind), matrix) in self.binds.iter().zip(&mut self.staged) {
             let world = worlds
@@ -93,18 +112,19 @@ impl Palette {
 }
 
 #[derive(Clone)]
-pub(super) struct Binding {
-    geometry: usize,
-    skin: usize,
-    palette_slot: usize,
-    flat: bool,
-    weighted: bool,
-    rest: Arc<Vec<Vertex>>,
-    influences: Arc<Vec<Influence>>,
-    scratch: Vec<Vertex>,
+pub(crate) struct Binding {
+    pub(crate) geometry: usize,
+    pub(crate) skin: usize,
+    pub(crate) palette_slot: usize,
+    pub(crate) flat: bool,
+    pub(crate) weighted: bool,
+    pub(crate) rest: Arc<Vec<Vertex>>,
+    pub(crate) influences: Arc<Vec<Influence>>,
+    pub(crate) scratch: Vec<Vertex>,
 }
 
 impl Binding {
+    #[cfg(feature = "glb-parse")]
     pub fn new(geometry: usize, skin: usize, flat: bool, len: usize) -> Self {
         Self {
             geometry,
@@ -118,12 +138,23 @@ impl Binding {
         }
     }
 
+    #[cfg(feature = "glb-parse")]
     pub fn push(&mut self, rest: Vertex, influence: Influence) {
         // Import validates finite attributes, joint indices and nonnegative
         // weights via skin_vertex. Zero weights have special CPU semantics.
         self.weighted &= influence.weights.iter().any(|&weight| weight > 0.0);
         Arc::make_mut(&mut self.rest).push(rest);
         Arc::make_mut(&mut self.influences).push(influence);
+    }
+
+    #[cfg(feature = "glb-parse")]
+    pub(super) fn influences(&self) -> &[Influence] {
+        &self.influences
+    }
+
+    #[cfg(feature = "glb-parse")]
+    pub(super) fn geometry(&self) -> usize {
+        self.geometry
     }
 
     fn stage(&mut self, palette: &[Mat4]) -> Result<()> {
@@ -333,35 +364,50 @@ pub(crate) enum Skinning {
 /// Skinning uses world-space bind transforms and up to four influences per vertex.
 /// Node indices, including unused nodes, are in the file's order.
 #[derive(Clone, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Rig {
-    pub(super) humanoid: std::collections::BTreeMap<String, usize>,
-    pub(super) nodes: Vec<Node>,
-    pub(super) order: Vec<(usize, Option<usize>)>,
+    pub(crate) humanoid: SmallMap<String, usize>,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) order: Vec<(usize, Option<usize>)>,
     // Populated during GLB import and compacted into flat caches by finalize().
-    pub(super) staged_worlds: Vec<Option<Mat4>>,
-    pub(super) palettes: HashMap<usize, Palette>,
-    pub(super) bindings: Vec<Binding>,
+    pub(crate) staged_worlds: Vec<Option<Mat4>>,
+    pub(crate) palettes: Vec<Option<Palette>>,
+    pub(crate) bindings: Vec<Binding>,
     // Each draw points at a geometry and, for rigid meshes, a transform node.
-    pub(super) draws: Vec<(usize, Option<usize>)>,
+    pub(crate) draws: Vec<(usize, Option<usize>)>,
     // Compact flat caches (zero HashMap hashing or Option unwrapping in pose hot loops).
     pub(super) node_cache: NodeCache,
-    pub(super) committed_worlds: Vec<Mat4>,
+    pub(crate) committed_worlds: Vec<Mat4>,
     pub(super) scratch_worlds: Vec<Mat4>,
-    pub(super) palette_list: Vec<Palette>,
-    pub(super) skin_to_slot: Vec<usize>,
+    pub(crate) palette_list: Vec<Palette>,
+    pub(crate) skin_to_slot: Vec<usize>,
     pub(super) has_rigid_draws: bool,
     pub(super) overflow_safe: bool,
     pub(super) gpu_ok: bool,
-    pub(super) spring_bones: Option<VrmSpringBoneConfig>,
+    pub(crate) spring_bones: Option<VrmSpringBoneConfig>,
     pub(super) spring_solver: Option<SpringBoneSolver>,
     pub(super) current_rotations: Vec<f32>,
+    pub(super) current_translations: Vec<Vec3>,
+    pub(super) current_scales: Vec<Vec3>,
+    pub(super) has_trs_overrides: bool,
     pub(super) node_parents: Vec<Option<usize>>,
     pub(super) rest_translations: Vec<Vec3>,
     pub(super) rest_rotations: Vec<Quat>,
     pub(super) rest_scales: Vec<Vec3>,
-    pub(super) expressions: Vec<VrmExpression>,
-    pub(super) look_at: Option<VrmLookAtConfig>,
-    pub(super) morph_target_names: BTreeMap<usize, Vec<String>>,
+    pub(super) rest_world_rotations: Vec<Quat>,
+    pub(super) hips_rest_height: f32,
+    pub(crate) expressions: Vec<VrmExpression>,
+    pub(super) expression_weights: SmallMap<String, f32>,
+    pub(crate) look_at: Option<VrmLookAtConfig>,
+    pub(super) look_at_yaw_deg: f32,
+    pub(super) look_at_pitch_deg: f32,
+    pub(crate) morph_target_names: SmallMap<usize, Vec<String>>,
+    pub(crate) first_person_head_instances: Vec<usize>,
+    /// `(local_geometry, body_index_count)` partitions for `VrmFirstPersonMode::Auto` meshes
+    /// whose index buffer stores body triangles in `[0..body_index_count]` and head-weighted
+    /// triangles in `[body_index_count..]` so 3rd-person renders in 1 draw with zero vertex
+    /// duplication and 1st-person hides the head in O(1) via draw-range clamping.
+    pub(crate) first_person_head_ranges: Vec<(usize, usize)>,
 }
 
 /// Decode a GLB once and keep reusable rest geometry for live poses.
@@ -371,6 +417,7 @@ pub struct Rig {
 /// # Errors
 /// Returns an error if import or rig validation fails or the live pose budget
 /// is exceeded. See [`crate::from_glb_with_texture_limit`] for other limits.
+#[cfg(feature = "glb-parse")]
 pub fn rigged_glb(bytes: &[u8]) -> Result<(Scene, Rig)> {
     let (scene, mut rig) = import(bytes, 1024, &[], true)?;
     rig.finalize();
@@ -378,10 +425,51 @@ pub fn rigged_glb(bytes: &[u8]) -> Result<(Scene, Rig)> {
 }
 
 impl Rig {
-    fn finalize(&mut self) {
-        let mut entries: Vec<(usize, Palette)> =
-            std::mem::take(&mut self.palettes).into_iter().collect();
-        entries.sort_unstable_by_key(|&(skin, _)| skin);
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_packed_parts(
+        humanoid: SmallMap<String, usize>,
+        nodes: Vec<Node>,
+        order: Vec<(usize, Option<usize>)>,
+        staged_worlds: Vec<Option<Mat4>>,
+        palettes: Vec<Option<Palette>>,
+        bindings: Vec<Binding>,
+        draws: Vec<(usize, Option<usize>)>,
+        expressions: Vec<VrmExpression>,
+        look_at: Option<VrmLookAtConfig>,
+        morph_target_names: SmallMap<usize, Vec<String>>,
+        first_person_head_instances: Vec<usize>,
+        first_person_head_ranges: Vec<(usize, usize)>,
+        spring_bones: Option<VrmSpringBoneConfig>,
+    ) -> Self {
+        let mut rig = Self {
+            humanoid,
+            nodes,
+            order,
+            staged_worlds,
+            palettes,
+            bindings,
+            draws,
+            expressions,
+            look_at,
+            morph_target_names,
+            first_person_head_instances,
+            first_person_head_ranges,
+            ..Self::default()
+        };
+        rig.finalize();
+        if let Some(sb) = spring_bones {
+            rig.set_spring_bones(sb);
+        }
+        rig
+    }
+
+    pub(crate) fn finalize(&mut self) {
+        let mut entries: Vec<(usize, Palette)> = Vec::new();
+        for (skin, pal) in std::mem::take(&mut self.palettes).into_iter().enumerate() {
+            if let Some(p) = pal {
+                entries.push((skin, p));
+            }
+        }
 
         let max_skin = entries.last().map_or(0, |&(skin, _)| skin + 1);
         self.skin_to_slot = vec![usize::MAX; max_skin];
@@ -420,9 +508,27 @@ impl Rig {
             self.rest_rotations.push(r);
             self.rest_scales.push(s);
         }
-        if self.spring_bones.is_some() {
-            self.current_rotations = self.rotations();
+        self.current_translations = self.rest_translations.clone();
+        self.current_scales = self.rest_scales.clone();
+        self.has_trs_overrides = false;
+        self.rest_world_rotations = vec![Quat::IDENTITY; node_count];
+        for &(id, parent) in &self.order {
+            if id < node_count {
+                let p_rot = parent
+                    .and_then(|p| self.rest_world_rotations.get(p).copied())
+                    .unwrap_or(Quat::IDENTITY);
+                self.rest_world_rotations[id] = (p_rot * self.rest_rotations[id]).normalize();
+            }
         }
+        self.hips_rest_height = self
+            .humanoid
+            .get("hips")
+            .and_then(|&id| self.committed_worlds.get(id))
+            .map_or(1.0, |m| {
+                let y = m.w_axis.y.abs();
+                if y.is_finite() && y > 0.05 { y } else { 1.0 }
+            });
+        self.current_rotations = self.rotations();
         self.spring_solver = None;
 
         self.node_cache = build_node_cache(&self.order, &self.nodes);
@@ -457,7 +563,7 @@ impl Rig {
 
     /// VRM 0.x or VRM 1.0 humanoid bone names mapped to authored node indices.
     #[must_use]
-    pub fn humanoid(&self) -> &std::collections::BTreeMap<String, usize> {
+    pub fn humanoid(&self) -> &SmallMap<String, usize> {
         &self.humanoid
     }
 
@@ -490,7 +596,480 @@ impl Rig {
     }
 
     pub(crate) fn can_defer_gpu_pose(&self) -> bool {
-        self.gpu_ok && !self.has_rigid_draws && self.overflow_safe
+        self.gpu_ok && !self.has_rigid_draws && self.overflow_safe && !self.has_trs_overrides
+    }
+
+    /// Authored local instance indices annotated `ThirdPersonOnly` or classified all-head
+    /// by `VrmFirstPersonMode::Auto`.
+    #[must_use]
+    pub fn first_person_head_instances(&self) -> &[usize] {
+        &self.first_person_head_instances
+    }
+
+    /// `(local_geometry, body_index_count)` index-range partitions for combined body+head
+    /// `VrmFirstPersonMode::Auto` meshes (body triangles live in `0..body_index_count`).
+    #[must_use]
+    pub fn first_person_head_ranges(&self) -> &[(usize, usize)] {
+        &self.first_person_head_ranges
+    }
+
+    /// Body-only index count for `local_geom` if it was partitioned by `VrmFirstPersonMode::Auto`.
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn first_person_body_index_count(&self, local_geom: usize) -> Option<usize> {
+        self.first_person_head_ranges
+            .iter()
+            .find_map(|&(g, cnt)| (g == local_geom).then_some(cnt))
+    }
+
+    /// Rebase material indices inside VRM expression `material_color_binds` when appending into a `World`.
+    pub(crate) fn rebase_materials(&mut self, offset: usize) {
+        if offset == 0 {
+            return;
+        }
+        for expr in &mut self.expressions {
+            for mc in &mut expr.material_color_binds {
+                if let Some(m) = &mut mc.material {
+                    *m += offset;
+                }
+            }
+        }
+    }
+
+    /// Set per-bone local translation and/or scale overrides (for hip bob, crouch, jump,
+    /// ragdoll pelvis sync, or squash/stretch). Pass `None` to leave either unchanged.
+    ///
+    /// # Errors
+    /// Rejects non-finite values or mismatched array lengths.
+    pub fn apply_trs_arrays(
+        &mut self,
+        translations: Option<&[f32]>,
+        scales: Option<&[f32]>,
+    ) -> Result<()> {
+        let n = self.nodes.len();
+        if self.current_translations.len() != n {
+            self.current_translations
+                .clone_from(&self.rest_translations);
+        }
+        if self.current_scales.len() != n {
+            self.current_scales.clone_from(&self.rest_scales);
+        }
+        if let Some(ts) = translations {
+            ensure!(
+                ts.len() == 3 * n,
+                "expected 3 floats per node for translations"
+            );
+            ensure!(
+                ts.iter().all(|v| v.is_finite()),
+                "non-finite bone translation"
+            );
+            for (dst, chunk) in self.current_translations.iter_mut().zip(ts.chunks_exact(3)) {
+                *dst = Vec3::new(chunk[0], chunk[1], chunk[2]);
+            }
+            self.has_trs_overrides = true;
+        }
+        if let Some(ss) = scales {
+            ensure!(ss.len() == 3 * n, "expected 3 floats per node for scales");
+            ensure!(ss.iter().all(|v| v.is_finite()), "non-finite bone scale");
+            for (dst, chunk) in self.current_scales.iter_mut().zip(ss.chunks_exact(3)) {
+                *dst = Vec3::new(chunk[0], chunk[1], chunk[2]);
+            }
+            self.has_trs_overrides = true;
+        }
+        Ok(())
+    }
+
+    /// Set local translation, rotation, and/or scale on a single node by authored index.
+    ///
+    /// # Errors
+    /// Rejects out-of-range node indices, non-finite values, or invalid quaternions.
+    pub fn set_bone_trs(
+        &mut self,
+        node_idx: usize,
+        translation: Option<[f32; 3]>,
+        rotation: Option<[f32; 4]>,
+        scale: Option<[f32; 3]>,
+    ) -> Result<()> {
+        let n = self.nodes.len();
+        ensure!(node_idx < n, "bone node index out of range");
+        if self.current_translations.len() != n {
+            self.current_translations
+                .clone_from(&self.rest_translations);
+        }
+        if self.current_scales.len() != n {
+            self.current_scales.clone_from(&self.rest_scales);
+        }
+        if self.current_rotations.len() != 4 * n {
+            self.current_rotations = self.rotations();
+        }
+        if let Some(t) = translation {
+            ensure!(
+                t.iter().all(|v| v.is_finite()),
+                "non-finite bone translation"
+            );
+            self.current_translations[node_idx] = Vec3::from_array(t);
+            self.has_trs_overrides = true;
+        }
+        if let Some(r) = rotation {
+            let q = Quat::from_array(r);
+            ensure!(
+                q.is_finite() && q.length_squared() > 1e-8,
+                "invalid bone quaternion"
+            );
+            let qn = q.normalize().to_array();
+            self.current_rotations[4 * node_idx..4 * node_idx + 4].copy_from_slice(&qn);
+        }
+        if let Some(s) = scale {
+            ensure!(s.iter().all(|v| v.is_finite()), "non-finite bone scale");
+            self.current_scales[node_idx] = Vec3::from_array(s);
+            self.has_trs_overrides = true;
+        }
+        Ok(())
+    }
+
+    /// Apply VRM 1.0 normalized humanoid local rotations (and optional hips translation delta
+    /// scaled by `hips_rest_height / source_hips_height`) matching `@pixiv/three-vrm` / VRMA.
+    ///
+    /// # Errors
+    /// Rejects non-finite quaternions, non-finite hips delta, or mismatched slice lengths.
+    pub fn set_normalized_humanoid_pose(
+        &mut self,
+        bone_names: &[&str],
+        norm_quats: &[Quat],
+        hips_delta: Option<Vec3>,
+        source_hips_height: f32,
+    ) -> Result<()> {
+        ensure!(
+            bone_names.len() == norm_quats.len(),
+            "bone_names and norm_quats length mismatch"
+        );
+        let n = self.nodes.len();
+        if self.current_rotations.len() != 4 * n {
+            self.current_rotations = self.rotations();
+        }
+        if self.current_translations.len() != n {
+            self.current_translations
+                .clone_from(&self.rest_translations);
+        }
+        for (&name, &q_norm) in bone_names.iter().zip(norm_quats.iter()) {
+            ensure!(q_norm.is_finite(), "non-finite normalized bone quaternion");
+            let Some(&node_id) = self.humanoid.get(name) else {
+                continue;
+            };
+            if node_id >= n {
+                continue;
+            }
+            let parent_rest_world = self
+                .node_parents
+                .get(node_id)
+                .copied()
+                .flatten()
+                .and_then(|p| self.rest_world_rotations.get(p).copied())
+                .unwrap_or(Quat::IDENTITY);
+            let bone_rest_world = self
+                .rest_world_rotations
+                .get(node_id)
+                .copied()
+                .unwrap_or(Quat::IDENTITY);
+            let q_raw =
+                (parent_rest_world.inverse() * q_norm.normalize() * bone_rest_world).normalize();
+            self.current_rotations[4 * node_id..4 * node_id + 4].copy_from_slice(&q_raw.to_array());
+        }
+        if let Some(delta) = hips_delta {
+            ensure!(delta.is_finite(), "non-finite hips translation delta");
+            if let Some(&hips_id) = self.humanoid.get("hips")
+                && hips_id < n
+            {
+                let ratio = if source_hips_height.is_finite() && source_hips_height > 0.05 {
+                    self.hips_rest_height / source_hips_height
+                } else {
+                    1.0
+                };
+                self.current_translations[hips_id] =
+                    self.rest_translations[hips_id] + delta * ratio;
+                self.has_trs_overrides = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reset `SpringBone` Verlet tail histories to the current committed world transforms.
+    pub fn reset_spring_bones(&mut self) {
+        if let Some(solver) = self.spring_solver.as_mut() {
+            solver.reset(&self.committed_worlds);
+        }
+    }
+
+    /// Replace or append runtime `SpringBone` colliders (bust, thigh, skirt spheres/capsules).
+    pub fn set_spring_colliders(&mut self, colliders: Vec<SpringCollider>, replace: bool) {
+        if let Some(cfg) = self.spring_bones.as_mut() {
+            if replace {
+                cfg.colliders.clone_from(&colliders);
+            } else {
+                cfg.colliders.extend(colliders.iter().copied());
+            }
+            let all_ids: Vec<usize> = (0..cfg.colliders.len()).collect();
+            for ch in &mut cfg.chains {
+                ch.collider_indices.clone_from(&all_ids);
+            }
+        }
+        if let Some(solver) = self.spring_solver.as_mut() {
+            solver.set_colliders(colliders, replace);
+        }
+    }
+
+    /// Update external gravity/wind force across all `SpringBone` chains on this rig.
+    pub fn set_spring_gravity(&mut self, dir: [f32; 3], power: f32) {
+        if let Some(cfg) = self.spring_bones.as_mut()
+            && dir.iter().all(|v| v.is_finite())
+            && power.is_finite()
+        {
+            let d = Vec3::from_array(dir);
+            let unit = if d.length_squared() > 1e-8 {
+                d.normalize().to_array()
+            } else {
+                [0.0, -1.0, 0.0]
+            };
+            let p = power.max(0.0);
+            for ch in &mut cfg.chains {
+                for j in &mut ch.joints {
+                    j.gravity_dir = unit;
+                    j.gravity_power = p;
+                }
+            }
+        }
+        if let Some(solver) = self.spring_solver.as_mut() {
+            solver.set_gravity(dir, power);
+        }
+    }
+
+    /// Set a named VRM expression weight (`0.0..=1.0`, snapped to `0`/`1` when `is_binary`).
+    pub fn set_expression_weight(&mut self, name: &str, weight: f32) {
+        let clamped = if weight.is_finite() {
+            weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if clamped <= 0.0 {
+            self.expression_weights.remove(name);
+        } else {
+            self.expression_weights.insert(name.to_owned(), clamped);
+        }
+    }
+
+    /// Clear all active VRM expression weights.
+    pub fn clear_expressions(&mut self) {
+        self.expression_weights.clear();
+    }
+
+    fn expression_weight_for(&self, expr: &VrmExpression) -> f32 {
+        let mut raw = self
+            .expression_weights
+            .get(&expr.name)
+            .copied()
+            .unwrap_or(0.0);
+        if raw <= 0.0
+            && let Some(p) = expr.preset.as_deref()
+        {
+            raw = self.expression_weights.get(p).copied().unwrap_or(0.0);
+        }
+        if expr.is_binary {
+            if raw >= 0.5 { 1.0 } else { 0.0 }
+        } else {
+            raw.clamp(0.0, 1.0)
+        }
+    }
+
+    /// Compute `(blink_mult, look_at_mult, mouth_mult)` suppression multipliers from active
+    /// VRM 1.0 `overrideBlink` / `overrideLookAt` / `overrideMouth` expressions.
+    #[must_use]
+    pub fn expression_override_multipliers(&self) -> (f32, f32, f32) {
+        let mut blink = 1.0_f32;
+        let mut look_at = 1.0_f32;
+        let mut mouth = 1.0_f32;
+        let apply = |mult: &mut f32, mode: Option<&str>, w: f32| {
+            if w <= 0.0 {
+                return;
+            }
+            match mode {
+                Some("block") => *mult = 0.0,
+                Some("blend") => *mult *= (1.0 - w).clamp(0.0, 1.0),
+                _ => {}
+            }
+        };
+        for expr in &self.expressions {
+            let w = self.expression_weight_for(expr);
+            apply(&mut blink, expr.override_blink.as_deref(), w);
+            apply(&mut look_at, expr.override_look_at.as_deref(), w);
+            apply(&mut mouth, expr.override_mouth.as_deref(), w);
+        }
+        (blink, look_at, mouth)
+    }
+
+    /// Evaluate all active VRM expressions (respecting `is_binary` and `overrideBlink` /
+    /// `overrideLookAt` / `overrideMouth`) into per-geometry morph weight vectors and
+    /// material color bind updates `(material_opt, material_name_opt, kind, target_value, weight)`.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn evaluate_expressions(
+        &self,
+    ) -> (
+        SmallMap<usize, Vec<f32>>,
+        Vec<(Option<usize>, Option<String>, String, [f32; 4], f32)>,
+    ) {
+        let (blink_m, look_m, mouth_m) = self.expression_override_multipliers();
+        let mut geom_weights: SmallMap<usize, Vec<f32>> = SmallMap::new();
+        let mut mat_binds = Vec::new();
+        for expr in &self.expressions {
+            let mut w = self.expression_weight_for(expr);
+            if w <= 0.0 {
+                continue;
+            }
+            let key = expr.preset.as_deref().unwrap_or(expr.name.as_str());
+            if matches!(
+                key,
+                "blink" | "blinkLeft" | "blinkRight" | "blink_l" | "blink_r"
+            ) {
+                w *= blink_m;
+            } else if matches!(key, "lookUp" | "lookDown" | "lookLeft" | "lookRight") {
+                w *= look_m;
+            } else if matches!(
+                key,
+                "aa" | "ih" | "ou" | "ee" | "oh" | "a" | "i" | "u" | "e" | "o"
+            ) {
+                w *= mouth_m;
+            }
+            if w <= 0.0 {
+                continue;
+            }
+            for bind in &expr.binds {
+                if let Some(g) = bind.geometry {
+                    let vec = geom_weights.entry(g).or_default();
+                    if vec.len() <= bind.index {
+                        vec.resize(bind.index + 1, 0.0);
+                    }
+                    vec[bind.index] = (vec[bind.index] + w * bind.weight).clamp(0.0, 1.0);
+                }
+            }
+            for mc in &expr.material_color_binds {
+                mat_binds.push((
+                    mc.material,
+                    mc.material_name.clone(),
+                    mc.kind.clone(),
+                    mc.target_value,
+                    w,
+                ));
+            }
+        }
+        (geom_weights, mat_binds)
+    }
+
+    /// Drive VRM `lookAt` eye gaze from yaw and pitch angles in degrees. Returns `true` when eye
+    /// bone rotations were updated (bone mode) or `false` when expression weights were updated.
+    pub fn apply_look_at_angles(&mut self, yaw_deg: f32, pitch_deg: f32) -> bool {
+        if !yaw_deg.is_finite() || !pitch_deg.is_finite() {
+            return false;
+        }
+        let (_, look_mult, _) = self.expression_override_multipliers();
+        let eff_yaw = yaw_deg * look_mult;
+        let eff_pitch = pitch_deg * look_mult;
+        self.look_at_yaw_deg = eff_yaw;
+        self.look_at_pitch_deg = eff_pitch;
+        let cfg = self.look_at.clone().unwrap_or_default();
+        let map_curve = |deg: f32, r: super::vrm::VrmLookAtRangeMap| -> f32 {
+            let max_in = r.input_max_value.abs().max(1e-3);
+            (deg.abs() / max_in).clamp(0.0, 1.0) * r.output_scale
+        };
+        if cfg.kind.eq_ignore_ascii_case("expression") {
+            let left_w = if eff_yaw > 0.0 {
+                map_curve(eff_yaw, cfg.horizontal_outer).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let right_w = if eff_yaw < 0.0 {
+                map_curve(-eff_yaw, cfg.horizontal_outer).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let up_w = if eff_pitch > 0.0 {
+                map_curve(eff_pitch, cfg.vertical_up).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let down_w = if eff_pitch < 0.0 {
+                map_curve(-eff_pitch, cfg.vertical_down).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            self.set_expression_weight("lookLeft", left_w);
+            self.set_expression_weight("lookRight", right_w);
+            self.set_expression_weight("lookUp", up_w);
+            self.set_expression_weight("lookDown", down_w);
+            return false;
+        }
+        let pitch_rad = if eff_pitch >= 0.0 {
+            map_curve(eff_pitch, cfg.vertical_up).to_radians()
+        } else {
+            -map_curve(-eff_pitch, cfg.vertical_down).to_radians()
+        };
+        let left_yaw_rad = if eff_yaw >= 0.0 {
+            map_curve(eff_yaw, cfg.horizontal_outer).to_radians()
+        } else {
+            -map_curve(-eff_yaw, cfg.horizontal_inner).to_radians()
+        };
+        let right_yaw_rad = if eff_yaw >= 0.0 {
+            map_curve(eff_yaw, cfg.horizontal_inner).to_radians()
+        } else {
+            -map_curve(-eff_yaw, cfg.horizontal_outer).to_radians()
+        };
+        let n = self.nodes.len();
+        if self.current_rotations.len() != 4 * n {
+            self.current_rotations = self.rotations();
+        }
+        let mut rotated = false;
+        for (bone_name, yaw_r) in [("leftEye", left_yaw_rad), ("rightEye", right_yaw_rad)] {
+            if let Some(&id) = self.humanoid.get(bone_name)
+                && id < n
+            {
+                let delta = Quat::from_euler(glam::EulerRot::YXZ, yaw_r, -pitch_rad, 0.0);
+                let q = (self.rest_rotations[id] * delta).normalize();
+                self.current_rotations[4 * id..4 * id + 4].copy_from_slice(&q.to_array());
+                rotated = true;
+            }
+        }
+        rotated
+    }
+
+    /// Aim VRM `lookAt` gaze at a world-space point `target_world` given the actor's world placement.
+    ///
+    /// # Errors
+    /// Rejects non-finite target coordinates or singular actor placement matrices.
+    pub fn apply_look_at_world(
+        &mut self,
+        target_world: Vec3,
+        actor_placement: Mat4,
+    ) -> Result<bool> {
+        ensure!(target_world.is_finite(), "non-finite lookAt target");
+        let cfg = self.look_at.clone().unwrap_or_default();
+        let head_node = cfg
+            .first_person_bone
+            .or_else(|| self.humanoid.get("head").copied())
+            .unwrap_or(0);
+        let head_world = actor_placement
+            * self
+                .committed_worlds
+                .get(head_node)
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+        let inv_head = head_world.inverse();
+        ensure!(inv_head.is_finite(), "singular head transform for lookAt");
+        let local_target =
+            inv_head.transform_point3(target_world) - Vec3::from_array(cfg.offset_from_head);
+        let dir = local_target.try_normalize().unwrap_or(Vec3::Z);
+        let yaw_deg = dir.x.atan2(dir.z).to_degrees();
+        let horiz = (dir.x * dir.x + dir.z * dir.z).sqrt().max(1e-5);
+        let pitch_deg = dir.y.atan2(horiz).to_degrees();
+        Ok(self.apply_look_at_angles(yaw_deg, pitch_deg))
     }
 
     pub(crate) fn has_rigid_draws(&self) -> bool {
@@ -540,7 +1119,7 @@ impl Rig {
 
     /// Per-geometry authored morph target names (`mesh.extras.targetNames`), keyed by scene geometry ID.
     #[must_use]
-    pub fn morph_target_names(&self) -> &BTreeMap<usize, Vec<String>> {
+    pub fn morph_target_names(&self) -> &SmallMap<usize, Vec<String>> {
         &self.morph_target_names
     }
 
@@ -654,14 +1233,25 @@ impl Rig {
             SpringBoneSolver::new(config.clone(), &self.committed_worlds, &self.node_parents)
         });
 
+        let trans = if self.has_trs_overrides && self.current_translations.len() == self.nodes.len()
+        {
+            &self.current_translations
+        } else {
+            &self.rest_translations
+        };
+        let scales = if self.has_trs_overrides && self.current_scales.len() == self.nodes.len() {
+            &self.current_scales
+        } else {
+            &self.rest_scales
+        };
         let changed = solver.step(
             dt,
             &mut self.committed_worlds,
             &mut self.current_rotations,
             &self.node_parents,
-            &self.rest_translations,
+            trans,
             &self.rest_rotations,
-            &self.rest_scales,
+            scales,
         );
         if !changed {
             return Ok(false);
@@ -768,13 +1358,11 @@ impl Rig {
     }
 
     fn sync_current_rotations(&mut self, local_rotations: &[f32]) {
-        if self.spring_bones.is_some() {
-            if self.current_rotations.len() == local_rotations.len() {
-                self.current_rotations.copy_from_slice(local_rotations);
-            } else {
-                self.current_rotations.clear();
-                self.current_rotations.extend_from_slice(local_rotations);
-            }
+        if self.current_rotations.len() == local_rotations.len() {
+            self.current_rotations.copy_from_slice(local_rotations);
+        } else {
+            self.current_rotations.clear();
+            self.current_rotations.extend_from_slice(local_rotations);
         }
     }
 
@@ -782,7 +1370,7 @@ impl Rig {
     pub(crate) fn eval_committed_worlds(&mut self, local_rotations: &[f32]) {
         let nc = &self.node_cache;
         let worlds = &mut self.committed_worlds;
-        if !nc.has_matrix_node && nc.all_unit_scale {
+        if !self.has_trs_overrides && !nc.has_matrix_node && nc.all_unit_scale {
             for node in &nc.nodes {
                 let id = node.id as usize;
                 let q = Quat::from_slice(&local_rotations[4 * id..4 * id + 4]).normalize();
@@ -794,14 +1382,27 @@ impl Rig {
                 };
             }
         } else {
+            let use_trs = self.has_trs_overrides
+                && self.current_translations.len() == self.nodes.len()
+                && self.current_scales.len() == self.nodes.len();
             for node in &nc.nodes {
                 let id = node.id as usize;
                 let local = if node.matrix_idx == NO_MATRIX {
                     let q = Quat::from_slice(&local_rotations[4 * id..4 * id + 4]).normalize();
-                    if node.unit_scale {
-                        Mat4::from_rotation_translation(q, node.translation)
+                    let t = if use_trs {
+                        self.current_translations[id]
                     } else {
-                        Mat4::from_scale_rotation_translation(node.scale, q, node.translation)
+                        node.translation
+                    };
+                    let s = if use_trs {
+                        self.current_scales[id]
+                    } else {
+                        node.scale
+                    };
+                    if !use_trs && node.unit_scale {
+                        Mat4::from_rotation_translation(q, t)
+                    } else {
+                        Mat4::from_scale_rotation_translation(s, q, t)
                     }
                 } else {
                     nc.matrices[node.matrix_idx as usize]
@@ -820,6 +1421,7 @@ impl Rig {
     /// for each `(skin_id, orig_joint_idx)` entry into `out`.
     /// When `entries` is grouped by skeleton node (as produced by
     /// `compact_actor_joints`), `vp_root * world[node]` runs once per unique node.
+    #[cfg(feature = "extras")]
     pub(crate) fn write_projected_palette(
         &self,
         entries: &[(usize, usize)],
@@ -889,6 +1491,9 @@ impl Rig {
         );
 
         let nc = &self.node_cache;
+        let use_trs = self.has_trs_overrides
+            && self.current_translations.len() == self.nodes.len()
+            && self.current_scales.len() == self.nodes.len();
         for node in &nc.nodes {
             let id = node.id as usize;
             let rotation = Quat::from_slice(&local_rotations[4 * id..4 * id + 4]);
@@ -898,10 +1503,20 @@ impl Rig {
                     "invalid node quaternion"
                 );
                 let q = rotation.normalize();
-                if node.unit_scale {
-                    Mat4::from_rotation_translation(q, node.translation)
+                let t = if use_trs {
+                    self.current_translations[id]
                 } else {
-                    Mat4::from_scale_rotation_translation(node.scale, q, node.translation)
+                    node.translation
+                };
+                let s = if use_trs {
+                    self.current_scales[id]
+                } else {
+                    node.scale
+                };
+                if !use_trs && node.unit_scale {
+                    Mat4::from_rotation_translation(q, t)
+                } else {
+                    Mat4::from_scale_rotation_translation(s, q, t)
                 }
             } else {
                 ensure!(rotation == Quat::IDENTITY, "cannot rotate a matrix node");

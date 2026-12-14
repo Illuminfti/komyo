@@ -6,6 +6,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
+#[cfg(feature = "serde-wire")]
 use serde::{Deserialize, Serialize};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use std::arch::wasm32::{
@@ -31,8 +32,9 @@ pub struct ParticleInstance {
 }
 
 /// Serializable configuration for a deterministic [`ParticleSystem`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(default))]
 pub struct ParticleEmitterConfig {
     pub origin: [f32; 3],
     pub spread: [f32; 3],

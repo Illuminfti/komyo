@@ -1,9 +1,15 @@
 //! Combine independently posed characters and scenery into a single render pass.
 //! The world owns the data. A mounted world moves its buffers into the renderer.
+#[cfg(feature = "glb-parse")]
+use crate::Texture;
 use crate::{
     EnvironmentConfig, Instance, InstanceState, MAX_SCENE_LIGHTS, MorphTargetData, Rig, Scene,
-    SceneLight, Texture, TextureSampler, affine, from_glb,
-    glb::{Skinning, from_glb_with_images, rigged_glb_with_images},
+    SceneLight, TextureSampler, affine, glb::Skinning,
+};
+#[cfg(feature = "glb-parse")]
+use crate::{
+    from_glb,
+    glb::{from_glb_with_images, rigged_glb_with_images},
     rigged_glb,
 };
 use anyhow::{Context, Result, ensure};
@@ -47,6 +53,7 @@ pub(crate) struct Actor {
     pub morphs: Range<usize>,
     pub rig: Option<Rig>,
     pub(crate) cloned_from: Option<usize>,
+    pub(crate) sidecar_morph_geoms: Vec<(usize, Vec<String>)>,
     staged_rotations: Vec<f32>,
     pose_state: PoseState,
 }
@@ -182,7 +189,8 @@ impl Actor {
             weights.iter().all(|w| w.is_finite()),
             "non-finite morph weights"
         );
-        if self.morphs.is_empty() {
+        #[cfg(not(feature = "extras"))]
+        {
             let mut touched = Vec::new();
             for geom_idx in self.geometry.clone() {
                 if scene.morph_targets_for(geom_idx).is_some() {
@@ -190,25 +198,114 @@ impl Actor {
                     touched.push(geom_idx);
                 }
             }
+            for &(side_geom, _) in &self.sidecar_morph_geoms {
+                if scene.morph_targets_for(side_geom).is_some() {
+                    scene.set_morph_weights(side_geom, weights)?;
+                    touched.push(side_geom);
+                }
+            }
             if touched.is_empty() {
                 ensure!(weights.is_empty(), "actor has no morph targets");
             }
-            return Ok(touched);
+            Ok(touched)
         }
-        ensure!(
-            self.morphs.end <= scene.morph_targets.len(),
-            "morph target range mismatch"
-        );
-        let mut touched = Vec::with_capacity(self.morphs.len());
-        for idx in self.morphs.clone() {
-            scene.apply_morph_weights(idx, weights)?;
-            let geom_idx = scene.morph_targets[idx].geometry;
-            if scene.morph_targets_for(geom_idx).is_some() {
-                scene.set_morph_weights(geom_idx, weights)?;
+        #[cfg(feature = "extras")]
+        {
+            if self.morphs.is_empty() {
+                let mut touched = Vec::new();
+                for geom_idx in self.geometry.clone() {
+                    if scene.morph_targets_for(geom_idx).is_some() {
+                        scene.set_morph_weights(geom_idx, weights)?;
+                        touched.push(geom_idx);
+                    }
+                }
+                for &(side_geom, _) in &self.sidecar_morph_geoms {
+                    if scene.morph_targets_for(side_geom).is_some() {
+                        scene.set_morph_weights(side_geom, weights)?;
+                        touched.push(side_geom);
+                    }
+                }
+                if touched.is_empty() {
+                    ensure!(weights.is_empty(), "actor has no morph targets");
+                }
+                return Ok(touched);
             }
-            touched.push(geom_idx);
+            ensure!(
+                self.morphs.end <= scene.morph_targets.len(),
+                "morph target range mismatch"
+            );
+            let mut touched =
+                Vec::with_capacity(self.morphs.len() + self.sidecar_morph_geoms.len());
+            for idx in self.morphs.clone() {
+                scene.apply_morph_weights(idx, weights)?;
+                let geom_idx = scene.morph_targets[idx].geometry;
+                if scene.morph_targets_for(geom_idx).is_some() {
+                    scene.set_morph_weights(geom_idx, weights)?;
+                }
+                touched.push(geom_idx);
+            }
+            for &(side_geom, _) in &self.sidecar_morph_geoms {
+                if scene.morph_targets_for(side_geom).is_some() {
+                    scene.set_morph_weights(side_geom, weights)?;
+                    touched.push(side_geom);
+                }
+            }
+            Ok(touched)
         }
-        Ok(touched)
+    }
+
+    /// Stage a full TRS GPU pose (rotations + optional per-bone translations and/or scales).
+    #[allow(dead_code)]
+    pub(crate) fn stage_pose_trs_gpu(
+        &mut self,
+        scene: &mut Scene,
+        rotations: &[f32],
+        translations: Option<&[f32]>,
+        scales: Option<&[f32]>,
+    ) -> Result<()> {
+        let rig = self.rig.as_mut().context("actor has no rig")?;
+        if translations.is_some() || scales.is_some() {
+            rig.apply_trs_arrays(translations, scales)?;
+        }
+        self.apply_pose(scene, rotations, Skinning::Gpu)?;
+        self.pose_state = PoseState::EagerDirty;
+        Ok(())
+    }
+
+    /// Commit any in-place `Rig` rotation/TRS changes (from normalized humanoid posing, VRMA,
+    /// or `LookAt` bone rotation) immediately to `scene` and mark the GPU skin palette dirty.
+    #[allow(dead_code)]
+    pub(crate) fn commit_current_rig_pose(&mut self, scene: &mut Scene) -> Result<()> {
+        let rots = self
+            .rig
+            .as_ref()
+            .context("actor has no rig")?
+            .current_rotations()
+            .to_vec();
+        self.apply_pose(scene, &rots, Skinning::Gpu)?;
+        self.pose_state = PoseState::EagerDirty;
+        Ok(())
+    }
+
+    /// Toggle visibility of `VrmFirstPersonMode::Auto` / `ThirdPersonOnly` split head instances.
+    #[allow(dead_code)]
+    pub(crate) fn set_first_person_head_visible(
+        &self,
+        scene: &mut Scene,
+        visible: bool,
+    ) -> Result<usize> {
+        let rig = self.rig.as_ref().context("actor has no rig")?;
+        let mut count = 0usize;
+        for &local_i in rig.first_person_head_instances() {
+            let global_i = self.instances.start + local_i;
+            if global_i < scene.instances.len() {
+                let mut st = scene.instance_state(global_i);
+                st.visible = visible;
+                scene.set_instance_state(global_i, st)?;
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     #[cfg(test)]
@@ -268,6 +365,7 @@ impl Actor {
 
     /// Write projected joint matrices `(vp_root * world[node]) * inv_bind` for
     /// `entries` (`(skin_id, orig_joint_idx)`) directly into `out`.
+    #[cfg(feature = "extras")]
     pub(crate) fn write_projected_palette(
         &self,
         entries: &[(usize, usize)],
@@ -377,6 +475,7 @@ impl World {
     ///
     /// # Errors
     /// Invalid assets, transforms and scene budget violations are rejected.
+    #[cfg(feature = "glb-parse")]
     pub fn add_glb(&mut self, bytes: &[u8], root: Mat4, animated: bool) -> Result<usize> {
         if animated {
             let (scene, rig) = rigged_glb(bytes)?;
@@ -391,6 +490,7 @@ impl World {
     ///
     /// # Errors
     /// Invalid assets, pre-decoded texture sizes, transforms, and budget violations are rejected.
+    #[cfg(feature = "glb-parse")]
     pub fn add_glb_with_images(
         &mut self,
         bytes: &[u8],
@@ -412,6 +512,7 @@ impl World {
     ///
     /// # Errors
     /// Invalid assets, transforms, and scene budget violations are rejected.
+    #[cfg(feature = "glb-parse")]
     pub fn add_glb_with_pretranscoded(
         &mut self,
         bytes: &[u8],
@@ -433,12 +534,24 @@ impl World {
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "glb-parse"))]
     pub(crate) fn add_glb_with_bitmaps(
         &mut self,
         bytes: &[u8],
         root: Mat4,
         animated: bool,
+        bitmaps: Vec<Option<web_sys::ImageBitmap>>,
+    ) -> Result<usize> {
+        self.add_glb_with_media(bytes, root, animated, Vec::new(), bitmaps)
+    }
+
+    #[cfg(all(target_arch = "wasm32", feature = "glb-parse"))]
+    pub(crate) fn add_glb_with_media(
+        &mut self,
+        bytes: &[u8],
+        root: Mat4,
+        animated: bool,
+        pretranscoded: Vec<Option<crate::CompressedTexture>>,
         bitmaps: Vec<Option<web_sys::ImageBitmap>>,
     ) -> Result<usize> {
         let placeholders: Vec<Option<Texture>> = bitmaps
@@ -453,13 +566,68 @@ impl World {
             .collect();
         let (scene, rig, sources) = if animated {
             let (scene, rig, sources) =
-                crate::glb::rigged_glb_with_images_mapped(bytes, placeholders)?;
+                crate::glb::rigged_glb_with_predecoded_mapped(bytes, pretranscoded, placeholders)?;
             (scene, Some(rig), sources)
         } else {
-            let (scene, sources) = crate::glb::from_glb_with_images_mapped(bytes, placeholders)?;
+            let (scene, sources) =
+                crate::glb::from_glb_with_predecoded_mapped(bytes, pretranscoded, placeholders)?;
             (scene, None, sources)
         };
         self.append_parsed_glb_with_bitmaps(scene, rig, sources, root, bitmaps)
+    }
+
+    /// Mount a pre-parsed `KMDL` binary model produced by `web/pkg-assets` off-main-thread.
+    ///
+    /// # Errors
+    /// Rejects malformed `KMDL` buffers, non-affine roots, or scene budget violations.
+    #[cfg(target_arch = "wasm32")]
+    #[allow(dead_code)]
+    pub(crate) fn add_packed(
+        &mut self,
+        packed_bytes: &[u8],
+        root: Mat4,
+        bitmaps: Vec<Option<web_sys::ImageBitmap>>,
+    ) -> Result<usize> {
+        self.add_packed_with_ktx2(packed_bytes, root, bitmaps, Vec::new())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[allow(dead_code)]
+    pub(crate) fn add_packed_with_ktx2(
+        &mut self,
+        packed_bytes: &[u8],
+        root: Mat4,
+        bitmaps: Vec<Option<web_sys::ImageBitmap>>,
+        mut pretranscoded_ktx2: Vec<Option<crate::CompressedTexture>>,
+    ) -> Result<usize> {
+        let mut decoded = crate::bin_codec::decode_packed_model(packed_bytes)?;
+        if !pretranscoded_ktx2.is_empty() {
+            for (local_tex, src_img) in decoded.bitmap_sources.iter_mut().enumerate() {
+                if let Some(img_idx) = *src_img
+                    && let Some(ct) = pretranscoded_ktx2.get_mut(img_idx).and_then(Option::take)
+                    && let Some(tex) = decoded.scene.textures.get_mut(local_tex)
+                {
+                    tex.width = ct.width;
+                    tex.height = ct.height;
+                    tex.rgba.clear();
+                    if decoded.scene.compressed_textures.len() <= local_tex {
+                        decoded
+                            .scene
+                            .compressed_textures
+                            .resize(local_tex + 1, None);
+                    }
+                    decoded.scene.compressed_textures[local_tex] = Some(ct);
+                    *src_img = None;
+                }
+            }
+        }
+        self.append_parsed_glb_with_bitmaps(
+            decoded.scene,
+            decoded.rig,
+            decoded.bitmap_sources,
+            root,
+            bitmaps,
+        )
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -540,6 +708,7 @@ impl World {
         let mut rig = rig;
         if let Some(r) = &mut rig {
             r.rebase_geometries(g);
+            r.rebase_materials(m);
         }
         let actor = Actor {
             root,
@@ -551,6 +720,7 @@ impl World {
             morphs: morph_first..morph_end,
             rig,
             cloned_from: None,
+            sidecar_morph_geoms: Vec::new(),
             staged_rotations: Vec::new(),
             pose_state: PoseState::Clean,
         };
@@ -566,6 +736,14 @@ impl World {
             .flatten()
             {
                 map.texture = remap_tex(map.texture);
+            }
+            if let Some(mt) = material.mtoon.as_mut() {
+                if let Some(map) = mt.shade_multiply_texture.as_mut() {
+                    map.texture = remap_tex(map.texture);
+                }
+                if let Some(map) = mt.matcap_texture.as_mut() {
+                    map.texture = remap_tex(map.texture);
+                }
             }
         }
         for mut morph in src.morph_targets {
@@ -738,6 +916,7 @@ impl World {
             morphs: morph_range,
             rig,
             cloned_from: Some(root_template),
+            sidecar_morph_geoms: Vec::new(),
             staged_rotations: Vec::new(),
             pose_state: PoseState::Clean,
         });

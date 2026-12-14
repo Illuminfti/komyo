@@ -2,6 +2,8 @@
 mod core_types;
 pub use core_types::{Camera, View};
 pub(crate) use core_types::{Frame, check_size};
+#[cfg(all(target_arch = "wasm32", feature = "webgl"))]
+mod gl_cmd;
 pub(crate) mod meshopt;
 #[cfg(all(not(target_arch = "wasm32"), feature = "webgpu", feature = "extras"))]
 mod native;

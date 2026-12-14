@@ -1,6 +1,6 @@
 //! Checked GLB byte ranges. No network, filesystem or host-endian casts.
+use crate::mini_json::JsonVal;
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
 
 use super::meshopt_decode;
 
@@ -48,28 +48,55 @@ pub(super) fn split(mut input: &[u8]) -> Result<(&[u8], &[u8])> {
     Ok((json, bin))
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 struct BufferExt {
-    #[serde(rename = "EXT_meshopt_compression")]
     meshopt: Option<MeshoptBufferExt>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 struct MeshoptBufferExt {
-    #[serde(default)]
     fallback: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(super) struct Buffer {
     byte_length: usize,
     uri: Option<String>,
-    #[serde(default)]
     extensions: BufferExt,
 }
 
 impl Buffer {
+    pub(super) fn from_json(v: &JsonVal) -> Result<Self> {
+        let _ = v.req_obj("buffer")?;
+        let byte_length = v
+            .get("byteLength")
+            .context("buffer missing byteLength")?
+            .req_usize("buffer.byteLength")?;
+        let uri = v
+            .get("uri")
+            .filter(|x| !x.is_null())
+            .map(|x| x.req_str("buffer.uri").map(str::to_owned))
+            .transpose()?;
+        let meshopt = v
+            .get("extensions")
+            .and_then(|e| e.get("EXT_meshopt_compression"))
+            .filter(|x| !x.is_null())
+            .map(|m| {
+                let fallback = m
+                    .get("fallback")
+                    .filter(|x| !x.is_null())
+                    .map(|x| x.req_bool("meshopt.fallback"))
+                    .transpose()?
+                    .unwrap_or(false);
+                Ok::<_, anyhow::Error>(MeshoptBufferExt { fallback })
+            })
+            .transpose()?;
+        Ok(Self {
+            byte_length,
+            uri,
+            extensions: BufferExt { meshopt },
+        })
+    }
+
     fn is_meshopt_fallback(&self) -> bool {
         self.extensions
             .meshopt
@@ -78,17 +105,13 @@ impl Buffer {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 struct ViewExt {
-    #[serde(rename = "EXT_meshopt_compression")]
     meshopt: Option<MeshoptViewExt>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct MeshoptViewExt {
     buffer: usize,
-    #[serde(default)]
     byte_offset: usize,
     byte_length: usize,
     byte_stride: usize,
@@ -97,56 +120,202 @@ struct MeshoptViewExt {
     filter: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(super) struct View {
     buffer: usize,
-    #[serde(default)]
     byte_offset: usize,
     byte_length: usize,
     byte_stride: Option<usize>,
-    #[serde(default)]
     extensions: ViewExt,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+impl View {
+    pub(super) fn from_json(v: &JsonVal) -> Result<Self> {
+        let _ = v.req_obj("bufferView")?;
+        let buffer = v
+            .get("buffer")
+            .context("bufferView missing buffer")?
+            .req_usize("bufferView.buffer")?;
+        let byte_offset = v
+            .get("byteOffset")
+            .filter(|x| !x.is_null())
+            .map(|x| x.req_usize("bufferView.byteOffset"))
+            .transpose()?
+            .unwrap_or(0);
+        let byte_length = v
+            .get("byteLength")
+            .context("bufferView missing byteLength")?
+            .req_usize("bufferView.byteLength")?;
+        let byte_stride = v
+            .get("byteStride")
+            .filter(|x| !x.is_null())
+            .map(|x| x.req_usize("bufferView.byteStride"))
+            .transpose()?;
+        let meshopt = v
+            .get("extensions")
+            .and_then(|e| e.get("EXT_meshopt_compression"))
+            .filter(|x| !x.is_null())
+            .map(|m| {
+                let _ = m.req_obj("EXT_meshopt_compression")?;
+                Ok::<_, anyhow::Error>(MeshoptViewExt {
+                    buffer: m
+                        .get("buffer")
+                        .context("meshopt missing buffer")?
+                        .req_usize("meshopt.buffer")?,
+                    byte_offset: m
+                        .get("byteOffset")
+                        .filter(|x| !x.is_null())
+                        .map(|x| x.req_usize("meshopt.byteOffset"))
+                        .transpose()?
+                        .unwrap_or(0),
+                    byte_length: m
+                        .get("byteLength")
+                        .context("meshopt missing byteLength")?
+                        .req_usize("meshopt.byteLength")?,
+                    byte_stride: m
+                        .get("byteStride")
+                        .context("meshopt missing byteStride")?
+                        .req_usize("meshopt.byteStride")?,
+                    count: m
+                        .get("count")
+                        .context("meshopt missing count")?
+                        .req_usize("meshopt.count")?,
+                    mode: m
+                        .get("mode")
+                        .context("meshopt missing mode")?
+                        .req_str("meshopt.mode")?
+                        .to_owned(),
+                    filter: m
+                        .get("filter")
+                        .filter(|x| !x.is_null())
+                        .map(|x| x.req_str("meshopt.filter").map(str::to_owned))
+                        .transpose()?,
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            buffer,
+            byte_offset,
+            byte_length,
+            byte_stride,
+            extensions: ViewExt { meshopt },
+        })
+    }
+}
+
 pub(super) struct SparseIndices {
     buffer_view: usize,
-    #[serde(default)]
     byte_offset: usize,
     component_type: u32,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(super) struct SparseValues {
     buffer_view: usize,
-    #[serde(default)]
     byte_offset: usize,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(super) struct Sparse {
     count: usize,
     indices: SparseIndices,
     values: SparseValues,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(super) struct Accessor {
     buffer_view: Option<usize>,
-    #[serde(default)]
     byte_offset: usize,
     component_type: u32,
     count: usize,
-    #[serde(rename = "type")]
     shape: String,
-    #[serde(default)]
     normalized: bool,
     sparse: Option<Sparse>,
+}
+
+impl Accessor {
+    pub(super) fn from_json(v: &JsonVal) -> Result<Self> {
+        let _ = v.req_obj("accessor")?;
+        let buffer_view = v
+            .get("bufferView")
+            .filter(|x| !x.is_null())
+            .map(|x| x.req_usize("accessor.bufferView"))
+            .transpose()?;
+        let byte_offset = v
+            .get("byteOffset")
+            .filter(|x| !x.is_null())
+            .map(|x| x.req_usize("accessor.byteOffset"))
+            .transpose()?
+            .unwrap_or(0);
+        let component_type = v
+            .get("componentType")
+            .context("accessor missing componentType")?
+            .req_u32("accessor.componentType")?;
+        let count = v
+            .get("count")
+            .context("accessor missing count")?
+            .req_usize("accessor.count")?;
+        let shape = v
+            .get("type")
+            .context("accessor missing type")?
+            .req_str("accessor.type")?
+            .to_owned();
+        let normalized = v
+            .get("normalized")
+            .filter(|x| !x.is_null())
+            .map(|x| x.req_bool("accessor.normalized"))
+            .transpose()?
+            .unwrap_or(false);
+        let sparse = v
+            .get("sparse")
+            .filter(|x| !x.is_null())
+            .map(|sp| {
+                let _ = sp.req_obj("accessor.sparse")?;
+                let sp_count = sp
+                    .get("count")
+                    .context("sparse missing count")?
+                    .req_usize("sparse.count")?;
+                let idx_v = sp.get("indices").context("sparse missing indices")?;
+                let val_v = sp.get("values").context("sparse missing values")?;
+                Ok::<_, anyhow::Error>(Sparse {
+                    count: sp_count,
+                    indices: SparseIndices {
+                        buffer_view: idx_v
+                            .get("bufferView")
+                            .context("sparse.indices missing bufferView")?
+                            .req_usize("sparse.indices.bufferView")?,
+                        byte_offset: idx_v
+                            .get("byteOffset")
+                            .filter(|x| !x.is_null())
+                            .map(|x| x.req_usize("sparse.indices.byteOffset"))
+                            .transpose()?
+                            .unwrap_or(0),
+                        component_type: idx_v
+                            .get("componentType")
+                            .context("sparse.indices missing componentType")?
+                            .req_u32("sparse.indices.componentType")?,
+                    },
+                    values: SparseValues {
+                        buffer_view: val_v
+                            .get("bufferView")
+                            .context("sparse.values missing bufferView")?
+                            .req_usize("sparse.values.bufferView")?,
+                        byte_offset: val_v
+                            .get("byteOffset")
+                            .filter(|x| !x.is_null())
+                            .map(|x| x.req_usize("sparse.values.byteOffset"))
+                            .transpose()?
+                            .unwrap_or(0),
+                    },
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            buffer_view,
+            byte_offset,
+            component_type,
+            count,
+            shape,
+            normalized,
+            sparse,
+        })
+    }
 }
 
 pub(super) struct Data<'a> {

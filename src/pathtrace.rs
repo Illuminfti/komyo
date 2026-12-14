@@ -3485,6 +3485,7 @@ mod tests {
             wrap_v: wrap,
             filter,
             is_hdr_rgbm: false,
+            mipmaps: false,
         };
         let red_blue = Texture {
             width: 2,

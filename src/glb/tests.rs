@@ -604,6 +604,7 @@ fn imports_gltf_samplers_and_separates_shared_image_by_sampler() {
             wrap_v: SamplerWrap::MirroredRepeat,
             filter: SamplerFilter::Nearest,
             is_hdr_rgbm: false,
+            mipmaps: false,
         }
     );
     assert_eq!(
@@ -613,6 +614,7 @@ fn imports_gltf_samplers_and_separates_shared_image_by_sampler() {
             wrap_v: SamplerWrap::Repeat,
             filter: SamplerFilter::Nearest,
             is_hdr_rgbm: false,
+            mipmaps: false,
         }
     );
     assert_eq!(
@@ -622,6 +624,7 @@ fn imports_gltf_samplers_and_separates_shared_image_by_sampler() {
             wrap_v: SamplerWrap::ClampToEdge,
             filter: SamplerFilter::Nearest,
             is_hdr_rgbm: false,
+            mipmaps: false,
         }
     );
     assert_eq!(

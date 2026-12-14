@@ -11,7 +11,6 @@ use std::arch::wasm32::{
     i32x4_splat, i32x4_trunc_sat_f32x4, u32x4_extract_lane, u32x4_max, u32x4_shuffle, u32x4_splat,
     v128, v128_and, v128_bitselect, v128_or, v128_xor,
 };
-use std::collections::HashMap;
 use std::ops::Range;
 
 /// Minimum distinct single-instance opaque geometries sharing one material to auto-merge
@@ -161,6 +160,7 @@ pub(crate) struct Plan {
     pub transmissive_range: Range<usize>,
     pub need_poses: bool,
     pub shadow_only: bool,
+    shadow_frustums: Vec<[FrustumPlane; 6]>,
 }
 impl Plan {
     pub fn new(scene: &Scene, bounds: Vec<Bounds>) -> Self {
@@ -177,20 +177,8 @@ impl Plan {
                 opaque.push(idx);
             }
         }
-        opaque.sort_unstable_by_key(|i| {
-            let x = scene.instances[*i];
-            let m = &scene.materials[x.material];
-            // Keep opaque shader, cull state, render_order, and actor geometries together while
-            // preserving adjacent (geometry, material) instance batching.
-            (
-                scene.effective_render_order(*i),
-                m.unlit,
-                m.effective_cull_mode() as u8,
-                m.alpha_cutoff > 0.,
-                m.raw_shader,
-                x.geometry,
-                x.material,
-            )
+        crate::compact_sort_by(&mut opaque, |a, b| {
+            opaque_sort_key(scene, *a).cmp(&opaque_sort_key(scene, *b))
         });
         let allow_single = !scene.has_custom_instance_states()
             && scene.environment.active_layer_mask == u32::MAX
@@ -241,6 +229,7 @@ impl Plan {
             transmissive_range: 0..0,
             need_poses: false,
             shadow_only: false,
+            shadow_frustums: Vec::new(),
         };
         plan.refresh_bounds_fast(scene);
         plan
@@ -279,6 +268,7 @@ impl Plan {
     /// Detect static non-skinned, non-morphed opaque material groups with at least
     /// [`MEGA_BATCH_MIN_GEOMS`] distinct single-instance geometries and partition them
     /// out of `self.opaque` into [`Self::mega_groups`] so each group draws in one call.
+    #[cfg(feature = "extras")]
     #[allow(dead_code, clippy::too_many_lines)]
     pub fn enable_mega_batching(
         &mut self,
@@ -297,19 +287,7 @@ impl Plan {
                     self.opaque.push(idx);
                 }
             }
-            self.opaque.sort_unstable_by_key(|i| {
-                let x = scene.instances[*i];
-                let m = &scene.materials[x.material];
-                (
-                    scene.effective_render_order(*i),
-                    m.unlit,
-                    m.effective_cull_mode() as u8,
-                    m.alpha_cutoff > 0.,
-                    m.raw_shader,
-                    x.geometry,
-                    x.material,
-                )
-            });
+            self.sort_opaque(scene);
         }
         if scene.has_custom_instance_states()
             || scene.environment.active_layer_mask != u32::MAX
@@ -333,12 +311,27 @@ impl Plan {
             return;
         }
 
-        let mut pair_counts: HashMap<(usize, usize), usize> = HashMap::new();
-        for &idx in &self.opaque {
-            let inst = scene.instances[idx];
-            *pair_counts
-                .entry((inst.geometry, inst.material))
-                .or_insert(0) += 1;
+        let mut pairs: Vec<(usize, usize)> = self
+            .opaque
+            .iter()
+            .map(|&idx| {
+                let inst = scene.instances[idx];
+                (inst.geometry, inst.material)
+            })
+            .collect();
+        crate::compact_sort_by(&mut pairs, Ord::cmp);
+        let mut unique_pairs: Vec<(usize, usize)> = Vec::new();
+        let mut p_i = 0;
+        while p_i < pairs.len() {
+            let p = pairs[p_i];
+            let mut p_j = p_i + 1;
+            while p_j < pairs.len() && pairs[p_j] == p {
+                p_j += 1;
+            }
+            if p_j - p_i == 1 {
+                unique_pairs.push(p);
+            }
+            p_i = p_j;
         }
         let mut cpu_morphed = vec![false; scene.geometries.len()];
         for morph in &scene.morph_targets {
@@ -347,7 +340,7 @@ impl Plan {
             }
         }
 
-        let mut by_material: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut by_material: Vec<(usize, usize)> = Vec::new();
         for &idx in &self.opaque {
             let inst = scene.instances[idx];
             let mat = &scene.materials[inst.material];
@@ -360,29 +353,40 @@ impl Plan {
             {
                 continue;
             }
-            if pair_counts.get(&(inst.geometry, inst.material)) != Some(&1) {
+            if unique_pairs
+                .binary_search(&(inst.geometry, inst.material))
+                .is_err()
+            {
                 continue;
             }
-            by_material.entry(inst.material).or_default().push(idx);
+            by_material.push((inst.material, idx));
         }
+        crate::compact_sort_by(&mut by_material, |a, b| a.0.cmp(&b.0));
 
         let cap = max_group_instances.clamp(MEGA_BATCH_MIN_GEOMS, MEGA_BATCH_MAX_PER_GROUP);
-        let mut mat_ids: Vec<usize> = by_material
-            .iter()
-            .filter_map(|(&mat_idx, list)| (list.len() >= MEGA_BATCH_MIN_GEOMS).then_some(mat_idx))
-            .collect();
-        mat_ids.sort_unstable();
-        if mat_ids.is_empty() {
+        let mut mat_ranges: Vec<(usize, usize, usize)> = Vec::new();
+        let mut r_i = 0;
+        while r_i < by_material.len() {
+            let mat_idx = by_material[r_i].0;
+            let mut r_j = r_i + 1;
+            while r_j < by_material.len() && by_material[r_j].0 == mat_idx {
+                r_j += 1;
+            }
+            if r_j - r_i >= MEGA_BATCH_MIN_GEOMS {
+                mat_ranges.push((mat_idx, r_i, r_j));
+            }
+            r_i = r_j;
+        }
+        if mat_ranges.is_empty() {
             return;
         }
 
         let mut in_mega = vec![false; scene.instances.len()];
-        for mat_idx in mat_ids {
-            let list = &by_material[&mat_idx];
+        for (mat_idx, r_start, r_end) in mat_ranges {
             let mut cur_instances = Vec::new();
             let mut cur_verts = 0usize;
             let mut cur_indices = 0usize;
-            for &inst_idx in list {
+            for &(_, inst_idx) in &by_material[r_start..r_end] {
                 let geom = &scene.geometries[scene.instances[inst_idx].geometry];
                 let vlen = geom.vertices.len();
                 let ilen = geom.indices.len();
@@ -505,20 +509,32 @@ impl Plan {
         }
     }
     fn sort_opaque(&mut self, scene: &Scene) {
-        self.opaque.sort_unstable_by_key(|i| {
-            let x = scene.instances[*i];
-            let m = &scene.materials[x.material];
-            (
-                scene.effective_render_order(*i),
-                m.unlit,
-                m.effective_cull_mode() as u8,
-                m.alpha_cutoff > 0.,
-                m.raw_shader,
-                x.geometry,
-                x.material,
-            )
+        crate::compact_sort_by(&mut self.opaque, |a, b| {
+            opaque_sort_key(scene, *a).cmp(&opaque_sort_key(scene, *b))
         });
     }
+}
+
+fn opaque_sort_key(
+    scene: &Scene,
+    idx: usize,
+) -> (i32, bool, u8, bool, Option<u32>, bool, usize, usize) {
+    let x = scene.instances[idx];
+    let m = &scene.materials[x.material];
+    let morphed = scene.morph_targets_for(x.geometry).is_some();
+    (
+        scene.effective_render_order(idx),
+        m.unlit,
+        m.effective_cull_mode() as u8,
+        m.alpha_cutoff > 0.0,
+        m.raw_shader,
+        morphed,
+        x.geometry,
+        x.material,
+    )
+}
+
+impl Plan {
     fn sync_single_models_to_scene_readonly(&mut self, _scene: &Scene) {
         self.single_models_dirty_scene = false;
     }
@@ -944,6 +960,44 @@ impl Plan {
             Some(CompactMode::World),
         );
     }
+    /// Collect shadow-casting opaque instances against the union of light/cascade shadow frustums
+    /// (never the camera frustum) so off-camera objects still cast shadows into the view.
+    #[allow(dead_code)]
+    pub fn collect_shadow_casters(
+        &mut self,
+        scene: &Scene,
+        light_vps: &[Mat4],
+        gl_vp: Mat4,
+        eye: Vec3,
+    ) {
+        self.shadow_frustums.clear();
+        for &vp in light_vps {
+            self.shadow_frustums.push(frustum_planes(vp));
+        }
+        self.shadow_only = true;
+        self.collect_compact_mvp(scene, Mat4::IDENTITY, gl_vp, eye, &[], false);
+        self.shadow_only = false;
+        self.shadow_frustums.clear();
+    }
+
+    /// Collect shadow-casting opaque instances for one specific cascade/spot light frustum,
+    /// avoiding redundant draws of distant casters inside the tight near cascade.
+    #[allow(dead_code)]
+    pub fn collect_shadow_casters_single(
+        &mut self,
+        scene: &Scene,
+        light_vp: Mat4,
+        gl_vp: Mat4,
+        eye: Vec3,
+    ) {
+        self.shadow_frustums.clear();
+        self.shadow_frustums.push(frustum_planes(light_vp));
+        self.shadow_only = true;
+        self.collect_compact_mvp(scene, Mat4::IDENTITY, gl_vp, eye, &[], false);
+        self.shadow_only = false;
+        self.shadow_frustums.clear();
+    }
+
     /// Collect batches and, for unlit plain non-projected scenes, write pre-multiplied
     /// `gl_vp * model` matrices directly into `unlit_models` (64B/instance) so the
     /// vertex shader performs only a single matrix-vector multiply per vertex.
@@ -958,7 +1012,8 @@ impl Plan {
         projected_geoms: &[bool],
         force_normals: bool,
     ) {
-        if !force_normals
+        if !self.shadow_only
+            && !force_normals
             && !scene.has_custom_instance_states()
             && scene.environment.active_layer_mask == u32::MAX
             && scene.environment.override_material.is_none()
@@ -979,7 +1034,8 @@ impl Plan {
                 }
             }
         }
-        let mode = if !force_normals
+        let mode = if !self.shadow_only
+            && !force_normals
             && scene.environment.override_material.is_none()
             && scene.materials.iter().all(|mat| {
                 mat.unlit
@@ -1101,14 +1157,14 @@ impl Plan {
         let active_layer_mask = scene.environment.active_layer_mask;
         let override_mat = scene.environment.override_material;
         let has_inst_states = !scene.instance_states.is_empty();
-        if self.transmissive.len() > 1 {
+        if !self.shadow_only && self.transmissive.len() > 1 {
             let distance = |idx: usize| {
                 let inst = &scene.instances[idx];
                 inst.transform
                     .transform_point3(self.bounds[inst.geometry].center)
                     .distance_squared(eye)
             };
-            self.transmissive.sort_unstable_by(|a, b| {
+            crate::compact_sort_by(&mut self.transmissive, |a, b| {
                 scene
                     .effective_render_order(*a)
                     .cmp(&scene.effective_render_order(*b))
@@ -1122,14 +1178,14 @@ impl Plan {
                 .get(geom)
                 .is_some_and(|attrs| attrs.iter().any(|a| a.divisor > 0))
         };
-        if self.blend.len() > 1 {
+        if !self.shadow_only && self.blend.len() > 1 {
             let distance = |idx: usize| {
                 let inst = &scene.instances[idx];
                 inst.transform
                     .transform_point3(self.bounds[inst.geometry].center)
                     .distance_squared(eye)
             };
-            self.blend.sort_unstable_by(|a, b| {
+            crate::compact_sort_by(&mut self.blend, |a, b| {
                 let ia = &scene.instances[*a];
                 let ib = &scene.instances[*b];
                 let oa = scene.effective_render_order(*a);
@@ -1160,7 +1216,16 @@ impl Plan {
         self.transmissive_range = 0..0;
         if !self.mega_groups.is_empty() {
             for (group_idx, group) in self.mega_groups.iter().enumerate() {
-                if !visible_aabb(group.bounds, &planes) {
+                let in_view = if self.shadow_only {
+                    self.shadow_frustums.is_empty()
+                        || self
+                            .shadow_frustums
+                            .iter()
+                            .any(|fp| visible_aabb(group.bounds, fp))
+                } else {
+                    visible_aabb(group.bounds, &planes)
+                };
+                if !in_view {
                     continue;
                 }
                 let mat = &scene.materials[group.material];
@@ -1220,8 +1285,18 @@ impl Plan {
                 }
                 let inst = scene.instances[idx];
                 let instanced_pool = has_inst_attrs(inst.geometry);
-                if !instanced_pool && !visible(self.bounds[inst.geometry], inst.transform, &planes)
-                {
+                let in_view = if instanced_pool {
+                    true
+                } else if self.shadow_only {
+                    self.shadow_frustums.is_empty()
+                        || self
+                            .shadow_frustums
+                            .iter()
+                            .any(|fp| visible(self.bounds[inst.geometry], inst.transform, fp))
+                } else {
+                    visible(self.bounds[inst.geometry], inst.transform, &planes)
+                };
+                if !in_view {
                     continue;
                 }
                 let mat_idx = override_mat.unwrap_or(inst.material);
@@ -1262,7 +1337,7 @@ impl Plan {
                     }
                     (skip, front, base)
                 } else {
-                    let (pose, front) = if lit || force_normals {
+                    let (pose, front) = if !self.shadow_only && (lit || force_normals) {
                         let (full_pose, is_front) = Pose::from_lit_with_front(inst.transform);
                         (Some(full_pose), is_front)
                     } else {
@@ -1595,7 +1670,7 @@ fn validate_and_bounds_raw(
     raw_mats: &[[f32; 16]],
     geom_bounds: Bounds,
 ) -> anyhow::Result<(Bounds, bool)> {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", feature = "full"))]
     if let Some(result) = validate_and_bounds_simd_fast(raw_mats, geom_bounds) {
         return Ok(result);
     }
@@ -1941,7 +2016,7 @@ fn compose_trs_to_models(
     out: &mut [Mat4],
     geom_bounds: Bounds,
 ) -> anyhow::Result<(Bounds, bool)> {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", feature = "full"))]
     if let Some(res) = compose_trs_simd(trs, out, geom_bounds) {
         return Ok(res);
     }
@@ -2888,5 +2963,65 @@ mod tests {
         let mut visible = Vec::new();
         frustum_cull_aabbs(&centers, &halves, Mat4::IDENTITY, &mut visible);
         assert_eq!(visible, vec![0, 2, 4]);
+    }
+
+    #[test]
+    fn collect_shadow_casters_retains_off_camera_casters_inside_light_frustum() {
+        let tri = Geometry {
+            vertices: vec![
+                crate::Vertex {
+                    position: [-0.2, -0.2, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.0, 0.0],
+                    color: [1.0; 4],
+                },
+                crate::Vertex {
+                    position: [0.2, -0.2, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [1.0, 0.0],
+                    color: [1.0; 4],
+                },
+                crate::Vertex {
+                    position: [0.0, 0.2, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.5, 1.0],
+                    color: [1.0; 4],
+                },
+            ],
+            indices: vec![0, 1, 2],
+        };
+        let scene = Scene {
+            geometries: vec![tri],
+            materials: vec![Material::default()],
+            instances: vec![
+                // Inside camera NDC (x=0), inside light frustum
+                Instance {
+                    geometry: 0,
+                    material: 0,
+                    transform: Mat4::from_translation(Vec3::new(0.0, 0.0, 0.5)),
+                },
+                // Outside camera NDC (x=3.0), but inside wider light frustum (scale 0.2 -> x=0.6)
+                Instance {
+                    geometry: 0,
+                    material: 0,
+                    transform: Mat4::from_translation(Vec3::new(3.0, 0.0, 0.5)),
+                },
+            ],
+            ..Default::default()
+        };
+        let bounds = vec![scene.geometries[0].bounds()];
+        let mut plan = Plan::new(&scene, bounds);
+        plan.collect(&scene, Mat4::IDENTITY, Vec3::ZERO);
+        assert_eq!(
+            plan.triangles, 1,
+            "camera frustum should cull off-screen caster"
+        );
+
+        let light_vp = Mat4::from_scale(Vec3::new(0.2, 0.2, 1.0));
+        plan.collect_shadow_casters(&scene, &[light_vp], Mat4::IDENTITY, Vec3::ZERO);
+        assert_eq!(
+            plan.triangles, 2,
+            "shadow caster collection must retain off-camera caster inside light frustum"
+        );
     }
 }

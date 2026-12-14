@@ -8,128 +8,48 @@
 //! `KHR_parallel_shader_compile` async prewarm, and zero-copy WASM transform views) without
 //! offline pathtracer, 3DGS splats, physics, CSG, KSL, or showcase bloat (`<= 450 KiB` gzipped).
 
-use crate::{
-    CustomVertexAttr, EnvironmentConfig, Geometry, Instance, InstanceState,
-    MAX_CUSTOM_VERTEX_ATTRS, MAX_MORPH_TARGETS, MAX_RAW_SHADERS, Material, MorphTargetData,
-    RawShaderDesc, RenderGraphCommand, SamplerFilter, SamplerWrap, Scene, SceneMutation,
-    SidecarSkinSpec, Texture, Texture3D, Texture3DFormat, TextureFormat2D, TextureSampler,
-    UniformValue, Vertex, VrmExpression, VrmLookAtConfig, World, from_glb, from_streams,
-    render::{Camera, View, webgl::WebGl2Renderer},
+use crate::core_json::{
+    parse_environment, parse_instance_state, parse_raw_shader_desc, parse_render_graph_cmd,
+    parse_sampler_filter, parse_sampler_wrap, parse_scene_mutations, parse_sidecar_skin_spec,
+    parse_texture_sampler, parse_uniforms_map, patch_material_json, write_core_rig_info,
+    write_core_stats, write_mutation_receipt, write_render_graph_receipt, write_sidecar_receipt,
 };
-use serde::{Deserialize, Serialize, de::DeserializeSeed};
+#[cfg(feature = "glb-parse")]
+use crate::core_json::{write_draco_primitives, write_image_slices, write_ktx2_slices};
+#[cfg(feature = "glb-parse")]
+use crate::from_glb;
+use crate::mini_json::{JsonVal, parse as parse_json};
+use crate::{
+    CustomVertexAttr, EnvironmentConfig, Geometry, Instance, MAX_CUSTOM_VERTEX_ATTRS,
+    MAX_MORPH_TARGETS, MAX_RAW_SHADERS, Material, MorphTargetData, Scene, SpringCollider,
+    SpringColliderShape, Texture, Texture3D, Texture3DFormat, TextureFormat2D, TextureSampler,
+    UniformValue, Vertex, VrmaClip, World, from_streams,
+    render::{
+        Camera, View,
+        webgl::{ContextOptions, WebGl2Renderer},
+    },
+};
 use wasm_bindgen::{JsCast, prelude::*};
-
-struct MaterialPatchSeed<'a>(&'a mut Material);
-
-impl<'de> DeserializeSeed<'de> for MaterialPatchSeed<'_> {
-    type Value = ();
-    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        struct Vis<'a>(&'a mut Material);
-        impl<'de> serde::de::Visitor<'de> for Vis<'_> {
-            type Value = ();
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("material JSON object")
-            }
-            #[allow(clippy::too_many_lines)]
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-                let m = self.0;
-                while let Some(k) = map.next_key::<&str>()? {
-                    match k {
-                        "name" => m.name = map.next_value()?,
-                        "base_color" => m.base_color = map.next_value()?,
-                        "metallic" => m.metallic = map.next_value()?,
-                        "roughness" => m.roughness = map.next_value()?,
-                        "emissive" => m.emissive = map.next_value()?,
-                        "base_map" => m.base_map = map.next_value()?,
-                        "normal_map" => m.normal_map = map.next_value()?,
-                        "mr_map" => m.mr_map = map.next_value()?,
-                        "emissive_map" => m.emissive_map = map.next_value()?,
-                        "normal_scale" => m.normal_scale = map.next_value()?,
-                        "alpha_cutoff" => m.alpha_cutoff = map.next_value()?,
-                        "blend" => m.blend = map.next_value()?,
-                        "double_sided" => m.double_sided = map.next_value()?,
-                        "unlit" => m.unlit = map.next_value()?,
-                        "clearcoat" => m.clearcoat = map.next_value()?,
-                        "clearcoat_roughness" => m.clearcoat_roughness = map.next_value()?,
-                        "sheen_color" => m.sheen_color = map.next_value()?,
-                        "sheen_roughness" => m.sheen_roughness = map.next_value()?,
-                        "transmission" => m.transmission = map.next_value()?,
-                        "ior" => m.ior = map.next_value()?,
-                        "iridescence" => m.iridescence = map.next_value()?,
-                        "occlusion" => m.occlusion = map.next_value()?,
-                        "occlusion_strength" => m.occlusion_strength = map.next_value()?,
-                        "anisotropy" => m.anisotropy = map.next_value()?,
-                        "anisotropy_rotation" => m.anisotropy_rotation = map.next_value()?,
-                        "specular_intensity" => m.specular_intensity = map.next_value()?,
-                        "specular_color" => m.specular_color = map.next_value()?,
-                        "thickness" => m.thickness = map.next_value()?,
-                        "attenuation_color" => m.attenuation_color = map.next_value()?,
-                        "attenuation_distance" => m.attenuation_distance = map.next_value()?,
-                        "stylized_mode" => m.stylized_mode = map.next_value()?,
-                        "stylized_param" => m.stylized_param = map.next_value()?,
-                        "time_phase" => m.time_phase = map.next_value()?,
-                        "custom_shader" => m.custom_shader = map.next_value()?,
-                        "custom_params" => m.custom_params = map.next_value()?,
-                        "cull_mode" => m.cull_mode = map.next_value()?,
-                        "blend_mode" => m.blend_mode = map.next_value()?,
-                        "depth_write" => m.depth_write = map.next_value()?,
-                        "depth_test" => m.depth_test = map.next_value()?,
-                        "depth_func" => m.depth_func = map.next_value()?,
-                        "color_write" => m.color_write = map.next_value()?,
-                        "stencil" => m.stencil = map.next_value()?,
-                        "polygon_offset" => m.polygon_offset = map.next_value()?,
-                        "render_order" => m.render_order = map.next_value()?,
-                        "raw_shader" => m.raw_shader = map.next_value()?,
-                        "custom_depth_shader" => m.custom_depth_shader = map.next_value()?,
-                        "mtoon" => m.mtoon = map.next_value()?,
-                        _ => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(())
-            }
-        }
-        deserializer.deserialize_map(Vis(self.0))
-    }
-}
-
-fn patch_material_json(mat: &mut Material, json: &str) -> Result<(), JsValue> {
-    let mut de = serde_json::Deserializer::from_str(json);
-    MaterialPatchSeed(mat).deserialize(&mut de).map_err(error)?;
-    de.end().map_err(error)
-}
-
-#[derive(Serialize)]
-struct CoreStats<'a> {
-    backend: &'static str,
-    #[serde(rename = "paletteBytes")]
-    palette_bytes: usize,
-    instances: usize,
-    geometries: usize,
-    triangles: usize,
-    materials: usize,
-    draws: usize,
-    warnings: &'a [String],
-}
-
-#[derive(Serialize)]
-struct CoreRigInfo<'a> {
-    names: &'a [String],
-    rotations: &'a [f32],
-    humanoid: &'a std::collections::BTreeMap<String, usize>,
-    expressions: &'a [VrmExpression],
-    look_at: Option<&'a VrmLookAtConfig>,
-    morph_target_names: &'a std::collections::BTreeMap<usize, Vec<String>>,
-    bone_worlds: &'a [[f32; 16]],
-}
 
 const TRANSFORM_CACHE_MAX_FLOATS: usize = 8192;
 
-fn error(e: impl std::fmt::Display) -> JsValue {
-    JsValue::from_str(&format!("{e:#}"))
+#[inline(never)]
+#[allow(clippy::needless_pass_by_value)]
+fn error(e: anyhow::Error) -> JsValue {
+    JsValue::from_str(&e.to_string())
 }
 
+#[inline(never)]
+fn err_str(msg: &str) -> JsValue {
+    JsValue::from_str(msg)
+}
+
+#[inline(never)]
+fn to_u32(n: usize) -> Result<u32, JsValue> {
+    u32::try_from(n).map_err(|_| err_str("integer overflow"))
+}
+
+#[inline(never)]
 fn copy_f32<'a>(scratch: &'a mut Vec<f32>, src: &js_sys::Float32Array) -> &'a [f32] {
     let n = src.length() as usize;
     scratch.resize(n, 0.0);
@@ -137,20 +57,22 @@ fn copy_f32<'a>(scratch: &'a mut Vec<f32>, src: &js_sys::Float32Array) -> &'a [f
     scratch
 }
 
+#[inline(never)]
 fn copy_vec3_js(src: &js_sys::Float32Array) -> Result<Vec<[f32; 3]>, JsValue> {
     let len = src.length() as usize;
     if !len.is_multiple_of(3) {
-        return Err(error("expected flat vec3 Float32Array"));
+        return Err(err_str("expected flat vec3 Float32Array"));
     }
     let mut flat = vec![0.0_f32; len];
     src.copy_to(&mut flat);
     Ok(flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect())
 }
 
+#[inline(never)]
 fn copy_vec4_js(src: &js_sys::Float32Array) -> Result<Vec<[f32; 4]>, JsValue> {
     let len = src.length() as usize;
     if !len.is_multiple_of(4) {
-        return Err(error("expected flat vec4 Float32Array"));
+        return Err(err_str("expected flat vec4 Float32Array"));
     }
     let mut flat = vec![0.0_f32; len];
     src.copy_to(&mut flat);
@@ -160,16 +82,18 @@ fn copy_vec4_js(src: &js_sys::Float32Array) -> Result<Vec<[f32; 4]>, JsValue> {
         .collect())
 }
 
+#[inline(never)]
 fn matrix(root: &[f32]) -> Result<glam::Mat4, JsValue> {
     if root.len() != 16 {
-        return Err(error("expected a column-major 4x4 transform"));
+        return Err(err_str("expected a column-major 4x4 transform"));
     }
     Ok(glam::Mat4::from_cols_slice(root))
 }
 
+#[inline(never)]
 fn matrix_js(root: &js_sys::Float32Array) -> Result<glam::Mat4, JsValue> {
     if root.length() != 16 {
-        return Err(error("expected a column-major 4x4 transform"));
+        return Err(err_str("expected a column-major 4x4 transform"));
     }
     let mut arr = [0.0_f32; 16];
     root.copy_to(&mut arr);
@@ -225,39 +149,44 @@ fn placeholder_scene() -> Scene {
     }
 }
 
-#[derive(Deserialize)]
-struct StreamSamplers {
-    #[serde(default)]
-    textures: Vec<StreamTextureSampler>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct StreamTextureSampler {
-    wrap_u: Option<SamplerWrap>,
-    wrap_v: Option<SamplerWrap>,
-    filter: Option<SamplerFilter>,
-    is_hdr_rgbm: Option<bool>,
-}
-
+#[inline(never)]
 fn apply_stream_samplers(layout: &str, scene: &mut Scene) -> Result<(), anyhow::Error> {
-    let Ok(parsed) = serde_json::from_str::<StreamSamplers>(layout) else {
+    let Ok(root) = parse_json(layout) else {
         return Ok(());
     };
-    for (idx, item) in parsed.textures.into_iter().enumerate() {
+    let Some(textures) = root.get("textures").and_then(JsonVal::as_arr) else {
+        return Ok(());
+    };
+    for (idx, item) in textures.iter().enumerate() {
         if idx >= scene.textures.len() {
             break;
         }
-        let has_override = item.wrap_u.is_some()
-            || item.wrap_v.is_some()
-            || item.filter.is_some()
-            || item.is_hdr_rgbm.is_some();
-        if has_override {
+        let wrap_u = item
+            .get("wrap_u")
+            .filter(|x| !x.is_null())
+            .and_then(|x| parse_sampler_wrap(x).ok());
+        let wrap_v = item
+            .get("wrap_v")
+            .filter(|x| !x.is_null())
+            .and_then(|x| parse_sampler_wrap(x).ok());
+        let filter = item
+            .get("filter")
+            .filter(|x| !x.is_null())
+            .and_then(|x| parse_sampler_filter(x).ok());
+        let is_hdr_rgbm = item.get("is_hdr_rgbm").and_then(JsonVal::as_bool);
+        let mipmaps = item.get("mipmaps").and_then(JsonVal::as_bool);
+        if wrap_u.is_some()
+            || wrap_v.is_some()
+            || filter.is_some()
+            || is_hdr_rgbm.is_some()
+            || mipmaps.is_some()
+        {
             let sampler = TextureSampler {
-                wrap_u: item.wrap_u.unwrap_or_default(),
-                wrap_v: item.wrap_v.unwrap_or_default(),
-                filter: item.filter.unwrap_or_default(),
-                is_hdr_rgbm: item.is_hdr_rgbm.unwrap_or(false),
+                wrap_u: wrap_u.unwrap_or_default(),
+                wrap_v: wrap_v.unwrap_or_default(),
+                filter: filter.unwrap_or_default(),
+                is_hdr_rgbm: is_hdr_rgbm.unwrap_or(false),
+                mipmaps: mipmaps.unwrap_or(false),
             };
             scene.set_texture_sampler(idx, sampler)?;
         }
@@ -265,6 +194,28 @@ fn apply_stream_samplers(layout: &str, scene: &mut Scene) -> Result<(), anyhow::
     Ok(())
 }
 
+#[inline(never)]
+fn decode_ktx2_array(
+    arr: &js_sys::Array,
+) -> Result<Vec<Option<crate::CompressedTexture>>, JsValue> {
+    let len = arr.length();
+    let mut out = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        let entry = arr.get(i);
+        if entry.is_null() || entry.is_undefined() {
+            out.push(None);
+            continue;
+        }
+        let u8a = entry
+            .dyn_into::<js_sys::Uint8Array>()
+            .map_err(|_| err_str("expected Uint8Array or null in ktx2 array"))?;
+        let ct = crate::ktx2::unpack_pretranscoded_ktx2(&u8a.to_vec()).map_err(error)?;
+        out.push(Some(ct));
+    }
+    Ok(out)
+}
+
+#[inline(never)]
 fn decode_bitmaps_array(arr: &js_sys::Array) -> Result<Vec<Option<web_sys::ImageBitmap>>, JsValue> {
     let len = arr.length();
     let mut out = Vec::with_capacity(len as usize);
@@ -276,7 +227,7 @@ fn decode_bitmaps_array(arr: &js_sys::Array) -> Result<Vec<Option<web_sys::Image
         }
         let bmp = entry
             .dyn_into::<web_sys::ImageBitmap>()
-            .map_err(|_| error("expected ImageBitmap or null"))?;
+            .map_err(|_| err_str("expected ImageBitmap or null"))?;
         out.push(Some(bmp));
     }
     Ok(out)
@@ -285,41 +236,132 @@ fn decode_bitmaps_array(arr: &js_sys::Array) -> Result<Vec<Option<web_sys::Image
 /// Inspect a GLB for `KHR_draco_mesh_compression` primitives and return JSON metadata
 /// (`mesh_index`, `primitive_index`, `buffer_view`, `byte_offset`, `byte_length`, `attributes`)
 /// for a JS Draco decoder bridge.
+#[cfg(feature = "glb-parse")]
 #[wasm_bindgen(js_name = inspectDracoPrimitives)]
 pub fn inspect_draco_primitives_js(bytes: &[u8]) -> Result<String, JsValue> {
     let prims = crate::inspect_draco_primitives(bytes).map_err(error)?;
-    serde_json::to_string(&prims).map_err(error)
+    Ok(write_draco_primitives(&prims))
 }
 
 #[wasm_bindgen]
 pub struct Viewer {
     gpu: Box<WebGl2Renderer>,
+    vrma_clips: Vec<VrmaClip>,
     scratch_f32: Vec<f32>,
+    scratch_u32: Vec<u32>,
     prev_transforms: Vec<f32>,
     transforms_cached: bool,
     last_view: Option<([u32; 19], View)>,
 }
 
+#[inline(never)]
+#[allow(clippy::needless_pass_by_value)]
+fn build_viewer(
+    canvas: web_sys::HtmlCanvasElement,
+    opts: ContextOptions,
+) -> Result<Viewer, JsValue> {
+    let gpu =
+        WebGl2Renderer::new_with_options(&canvas, placeholder_scene(), opts).map_err(error)?;
+    Ok(Viewer {
+        gpu: Box::new(gpu),
+        vrma_clips: Vec::new(),
+        scratch_f32: Vec::new(),
+        scratch_u32: Vec::new(),
+        prev_transforms: Vec::new(),
+        transforms_cached: false,
+        last_view: None,
+    })
+}
+
+#[inline(never)]
+fn parse_context_options(json: &str) -> Result<ContextOptions, JsValue> {
+    let v = parse_json(json).map_err(error)?;
+    let _ = v.req_obj("ContextOptions").map_err(error)?;
+    let mut opts = ContextOptions::default();
+    let mut parse_inner = || -> Result<(), anyhow::Error> {
+        v.set_bool("antialias", &mut opts.antialias)?;
+        v.set_bool("alpha", &mut opts.alpha)?;
+        v.set_bool("depth", &mut opts.depth)?;
+        v.set_bool("stencil", &mut opts.stencil)?;
+        v.set_bool("preserveDrawingBuffer", &mut opts.preserve_drawing_buffer)?;
+        v.set_bool("preserve_drawing_buffer", &mut opts.preserve_drawing_buffer)?;
+        if let Some(x) = v
+            .get("powerPreference")
+            .or_else(|| v.get("power_preference"))
+            .filter(|x| !x.is_null())
+        {
+            x.req_str("powerPreference")?
+                .clone_into(&mut opts.power_preference);
+        }
+        Ok(())
+    };
+    parse_inner().map_err(error)?;
+    Ok(opts)
+}
+
 #[wasm_bindgen]
 impl Viewer {
-    /// Create a slim WebGL 2 core game renderer bound to `canvas`.
-    ///
-    /// # Errors
-    /// Rejects canvases that cannot initialize a WebGL 2 context.
-    #[allow(clippy::unused_async)]
-    #[wasm_bindgen(js_name = create)]
-    pub async fn create(canvas: web_sys::HtmlCanvasElement) -> Result<Viewer, JsValue> {
-        std::panic::set_hook(Box::new(|p| web_sys::console::error_1(&error(p))));
-        let gpu = WebGl2Renderer::new(&canvas, placeholder_scene()).map_err(error)?;
-        Ok(Self {
-            gpu: Box::new(gpu),
-            scratch_f32: Vec::new(),
-            prev_transforms: Vec::new(),
-            transforms_cached: false,
-            last_view: None,
-        })
+    fn sync_context_state(&mut self) -> Result<(), JsValue> {
+        if self.gpu.poll_context_restored() {
+            self.gpu.restore_gpu_resources().map_err(error)?;
+            self.transforms_cached = false;
+        }
+        Ok(())
     }
 
+    /// Create a slim WebGL 2 core game renderer bound to `canvas`.
+    ///
+    /// Returns a resolved/rejected `Promise<Viewer>` synchronously so callers can `await`
+    /// identically without pulling `wasm_bindgen_futures` into the slim core bundle.
+    #[wasm_bindgen(js_name = create)]
+    pub fn create(canvas: web_sys::HtmlCanvasElement) -> js_sys::Promise {
+        match build_viewer(canvas, ContextOptions::default()) {
+            Ok(viewer) => js_sys::Promise::resolve(&JsValue::from(viewer)),
+            Err(err) => js_sys::Promise::reject(&err),
+        }
+    }
+
+    /// Create a slim WebGL 2 core game renderer with explicit WebGL context creation options
+    /// (`antialias`, `alpha`, `depth`, `stencil`, `preserveDrawingBuffer`, `powerPreference`).
+    #[wasm_bindgen(js_name = createWithOptions)]
+    pub fn create_with_options(
+        canvas: web_sys::HtmlCanvasElement,
+        options_json: &str,
+    ) -> js_sys::Promise {
+        let res = (|| -> Result<Viewer, JsValue> {
+            let opts = if options_json.trim().is_empty() {
+                ContextOptions::default()
+            } else {
+                parse_context_options(options_json)?
+            };
+            build_viewer(canvas, opts)
+        })();
+        match res {
+            Ok(viewer) => js_sys::Promise::resolve(&JsValue::from(viewer)),
+            Err(err) => js_sys::Promise::reject(&err),
+        }
+    }
+
+    /// Returns `true` while the WebGL 2 context is lost.
+    #[must_use]
+    #[wasm_bindgen(js_name = isContextLost)]
+    pub fn is_context_lost(&self) -> bool {
+        self.gpu.is_context_lost()
+    }
+
+    /// Rebuild all WebGL 2 GPU resources from retained CPU descriptors after context restoration.
+    ///
+    /// # Errors
+    /// Returns an error if the context is still lost or GPU resource restoration fails.
+    #[wasm_bindgen(js_name = restoreContext)]
+    pub fn restore_context(&mut self) -> Result<(), JsValue> {
+        self.gpu.clear_context_event_state();
+        self.gpu.restore_gpu_resources().map_err(error)?;
+        self.transforms_cached = false;
+        Ok(())
+    }
+
+    #[cfg(feature = "glb-parse")]
     pub fn load(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
         let scene = from_glb(bytes).map_err(error)?;
         self.gpu.load(scene).map_err(error)?;
@@ -327,6 +369,7 @@ impl Viewer {
         Ok(())
     }
 
+    #[cfg(feature = "glb-parse")]
     #[wasm_bindgen(js_name = loadRig)]
     pub fn load_rig(&mut self, bytes: &[u8]) -> Result<String, JsValue> {
         let mut world = World::default();
@@ -433,6 +476,39 @@ impl Viewer {
             .map_err(error)
     }
 
+    /// Unambiguously set facial/blendshape morph weights for every morphed geometry (and sidecar
+    /// outfits) belonging to `actor_id`.
+    ///
+    /// # Errors
+    /// Rejects unknown actors or non-finite morph weights.
+    #[wasm_bindgen(js_name = setActorMorphWeights)]
+    pub fn set_actor_morph_weights(
+        &mut self,
+        actor_id: u32,
+        weights: &js_sys::Float32Array,
+    ) -> Result<(), JsValue> {
+        let data = copy_f32(&mut self.scratch_f32, weights);
+        self.gpu
+            .set_actor_morph_weights(actor_id as usize, data)
+            .map_err(error)
+    }
+
+    /// Unambiguously set GPU morph weights directly on geometry `geom_id`.
+    ///
+    /// # Errors
+    /// Rejects unknown geometries or geometries without GPU morph targets.
+    #[wasm_bindgen(js_name = setGeometryMorphWeights)]
+    pub fn set_geometry_morph_weights(
+        &mut self,
+        geom_id: u32,
+        weights: &js_sys::Float32Array,
+    ) -> Result<(), JsValue> {
+        let data = copy_f32(&mut self.scratch_f32, weights);
+        self.gpu
+            .set_geometry_morph_weights(geom_id as usize, data)
+            .map_err(error)
+    }
+
     #[allow(clippy::needless_pass_by_value)]
     #[wasm_bindgen(js_name = setMorphTargets)]
     pub fn set_morph_targets(
@@ -444,7 +520,7 @@ impl Viewer {
     ) -> Result<(), JsValue> {
         let tc = target_count as usize;
         if tc == 0 || tc > MAX_MORPH_TARGETS {
-            return Err(error("morph target_count out of range"));
+            return Err(err_str("morph target_count out of range"));
         }
         let pos_vec = copy_vec3_js(pos_deltas)?;
         let norm_vec = match normal_deltas {
@@ -539,9 +615,9 @@ impl Viewer {
 
     #[wasm_bindgen(js_name = mutateScene)]
     pub fn mutate_scene(&mut self, ops_json: &str) -> Result<String, JsValue> {
-        let ops: Vec<SceneMutation> = serde_json::from_str(ops_json).map_err(error)?;
+        let ops = parse_scene_mutations(ops_json).map_err(error)?;
         let receipt = self.gpu.mutate_scene(ops).map_err(error)?;
-        serde_json::to_string(&receipt).map_err(error)
+        Ok(write_mutation_receipt(&receipt))
     }
 
     #[wasm_bindgen(js_name = attachSkinnedMesh)]
@@ -553,7 +629,7 @@ impl Viewer {
         joints: &js_sys::Uint16Array,
         weights: &js_sys::Float32Array,
     ) -> Result<String, JsValue> {
-        let spec: SidecarSkinSpec = serde_json::from_str(spec_json).map_err(error)?;
+        let spec = parse_sidecar_skin_spec(spec_json).map_err(error)?;
         let v = vertices.to_vec();
         let idx = indices.to_vec();
         let j = joints.to_vec();
@@ -562,7 +638,7 @@ impl Viewer {
             .gpu
             .attach_skinned_mesh(spec, &v, &idx, &j, &w)
             .map_err(error)?;
-        serde_json::to_string(&receipt).map_err(error)
+        Ok(write_sidecar_receipt(&receipt))
     }
 
     #[wasm_bindgen(js_name = setSkinMatrices)]
@@ -579,15 +655,217 @@ impl Viewer {
 
     #[wasm_bindgen(js_name = renderGraph)]
     pub fn render_graph(&mut self, cmd_json: &str) -> Result<String, JsValue> {
-        let cmd: RenderGraphCommand = serde_json::from_str(cmd_json).map_err(error)?;
+        self.sync_context_state()?;
+        let cmd = parse_render_graph_cmd(cmd_json).map_err(error)?;
         let receipt = self.gpu.execute_render_graph(cmd).map_err(error)?;
-        serde_json::to_string(&receipt).map_err(error)
+        Ok(write_render_graph_receipt(&receipt))
     }
 
+    /// Execute a saved render graph (`DefineGraph`) directly with zero JSON serialization.
+    ///
+    /// # Errors
+    /// Rejects undefined graph IDs, invalid view lengths, or GPU errors.
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name = runGraph)]
+    pub fn run_graph(
+        &mut self,
+        graph_id: u32,
+        seconds: f32,
+        view: Option<js_sys::Float32Array>,
+    ) -> Result<(), JsValue> {
+        self.sync_context_state()?;
+        let view_arr = match view {
+            Some(ref arr) if arr.length() > 0 => {
+                if arr.length() != 19 {
+                    return Err(err_str("expected 19 floats for runGraph view"));
+                }
+                let mut v = [0.0_f32; 19];
+                arr.copy_to(&mut v);
+                Some(v)
+            }
+            _ => None,
+        };
+        self.gpu
+            .run_saved_graph(graph_id as usize, seconds, view_arr)
+            .map_err(error)
+    }
+
+    /// Patch the 19-float camera view override on the `pass_index`-th `RenderPass` inside a saved
+    /// graph (e.g. oblique planar mirror reflection pass) with zero JSON serialization.
+    ///
+    /// # Errors
+    /// Rejects undefined graph IDs, out-of-range pass indices, or invalid view lengths.
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name = setGraphPassView)]
+    pub fn set_graph_pass_view(
+        &mut self,
+        graph_id: u32,
+        pass_index: u32,
+        view: Option<js_sys::Float32Array>,
+    ) -> Result<(), JsValue> {
+        let view_arr = match view {
+            Some(ref arr) if arr.length() > 0 => {
+                if arr.length() != 19 {
+                    return Err(err_str("expected 19 floats for setGraphPassView"));
+                }
+                let mut v = [0.0_f32; 19];
+                arr.copy_to(&mut v);
+                Some(v)
+            }
+            _ => None,
+        };
+        self.gpu
+            .set_graph_pass_view(graph_id as usize, pass_index as usize, view_arr)
+            .map_err(error)
+    }
+
+    /// Resize an existing user `RenderTarget` in place with zero JSON serialization.
+    ///
+    /// # Errors
+    /// Rejects unknown target IDs or out-of-range dimensions.
+    #[wasm_bindgen(js_name = resizeRenderTarget)]
+    pub fn resize_render_target(
+        &mut self,
+        target_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), JsValue> {
+        self.gpu
+            .resize_render_target(target_id as usize, width, height)
+            .map_err(error)
+    }
+
+    /// Set the active index draw range of `geom_id` directly with zero JSON serialization.
+    ///
+    /// # Errors
+    /// Rejects unknown geometry IDs or out-of-range index slices.
+    #[wasm_bindgen(js_name = setGeometryDrawRange)]
+    pub fn set_geometry_draw_range(
+        &mut self,
+        geom_id: u32,
+        start: u32,
+        count: u32,
+    ) -> Result<(), JsValue> {
+        self.gpu
+            .set_geometry_draw_range(geom_id as usize, start as usize, count as usize)
+            .map_err(error)
+    }
+
+    /// Toggle an instance's visibility directly with zero JSON serialization.
+    ///
+    /// # Errors
+    /// Rejects unknown instance indices.
+    #[wasm_bindgen(js_name = setInstanceVisible)]
+    pub fn set_instance_visible(&mut self, index: u32, visible: bool) -> Result<(), JsValue> {
+        self.gpu
+            .set_instance_visible(index as usize, visible)
+            .map_err(error)
+    }
+
+    /// Update active visible instance count `[start..start + active_count)` out of
+    /// `[start..start + capacity)` with zero JSON serialization (`InstancedMesh.count`).
+    ///
+    /// # Errors
+    /// Rejects ranges exceeding scene instance count.
+    #[wasm_bindgen(js_name = setInstanceRangeVisible)]
+    pub fn set_instance_range_visible(
+        &mut self,
+        start: u32,
+        active_count: u32,
+        capacity: u32,
+    ) -> Result<(), JsValue> {
+        self.gpu
+            .set_instance_range_visible(start as usize, active_count as usize, capacity as usize)
+            .map_err(error)
+    }
+
+    /// Write column-major bone world matrices (`16` floats/bone) for `node_indices` of `actor_id`
+    /// directly into `out_matrices` with zero JSON serialization.
+    ///
+    /// # Errors
+    /// Rejects unknown actors, invalid node indices, or undersized output buffers.
+    #[wasm_bindgen(js_name = queryBoneWorldsInto)]
+    pub fn query_bone_worlds_into(
+        &mut self,
+        actor_id: u32,
+        node_indices: &js_sys::Uint32Array,
+        out_matrices: &js_sys::Float32Array,
+    ) -> Result<u32, JsValue> {
+        let count = node_indices.length() as usize;
+        if (out_matrices.length() as usize) < count * 16 {
+            return Err(err_str("outMatrices Float32Array too small"));
+        }
+        self.scratch_u32.resize(count, 0);
+        node_indices.copy_to(&mut self.scratch_u32);
+        self.scratch_f32.resize(count * 16, 0.0);
+        let written = self
+            .gpu
+            .query_bone_worlds_into(actor_id as usize, &self.scratch_u32, &mut self.scratch_f32)
+            .map_err(error)?;
+        let out_slice = &self.scratch_f32[..written * 16];
+        out_matrices
+            .subarray(0, to_u32(out_slice.len())?)
+            .copy_from(out_slice);
+        to_u32(written)
+    }
+
+    /// Update a scalar float uniform on a registered raw shader with zero JSON serialization.
+    ///
+    /// # Errors
+    /// Rejects empty slots, invalid uniform names, or non-finite values.
+    #[wasm_bindgen(js_name = setRawShaderFloat)]
+    pub fn set_raw_shader_float(&mut self, slot: u32, name: &str, v: f32) -> Result<(), JsValue> {
+        self.gpu
+            .set_raw_shader_uniform(slot as usize, name, UniformValue::Float(v))
+            .map_err(error)
+    }
+
+    /// Update a `vec4` uniform on a registered raw shader with zero JSON serialization.
+    ///
+    /// # Errors
+    /// Rejects empty slots, invalid uniform names, or non-finite values.
+    #[wasm_bindgen(js_name = setRawShaderVec4)]
+    pub fn set_raw_shader_vec4(
+        &mut self,
+        slot: u32,
+        name: &str,
+        x: f32,
+        y: f32,
+        z: f32,
+        w: f32,
+    ) -> Result<(), JsValue> {
+        self.gpu
+            .set_raw_shader_uniform(slot as usize, name, UniformValue::Vec4([x, y, z, w]))
+            .map_err(error)
+    }
+
+    /// Update a `mat4` uniform (`16` floats) on a registered raw shader with zero JSON serialization.
+    ///
+    /// # Errors
+    /// Rejects empty slots, invalid uniform names, or non-finite values.
+    #[wasm_bindgen(js_name = setRawShaderMat4)]
+    pub fn set_raw_shader_mat4(
+        &mut self,
+        slot: u32,
+        name: &str,
+        mat: &js_sys::Float32Array,
+    ) -> Result<(), JsValue> {
+        if mat.length() != 16 {
+            return Err(err_str("expected 16 floats for mat4 uniform"));
+        }
+        let mut arr = [0.0_f32; 16];
+        mat.copy_to(&mut arr);
+        let cols = glam::Mat4::from_cols_array(&arr).to_cols_array_2d();
+        self.gpu
+            .set_raw_shader_uniform(slot as usize, name, UniformValue::Mat4(cols))
+            .map_err(error)
+    }
+
+    #[cfg(any(feature = "glb-parse", feature = "ktx2-transcode"))]
     #[wasm_bindgen(js_name = uploadKtx2)]
     pub fn upload_ktx2(&mut self, bytes: &[u8]) -> Result<u32, JsValue> {
         let id = self.gpu.upload_ktx2(bytes).map_err(error)?;
-        u32::try_from(id).map_err(error)
+        to_u32(id)
     }
 
     #[wasm_bindgen(js_name = stepSpringBones)]
@@ -606,13 +884,13 @@ impl Viewer {
     #[wasm_bindgen(js_name = setMaterial)]
     pub fn set_material(&mut self, index: usize, json: &str) -> Result<(), JsValue> {
         let mut material = Material::default();
-        patch_material_json(&mut material, json)?;
+        patch_material_json(&mut material, json).map_err(error)?;
         self.gpu.set_material(index, material).map_err(error)
     }
 
     #[wasm_bindgen(js_name = setEnvironment)]
     pub fn set_environment(&mut self, json: &str) -> Result<(), JsValue> {
-        let env: EnvironmentConfig = serde_json::from_str(json).map_err(error)?;
+        let env = parse_environment(json).map_err(error)?;
         self.gpu.set_environment(env).map_err(error)
     }
 
@@ -625,9 +903,9 @@ impl Viewer {
     pub fn set_raw_shader(&mut self, slot: u32, desc_json: &str) -> Result<(), JsValue> {
         let idx = slot as usize;
         if idx >= MAX_RAW_SHADERS {
-            return Err(error("raw shader slot out of range"));
+            return Err(err_str("raw shader slot out of range"));
         }
-        let desc: RawShaderDesc = serde_json::from_str(desc_json).map_err(error)?;
+        let desc = parse_raw_shader_desc(desc_json).map_err(error)?;
         self.gpu.set_raw_shader(idx, desc).map_err(error)
     }
 
@@ -639,10 +917,9 @@ impl Viewer {
     ) -> Result<(), JsValue> {
         let idx = slot as usize;
         if idx >= MAX_RAW_SHADERS {
-            return Err(error("raw shader slot out of range"));
+            return Err(err_str("raw shader slot out of range"));
         }
-        let uniforms: std::collections::BTreeMap<String, UniformValue> =
-            serde_json::from_str(uniforms_json).map_err(error)?;
+        let uniforms = parse_uniforms_map(uniforms_json).map_err(error)?;
         self.gpu
             .set_raw_shader_uniforms(idx, uniforms)
             .map_err(error)
@@ -679,7 +956,7 @@ impl Viewer {
             "rgba8" | "rgba8_unorm" | "rgba8unorm" => Texture3DFormat::Rgba8Unorm,
             "rgba16f" | "rgba16_float" | "rgba16float" => Texture3DFormat::Rgba16Float,
             "rg32f" | "rg32_float" | "rg32float" => Texture3DFormat::Rg32Float,
-            other => return Err(error(format!("unsupported 3D texture format '{other}'"))),
+            _ => return Err(err_str("unsupported 3D texture format")),
         };
         let tex = Texture3D {
             width,
@@ -689,7 +966,7 @@ impl Viewer {
             data: data.to_vec(),
         };
         let idx = self.gpu.push_texture_3d(tex).map_err(error)?;
-        u32::try_from(idx).map_err(error)
+        to_u32(idx)
     }
 
     #[wasm_bindgen(js_name = setGeometryCustomAttr)]
@@ -700,20 +977,463 @@ impl Viewer {
         name: &str,
         data: &js_sys::Float32Array,
     ) -> Result<(), JsValue> {
+        self.set_geometry_custom_attr_ex(geom_idx, slot, name, data, 0)
+    }
+
+    /// Upload a per-vertex (`divisor == 0`) or per-instance (`divisor >= 1`) `vec4` custom vertex
+    /// attribute directly with zero JSON serialization.
+    ///
+    /// # Errors
+    /// Rejects out-of-range slots, invalid attribute names, or malformed float arrays.
+    #[wasm_bindgen(js_name = setGeometryCustomAttrEx)]
+    pub fn set_geometry_custom_attr_ex(
+        &mut self,
+        geom_idx: u32,
+        slot: u32,
+        name: &str,
+        data: &js_sys::Float32Array,
+        divisor: u32,
+    ) -> Result<(), JsValue> {
         let s = slot as usize;
         if s >= MAX_CUSTOM_VERTEX_ATTRS {
-            return Err(error("custom vertex attribute slot out of range"));
+            return Err(err_str("custom vertex attribute slot out of range"));
         }
-        let attr =
+        let mut attr =
             CustomVertexAttr::from_name_and_data(name, copy_vec4_js(data)?).map_err(error)?;
+        if divisor != 0 {
+            attr.divisor = divisor;
+        }
         self.gpu
             .set_geometry_custom_attr(geom_idx as usize, s, attr)
             .map_err(error)
     }
 
+    /// Stage a full per-bone TRS pose (rotations `4*N`, optional translations `3*N`, optional
+    /// scales `3*N`) for `actor_id` with zero JSON serialization.
+    ///
+    /// # Errors
+    /// Rejects unknown actors or malformed/non-finite TRS buffers.
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name = poseActorTrs)]
+    pub fn pose_actor_trs(
+        &mut self,
+        actor_id: u32,
+        rotations: &js_sys::Float32Array,
+        translations: Option<js_sys::Float32Array>,
+        scales: Option<js_sys::Float32Array>,
+    ) -> Result<(), JsValue> {
+        let rots = rotations.to_vec();
+        let trans = translations.filter(|a| a.length() > 0).map(|a| a.to_vec());
+        let sc = scales.filter(|a| a.length() > 0).map(|a| a.to_vec());
+        self.gpu
+            .pose_actor_trs(actor_id as usize, &rots, trans.as_deref(), sc.as_deref())
+            .map_err(error)?;
+        self.transforms_cached = false;
+        Ok(())
+    }
+
+    /// Set local translation, rotation, and/or scale on a single bone `node_idx` of `actor_id`.
+    ///
+    /// # Errors
+    /// Rejects unknown actors, invalid node indices, or malformed array lengths.
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name = setActorBoneTrs)]
+    pub fn set_actor_bone_trs(
+        &mut self,
+        actor_id: u32,
+        node_idx: u32,
+        translation: Option<js_sys::Float32Array>,
+        rotation: Option<js_sys::Float32Array>,
+        scale: Option<js_sys::Float32Array>,
+    ) -> Result<(), JsValue> {
+        let t = match translation {
+            Some(ref a) if a.length() > 0 => {
+                if a.length() != 3 {
+                    return Err(err_str("expected 3 floats for bone translation"));
+                }
+                let mut v = [0.0_f32; 3];
+                a.copy_to(&mut v);
+                Some(v)
+            }
+            _ => None,
+        };
+        let r = match rotation {
+            Some(ref a) if a.length() > 0 => {
+                if a.length() != 4 {
+                    return Err(err_str("expected 4 floats for bone rotation"));
+                }
+                let mut v = [0.0_f32; 4];
+                a.copy_to(&mut v);
+                Some(v)
+            }
+            _ => None,
+        };
+        let s = match scale {
+            Some(ref a) if a.length() > 0 => {
+                if a.length() != 3 {
+                    return Err(err_str("expected 3 floats for bone scale"));
+                }
+                let mut v = [0.0_f32; 3];
+                a.copy_to(&mut v);
+                Some(v)
+            }
+            _ => None,
+        };
+        self.gpu
+            .set_actor_bone_trs(actor_id as usize, node_idx as usize, t, r, s)
+            .map_err(error)?;
+        self.transforms_cached = false;
+        Ok(())
+    }
+
+    /// Apply VRM 1.0 normalized humanoid rotations (`bone_names_json` array of humanoid bone names,
+    /// `quats` flat `4*N` XYZW quaternions, optional `hips_delta` `[dx, dy, dz]`, and
+    /// `source_hips_height` in meters).
+    ///
+    /// # Errors
+    /// Rejects unknown actors, malformed JSON/arrays, or non-finite inputs.
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name = applyActorNormalizedPose)]
+    pub fn apply_actor_normalized_pose(
+        &mut self,
+        actor_id: u32,
+        bone_names_json: &str,
+        quats: &js_sys::Float32Array,
+        hips_delta: Option<js_sys::Float32Array>,
+        source_hips_height: f32,
+    ) -> Result<(), JsValue> {
+        let names = parse_json(bone_names_json)
+            .and_then(|v| v.req_vec_string("bone_names"))
+            .map_err(error)?;
+        let q_raw = copy_vec4_js(quats)?;
+        if q_raw.len() != names.len() {
+            return Err(err_str(
+                "bone names count does not match quaternions length",
+            ));
+        }
+        let q_vec: Vec<glam::Quat> = q_raw
+            .into_iter()
+            .map(|q| glam::Quat::from_xyzw(q[0], q[1], q[2], q[3]))
+            .collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let h_delta = match hips_delta {
+            Some(ref a) if a.length() > 0 => {
+                if a.length() != 3 {
+                    return Err(err_str("expected 3 floats for hips_delta"));
+                }
+                let mut v = [0.0_f32; 3];
+                a.copy_to(&mut v);
+                Some(glam::Vec3::from_array(v))
+            }
+            _ => None,
+        };
+        self.gpu
+            .apply_actor_normalized_pose(
+                actor_id as usize,
+                &name_refs,
+                &q_vec,
+                h_delta,
+                source_hips_height,
+            )
+            .map_err(error)?;
+        self.transforms_cached = false;
+        Ok(())
+    }
+
+    /// Parse a `VRMC_vrm_animation` (`.vrma`) clip and return its clip handle ID.
+    ///
+    /// # Errors
+    /// Rejects malformed `.vrma` files or invalid clip indices.
+    #[cfg(feature = "glb-parse")]
+    #[wasm_bindgen(js_name = loadVrma)]
+    pub fn load_vrma(
+        &mut self,
+        bytes: &[u8],
+        clip_index: u32,
+        looping: bool,
+    ) -> Result<u32, JsValue> {
+        let clip = VrmaClip::from_glb(bytes, clip_index as usize, looping).map_err(error)?;
+        let id = self.vrma_clips.len();
+        self.vrma_clips.push(clip);
+        u32::try_from(id).map_err(|_| err_str("clip id overflow"))
+    }
+
+    /// Register a Worker-parsed `KVRM` animation clip (`web/pkg-assets` `parseVrmaToPacked`)
+    /// and return its clip handle ID.
+    ///
+    /// # Errors
+    /// Rejects malformed `KVRM` buffers.
+    #[wasm_bindgen(js_name = loadPackedVrma)]
+    pub fn load_packed_vrma(&mut self, packed_bytes: &[u8]) -> Result<u32, JsValue> {
+        let clip = crate::bin_codec::decode_packed_vrma(packed_bytes).map_err(error)?;
+        let id = self.vrma_clips.len();
+        self.vrma_clips.push(clip);
+        u32::try_from(id).map_err(|_| err_str("clip id overflow"))
+    }
+
+    /// Sample and retarget a loaded `.vrma` clip (`vrma_id`) at `seconds` onto `actor_id`.
+    ///
+    /// # Errors
+    /// Rejects unknown actors or unknown `vrma_id` handles.
+    #[wasm_bindgen(js_name = applyVrma)]
+    pub fn apply_vrma(&mut self, actor_id: u32, vrma_id: u32, seconds: f32) -> Result<(), JsValue> {
+        let clip = self
+            .vrma_clips
+            .get(vrma_id as usize)
+            .ok_or_else(|| err_str("unknown VRMA clip id"))?;
+        self.gpu
+            .apply_actor_vrma(actor_id as usize, clip, seconds)
+            .map_err(error)?;
+        self.transforms_cached = false;
+        Ok(())
+    }
+
+    /// Reset `SpringBone` Verlet tails on `actor_id` to rest pose (eliminates teleport spikes).
+    ///
+    /// # Errors
+    /// Rejects unknown actors or actors without a rig.
+    #[wasm_bindgen(js_name = resetActorSpringBones)]
+    pub fn reset_actor_spring_bones(&mut self, actor_id: u32) -> Result<(), JsValue> {
+        self.gpu
+            .reset_actor_spring_bones(actor_id as usize)
+            .map_err(error)
+    }
+
+    /// Inject or replace runtime `SpringBone` colliders on `actor_id`:
+    /// - `spheres`: flat `5` floats/collider `[node, ox, oy, oz, radius]`
+    /// - `capsules`: flat `8` floats/collider `[node, ox, oy, oz, tx, ty, tz, radius]`
+    ///
+    /// # Errors
+    /// Rejects unknown actors or malformed collider arrays.
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name = setActorSpringColliders)]
+    pub fn set_actor_spring_colliders(
+        &mut self,
+        actor_id: u32,
+        spheres: Option<js_sys::Float32Array>,
+        capsules: Option<js_sys::Float32Array>,
+        replace: bool,
+    ) -> Result<(), JsValue> {
+        let mut colliders = Vec::new();
+        if let Some(arr) = spheres {
+            let flat = arr.to_vec();
+            if !flat.len().is_multiple_of(5) {
+                return Err(err_str("expected 5 floats per sphere collider"));
+            }
+            for c in flat.chunks_exact(5) {
+                if !c.iter().all(|x| x.is_finite()) || c[0] < 0.0 || c[4] < 0.0 {
+                    return Err(err_str("invalid sphere collider values"));
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let node = c[0] as usize;
+                colliders.push(SpringCollider {
+                    node,
+                    shape: SpringColliderShape::Sphere {
+                        offset: [c[1], c[2], c[3]],
+                        radius: c[4],
+                    },
+                });
+            }
+        }
+        if let Some(arr) = capsules {
+            let flat = arr.to_vec();
+            if !flat.len().is_multiple_of(8) {
+                return Err(err_str("expected 8 floats per capsule collider"));
+            }
+            for c in flat.chunks_exact(8) {
+                if !c.iter().all(|x| x.is_finite()) || c[0] < 0.0 || c[7] < 0.0 {
+                    return Err(err_str("invalid capsule collider values"));
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let node = c[0] as usize;
+                colliders.push(SpringCollider {
+                    node,
+                    shape: SpringColliderShape::Capsule {
+                        offset: [c[1], c[2], c[3]],
+                        tail: [c[4], c[5], c[6]],
+                        radius: c[7],
+                    },
+                });
+            }
+        }
+        self.gpu
+            .set_actor_spring_colliders(actor_id as usize, colliders, replace)
+            .map_err(error)
+    }
+
+    /// Override `SpringBone` external gravity/wind vector and power on `actor_id`.
+    ///
+    /// # Errors
+    /// Rejects unknown actors or non-finite gravity vectors.
+    #[wasm_bindgen(js_name = setActorSpringGravity)]
+    pub fn set_actor_spring_gravity(
+        &mut self,
+        actor_id: u32,
+        gx: f32,
+        gy: f32,
+        gz: f32,
+        power: f32,
+    ) -> Result<(), JsValue> {
+        self.gpu
+            .set_actor_spring_gravity(actor_id as usize, [gx, gy, gz], power)
+            .map_err(error)
+    }
+
+    /// Set a VRM expression preset or custom weight on `actor_id` (`0.0..=1.0`).
+    ///
+    /// # Errors
+    /// Rejects unknown actors.
+    #[wasm_bindgen(js_name = setActorExpression)]
+    pub fn set_actor_expression(
+        &mut self,
+        actor_id: u32,
+        name: &str,
+        weight: f32,
+    ) -> Result<(), JsValue> {
+        self.gpu
+            .set_actor_expression(actor_id as usize, name, weight)
+            .map_err(error)
+    }
+
+    /// Evaluate all active VRM expressions on `actor_id` (enforcing `isBinary`, `overrideBlink`,
+    /// `overrideLookAt`, `overrideMouth`, morph binds across split/sidecar meshes, and material
+    /// color binds).
+    ///
+    /// # Errors
+    /// Rejects unknown actors or GPU upload errors.
+    #[wasm_bindgen(js_name = applyActorExpressions)]
+    pub fn apply_actor_expressions(&mut self, actor_id: u32) -> Result<(), JsValue> {
+        self.gpu
+            .apply_actor_expressions(actor_id as usize)
+            .map_err(error)
+    }
+
+    /// Drive VRM `LookAt` toward world point `(x, y, z)` on `actor_id` (both `bone` and
+    /// `expression` modes).
+    ///
+    /// # Errors
+    /// Rejects unknown actors or non-finite coordinates.
+    #[wasm_bindgen(js_name = setActorLookAt)]
+    pub fn set_actor_look_at(
+        &mut self,
+        actor_id: u32,
+        x: f32,
+        y: f32,
+        z: f32,
+    ) -> Result<(), JsValue> {
+        self.gpu
+            .set_actor_look_at(actor_id as usize, glam::Vec3::new(x, y, z))
+            .map_err(error)
+    }
+
+    /// Drive VRM `LookAt` directly by yaw/pitch angles in degrees on `actor_id`.
+    ///
+    /// # Errors
+    /// Rejects unknown actors or non-finite angles.
+    #[wasm_bindgen(js_name = setActorLookAtAngles)]
+    pub fn set_actor_look_at_angles(
+        &mut self,
+        actor_id: u32,
+        yaw_deg: f32,
+        pitch_deg: f32,
+    ) -> Result<(), JsValue> {
+        self.gpu
+            .set_actor_look_at_angles(actor_id as usize, yaw_deg, pitch_deg)
+            .map_err(error)
+    }
+
+    /// Toggle VRM first-person head hiding (`enabled == true` hides `ThirdPersonOnly` and
+    /// `VrmFirstPersonMode::Auto` split head sub-meshes while keeping body/bust visible).
+    ///
+    /// # Errors
+    /// Rejects unknown actors.
+    #[wasm_bindgen(js_name = setActorFirstPerson)]
+    pub fn set_actor_first_person(&mut self, actor_id: u32, enabled: bool) -> Result<u32, JsValue> {
+        let count = self
+            .gpu
+            .set_actor_first_person(actor_id as usize, enabled)
+            .map_err(error)?;
+        to_u32(count)
+    }
+
+    /// Load a rigged `.outfit.glb` and directly re-skin every primitive onto `actor_id`'s live
+    /// skeleton (matching bones by exact/case-insensitive name or VRM humanoid mapping) and forward
+    /// morph targets, returning the created instance IDs.
+    ///
+    /// # Errors
+    /// Rejects unknown actors, invalid GLB bytes, or GPU allocation failures.
+    #[cfg(feature = "glb-parse")]
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name = attachOutfitGlb)]
+    pub fn attach_outfit_glb(
+        &mut self,
+        actor_id: u32,
+        bytes: &[u8],
+        pretranscoded: Option<js_sys::Array>,
+        bitmaps: Option<js_sys::Array>,
+    ) -> Result<js_sys::Uint32Array, JsValue> {
+        let mut pre_vec: Vec<Option<Vec<u8>>> = Vec::new();
+        if let Some(arr) = pretranscoded {
+            let len = arr.length();
+            pre_vec.reserve(len as usize);
+            for i in 0..len {
+                let entry = arr.get(i);
+                if entry.is_null() || entry.is_undefined() {
+                    pre_vec.push(None);
+                } else {
+                    let u8a = entry.dyn_into::<js_sys::Uint8Array>().map_err(|_| {
+                        err_str("expected Uint8Array or null in pretranscoded array")
+                    })?;
+                    pre_vec.push(Some(u8a.to_vec()));
+                }
+            }
+        }
+        let bmp_vec = match bitmaps {
+            Some(ref arr) => decode_bitmaps_array(arr)?,
+            None => Vec::new(),
+        };
+        let ids = self
+            .gpu
+            .attach_outfit_glb(actor_id as usize, bytes, &pre_vec, &bmp_vec)
+            .map_err(error)?;
+        let out: Vec<u32> = ids
+            .into_iter()
+            .map(|i| u32::try_from(i).map_err(|_| err_str("instance id overflow")))
+            .collect::<Result<_, _>>()?;
+        Ok(js_sys::Uint32Array::from(out.as_slice()))
+    }
+
+    /// Attach a Worker-parsed `KMDL` outfit (`web/pkg-assets` `parseGlbToPacked`) directly onto
+    /// `actor_id`'s live skeleton, forwarding morph targets and uploading optional `ImageBitmap`s.
+    ///
+    /// # Errors
+    /// Rejects unknown actors, malformed `KMDL` buffers, or GPU allocation failures.
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name = attachPackedOutfit)]
+    pub fn attach_packed_outfit(
+        &mut self,
+        actor_id: u32,
+        packed_bytes: &[u8],
+        bitmaps: Option<js_sys::Array>,
+    ) -> Result<js_sys::Uint32Array, JsValue> {
+        let bmp_vec = match bitmaps {
+            Some(ref arr) => decode_bitmaps_array(arr)?,
+            None => Vec::new(),
+        };
+        let ids = self
+            .gpu
+            .attach_packed_outfit(actor_id as usize, packed_bytes, &bmp_vec)
+            .map_err(error)?;
+        let out: Vec<u32> = ids
+            .into_iter()
+            .map(|i| u32::try_from(i).map_err(|_| err_str("instance id overflow")))
+            .collect::<Result<_, _>>()?;
+        Ok(js_sys::Uint32Array::from(out.as_slice()))
+    }
+
     #[wasm_bindgen(js_name = setInstanceState)]
     pub fn set_instance_state(&mut self, index: u32, state_json: &str) -> Result<(), JsValue> {
-        let state: InstanceState = serde_json::from_str(state_json).map_err(error)?;
+        let state = parse_instance_state(state_json).map_err(error)?;
         self.gpu
             .set_instance_state(index as usize, state)
             .map_err(error)
@@ -728,8 +1448,8 @@ impl Viewer {
             .materials
             .get(idx)
             .cloned()
-            .ok_or_else(|| error("material index out of range"))?;
-        patch_material_json(&mut updated, patch_json)?;
+            .ok_or_else(|| err_str("material index out of range"))?;
+        patch_material_json(&mut updated, patch_json).map_err(error)?;
         self.gpu.update_material_state(idx, updated).map_err(error)
     }
 
@@ -749,30 +1469,32 @@ impl Viewer {
 
     #[wasm_bindgen(js_name = setShadowConfig)]
     pub fn set_shadow_config(&mut self, config_json: &str) -> Result<(), JsValue> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct ShadowCfg {
-            auto_update: Option<bool>,
-            needs_update: Option<bool>,
-            bounds: Option<[f32; 6]>,
-            clear_bounds: Option<bool>,
-            cascades: Option<u8>,
-        }
-        let cfg: ShadowCfg = serde_json::from_str(config_json).map_err(error)?;
+        let v = parse_json(config_json).map_err(error)?;
+        v.reject_unknown(
+            &[
+                "auto_update",
+                "needs_update",
+                "bounds",
+                "clear_bounds",
+                "cascades",
+            ],
+            "ShadowConfig",
+        )
+        .map_err(error)?;
         let mut env = self.gpu.scene().environment.clone();
-        if let Some(a) = cfg.auto_update {
-            env.shadow_auto_update = a;
+        if let Some(x) = v.get("auto_update").filter(|x| !x.is_null()) {
+            env.shadow_auto_update = x.req_bool("auto_update").map_err(error)?;
         }
-        if let Some(n) = cfg.needs_update {
-            env.shadow_needs_update = n;
+        if let Some(x) = v.get("needs_update").filter(|x| !x.is_null()) {
+            env.shadow_needs_update = x.req_bool("needs_update").map_err(error)?;
         }
-        if cfg.clear_bounds == Some(true) {
+        if v.get("clear_bounds").and_then(JsonVal::as_bool) == Some(true) {
             env.shadow_bounds = None;
-        } else if let Some(b) = cfg.bounds {
-            env.shadow_bounds = Some(b);
+        } else if let Some(x) = v.get("bounds").filter(|x| !x.is_null()) {
+            env.shadow_bounds = Some(x.req_f32_arr("bounds").map_err(error)?);
         }
-        if let Some(c) = cfg.cascades {
-            env.shadow_cascades = c;
+        if let Some(x) = v.get("cascades").filter(|x| !x.is_null()) {
+            env.shadow_cascades = x.req_u8("cascades").map_err(error)?;
         }
         self.gpu.set_environment(env).map_err(error)
     }
@@ -787,8 +1509,14 @@ impl Viewer {
         sampler_json: Option<String>,
     ) -> Result<u32, JsValue> {
         let sampler = match sampler_json.as_deref() {
-            Some(s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(error)?,
-            _ => TextureSampler::default(),
+            Some(s) if !s.trim().is_empty() => {
+                let mut parsed = parse_texture_sampler(s).map_err(error)?;
+                if !s.contains("\"mipmaps\"") && !parsed.is_hdr_rgbm {
+                    parsed.mipmaps = true;
+                }
+                parsed
+            }
+            _ => TextureSampler::linear_mipmapped(),
         };
         let idx = self
             .gpu
@@ -801,7 +1529,7 @@ impl Viewer {
                 sampler,
             )
             .map_err(error)?;
-        u32::try_from(idx).map_err(error)
+        to_u32(idx)
     }
 
     #[wasm_bindgen(js_name = updateTexture)]
@@ -830,12 +1558,13 @@ impl Viewer {
         light: u32,
         wireframe: bool,
     ) -> Result<(), JsValue> {
+        self.sync_context_state()?;
         if ![yaw, pitch, distance, seconds]
             .into_iter()
             .all(f32::is_finite)
             || light > 3
         {
-            return Err(error("invalid camera or time"));
+            return Err(err_str("invalid camera or time"));
         }
         self.gpu
             .render_from(
@@ -860,8 +1589,11 @@ impl Viewer {
         light: u32,
         wireframe: bool,
     ) -> Result<(), JsValue> {
+        self.sync_context_state()?;
         if view.length() != 19 || !seconds.is_finite() || light > 3 {
-            return Err(error("expected 19 view floats, finite time and light 0..3"));
+            return Err(err_str(
+                "expected 19 view floats, finite time and light 0..3",
+            ));
         }
         let mut arr = [0.0_f32; 19];
         view.copy_to(&mut arr);
@@ -894,17 +1626,16 @@ impl Viewer {
     #[must_use]
     pub fn stats(&self) -> String {
         let scene = self.gpu.scene();
-        let st = CoreStats {
-            backend: "WebGL 2 (core)",
-            palette_bytes: self.gpu.palette_bytes(),
-            instances: scene.instances.len(),
-            geometries: scene.geometries.len(),
-            triangles: self.gpu.triangles(),
-            materials: scene.materials.len(),
-            draws: self.gpu.draws(),
-            warnings: &scene.warnings,
-        };
-        serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string())
+        write_core_stats(
+            "WebGL 2 (core)",
+            self.gpu.palette_bytes(),
+            scene.instances.len(),
+            scene.geometries.len(),
+            self.gpu.triangles(),
+            scene.materials.len(),
+            self.gpu.draws(),
+            &scene.warnings,
+        )
     }
 
     /// Append a typed 2D `DataTexture` (`"rgba8"`, `"rgba32f"`, `"rgba16f"`, `"r8"`, `"rg8"`)
@@ -926,9 +1657,19 @@ impl Viewer {
         let fmt = TextureFormat2D::parse_wire(format).map_err(error)?;
         let sampler = match sampler_json {
             Some(ref json) if !json.trim().is_empty() => {
-                serde_json::from_str::<TextureSampler>(json).map_err(error)?
+                let mut parsed = parse_texture_sampler(json).map_err(error)?;
+                if !json.contains("\"mipmaps\"")
+                    && !parsed.is_hdr_rgbm
+                    && fmt != TextureFormat2D::Rgba32f
+                {
+                    parsed.mipmaps = true;
+                }
+                parsed
             }
-            _ => TextureSampler::default(),
+            _ => TextureSampler {
+                mipmaps: fmt != TextureFormat2D::Rgba32f,
+                ..TextureSampler::default()
+            },
         };
         self.gpu
             .add_typed_texture(width, height, fmt, data.to_vec(), sampler)
@@ -1043,13 +1784,12 @@ impl Viewer {
 
 /// Stateless, Web-Worker-safe KTX2 + Basis Universal (`Zstd UASTC` / `BasisLZ ETC1S`) transcoder.
 ///
-/// Call inside a Web Worker (no WebGL context required) with `target_format` from
-/// `viewer.supportedKtx2Target()` (or `"auto"`, `"bc7"`, `"etc2"`, `"s3tc"`, `"rgba8"`), then
-/// transfer the returned `Uint8Array.buffer` to the main thread and pass to
-/// `viewer.uploadPretranscodedKtx2(packed)`.
+/// Only compiled when `ktx2-transcode` is enabled; slim `pkg-core` splits Basis/Zstd transcoding
+/// into the lazy worker-only `pkg-ktx2/komyo_ktx2_bg.wasm` bundle.
 ///
 /// # Errors
 /// Rejects malformed KTX2 containers or unsupported target format strings.
+#[cfg(feature = "ktx2-transcode")]
 #[wasm_bindgen(js_name = transcodeKtx2)]
 pub fn transcode_ktx2(bytes: &[u8], target_format: &str) -> Result<js_sys::Uint8Array, JsValue> {
     let packed = crate::transcode_ktx2_packed(bytes, target_format).map_err(error)?;
@@ -1058,15 +1798,23 @@ pub fn transcode_ktx2(bytes: &[u8], target_format: &str) -> Result<js_sys::Uint8
 
 /// Extract `[byteOffset, byteLength]` slices (JSON array indexed by glTF image index, with `null`
 /// for unused or non-KTX2 images) for all material-referenced KTX2 textures inside a GLB so a Web
-/// Worker pool can transcode them in parallel via `transcodeKtx2` before calling
-/// `world.addGlbWithPretranscoded`.
+/// Worker pool running `pkg-ktx2` can transcode them in parallel before calling
+/// `world.addGlbWithPretranscoded` or `world.addGlbWithMedia`.
 ///
 /// # Errors
 /// Rejects malformed GLB headers or invalid glTF JSON.
+#[cfg(feature = "glb-parse")]
 #[wasm_bindgen(js_name = extractGlbKtx2)]
 pub fn extract_glb_ktx2(bytes: &[u8]) -> Result<String, JsValue> {
     let slices = crate::extract_glb_ktx2_slices(bytes).map_err(error)?;
-    serde_json::to_string(&slices).map_err(error)
+    Ok(write_ktx2_slices(&slices))
+}
+
+#[cfg(feature = "glb-parse")]
+#[wasm_bindgen(js_name = extractGlbImages)]
+pub fn extract_glb_images(bytes: &[u8]) -> Result<String, JsValue> {
+    let slices = crate::extract_glb_image_slices(bytes).map_err(error)?;
+    Ok(write_image_slices(&slices))
 }
 
 #[wasm_bindgen]
@@ -1077,10 +1825,36 @@ impl World {
         Self::default()
     }
 
-    /// Append a GLB asset into this world and return its actor ID.
+    /// Mount a Worker-parsed `KMDL` model (`web/pkg-assets` `parseGlbToPacked`) plus optional
+    /// browser-decoded `ImageBitmap` textures at `root`, returning its actor ID.
     ///
     /// # Errors
-    /// Rejects invalid GLB data or singular root matrices.
+    /// Rejects malformed `KMDL` buffers, singular root matrices, or bitmap array errors.
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name = addPacked)]
+    pub fn add_packed_model(
+        &mut self,
+        packed_bytes: &[u8],
+        root: &js_sys::Float32Array,
+        bitmaps: Option<js_sys::Array>,
+        ktx2_buffers: Option<js_sys::Array>,
+    ) -> Result<u32, JsValue> {
+        let mat = matrix_js(root)?;
+        let decoded = match bitmaps {
+            Some(ref arr) => decode_bitmaps_array(arr)?,
+            None => Vec::new(),
+        };
+        let ktx2 = match ktx2_buffers {
+            Some(ref arr) => decode_ktx2_array(arr)?,
+            None => Vec::new(),
+        };
+        let id = self
+            .add_packed_with_ktx2(packed_bytes, mat, decoded, ktx2)
+            .map_err(error)?;
+        u32::try_from(id).map_err(|_| err_str("actor id overflow"))
+    }
+
+    #[cfg(feature = "glb-parse")]
     #[wasm_bindgen(js_name = addGlb)]
     pub fn add_model(
         &mut self,
@@ -1091,12 +1865,7 @@ impl World {
         self.add_glb(bytes, matrix(root)?, animated).map_err(error)
     }
 
-    /// Append a GLB asset using Worker-pretranscoded `KTXP` buffers (JS `Array` of `Uint8Array` or
-    /// `null` indexed by glTF image slot from `extractGlbKtx2` + `transcodeKtx2`), eliminating
-    /// synchronous main-thread Basis/Zstd transcoding during boot and live outfit swaps.
-    ///
-    /// # Errors
-    /// Rejects invalid GLB data, malformed `KTXP` entries, or singular root matrices.
+    #[cfg(feature = "glb-parse")]
     #[wasm_bindgen(js_name = addGlbWithPretranscoded)]
     pub fn add_model_pretranscoded(
         &mut self,
@@ -1115,7 +1884,7 @@ impl World {
             }
             let arr = entry
                 .dyn_into::<js_sys::Uint8Array>()
-                .map_err(|_| error("expected Uint8Array or null in pretranscoded KTX2 array"))?;
+                .map_err(|_| err_str("expected Uint8Array or null in pretranscoded KTX2 array"))?;
             let ct = crate::unpack_pretranscoded_ktx2(&arr.to_vec()).map_err(error)?;
             unpacked.push(Some(ct));
         }
@@ -1123,21 +1892,13 @@ impl World {
             .map_err(error)
     }
 
-    /// Clone an existing actor at `root` without re-parsing GLB bytes or re-decoding textures.
-    /// Shares GPU vertex/index/morph/texture buffers with `template_id` while giving rigged and
-    /// morphed clones independent skeletons, `SpringBone` physics, bone sockets, and morph weights.
-    ///
-    /// # Errors
-    /// Rejects unknown `template_id` or singular `root` transforms.
+    #[allow(clippy::missing_errors_doc)]
     #[wasm_bindgen(js_name = cloneActor)]
     pub fn clone_model(&mut self, template_id: usize, root: &[f32]) -> Result<usize, JsValue> {
         self.clone_actor(template_id, matrix(root)?).map_err(error)
     }
 
-    /// Append a GLB asset with browser-decoded `ImageBitmap` textures.
-    ///
-    /// # Errors
-    /// Rejects invalid GLB data, root matrices, or bitmap arrays.
+    #[cfg(feature = "glb-parse")]
     #[wasm_bindgen(js_name = addGlbBitmaps)]
     pub fn add_glb_bitmaps(
         &mut self,
@@ -1151,7 +1912,46 @@ impl World {
         let id = self
             .add_glb_with_bitmaps(bytes, mat, rigged, decoded)
             .map_err(error)?;
-        u32::try_from(id).map_err(error)
+        u32::try_from(id).map_err(|_| err_str("actor id overflow"))
+    }
+
+    #[cfg(feature = "glb-parse")]
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name = addGlbWithMedia)]
+    pub fn add_glb_with_media_js(
+        &mut self,
+        bytes: &[u8],
+        root: &js_sys::Float32Array,
+        rigged: bool,
+        pretranscoded: Option<js_sys::Array>,
+        bitmaps: Option<js_sys::Array>,
+    ) -> Result<u32, JsValue> {
+        let mat = matrix_js(root)?;
+        let mut unpacked = Vec::new();
+        if let Some(arr) = pretranscoded {
+            let len = arr.length();
+            unpacked.reserve(len as usize);
+            for i in 0..len {
+                let entry = arr.get(i);
+                if entry.is_null() || entry.is_undefined() {
+                    unpacked.push(None);
+                } else {
+                    let u8a = entry.dyn_into::<js_sys::Uint8Array>().map_err(|_| {
+                        err_str("expected Uint8Array or null in pretranscoded array")
+                    })?;
+                    let ct = crate::unpack_pretranscoded_ktx2(&u8a.to_vec()).map_err(error)?;
+                    unpacked.push(Some(ct));
+                }
+            }
+        }
+        let decoded = match bitmaps {
+            Some(ref arr) => decode_bitmaps_array(arr)?,
+            None => Vec::new(),
+        };
+        let id = self
+            .add_glb_with_media(bytes, mat, rigged, unpacked, decoded)
+            .map_err(error)?;
+        u32::try_from(id).map_err(|_| err_str("actor id overflow"))
     }
 
     /// Read bone names, rest rotations, and VRM humanoid mapping for `id`.
@@ -1160,19 +1960,18 @@ impl World {
     /// Rejects unknown actors or actors without a skeleton rig.
     #[wasm_bindgen(js_name = rigInfo)]
     pub fn rig_info(&self, id: usize) -> Result<String, JsValue> {
-        let rig = self.rig(id).ok_or_else(|| error("actor has no rig"))?;
+        let rig = self.rig(id).ok_or_else(|| err_str("actor has no rig"))?;
         let names = rig.names();
         let rotations = rig.rotations();
         let bone_worlds = self.actor_bone_worlds(id);
-        let info = CoreRigInfo {
-            names: &names,
-            rotations: &rotations,
-            humanoid: rig.humanoid(),
-            expressions: rig.expressions(),
-            look_at: rig.look_at(),
-            morph_target_names: rig.morph_target_names(),
-            bone_worlds: &bone_worlds,
-        };
-        serde_json::to_string(&info).map_err(error)
+        Ok(write_core_rig_info(
+            &names,
+            &rotations,
+            rig.humanoid(),
+            rig.expressions(),
+            rig.look_at(),
+            rig.morph_target_names(),
+            &bone_worlds,
+        ))
     }
 }

@@ -12,22 +12,26 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = ["full"]
-full = ["webgpu", "extras", "cpu-images"]
+full = ["webgpu", "extras", "cpu-images", "ktx2-transcode", "serde-wire", "glb-parse"]
 webgpu = ["dep:wgpu"]
-extras = []
+extras = ["anyhow/std"]
 cpu-images = ["dep:image"]
 webgl = []
 webp = ["dep:image-webp"]
-core-webgl = ["webgl", "webp"]
+serde-wire = ["dep:serde", "dep:serde_json"]
+ktx2-transcode = []
+glb-parse = []
+assets-worker = ["glb-parse", "ktx2-transcode"]
+core-webgl = ["webgl"]
 
 [dependencies]
-anyhow = "1"
+anyhow = { version = "1", default-features = false }
 bytemuck = { version = "1", features = ["derive"] }
 glam = { version = "0.30", features = ["bytemuck"] }
 image = { version = "0.25", default-features = false, features = ["png","jpeg","webp"], optional = true }
 image-webp = { version = "0.2", optional = true }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 wgpu = { version = "=30.0.2", default-features = false, features = ["std", "wgsl", "vulkan", "gles", "metal", "dx12"], optional = true }
@@ -41,6 +45,8 @@ wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = [
+    "Event",
+    "EventTarget",
     "HtmlCanvasElement",
     "HtmlImageElement",
     "HtmlVideoElement",
@@ -49,6 +55,7 @@ web-sys = { version = "0.3", features = [
     "OffscreenCanvas",
     "WebGl2RenderingContext",
     "WebGlBuffer",
+    "WebGlContextEvent",
     "WebGlFramebuffer",
     "WebGlProgram",
     "WebGlRenderbuffer",

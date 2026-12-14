@@ -282,6 +282,9 @@ function textureEntry(width, height, tex) {
     if (wu !== 'repeat') entry.wrap_u = wu;
     if (wv !== 'repeat') entry.wrap_v = wv;
     if (f !== 'linear') entry.filter = f;
+    if (tex.generateMipmaps !== false && tex.minFilter !== 1003 && tex.minFilter !== 1006) {
+      entry.mipmaps = true;
+    }
   }
   return entry;
 }
@@ -1054,26 +1057,115 @@ function unitDir(from, to) {
   return len > 1e-6 ? [dx / len, dy / len, dz / len] : [0, -1, 0];
 }
 
+const THREE_OBC_VS_TEMPLATE = [
+  '#include <common>',
+  'void main() {',
+  '#include <begin_vertex>',
+  '#include <project_vertex>',
+  '}',
+].join('\n');
+
+const THREE_OBC_FS_TEMPLATE = [
+  '#include <common>',
+  'void main() {',
+  '#include <color_fragment>',
+  '#include <roughnessmap_fragment>',
+  '#include <lights_fragment_end>',
+  '#include <dithering_fragment>',
+  '}',
+].join('\n');
+
+function extractAnchorDelta(modified, anchor, beforeAnchor, afterAnchor) {
+  if (typeof modified !== 'string') return '';
+  const lo = beforeAnchor ? modified.indexOf(beforeAnchor) : 0;
+  const hi = afterAnchor ? modified.indexOf(afterAnchor, Math.max(0, lo)) : modified.length;
+  if (lo < 0 || hi < 0 || hi <= lo) return '';
+  let chunk = modified.slice(lo + (beforeAnchor ? beforeAnchor.length : 0), hi);
+  chunk = chunk.replace(anchor, '').trim();
+  return chunk;
+}
+
+function captureOnBeforeCompile(source) {
+  if (!Object.hasOwn(source, 'onBeforeCompile') || typeof source.onBeforeCompile !== 'function') {
+    return null;
+  }
+  const shaderObj = {
+    uniforms: {},
+    vertexShader: THREE_OBC_VS_TEMPLATE,
+    fragmentShader: THREE_OBC_FS_TEMPLATE,
+  };
+  try {
+    source.onBeforeCompile(shaderObj, { capabilities: { isWebGL2: true } });
+  } catch {
+    return null;
+  }
+  const vs = shaderObj.vertexShader;
+  const fs = shaderObj.fragmentShader;
+  const vsChanged = vs !== THREE_OBC_VS_TEMPLATE;
+  const fsChanged = fs !== THREE_OBC_FS_TEMPLATE;
+  const hasUniforms = shaderObj.uniforms && Object.keys(shaderObj.uniforms).length > 0;
+  if (!vsChanged && !fsChanged && !hasUniforms) return null;
+
+  const vertex_pars = extractAnchorDelta(vs, '#include <common>', null, 'void main() {');
+  const vBegin = extractAnchorDelta(vs, '#include <begin_vertex>', 'void main() {', '#include <project_vertex>');
+  const vProj = extractAnchorDelta(vs, '#include <project_vertex>', '#include <begin_vertex>', '}');
+  const vertex_transform = [vBegin, vProj].filter(Boolean).join('\n');
+
+  const fragment_pars = extractAnchorDelta(fs, '#include <common>', null, 'void main() {');
+  const fColor = extractAnchorDelta(fs, '#include <color_fragment>', 'void main() {', '#include <roughnessmap_fragment>');
+  const fRough = extractAnchorDelta(fs, '#include <roughnessmap_fragment>', '#include <color_fragment>', '#include <lights_fragment_end>');
+  const fragment_surface = [fColor, fRough].filter(Boolean).join('\n');
+  const fragment_lighting = extractAnchorDelta(fs, '#include <lights_fragment_end>', '#include <roughnessmap_fragment>', '#include <dithering_fragment>');
+  const fragment_output = extractAnchorDelta(fs, '#include <dithering_fragment>', '#include <lights_fragment_end>', '}');
+
+  if (!vertex_pars && !vertex_transform && !fragment_pars && !fragment_surface && !fragment_lighting && !fragment_output && !hasUniforms) {
+    return null;
+  }
+  return {
+    hooks: {
+      vertex_pars,
+      vertex_transform,
+      fragment_pars,
+      fragment_surface,
+      fragment_lighting,
+      fragment_output,
+    },
+    uniforms: shaderObj.uniforms,
+  };
+}
+
 function materials(description, images, warn, canPhysical, rawShaders) {
   // Material identity is intentional. Equal factors do not imply shared edits.
   const handles = new Map();
+  const obcCache = new WeakMap();
   return function material(source, tint, i, meshCtx) {
     const r = tint?.getX(i) ?? 1, g = tint?.getY(i) ?? 1, b = tint?.getZ(i) ?? 1;
     const depthMat = meshCtx?.customDepthMaterial || source.customDepthMaterial || null;
     const hasKomyoHooks = Boolean(source.userData?.komyoHooks && typeof source.userData.komyoHooks === 'object');
-    const rawSlot = (rawShaders && (source.isShaderMaterial || hasKomyoHooks))
-      ? rawShaders.register(source, meshCtx)
+    let obcCaptured = null;
+    if (!source.isShaderMaterial && !hasKomyoHooks && rawShaders && Object.hasOwn(source, 'onBeforeCompile')) {
+      if (obcCache.has(source)) {
+        obcCaptured = obcCache.get(source);
+      } else {
+        obcCaptured = captureOnBeforeCompile(source);
+        obcCache.set(source, obcCaptured);
+      }
+    }
+    const instColorSlot = meshCtx?.instanceColorSlot ?? null;
+    const rawSlot = (rawShaders && (source.isShaderMaterial || hasKomyoHooks || obcCaptured || instColorSlot !== null))
+      ? rawShaders.register(source, { ...meshCtx, obcCaptured })
       : null;
     const depthSlot = (rawShaders && depthMat?.isShaderMaterial)
       ? rawShaders.register(depthMat, meshCtx)
       : null;
     const tintKey = tint ? [r, g, b].join(',') : '';
-    const key = depthSlot !== null ? `${tintKey}#d${depthSlot}` : tintKey;
+    const instColKey = instColorSlot !== null ? `#ic${instColorSlot}` : '';
+    const key = (depthSlot !== null ? `${tintKey}#d${depthSlot}` : tintKey) + instColKey;
     if (!handles.has(source)) handles.set(source, new Map());
     const variants = handles.get(source);
     if (variants.has(key)) return variants.get(key);
     const mtoon = extractMToon(source);
-    if (source.isShaderMaterial || hasKomyoHooks) {
+    if (source.isShaderMaterial || hasKomyoHooks || obcCaptured) {
       if (!rawShaders) {
         warn('Custom shader hooks and node materials are skipped. Only standard material fields are read.');
       }
@@ -1506,7 +1598,7 @@ function packPointsObject(obj, scratch) {
 export function importThree(viewer, scene, options) {
   const warnings = new Set(), warn = message => warnings.add(message);
   const canEnv = typeof viewer.setEnvironment === 'function';
-  const canPhysical = typeof viewer.setMaterialPhysical === 'function';
+  const canPhysical = typeof viewer.setMaterialPhysical === 'function' || typeof viewer.setMaterialState === 'function';
   const setLineFn = typeof viewer.setLineBatch === 'function'
     ? (s, v) => viewer.setLineBatch(s, v)
     : (typeof viewer.setLines === 'function' ? (s, v) => viewer.setLines(s, v) : null);
@@ -1519,13 +1611,19 @@ export function importThree(viewer, scene, options) {
   const canLines = Boolean(setLineFn);
   const canSprites = Boolean(setSpriteFn);
   const canPoints = Boolean(setPointsFn || setSpriteFn);
-  const canGpuMorph = typeof viewer.setMorphTargets === 'function' && typeof viewer.setMorphWeights === 'function';
+  const setGeomMorphFn = typeof viewer.setGeometryMorphWeights === 'function'
+    ? (g, w) => viewer.setGeometryMorphWeights(g, w)
+    : (typeof viewer.setMorphWeights === 'function' ? (g, w) => viewer.setMorphWeights(g, w) : null);
+  const canGpuMorph = typeof viewer.setMorphTargets === 'function' && Boolean(setGeomMorphFn);
   const canRawShader = typeof viewer.setRawShader === 'function';
   const canRawShaderUniforms = typeof viewer.setRawShaderUniforms === 'function';
   const canTexture3D = typeof viewer.uploadTexture3D === 'function';
   const canCustomAttr = typeof viewer.setGeometryCustomAttr === 'function';
+  const canCustomAttrEx = typeof viewer.setGeometryCustomAttrEx === 'function';
   const canLayerMask = typeof viewer.setActiveLayerMask === 'function';
   const canInstanceState = typeof viewer.setInstanceState === 'function';
+  const canInstanceVisible = typeof viewer.setInstanceVisible === 'function';
+  const canInstanceRangeVisible = typeof viewer.setInstanceRangeVisible === 'function';
   const canUpdateGeomVerts = typeof viewer.updateGeometryVertices === 'function';
   const canDrawRange = typeof viewer.setGeometryDrawRange === 'function';
   const canUpdateTexSource = typeof viewer.updateTextureFromSource === 'function';
@@ -1558,7 +1656,10 @@ export function importThree(viewer, scene, options) {
   const rawShaderEntries = [];
   const rawShaders = canRawShader ? {
     register(source, meshCtx) {
-      let entry = rawShaderBySource.get(source);
+      const instColorSlot = meshCtx?.instanceColorSlot ?? null;
+      const cacheKey = instColorSlot !== null ? `${instColorSlot}` : '';
+      let byVariant = rawShaderBySource.get(source);
+      let entry = byVariant?.get(cacheKey) || null;
       if (entry) {
         if (meshCtx?.supportsSkinning) entry.desc.supports_skinning = true;
         if (meshCtx?.supportsMorph) entry.desc.supports_morph = true;
@@ -1575,8 +1676,9 @@ export function importThree(viewer, scene, options) {
         warn('Scene exceeds 1024 raw shader slots; extra ShaderMaterials were skipped.');
         return null;
       }
-      const hooksObj = source.userData?.komyoHooks;
-      const isHookSynth = !source.isShaderMaterial && hooksObj && typeof hooksObj === 'object';
+      const obcCaptured = meshCtx?.obcCaptured || null;
+      const baseHooksObj = source.userData?.komyoHooks || obcCaptured?.hooks || null;
+      const isHookSynth = !source.isShaderMaterial && (Boolean(baseHooksObj && typeof baseHooksObj === 'object') || instColorSlot !== null);
       const glslVs = typeof source.vertexShader === 'string' ? source.vertexShader : '';
       const glslFs = typeof source.fragmentShader === 'string' ? source.fragmentShader : '';
       if (!isHookSynth && (!glslVs.trim() || !glslFs.trim())) {
@@ -1584,10 +1686,26 @@ export function importThree(viewer, scene, options) {
         return null;
       }
       const slot = rawShaderEntries.length;
-      const uniformsSrc = isHookSynth ? (source.userData?.komyoUniforms || source.uniforms) : source.uniforms;
+      const uniformsSrc = isHookSynth
+        ? (source.userData?.komyoUniforms || obcCaptured?.uniforms || source.uniforms)
+        : source.uniforms;
+      const hooksObj = isHookSynth ? {
+        vertex_pars: baseHooksObj?.vertex_pars || '',
+        vertex_transform: baseHooksObj?.vertex_transform || '',
+        fragment_pars: baseHooksObj?.fragment_pars || '',
+        fragment_surface: baseHooksObj?.fragment_surface || '',
+        fragment_lighting: baseHooksObj?.fragment_lighting || '',
+        fragment_output: baseHooksObj?.fragment_output || '',
+      } : null;
+      if (isHookSynth && instColorSlot !== null) {
+        hooksObj.vertex_pars = `${hooksObj.vertex_pars}\nout vec4 v_komyo_inst_color;`.trim();
+        hooksObj.vertex_transform = `${hooksObj.vertex_transform}\nv_komyo_inst_color = a_custom${instColorSlot};`.trim();
+        hooksObj.fragment_pars = `${hooksObj.fragment_pars}\nin vec4 v_komyo_inst_color;`.trim();
+        hooksObj.fragment_surface = `albedo *= v_komyo_inst_color.rgb;\n${hooksObj.fragment_surface}`.trim();
+      }
       const glslKinds = parseGlslUniformKinds(
-        isHookSynth ? (hooksObj.vertex_pars || '') : glslVs,
-        isHookSynth ? (hooksObj.fragment_pars || '') : glslFs,
+        isHookSynth ? hooksObj.vertex_pars : glslVs,
+        isHookSynth ? hooksObj.fragment_pars : glslFs,
       );
       const uniforms = extractShaderUniforms(uniformsSrc, glslKinds, warn);
       const textures = extractShaderTextures(uniformsSrc, images, registerTexture3D, warn);
@@ -1604,14 +1722,7 @@ export function importThree(viewer, scene, options) {
       };
       if (isHookSynth) {
         desc.base_material = source.userData?.komyoBaseMaterial || (extractMToon(source) ? 'mtoon' : 'pbr');
-        desc.hooks = {
-          vertex_pars: hooksObj.vertex_pars || '',
-          vertex_transform: hooksObj.vertex_transform || '',
-          fragment_pars: hooksObj.fragment_pars || '',
-          fragment_surface: hooksObj.fragment_surface || '',
-          fragment_lighting: hooksObj.fragment_lighting || '',
-          fragment_output: hooksObj.fragment_output || '',
-        };
+        desc.hooks = hooksObj;
       }
       if (typeof source.userData?.wgsl === 'string' && source.userData.wgsl.trim().length > 0) {
         desc.wgsl = source.userData.wgsl;
@@ -1619,11 +1730,16 @@ export function importThree(viewer, scene, options) {
       entry = {
         slot,
         source,
+        uniformsSrc,
         glslKinds,
         desc,
         lastUniformsJson: JSON.stringify(uniforms),
       };
-      rawShaderBySource.set(source, entry);
+      if (!byVariant) {
+        byVariant = new Map();
+        rawShaderBySource.set(source, byVariant);
+      }
+      byVariant.set(cacheKey, entry);
       rawShaderEntries.push(entry);
       return slot;
     },
@@ -2200,13 +2316,37 @@ export function importThree(viewer, scene, options) {
         simpleOffsets.push(offset);
       }
       const id = variants.get(key);
+      const existingCustomAttrs = (geomCustomAttrNames.get(id) || []).slice();
+      let instanceColorSlot = null;
+      if (mesh.isInstancedMesh && mesh.instanceColor && canCustomAttrEx && canRawShader && !m.isShaderMaterial && existingCustomAttrs.length < 4) {
+        instanceColorSlot = existingCustomAttrs.length;
+        const icData = new Float32Array(instCap * 4);
+        for (let i = 0; i < instCap; i++) {
+          icData[i * 4] = mesh.instanceColor.getX(i);
+          icData[i * 4 + 1] = mesh.instanceColor.getY(i);
+          icData[i * 4 + 2] = mesh.instanceColor.getZ(i);
+          icData[i * 4 + 3] = 1;
+        }
+        existingCustomAttrs.push('aInstanceColor');
+        geomCustomAttrNames.set(id, existingCustomAttrs);
+        customAttrEntries.push({
+          geomId: id,
+          slot: instanceColorSlot,
+          name: 'aInstanceColor',
+          data: icData,
+          divisor: 1,
+        });
+      }
       const meshCtx = {
-        customAttrs: geomCustomAttrNames.get(id) || [],
+        customAttrs: existingCustomAttrs,
         supportsSkinning: Boolean(mesh.isSkinnedMesh || (attr.skinIndex && attr.skinWeight)),
         supportsMorph: Boolean(morphPosAttrs && morphPosAttrs.length > 0),
         customDepthMaterial: mesh.customDepthMaterial || null,
+        instanceColorSlot,
       };
-      const shared = mesh.instanceColor ? null : material(m, null, 0, meshCtx);
+      const shared = (mesh.instanceColor && instanceColorSlot === null)
+        ? null
+        : material(m, null, 0, meshCtx);
       for (let i = 0; i < instCap; i++) {
         const matId = shared ?? material(m, mesh.instanceColor, i, meshCtx);
         pushInstance(id, matId, mesh);
@@ -2373,17 +2513,21 @@ export function importThree(viewer, scene, options) {
       const cap = instancedCapArr[k];
       let count = instancedCountArr[k];
       if (mesh.count !== count) {
-        if (!canMutateScene || mesh.count < 0 || mesh.count > cap) {
+        if ((!canInstanceRangeVisible && !canMutateScene) || mesh.count < 0 || mesh.count > cap) {
           throw Error('Instance count changed. Import the scene again.');
         }
         count = mesh.count;
         instancedCountArr[k] = count;
-        viewer.mutateScene(JSON.stringify([{
-          op: 'set_instance_range_visible',
-          start: instancedStartArr[k],
-          count: cap,
-          active_count: count,
-        }]));
+        if (canInstanceRangeVisible) {
+          viewer.setInstanceRangeVisible(instancedStartArr[k], count, cap);
+        } else {
+          viewer.mutateScene(JSON.stringify([{
+            op: 'set_instance_range_visible',
+            start: instancedStartArr[k],
+            count: cap,
+            active_count: count,
+          }]));
+        }
         for (let vi = 0; vi < liveVisEntries.length; vi++) {
           if (liveVisEntries[vi].mesh === mesh && liveVisEntries[vi].instStart === instancedStartArr[k]) {
             liveVisEntries[vi].activeCount = count;
@@ -2749,8 +2893,8 @@ export function importThree(viewer, scene, options) {
           changed = true;
         }
       }
-      if (changed) {
-        viewer.setMorphWeights(entry.geomId, entry.weights);
+      if (changed && setGeomMorphFn) {
+        setGeomMorphFn(entry.geomId, entry.weights);
       }
     }
   }
@@ -2848,15 +2992,21 @@ export function importThree(viewer, scene, options) {
     }
   }
   function syncLiveVisibility() {
-    if (!canInstanceState || liveVisEntries.length === 0) return;
+    if ((!canInstanceState && !canInstanceVisible && !canInstanceRangeVisible) || liveVisEntries.length === 0) return;
     for (let k = 0; k < liveVisEntries.length; k++) {
       const e = liveVisEntries[k];
       const vis = isEffectiveVisible(e.mesh);
       if (vis === e.lastVisible) continue;
       e.lastVisible = vis;
-      const limit = vis ? e.activeCount : e.count;
-      for (let i = 0; i < limit; i++) {
-        pushInstanceState(e.instStart + i, vis, e.layerMask, e.renderOrder);
+      if (canInstanceRangeVisible && e.count > 1) {
+        viewer.setInstanceRangeVisible(e.instStart, vis ? e.activeCount : 0, e.count);
+      } else if (canInstanceVisible && e.count === 1 && e.layerMask === null && e.renderOrder === null) {
+        viewer.setInstanceVisible(e.instStart, vis);
+      } else {
+        const limit = vis ? e.activeCount : e.count;
+        for (let i = 0; i < limit; i++) {
+          pushInstanceState(e.instStart + i, vis, e.layerMask, e.renderOrder);
+        }
       }
     }
   }
@@ -2881,7 +3031,8 @@ export function importThree(viewer, scene, options) {
     if (!canRawShaderUniforms || rawShaderEntries.length === 0) return;
     for (let k = 0; k < rawShaderEntries.length; k++) {
       const entry = rawShaderEntries[k];
-      const next = extractShaderUniforms(entry.source.uniforms, entry.glslKinds, warn);
+      const uSrc = entry.uniformsSrc || entry.source.uniforms;
+      const next = extractShaderUniforms(uSrc, entry.glslKinds, warn);
       const json = JSON.stringify(next);
       if (json !== entry.lastUniformsJson) {
         entry.lastUniformsJson = json;
@@ -2988,10 +3139,14 @@ export function importThree(viewer, scene, options) {
       }
     }
   }
-  if (customAttrEntries.length > 0 && canCustomAttr) {
+  if (customAttrEntries.length > 0 && (canCustomAttr || canCustomAttrEx)) {
     for (let k = 0; k < customAttrEntries.length; k++) {
       const entry = customAttrEntries[k];
-      viewer.setGeometryCustomAttr(entry.geomId, entry.slot, entry.name, entry.data);
+      if (entry.divisor && canCustomAttrEx) {
+        viewer.setGeometryCustomAttrEx(entry.geomId, entry.slot, entry.name, entry.data, entry.divisor);
+      } else if (canCustomAttr) {
+        viewer.setGeometryCustomAttr(entry.geomId, entry.slot, entry.name, entry.data);
+      }
     }
   }
   if (rawShaderEntries.length > 0 && canRawShader) {

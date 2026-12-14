@@ -489,7 +489,7 @@ fn eval_studio_radiance(dir: Vec3) -> [f32; 3] {
     let mut blue = 0.12 + 0.32 * sky_t;
 
     if up < 0.0 {
-        let floor_t = (-up).powf(0.6);
+        let floor_t = crate::fast_powf(-up, 0.6);
         red += 0.10 * floor_t;
         green += 0.08 * floor_t;
         blue += 0.06 * floor_t;
@@ -563,6 +563,7 @@ impl HdrImage {
             wrap_v: SamplerWrap::ClampToEdge,
             filter: SamplerFilter::Linear,
             is_hdr_rgbm: true,
+            mipmaps: false,
         }
     }
 
@@ -662,7 +663,7 @@ impl HdrImage {
                     if s <= 0.04045 {
                         s / 12.92
                     } else {
-                        ((s + 0.055) / 1.055).powf(2.4)
+                        crate::fast_powf((s + 0.055) / 1.055, 2.4)
                     }
                 };
                 [srgb_to_lin(px[0]), srgb_to_lin(px[1]), srgb_to_lin(px[2])]
@@ -697,7 +698,8 @@ impl HdrImage {
         } else {
             Vec3::Y
         };
-        let azimuth_u = (unit.z.atan2(unit.x) / TAU + 0.5).rem_euclid(1.0);
+        let raw_u = unit.z.atan2(unit.x) / TAU + 0.5;
+        let azimuth_u = raw_u - raw_u.floor();
         let polar_v = (unit.y.clamp(-1.0, 1.0).acos() / PI).clamp(0.0, 1.0);
 
         let fx = azimuth_u * (cols as f32) - 0.5;
@@ -754,14 +756,14 @@ impl HdrImage {
         let mut py = 0usize;
         while py < rows {
             let py_end = (py + step_y).min(rows);
-            let theta0 = (py as f64) * inv_rows * std::f64::consts::PI;
-            let theta1 = (py_end as f64) * inv_rows * std::f64::consts::PI;
-            let c0 = theta0.cos();
-            let c1 = theta1.cos();
+            let theta0 = (py as f32) * (inv_rows as f32) * PI;
+            let theta1 = (py_end as f32) * (inv_rows as f32) * PI;
+            let c0 = f64::from(theta0.cos());
+            let c1 = f64::from(theta1.cos());
             let d_cos = (c0 - c1).max(0.0);
             let dw = d_cos * dphi;
             let theta_mid = 0.5 * (theta0 + theta1);
-            let sin_mid = theta_mid.sin();
+            let sin_mid = f64::from(theta_mid.sin());
             let avg_cos = 0.5 * (c0 + c1);
             let avg_cos2 = (c0 * c0 + c0 * c1 + c1 * c1) / 3.0;
             let avg_sin2 = (1.0 - avg_cos2).max(0.0);
@@ -769,10 +771,11 @@ impl HdrImage {
 
             let mut px = 0usize;
             while px < cols {
-                let azimuth_u = (px as f64 + 0.5) * inv_cols;
-                let phi = (azimuth_u - 0.5) * std::f64::consts::TAU;
-                let cos_phi = phi.cos();
-                let sin_phi = phi.sin();
+                let azimuth_u = (px as f32 + 0.5) * (inv_cols as f32);
+                let phi = (azimuth_u - 0.5) * TAU;
+                let (sin_phi_f, cos_phi_f) = phi.sin_cos();
+                let cos_phi = f64::from(cos_phi_f);
+                let sin_phi = f64::from(sin_phi_f);
 
                 let basis = [
                     f64::from(SH_Y0),

@@ -1,54 +1,41 @@
 //! Decode VRM 0.x (`VRM`) and VRM 1.0 (`VRMC_vrm`, `VRMC_springBone`) top-level
 //! extensions without changing authored transforms.
-use super::bounded;
 use super::vrm::{
     RawVrm0BlendShapeMaster, RawVrm0FirstPerson, RawVrm0MaterialProperty,
     RawVrm0SecondaryAnimation, RawVrm1Expressions, RawVrm1FirstPerson, RawVrm1LookAt,
     RawVrm1SpringBone, VrmMetadata,
 };
-use anyhow::{Result, ensure};
-use serde::Deserialize;
+use crate::mini_json::JsonVal;
+use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 pub(super) struct Extensions {
-    #[serde(rename = "VRM")]
     legacy: Option<Legacy>,
-    #[serde(rename = "VRMC_vrm")]
     modern: Option<Modern>,
-    #[serde(rename = "VRMC_springBone")]
     spring_bone: Option<RawVrm1SpringBone>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 struct Legacy {
     humanoid: Option<LegacySkeleton>,
     secondary_animation: Option<RawVrm0SecondaryAnimation>,
     first_person: Option<RawVrm0FirstPerson>,
     blend_shape_master: Option<RawVrm0BlendShapeMaster>,
-    #[serde(deserialize_with = "bounded::<_, _, 8192>")]
     material_properties: Vec<RawVrm0MaterialProperty>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 struct LegacySkeleton {
-    #[serde(
-        default,
-        rename = "humanBones",
-        deserialize_with = "bounded::<_, _, 256>"
-    )]
     bones: Vec<NamedBone>,
 }
 
-#[derive(Deserialize)]
 struct NamedBone {
     bone: String,
     node: usize,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 struct Modern {
     humanoid: Option<ModernSkeleton>,
     first_person: Option<RawVrm1FirstPerson>,
@@ -56,15 +43,131 @@ struct Modern {
     look_at: Option<RawVrm1LookAt>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 struct ModernSkeleton {
-    #[serde(default, rename = "humanBones")]
-    bones: BTreeMap<String, Bone>,
+    bones: Vec<(String, usize)>,
 }
 
-#[derive(Deserialize)]
-struct Bone {
-    node: usize,
+impl Extensions {
+    pub(super) fn from_json(v: &JsonVal) -> Result<Self> {
+        let _ = v.req_obj("extensions")?;
+        let legacy = v
+            .get("VRM")
+            .filter(|x| !x.is_null())
+            .map(Legacy::from_json)
+            .transpose()?;
+        let modern = v
+            .get("VRMC_vrm")
+            .filter(|x| !x.is_null())
+            .map(Modern::from_json)
+            .transpose()?;
+        let spring_bone = v
+            .get("VRMC_springBone")
+            .filter(|x| !x.is_null())
+            .map(RawVrm1SpringBone::from_json)
+            .transpose()?;
+        Ok(Self {
+            legacy,
+            modern,
+            spring_bone,
+        })
+    }
+}
+
+impl Legacy {
+    fn from_json(v: &JsonVal) -> Result<Self> {
+        let _ = v.req_obj("VRM")?;
+        let humanoid = v
+            .get("humanoid")
+            .filter(|x| !x.is_null())
+            .map(|h| {
+                let mut bones = Vec::new();
+                for item in h.opt_bounded_arr("humanBones", 256)? {
+                    let bone = item
+                        .get("bone")
+                        .context("VRM humanBone missing bone")?
+                        .req_str("humanBone.bone")?
+                        .to_owned();
+                    let node = item
+                        .get("node")
+                        .context("VRM humanBone missing node")?
+                        .req_usize("humanBone.node")?;
+                    bones.push(NamedBone { bone, node });
+                }
+                Ok::<_, anyhow::Error>(LegacySkeleton { bones })
+            })
+            .transpose()?;
+        let secondary_animation = v
+            .get("secondaryAnimation")
+            .filter(|x| !x.is_null())
+            .map(RawVrm0SecondaryAnimation::from_json)
+            .transpose()?;
+        let first_person = v
+            .get("firstPerson")
+            .filter(|x| !x.is_null())
+            .map(RawVrm0FirstPerson::from_json)
+            .transpose()?;
+        let blend_shape_master = v
+            .get("blendShapeMaster")
+            .filter(|x| !x.is_null())
+            .map(RawVrm0BlendShapeMaster::from_json)
+            .transpose()?;
+        let mut material_properties = Vec::new();
+        for item in v.opt_bounded_arr("materialProperties", 8192)? {
+            material_properties.push(RawVrm0MaterialProperty::from_json(item)?);
+        }
+        Ok(Self {
+            humanoid,
+            secondary_animation,
+            first_person,
+            blend_shape_master,
+            material_properties,
+        })
+    }
+}
+
+impl Modern {
+    fn from_json(v: &JsonVal) -> Result<Self> {
+        let _ = v.req_obj("VRMC_vrm")?;
+        let humanoid = v
+            .get("humanoid")
+            .filter(|x| !x.is_null())
+            .map(|h| {
+                let mut bones = Vec::new();
+                if let Some(hb) = h.get("humanBones").filter(|x| !x.is_null()) {
+                    for (k, val) in hb.req_obj("humanBones")? {
+                        let node = val
+                            .get("node")
+                            .context("VRMC_vrm humanBone missing node")?
+                            .req_usize("humanBone.node")?;
+                        bones.push((k.clone(), node));
+                    }
+                }
+                Ok::<_, anyhow::Error>(ModernSkeleton { bones })
+            })
+            .transpose()?;
+        let first_person = v
+            .get("firstPerson")
+            .filter(|x| !x.is_null())
+            .map(RawVrm1FirstPerson::from_json)
+            .transpose()?;
+        let expressions = v
+            .get("expressions")
+            .filter(|x| !x.is_null())
+            .map(RawVrm1Expressions::from_json)
+            .transpose()?;
+        let look_at = v
+            .get("lookAt")
+            .filter(|x| !x.is_null())
+            .map(RawVrm1LookAt::from_json)
+            .transpose()?;
+        Ok(Self {
+            humanoid,
+            first_person,
+            expressions,
+            look_at,
+        })
+    }
 }
 
 fn insert_humanoid_bone(
@@ -95,8 +198,8 @@ impl Extensions {
             meta.is_legacy = false;
             if let Some(humanoid) = v.humanoid {
                 ensure!(humanoid.bones.len() <= 256, "too many humanoid bones");
-                for (bone, reference) in humanoid.bones {
-                    insert_humanoid_bone(&mut meta.humanoid, bone, reference.node, nodes)?;
+                for (bone, node) in humanoid.bones {
+                    insert_humanoid_bone(&mut meta.humanoid, bone, node, nodes)?;
                 }
             }
             if let Some(fp) = v.first_person {
@@ -154,15 +257,17 @@ impl Extensions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mini_json::parse;
     #[test]
     fn generations_keep_authored_indices() {
-        let legacy: Extensions = serde_json::from_str(
-            r#"{"VRM":{"humanoid":{"humanBones":[{"bone":"head","node":2}]}}}"#,
+        let legacy = Extensions::from_json(
+            &parse(r#"{"VRM":{"humanoid":{"humanBones":[{"bone":"head","node":2}]}}}"#).unwrap(),
         )
         .unwrap();
-        let modern: Extensions =
-            serde_json::from_str(r#"{"VRMC_vrm":{"humanoid":{"humanBones":{"head":{"node":1}}}}}"#)
-                .unwrap();
+        let modern = Extensions::from_json(
+            &parse(r#"{"VRMC_vrm":{"humanoid":{"humanBones":{"head":{"node":1}}}}}"#).unwrap(),
+        )
+        .unwrap();
         let (yaw, a) = legacy.humanoid(3).unwrap();
         assert!(yaw > 3.);
         assert_eq!(a["head"], 2);
@@ -172,8 +277,8 @@ mod tests {
     }
     #[test]
     fn indices_are_checked() {
-        let v: Extensions = serde_json::from_str(
-            r#"{"VRMC_vrm":{"humanoid":{"humanBones":{"head":{"node":12}}}}}"#,
+        let v = Extensions::from_json(
+            &parse(r#"{"VRMC_vrm":{"humanoid":{"humanBones":{"head":{"node":12}}}}}"#).unwrap(),
         )
         .unwrap();
         assert!(v.humanoid(3).is_err());

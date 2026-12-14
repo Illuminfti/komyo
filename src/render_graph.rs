@@ -5,10 +5,11 @@
 //! for 4x MSAA HDR targets, MRT G-buffers, `CHAR_LAYER`-isolated selective bloom, stencil masking,
 //! `color_write: false` depth partitioning, Hi-Z mip pyramids, 3D LUT grading, and pixel readback.
 
+use crate::SmallMap;
 use crate::{BlendMode, MAX_RAW_SHADERS, StencilState, TextureBindingSource, UniformValue};
 use anyhow::{Result, ensure};
+#[cfg(feature = "serde-wire")]
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// Maximum number of concurrent user-allocated render targets (`0..32`).
 pub const MAX_USER_RENDER_TARGETS: usize = 32;
@@ -20,8 +21,9 @@ pub const MAX_MRT_ATTACHMENTS: usize = 4;
 pub const MAX_READ_PIXELS: u32 = 65_536;
 
 /// Color attachment pixel format for a user [`RenderTargetDesc`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "snake_case"))]
 pub enum RenderTargetFormat {
     /// Standard 8-bit unsigned normalized RGBA (`RGBA8` / `Rgba8Unorm`).
     #[default]
@@ -40,10 +42,25 @@ pub enum RenderTargetFormat {
     Rgba32Uint,
 }
 
+/// Triangle winding convention override for a [`RenderPassDesc`] (use `Cw` for mirrored
+/// planar reflection cameras).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "snake_case"))]
+pub enum FrontFace {
+    /// Counter-clockwise front faces (standard right-handed WebGL/glTF default).
+    #[default]
+    Ccw,
+    /// Clockwise front faces (required when rendering through a reflection matrix).
+    Cw,
+}
+
 /// Specification for allocating an offscreen render target with optional MSAA, MRT, mipmaps,
-/// readable depth, and stencil buffer.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+/// readable depth, stencil buffer, and automatic canvas-resize tracking.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[allow(clippy::struct_excessive_bools)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(default, deny_unknown_fields))]
 pub struct RenderTargetDesc {
     pub width: u32,
     pub height: u32,
@@ -60,6 +77,12 @@ pub struct RenderTargetDesc {
     pub mipmaps: bool,
     /// Optional MRT attachment format list (`1..=4`). When empty, allocates one attachment of `format`.
     pub color_attachments: Vec<RenderTargetFormat>,
+    /// When `true`, `Viewer::resize(w, h)` automatically recreates this target at
+    /// `(w * scale_percent / 100, h * scale_percent / 100)`.
+    pub auto_resize: bool,
+    /// Percentage of canvas size used when `auto_resize` is `true` (`0` or `100` = full size,
+    /// `50` = half resolution, clamped to `1..=200`).
+    pub scale_percent: u16,
 }
 
 impl Default for RenderTargetDesc {
@@ -73,6 +96,8 @@ impl Default for RenderTargetDesc {
             stencil: false,
             mipmaps: false,
             color_attachments: Vec::new(),
+            auto_resize: false,
+            scale_percent: 100,
         }
     }
 }
@@ -104,15 +129,16 @@ impl RenderTargetDesc {
         );
         ensure!(
             self.color_attachments.len() <= MAX_MRT_ATTACHMENTS,
-            "render target exceeds {MAX_MRT_ATTACHMENTS} MRT color attachments"
+            "render target exceeds MRT color attachment limit"
         );
         Ok(())
     }
 }
 
 /// One scene geometry pass targeting either a user render target (`Some(id)`) or the screen (`None`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(default, deny_unknown_fields))]
 pub struct RenderPassDesc {
     /// Destination render target ID, or `None` to draw directly to the canvas/swapchain.
     pub target: Option<usize>,
@@ -136,6 +162,10 @@ pub struct RenderPassDesc {
     pub override_material: Option<usize>,
     /// Optional 19-float column-major view-projection `[0..16]` + eye `[16..19]`.
     pub view: Option<[f32; 19]>,
+    /// Optional triangle front-face winding override (`Some(FrontFace::Cw)` for planar mirrors).
+    pub front_face: Option<FrontFace>,
+    /// Optional per-pass world-space user clipping planes (`ax + by + cz + d < 0` discarded, up to 4).
+    pub clip_planes: Option<Vec<[f32; 4]>>,
     /// Animation / shader clock in seconds.
     pub seconds: f32,
     /// Studio lighting preset (`0..=3`).
@@ -158,6 +188,8 @@ impl Default for RenderPassDesc {
             layer_mask: None,
             override_material: None,
             view: None,
+            front_face: None,
+            clip_planes: None,
             seconds: 0.0,
             light: 0,
             wireframe: false,
@@ -193,6 +225,15 @@ impl RenderPassDesc {
         if let Some(v) = self.view {
             ensure!(v.iter().all(|x| x.is_finite()), "non-finite pass view");
         }
+        if let Some(planes) = &self.clip_planes {
+            ensure!(planes.len() <= 4, "pass clip_planes exceeds maximum 4");
+            for p in planes {
+                ensure!(
+                    p.iter().all(|x| x.is_finite()),
+                    "non-finite pass clip plane"
+                );
+            }
+        }
         ensure!(self.seconds.is_finite(), "non-finite pass seconds");
         ensure!(self.light <= 3, "pass light preset must be in 0..=3");
         Ok(())
@@ -200,8 +241,9 @@ impl RenderPassDesc {
 }
 
 /// Fullscreen post-processing / composite pass running a mounted raw shader slot (`0..1024`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(default, deny_unknown_fields))]
 pub struct BlitPostPassDesc {
     /// Destination render target ID, or `None` to draw to the canvas/swapchain.
     pub target: Option<usize>,
@@ -221,9 +263,9 @@ pub struct BlitPostPassDesc {
     pub scissor: Option<[u32; 4]>,
     /// Optional per-pass texture binding overrides (`RenderTargetColor`, `RenderTargetAttachment`,
     /// `RenderTargetDepth`, `Scene3D`, etc.).
-    pub textures: BTreeMap<String, TextureBindingSource>,
+    pub textures: SmallMap<String, TextureBindingSource>,
     /// Optional per-pass uniform overrides applied to `shader_slot` before drawing.
-    pub uniforms: BTreeMap<String, UniformValue>,
+    pub uniforms: SmallMap<String, UniformValue>,
 }
 
 impl BlitPostPassDesc {
@@ -234,7 +276,7 @@ impl BlitPostPassDesc {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.shader_slot < MAX_RAW_SHADERS,
-            "blit post shader_slot out of range (max {MAX_RAW_SHADERS})"
+            "blit post shader_slot out of range"
         );
         if let Some(c) = self.clear_color {
             ensure!(c.iter().all(|v| v.is_finite()), "non-finite clear_color");
@@ -257,10 +299,16 @@ impl BlitPostPassDesc {
 }
 
 /// Unified render-graph command accepted by `Viewer::renderGraph(cmdJson)` and both renderers.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize))]
+#[cfg_attr(feature = "serde-wire", serde(tag = "op", rename_all = "snake_case"))]
 pub enum RenderGraphCommand {
     CreateTarget(RenderTargetDesc),
+    ResizeTarget {
+        id: usize,
+        width: u32,
+        height: u32,
+    },
     DestroyTarget {
         id: usize,
     },
@@ -295,11 +343,13 @@ pub enum RenderGraphCommand {
     },
 }
 
+#[cfg(feature = "serde-wire")]
 enum StencilField {
     Bool(bool),
     State(StencilState),
 }
 
+#[cfg(feature = "serde-wire")]
 impl<'de> Deserialize<'de> for StencilField {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Vis;
@@ -323,6 +373,7 @@ impl<'de> Deserialize<'de> for StencilField {
     }
 }
 
+#[cfg(feature = "serde-wire")]
 #[derive(Default)]
 enum WireClear<T> {
     #[default]
@@ -331,6 +382,7 @@ enum WireClear<T> {
     Value(T),
 }
 
+#[cfg(feature = "serde-wire")]
 impl<T> WireClear<T> {
     fn resolve(self, default_val: Option<T>) -> Option<T> {
         match self {
@@ -348,6 +400,7 @@ impl<T> WireClear<T> {
     }
 }
 
+#[cfg(feature = "serde-wire")]
 fn deserialize_wire_clear<'de, T, D>(deserializer: D) -> Result<WireClear<T>, D::Error>
 where
     T: Deserialize<'de>,
@@ -359,10 +412,11 @@ where
     })
 }
 
+#[cfg(feature = "serde-wire")]
 impl<'de> Deserialize<'de> for RenderGraphCommand {
     #[allow(clippy::too_many_lines)]
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
+        #[cfg_attr(feature = "serde-wire", derive(Deserialize))]
         struct Wire {
             op: String,
             width: Option<u32>,
@@ -372,16 +426,24 @@ impl<'de> Deserialize<'de> for RenderGraphCommand {
             samples: Option<u32>,
             stencil: Option<StencilField>,
             mipmaps: Option<bool>,
-            #[serde(default)]
+            #[cfg_attr(feature = "serde-wire", serde(default))]
             color_attachments: Vec<RenderTargetFormat>,
+            auto_resize: Option<bool>,
+            scale_percent: Option<u16>,
             id: Option<usize>,
             target: Option<usize>,
             attachment: Option<usize>,
             x: Option<u32>,
             y: Option<u32>,
-            #[serde(default, deserialize_with = "deserialize_wire_clear")]
+            #[cfg_attr(
+                feature = "serde-wire",
+                serde(default, deserialize_with = "deserialize_wire_clear")
+            )]
             clear_color: WireClear<[f32; 4]>,
-            #[serde(default, deserialize_with = "deserialize_wire_clear")]
+            #[cfg_attr(
+                feature = "serde-wire",
+                serde(default, deserialize_with = "deserialize_wire_clear")
+            )]
             clear_depth: WireClear<f32>,
             clear_stencil: Option<i32>,
             color_write: Option<bool>,
@@ -390,16 +452,18 @@ impl<'de> Deserialize<'de> for RenderGraphCommand {
             layer_mask: Option<u32>,
             override_material: Option<usize>,
             view: Option<[f32; 19]>,
+            front_face: Option<FrontFace>,
+            clip_planes: Option<Vec<[f32; 4]>>,
             seconds: Option<f32>,
             light: Option<u32>,
             wireframe: Option<bool>,
             shader_slot: Option<usize>,
             blend_mode: Option<BlendMode>,
-            #[serde(default)]
-            textures: BTreeMap<String, TextureBindingSource>,
-            #[serde(default)]
-            uniforms: BTreeMap<String, UniformValue>,
-            #[serde(default)]
+            #[cfg_attr(feature = "serde-wire", serde(default))]
+            textures: SmallMap<String, TextureBindingSource>,
+            #[cfg_attr(feature = "serde-wire", serde(default))]
+            uniforms: SmallMap<String, UniformValue>,
+            #[cfg_attr(feature = "serde-wire", serde(default))]
             commands: Vec<RenderGraphCommand>,
         }
         let w = Wire::deserialize(deserializer)?;
@@ -434,8 +498,19 @@ impl<'de> Deserialize<'de> for RenderGraphCommand {
                     stencil: stencil_flag,
                     mipmaps: w.mipmaps.unwrap_or(def.mipmaps),
                     color_attachments: w.color_attachments,
+                    auto_resize: w.auto_resize.unwrap_or(def.auto_resize),
+                    scale_percent: w.scale_percent.unwrap_or(def.scale_percent),
                 }))
             }
+            "resize_target" => Ok(Self::ResizeTarget {
+                id: w.id.ok_or_else(|| serde::de::Error::missing_field("id"))?,
+                width: w
+                    .width
+                    .ok_or_else(|| serde::de::Error::missing_field("width"))?,
+                height: w
+                    .height
+                    .ok_or_else(|| serde::de::Error::missing_field("height"))?,
+            }),
             "destroy_target" => Ok(Self::DestroyTarget {
                 id: w.id.ok_or_else(|| serde::de::Error::missing_field("id"))?,
             }),
@@ -453,6 +528,8 @@ impl<'de> Deserialize<'de> for RenderGraphCommand {
                     layer_mask: w.layer_mask,
                     override_material: w.override_material,
                     view: w.view,
+                    front_face: w.front_face,
+                    clip_planes: w.clip_planes,
                     seconds: w.seconds.unwrap_or(def.seconds),
                     light: w.light.unwrap_or(def.light),
                     wireframe: w.wireframe.unwrap_or(def.wireframe),
@@ -505,11 +582,15 @@ impl<'de> Deserialize<'de> for RenderGraphCommand {
 }
 
 /// Receipt returned from executing one [`RenderGraphCommand`] or batch.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
 pub struct RenderGraphReceipt {
     pub created_targets: Vec<usize>,
     pub passes_executed: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
     pub read_pixels: Vec<Vec<u8>>,
 }
 
@@ -517,6 +598,7 @@ pub struct RenderGraphReceipt {
 mod tests {
     use super::*;
     use crate::{StencilFunc, StencilOp};
+    use std::collections::BTreeMap;
 
     #[test]
     fn render_graph_command_serde_and_validation() {
@@ -534,6 +616,7 @@ mod tests {
                         RenderTargetFormat::Rgba16Float,
                         RenderTargetFormat::Rg16Float,
                     ],
+                    ..RenderTargetDesc::default()
                 }),
                 RenderGraphCommand::RenderPass(Box::new(RenderPassDesc {
                     target: Some(0),

@@ -17,9 +17,9 @@ use std::arch::wasm32::{
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(feature = "cpu-images")]
 use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
-use serde::Deserialize;
 
 use super::Importer;
+use crate::mini_json::{JsonVal, parse_slice as parse_json_slice};
 use crate::{Material, SamplerFilter, SamplerWrap, Texture, TextureRef, TextureSampler};
 
 const LIT_BITS: usize = 11;
@@ -98,16 +98,29 @@ pub(super) struct PngScratch {
 #[derive(Default)]
 pub(super) struct PngScratch;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(super) struct Image {
     buffer_view: usize,
-    #[serde(default)]
     mime_type: String,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+impl Image {
+    pub(super) fn from_json(v: &JsonVal) -> Result<Self> {
+        let _ = v.req_obj("image")?;
+        Ok(Self {
+            buffer_view: v
+                .get("bufferView")
+                .context("image missing bufferView")?
+                .req_usize("image.bufferView")?,
+            mime_type: v
+                .get("mimeType")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        })
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Sampler {
     mag_filter: Option<u32>,
     min_filter: Option<u32>,
@@ -115,24 +128,76 @@ pub(super) struct Sampler {
     wrap_t: Option<u32>,
 }
 
+impl Sampler {
+    pub(super) fn from_json(v: &JsonVal) -> Result<Self> {
+        let _ = v.req_obj("sampler")?;
+        Ok(Self {
+            mag_filter: v
+                .get("magFilter")
+                .filter(|x| !x.is_null())
+                .map(|x| x.req_u32("sampler.magFilter"))
+                .transpose()?,
+            min_filter: v
+                .get("minFilter")
+                .filter(|x| !x.is_null())
+                .map(|x| x.req_u32("sampler.minFilter"))
+                .transpose()?,
+            wrap_s: v
+                .get("wrapS")
+                .filter(|x| !x.is_null())
+                .map(|x| x.req_u32("sampler.wrapS"))
+                .transpose()?,
+            wrap_t: v
+                .get("wrapT")
+                .filter(|x| !x.is_null())
+                .map(|x| x.req_u32("sampler.wrapT"))
+                .transpose()?,
+        })
+    }
+}
+
 #[allow(clippy::struct_field_names)]
-#[derive(Deserialize)]
 pub(super) struct Source {
     sampler: Option<usize>,
     source: Option<usize>,
-    #[serde(default)]
     extensions: SourceExtensions,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 struct SourceExtensions {
-    #[serde(rename = "KHR_texture_basisu")]
     basisu: Option<ImageIndex>,
-    #[serde(rename = "EXT_texture_webp")]
     webp: Option<ImageIndex>,
 }
 
 impl Source {
+    pub(super) fn from_json(v: &JsonVal) -> Result<Self> {
+        let _ = v.req_obj("texture")?;
+        let ext_v = v.get("extensions").filter(|x| !x.is_null());
+        let basisu = ext_v
+            .and_then(|e| e.get("KHR_texture_basisu"))
+            .filter(|x| !x.is_null())
+            .map(ImageIndex::from_json)
+            .transpose()?;
+        let webp = ext_v
+            .and_then(|e| e.get("EXT_texture_webp"))
+            .filter(|x| !x.is_null())
+            .map(ImageIndex::from_json)
+            .transpose()?;
+        Ok(Self {
+            sampler: v
+                .get("sampler")
+                .filter(|x| !x.is_null())
+                .map(|x| x.req_usize("texture.sampler"))
+                .transpose()?,
+            source: v
+                .get("source")
+                .filter(|x| !x.is_null())
+                .map(|x| x.req_usize("texture.source"))
+                .transpose()?,
+            extensions: SourceExtensions { basisu, webp },
+        })
+    }
+
     fn image_index(&self) -> Option<usize> {
         self.extensions
             .basisu
@@ -143,31 +208,35 @@ impl Source {
     }
 }
 
-#[derive(Deserialize)]
 struct ImageIndex {
     source: usize,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+impl ImageIndex {
+    fn from_json(v: &JsonVal) -> Result<Self> {
+        let _ = v.req_obj("texture.extension")?;
+        Ok(Self {
+            source: v
+                .get("source")
+                .context("texture extension missing source")?
+                .req_usize("texture.extension.source")?,
+        })
+    }
+}
+
 struct Map {
     index: usize,
-    #[serde(default)]
     tex_coord: usize,
     scale: Option<f32>,
     strength: Option<f32>,
-    #[serde(default)]
     extensions: MapExtensions,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 struct MapExtensions {
-    #[serde(rename = "KHR_texture_transform")]
     transform: Option<UvTransform>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct UvTransform {
     tex_coord: Option<usize>,
     offset: Option<[f32; 2]>,
@@ -175,8 +244,66 @@ struct UvTransform {
     scale: Option<[f32; 2]>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+impl Map {
+    fn from_json(v: &JsonVal) -> Result<Self> {
+        let _ = v.req_obj("textureInfo")?;
+        let transform = v
+            .get("extensions")
+            .and_then(|e| e.get("KHR_texture_transform"))
+            .filter(|x| !x.is_null())
+            .map(|t| {
+                let _ = t.req_obj("KHR_texture_transform")?;
+                Ok::<_, anyhow::Error>(UvTransform {
+                    tex_coord: t
+                        .get("texCoord")
+                        .filter(|x| !x.is_null())
+                        .map(|x| x.req_usize("transform.texCoord"))
+                        .transpose()?,
+                    offset: t
+                        .get("offset")
+                        .filter(|x| !x.is_null())
+                        .map(|x| x.req_f32_arr("transform.offset"))
+                        .transpose()?,
+                    rotation: t
+                        .get("rotation")
+                        .filter(|x| !x.is_null())
+                        .map(|x| x.req_f32("transform.rotation"))
+                        .transpose()?,
+                    scale: t
+                        .get("scale")
+                        .filter(|x| !x.is_null())
+                        .map(|x| x.req_f32_arr("transform.scale"))
+                        .transpose()?,
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            index: v
+                .get("index")
+                .context("textureInfo missing index")?
+                .req_usize("textureInfo.index")?,
+            tex_coord: v
+                .get("texCoord")
+                .filter(|x| !x.is_null())
+                .map(|x| x.req_usize("textureInfo.texCoord"))
+                .transpose()?
+                .unwrap_or(0),
+            scale: v
+                .get("scale")
+                .filter(|x| !x.is_null())
+                .map(|x| x.req_f32("textureInfo.scale"))
+                .transpose()?,
+            strength: v
+                .get("strength")
+                .filter(|x| !x.is_null())
+                .map(|x| x.req_f32("textureInfo.strength"))
+                .transpose()?,
+            extensions: MapExtensions { transform },
+        })
+    }
+}
+
+#[derive(Default)]
 struct Pbr {
     base_color_factor: Option<[f32; 4]>,
     metallic_factor: Option<f32>,
@@ -185,110 +312,90 @@ struct Pbr {
     metallic_roughness_texture: Option<Map>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 struct Extensions {
-    #[serde(rename = "KHR_materials_unlit")]
-    unlit: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "KHR_materials_emissive_strength")]
+    unlit: Option<()>,
     strength: Option<Strength>,
-    #[serde(rename = "KHR_materials_clearcoat")]
     clearcoat: Option<Clearcoat>,
-    #[serde(rename = "KHR_materials_sheen")]
     sheen: Option<Sheen>,
-    #[serde(rename = "KHR_materials_transmission")]
     transmission: Option<Transmission>,
-    #[serde(rename = "KHR_materials_ior")]
     ior: Option<Ior>,
-    #[serde(rename = "KHR_materials_iridescence")]
     iridescence: Option<Iridescence>,
-    #[serde(rename = "KHR_materials_specular")]
     specular: Option<Specular>,
-    #[serde(rename = "KHR_materials_volume")]
     volume: Option<Volume>,
-    #[serde(rename = "KHR_materials_anisotropy")]
     anisotropy: Option<Anisotropy>,
-    #[serde(rename = "VRMC_materials_mtoon")]
     mtoon: Option<MToonExt>,
 }
 
-#[derive(Deserialize)]
 struct Strength {
-    #[serde(rename = "emissiveStrength")]
     value: Option<f32>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 struct Clearcoat {
     clearcoat_factor: Option<f32>,
     clearcoat_roughness_factor: Option<f32>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 struct Sheen {
     sheen_color_factor: Option<[f32; 3]>,
     sheen_roughness_factor: Option<f32>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 struct Transmission {
     transmission_factor: Option<f32>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 struct Ior {
     ior: Option<f32>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 struct Iridescence {
     iridescence_factor: Option<f32>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 struct Specular {
     specular_factor: Option<f32>,
     specular_color_factor: Option<[f32; 3]>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 struct Volume {
     thickness_factor: Option<f32>,
     attenuation_color: Option<[f32; 3]>,
     attenuation_distance: Option<f32>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 struct Anisotropy {
     anisotropy_strength: Option<f32>,
     anisotropy_rotation: Option<f32>,
 }
 
 #[allow(clippy::struct_field_names)]
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 struct MToonExt {
     shade_color_factor: Option<[f32; 3]>,
+    shade_multiply_texture: Option<Map>,
     shading_shift_factor: Option<f32>,
     shading_toony_factor: Option<f32>,
     parametric_rim_color_factor: Option<[f32; 3]>,
     parametric_rim_fresnel_power_factor: Option<f32>,
     parametric_rim_lift_factor: Option<f32>,
     matcap_factor: Option<[f32; 3]>,
+    matcap_texture: Option<Map>,
     outline_width_factor: Option<f32>,
     outline_color_factor: Option<[f32; 3]>,
+    outline_lighting_mix_factor: Option<f32>,
     gi_equalization_factor: Option<f32>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 pub(super) struct Description {
     name: String,
     pbr_metallic_roughness: Pbr,
@@ -300,6 +407,154 @@ pub(super) struct Description {
     emissive_texture: Option<Map>,
     occlusion_texture: Option<Map>,
     extensions: Extensions,
+}
+
+impl Description {
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn from_json(v: &JsonVal) -> Result<Self> {
+        let _ = v.req_obj("material")?;
+        let opt_f32 = |o: &JsonVal, k: &str| -> Result<Option<f32>> {
+            o.get(k)
+                .filter(|x| !x.is_null())
+                .map(|x| x.req_f32(k))
+                .transpose()
+        };
+        let opt_f32_3 = |o: &JsonVal, k: &str| -> Result<Option<[f32; 3]>> {
+            o.get(k)
+                .filter(|x| !x.is_null())
+                .map(|x| x.req_f32_arr(k))
+                .transpose()
+        };
+        let opt_map = |o: &JsonVal, k: &str| -> Result<Option<Map>> {
+            o.get(k)
+                .filter(|x| !x.is_null())
+                .map(Map::from_json)
+                .transpose()
+        };
+        let pbr_metallic_roughness =
+            if let Some(p) = v.get("pbrMetallicRoughness").filter(|x| !x.is_null()) {
+                let _ = p.req_obj("pbrMetallicRoughness")?;
+                Pbr {
+                    base_color_factor: p
+                        .get("baseColorFactor")
+                        .filter(|x| !x.is_null())
+                        .map(|x| x.req_f32_arr("baseColorFactor"))
+                        .transpose()?,
+                    metallic_factor: opt_f32(p, "metallicFactor")?,
+                    roughness_factor: opt_f32(p, "roughnessFactor")?,
+                    base_color_texture: opt_map(p, "baseColorTexture")?,
+                    metallic_roughness_texture: opt_map(p, "metallicRoughnessTexture")?,
+                }
+            } else {
+                Pbr::default()
+            };
+        let mut extensions = Extensions::default();
+        if let Some(e) = v.get("extensions").filter(|x| !x.is_null()) {
+            let _ = e.req_obj("material.extensions")?;
+            if e.get("KHR_materials_unlit").is_some_and(|x| !x.is_null()) {
+                extensions.unlit = Some(());
+            }
+            if let Some(s) = e
+                .get("KHR_materials_emissive_strength")
+                .filter(|x| !x.is_null())
+            {
+                extensions.strength = Some(Strength {
+                    value: opt_f32(s, "emissiveStrength")?,
+                });
+            }
+            if let Some(c) = e.get("KHR_materials_clearcoat").filter(|x| !x.is_null()) {
+                extensions.clearcoat = Some(Clearcoat {
+                    clearcoat_factor: opt_f32(c, "clearcoatFactor")?,
+                    clearcoat_roughness_factor: opt_f32(c, "clearcoatRoughnessFactor")?,
+                });
+            }
+            if let Some(s) = e.get("KHR_materials_sheen").filter(|x| !x.is_null()) {
+                extensions.sheen = Some(Sheen {
+                    sheen_color_factor: opt_f32_3(s, "sheenColorFactor")?,
+                    sheen_roughness_factor: opt_f32(s, "sheenRoughnessFactor")?,
+                });
+            }
+            if let Some(t) = e.get("KHR_materials_transmission").filter(|x| !x.is_null()) {
+                extensions.transmission = Some(Transmission {
+                    transmission_factor: opt_f32(t, "transmissionFactor")?,
+                });
+            }
+            if let Some(i) = e.get("KHR_materials_ior").filter(|x| !x.is_null()) {
+                extensions.ior = Some(Ior {
+                    ior: opt_f32(i, "ior")?,
+                });
+            }
+            if let Some(ir) = e.get("KHR_materials_iridescence").filter(|x| !x.is_null()) {
+                extensions.iridescence = Some(Iridescence {
+                    iridescence_factor: opt_f32(ir, "iridescenceFactor")?,
+                });
+            }
+            if let Some(sp) = e.get("KHR_materials_specular").filter(|x| !x.is_null()) {
+                extensions.specular = Some(Specular {
+                    specular_factor: opt_f32(sp, "specularFactor")?,
+                    specular_color_factor: opt_f32_3(sp, "specularColorFactor")?,
+                });
+            }
+            if let Some(vol) = e.get("KHR_materials_volume").filter(|x| !x.is_null()) {
+                extensions.volume = Some(Volume {
+                    thickness_factor: opt_f32(vol, "thicknessFactor")?,
+                    attenuation_color: opt_f32_3(vol, "attenuationColor")?,
+                    attenuation_distance: opt_f32(vol, "attenuationDistance")?,
+                });
+            }
+            if let Some(an) = e.get("KHR_materials_anisotropy").filter(|x| !x.is_null()) {
+                extensions.anisotropy = Some(Anisotropy {
+                    anisotropy_strength: opt_f32(an, "anisotropyStrength")?,
+                    anisotropy_rotation: opt_f32(an, "anisotropyRotation")?,
+                });
+            }
+            if let Some(mt) = e.get("VRMC_materials_mtoon").filter(|x| !x.is_null()) {
+                extensions.mtoon = Some(MToonExt {
+                    shade_color_factor: opt_f32_3(mt, "shadeColorFactor")?,
+                    shade_multiply_texture: opt_map(mt, "shadeMultiplyTexture")?,
+                    shading_shift_factor: opt_f32(mt, "shadingShiftFactor")?,
+                    shading_toony_factor: opt_f32(mt, "shadingToonyFactor")?,
+                    parametric_rim_color_factor: opt_f32_3(mt, "parametricRimColorFactor")?,
+                    parametric_rim_fresnel_power_factor: opt_f32(
+                        mt,
+                        "parametricRimFresnelPowerFactor",
+                    )?,
+                    parametric_rim_lift_factor: opt_f32(mt, "parametricRimLiftFactor")?,
+                    matcap_factor: opt_f32_3(mt, "matcapFactor")?,
+                    matcap_texture: opt_map(mt, "matcapTexture")?,
+                    outline_width_factor: opt_f32(mt, "outlineWidthFactor")?,
+                    outline_color_factor: opt_f32_3(mt, "outlineColorFactor")?,
+                    outline_lighting_mix_factor: opt_f32(mt, "outlineLightingMixFactor")?,
+                    gi_equalization_factor: opt_f32(mt, "giEqualizationFactor")?,
+                });
+            }
+        }
+        Ok(Self {
+            name: v
+                .get("name")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            pbr_metallic_roughness,
+            double_sided: v
+                .get("doubleSided")
+                .filter(|x| !x.is_null())
+                .map(|x| x.req_bool("material.doubleSided"))
+                .transpose()?
+                .unwrap_or(false),
+            alpha_mode: v
+                .get("alphaMode")
+                .filter(|x| !x.is_null())
+                .map(|x| x.req_str("material.alphaMode").map(str::to_owned))
+                .transpose()?,
+            alpha_cutoff: opt_f32(v, "alphaCutoff")?,
+            emissive_factor: opt_f32_3(v, "emissiveFactor")?.unwrap_or([0.0; 3]),
+            normal_texture: opt_map(v, "normalTexture")?,
+            emissive_texture: opt_map(v, "emissiveTexture")?,
+            occlusion_texture: opt_map(v, "occlusionTexture")?,
+            extensions,
+        })
+    }
 }
 
 fn clamp_ext_roughness(val: f32) -> f32 {
@@ -386,6 +641,14 @@ fn apply_pbr_extensions(material: &mut Material, ext: &Extensions) {
             matcap_factor: clamp_non_neg_rgb(mt.matcap_factor.unwrap_or(def.matcap_factor)),
             outline_width: clamp_non_neg(mt.outline_width_factor.unwrap_or(def.outline_width)),
             outline_color: clamp_non_neg_rgb(mt.outline_color_factor.unwrap_or(def.outline_color)),
+            outline_lighting_mix: clamp_finite(
+                mt.outline_lighting_mix_factor
+                    .unwrap_or(def.outline_lighting_mix),
+                0.0,
+                1.0,
+            ),
+            shade_multiply_texture: None,
+            matcap_texture: None,
         });
         if let Some(gi) = mt.gi_equalization_factor {
             material.stylized_param = clamp_finite(gi, 0.0, 1.0);
@@ -419,8 +682,13 @@ fn is_nearest_min_filter(code: Option<u32>) -> Result<bool> {
 }
 
 impl Importer<'_> {
+    #[allow(clippy::too_many_lines)]
     pub(super) fn material(&mut self, index: Option<usize>) -> Result<usize> {
-        if let Some(&id) = self.materials.get(&index) {
+        let cached = match index {
+            Some(i) => self.materials.get(i).copied().flatten(),
+            None => self.default_material,
+        };
+        if let Some(id) = cached {
             return Ok(id);
         }
         let default = Description::default();
@@ -478,11 +746,41 @@ impl Importer<'_> {
             ..Material::default()
         };
         apply_pbr_extensions(&mut material, &desc.extensions);
+        if let Some(mt_ext) = &desc.extensions.mtoon
+            && let Some(mt) = material.mtoon.as_mut()
+        {
+            mt.shade_multiply_texture = self.map(mt_ext.shade_multiply_texture.as_ref())?;
+            mt.matcap_texture = self.map(mt_ext.matcap_texture.as_ref())?;
+        }
         if material.mtoon.is_none()
             && let Some(mat_idx) = index
-            && let Some(legacy) = self.vrm.find_legacy_material(mat_idx, &desc.name)
-            && let Some(mtoon) = legacy.mtoon
+            && let Some(legacy) = self.vrm.find_legacy_material(mat_idx, &desc.name).cloned()
+            && let Some(mut mtoon) = legacy.mtoon
         {
+            if let Some(tex_idx) = legacy.shade_texture_index
+                && tex_idx < self.doc.textures.len()
+            {
+                let tmp = Map {
+                    index: tex_idx,
+                    tex_coord: 0,
+                    scale: None,
+                    strength: None,
+                    extensions: MapExtensions::default(),
+                };
+                mtoon.shade_multiply_texture = self.map(Some(&tmp))?;
+            }
+            if let Some(tex_idx) = legacy.matcap_texture_index
+                && tex_idx < self.doc.textures.len()
+            {
+                let tmp = Map {
+                    index: tex_idx,
+                    tex_coord: 0,
+                    scale: None,
+                    strength: None,
+                    extensions: MapExtensions::default(),
+                };
+                mtoon.matcap_texture = self.map(Some(&tmp))?;
+            }
             material.mtoon = Some(mtoon);
             if let Some(gi) = legacy.gi_equalization {
                 material.stylized_param = gi;
@@ -491,13 +789,20 @@ impl Importer<'_> {
         material.validate(self.scene.textures.len())?;
         let id = self.scene.materials.len();
         self.scene.materials.push(material);
-        self.materials.insert(index, id);
+        match index {
+            Some(i) => self.materials[i] = Some(id),
+            None => self.default_material = Some(id),
+        }
         Ok(id)
     }
 
     fn resolve_sampler(&self, sampler: Option<usize>) -> Result<TextureSampler> {
         let Some(index) = sampler else {
-            return Ok(TextureSampler::default());
+            return Ok(if self.honor_mipmaps {
+                TextureSampler::linear_mipmapped()
+            } else {
+                TextureSampler::default()
+            });
         };
         let s = self
             .doc
@@ -510,11 +815,13 @@ impl Importer<'_> {
         } else {
             SamplerFilter::Linear
         };
+        let mipmaps = self.honor_mipmaps && matches!(s.min_filter, None | Some(9984..=9987));
         Ok(TextureSampler {
             wrap_u: parse_sampler_wrap(s.wrap_s)?,
             wrap_v: parse_sampler_wrap(s.wrap_t)?,
             filter,
             is_hdr_rgbm: false,
+            mipmaps,
         })
     }
 
@@ -535,10 +842,12 @@ impl Importer<'_> {
 
         // The same image can have many independent UV transforms and color usages,
         // while differing samplers require distinct Scene::textures slots.
-        let texture = if let Some(&id) = self.images.get(&(image, sampler)) {
+        let texture = if let Some(&(_, id)) =
+            self.images.iter().find(|(k, _)| *k == (image, sampler))
+        {
             id
         } else {
-            let id = if let Some(&existing) = self.decoded_images.get(&image)
+            let id = if let Some(existing) = self.decoded_images.get(image).copied().flatten()
                 && self
                     .predecoded_sources
                     .get(existing)
@@ -602,8 +911,12 @@ impl Importer<'_> {
                     }
                 }
             };
-            self.images.insert((image, sampler), id);
-            self.decoded_images.entry(image).or_insert(id);
+            self.images.push(((image, sampler), id));
+            if let Some(slot) = self.decoded_images.get_mut(image)
+                && slot.is_none()
+            {
+                *slot = Some(id);
+            }
             id
         };
         Ok(Some(TextureRef {
@@ -644,6 +957,18 @@ impl Importer<'_> {
                 return Ok(DecodedImage::Compressed {
                     texture: pre_ct,
                     fallback_rgba: Vec::new(),
+                });
+            }
+            if let Some(pre) = self.predecoded.get_mut(index).and_then(Option::take) {
+                return Ok(DecodedImage::Rgba {
+                    texture: accept_predecoded(
+                        pre,
+                        self.edge,
+                        &mut self.pixel_budget,
+                        &mut self.held_bytes,
+                        &mut self.scene.warnings,
+                    )?,
+                    from_predecoded: true,
                 });
             }
             return decode_ktx2_image(data, &mut self.pixel_budget, &mut self.held_bytes);
@@ -2714,98 +3039,184 @@ fn downsample_rgba(
     (raw, width, height)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct SliceAsset {
     version: String,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 struct SliceBufferExt {
-    #[serde(rename = "EXT_meshopt_compression")]
     meshopt: Option<SliceMeshoptBufferExt>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 struct SliceMeshoptBufferExt {
-    #[serde(default)]
     fallback: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct SliceBuffer {
     byte_length: usize,
     uri: Option<String>,
-    #[serde(default)]
     extensions: SliceBufferExt,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct SliceBufferView {
     buffer: usize,
-    #[serde(default)]
     byte_offset: usize,
     byte_length: usize,
     byte_stride: Option<usize>,
 }
 
-#[derive(Deserialize)]
 struct SliceScene {
-    #[serde(default)]
     nodes: Vec<usize>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Default)]
 struct SliceNode {
     mesh: Option<usize>,
     children: Vec<usize>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Default)]
 struct SliceMesh {
     primitives: Vec<SlicePrimitive>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Default)]
 struct SlicePrimitive {
     mode: Option<u32>,
     material: Option<usize>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 struct SliceImage {
     buffer_view: Option<usize>,
     mime_type: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct SliceDoc {
     asset: SliceAsset,
-    #[serde(default)]
     buffers: Vec<SliceBuffer>,
-    #[serde(default)]
     buffer_views: Vec<SliceBufferView>,
-    #[serde(default)]
     scenes: Vec<SliceScene>,
-    #[serde(default)]
     scene: usize,
-    #[serde(default)]
     nodes: Vec<SliceNode>,
-    #[serde(default)]
     meshes: Vec<SliceMesh>,
-    #[serde(default)]
     materials: Vec<Description>,
-    #[serde(default)]
     textures: Vec<Source>,
-    #[serde(default)]
     images: Vec<SliceImage>,
+}
+
+impl SliceDoc {
+    #[allow(clippy::too_many_lines)]
+    fn from_json(v: &JsonVal) -> Result<Self> {
+        let _ = v.req_obj("glTF")?;
+        let version = v
+            .get("asset")
+            .and_then(|a| a.get("version"))
+            .context("missing asset.version")?
+            .req_str("asset.version")?
+            .to_owned();
+        let mut buffers = Vec::new();
+        for b in v.opt_bounded_arr("buffers", 64)? {
+            let meshopt = b
+                .get("extensions")
+                .and_then(|e| e.get("EXT_meshopt_compression"))
+                .filter(|x| !x.is_null())
+                .map(|m| SliceMeshoptBufferExt {
+                    fallback: m
+                        .get("fallback")
+                        .and_then(JsonVal::as_bool)
+                        .unwrap_or(false),
+                });
+            buffers.push(SliceBuffer {
+                byte_length: b
+                    .get("byteLength")
+                    .context("buffer missing byteLength")?
+                    .req_usize("buffer.byteLength")?,
+                uri: b.get("uri").and_then(JsonVal::as_str).map(str::to_owned),
+                extensions: SliceBufferExt { meshopt },
+            });
+        }
+        let mut buffer_views = Vec::new();
+        for bv in v.opt_bounded_arr("bufferViews", 131_072)? {
+            buffer_views.push(SliceBufferView {
+                buffer: bv
+                    .get("buffer")
+                    .context("bufferView missing buffer")?
+                    .req_usize("bufferView.buffer")?,
+                byte_offset: bv
+                    .get("byteOffset")
+                    .and_then(JsonVal::as_usize)
+                    .unwrap_or(0),
+                byte_length: bv
+                    .get("byteLength")
+                    .context("bufferView missing byteLength")?
+                    .req_usize("bufferView.byteLength")?,
+                byte_stride: bv.get("byteStride").and_then(JsonVal::as_usize),
+            });
+        }
+        let mut scenes = Vec::new();
+        for sc in v.opt_bounded_arr("scenes", 1024)? {
+            let mut nodes = Vec::new();
+            for n in sc.opt_bounded_arr("nodes", 65_536)? {
+                nodes.push(n.req_usize("scene.node")?);
+            }
+            scenes.push(SliceScene { nodes });
+        }
+        let scene = v.get("scene").and_then(JsonVal::as_usize).unwrap_or(0);
+        let mut nodes = Vec::new();
+        for nd in v.opt_bounded_arr("nodes", 65_536)? {
+            let mut children = Vec::new();
+            for c in nd.opt_bounded_arr("children", 65_536)? {
+                children.push(c.req_usize("node.child")?);
+            }
+            nodes.push(SliceNode {
+                mesh: nd.get("mesh").and_then(JsonVal::as_usize),
+                children,
+            });
+        }
+        let mut meshes = Vec::new();
+        for ms in v.opt_bounded_arr("meshes", 16_384)? {
+            let mut primitives = Vec::new();
+            for p in ms.opt_bounded_arr("primitives", 16_384)? {
+                primitives.push(SlicePrimitive {
+                    mode: p.get("mode").and_then(JsonVal::as_u32),
+                    material: p.get("material").and_then(JsonVal::as_usize),
+                });
+            }
+            meshes.push(SliceMesh { primitives });
+        }
+        let mut materials = Vec::new();
+        for m in v.opt_bounded_arr("materials", 8192)? {
+            materials.push(Description::from_json(m)?);
+        }
+        let mut textures = Vec::new();
+        for t in v.opt_bounded_arr("textures", 8192)? {
+            textures.push(Source::from_json(t)?);
+        }
+        let mut images = Vec::new();
+        for im in v.opt_bounded_arr("images", 4096)? {
+            images.push(SliceImage {
+                buffer_view: im.get("bufferView").and_then(JsonVal::as_usize),
+                mime_type: im
+                    .get("mimeType")
+                    .and_then(JsonVal::as_str)
+                    .map(str::to_owned),
+            });
+        }
+        Ok(Self {
+            asset: SliceAsset { version },
+            buffers,
+            buffer_views,
+            scenes,
+            scene,
+            nodes,
+            meshes,
+            materials,
+            textures,
+            images,
+        })
+    }
 }
 
 fn collect_used_materials(doc: &SliceDoc, roots: &[usize]) -> Vec<bool> {
@@ -2849,12 +3260,15 @@ fn collect_used_images(doc: &SliceDoc, used_materials: &[bool]) -> Vec<bool> {
         }
         let desc = &doc.materials[mat_idx];
         let pbr = &desc.pbr_metallic_roughness;
+        let mtoon = desc.extensions.mtoon.as_ref();
         let maps = [
             pbr.base_color_texture.as_ref(),
             desc.normal_texture.as_ref(),
             pbr.metallic_roughness_texture.as_ref(),
             desc.emissive_texture.as_ref(),
             desc.occlusion_texture.as_ref(),
+            mtoon.and_then(|m| m.shade_multiply_texture.as_ref()),
+            mtoon.and_then(|m| m.matcap_texture.as_ref()),
         ];
         for map in maps.into_iter().flatten() {
             let tr = map.extensions.transform.as_ref();
@@ -2880,8 +3294,8 @@ fn parse_glb_slice_doc(bytes: &[u8]) -> Result<(SliceDoc, usize, usize, Vec<bool
     let bin_offset = 28usize
         .checked_add(json.len())
         .context("GLB offset overflow")?;
-    let json_str = std::str::from_utf8(json).context("invalid UTF-8 in glTF JSON")?;
-    let doc: SliceDoc = serde_json::from_str(json_str).context("invalid glTF JSON")?;
+    let val = parse_json_slice(json).context("invalid glTF JSON")?;
+    let doc = SliceDoc::from_json(&val).context("invalid glTF JSON")?;
     ensure!(doc.asset.version == "2.0", "expected glTF 2.0");
     ensure!(
         doc.buffer_views.len() <= 131_072

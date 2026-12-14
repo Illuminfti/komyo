@@ -1,6 +1,15 @@
+#![cfg_attr(
+    all(
+        feature = "assets-worker",
+        not(feature = "full"),
+        not(feature = "webgl")
+    ),
+    allow(dead_code)
+)]
 use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
+#[cfg(feature = "serde-wire")]
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of dynamic scene lights supported in [`EnvironmentConfig::lights`].
@@ -90,8 +99,9 @@ pub struct PointVertex {
 }
 
 /// Texel encoding format for 2D scene [`Texture`] entries (`DataTexture` support).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "snake_case"))]
 pub enum TextureFormat2D {
     #[default]
     Rgba8,
@@ -125,7 +135,10 @@ impl TextureFormat2D {
             "rgba16f" | "rgba16_float" | "half_float" => Ok(Self::Rgba16f),
             "r8" | "r8_unorm" | "red" => Ok(Self::R8),
             "rg8" | "rg8_unorm" | "rg" => Ok(Self::Rg8),
-            other => anyhow::bail!("unsupported 2D data texture format '{other}'"),
+            other => Err(crate::mini_json::json_err(
+                "unsupported 2D texture format: ",
+                other,
+            )),
         }
     }
 }
@@ -147,37 +160,44 @@ pub struct Geometry {
 }
 
 /// Texture UV coordinate wrapping mode along one axis.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "snake_case"))]
 pub enum SamplerWrap {
     #[default]
-    #[serde(alias = "Repeat")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Repeat"))]
     Repeat,
-    #[serde(alias = "ClampToEdge", alias = "clamp")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "ClampToEdge", alias = "clamp"))]
     ClampToEdge,
-    #[serde(alias = "MirroredRepeat", alias = "mirror")]
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(alias = "MirroredRepeat", alias = "mirror")
+    )]
     MirroredRepeat,
 }
 
 /// Texture magnification/minification filtering mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "snake_case"))]
 pub enum SamplerFilter {
     #[default]
-    #[serde(alias = "Linear")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Linear"))]
     Linear,
-    #[serde(alias = "Nearest")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Nearest"))]
     Nearest,
 }
 
 /// Per-texture sampling and color-encoding metadata stored in [`Scene::texture_samplers`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(default, deny_unknown_fields))]
 pub struct TextureSampler {
     pub wrap_u: SamplerWrap,
     pub wrap_v: SamplerWrap,
     pub filter: SamplerFilter,
     pub is_hdr_rgbm: bool,
+    pub mipmaps: bool,
 }
 
 impl TextureSampler {
@@ -189,6 +209,19 @@ impl TextureSampler {
             wrap_v: SamplerWrap::ClampToEdge,
             filter: SamplerFilter::Linear,
             is_hdr_rgbm: true,
+            mipmaps: false,
+        }
+    }
+
+    /// Canonical trilinear mipmapped 2D texture sampler (`wrap = Repeat`, `filter = Linear`, `mipmaps = true`).
+    #[must_use]
+    pub const fn linear_mipmapped() -> Self {
+        Self {
+            wrap_u: SamplerWrap::Repeat,
+            wrap_v: SamplerWrap::Repeat,
+            filter: SamplerFilter::Linear,
+            is_hdr_rgbm: false,
+            mipmaps: true,
         }
     }
 }
@@ -200,8 +233,9 @@ pub struct Texture {
     pub rgba: Vec<u8>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(default, deny_unknown_fields))]
 pub struct TextureRef {
     pub texture: usize,
     pub offset: [f32; 2],
@@ -220,24 +254,26 @@ impl Default for TextureRef {
 }
 
 /// Face culling mode for a [`Material`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "snake_case"))]
 pub enum CullMode {
     /// Cull back faces (standard `FrontSide` rendering).
     #[default]
-    #[serde(alias = "Back", alias = "front_side")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Back", alias = "front_side"))]
     Back,
     /// Cull front faces (`BackSide`-only rendering, e.g. inverted-hull anime outlines).
-    #[serde(alias = "Front", alias = "back_side")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Front", alias = "back_side"))]
     Front,
     /// Disable face culling (`DoubleSide`).
-    #[serde(alias = "None", alias = "double_side")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "None", alias = "double_side"))]
     None,
 }
 
 /// Programmable blend factor for [`CustomBlend`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "snake_case"))]
 pub enum BlendFactor {
     Zero,
     #[default]
@@ -253,8 +289,9 @@ pub enum BlendFactor {
 }
 
 /// Programmable blend equation operation for [`CustomBlend`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "snake_case"))]
 pub enum BlendOp {
     #[default]
     Add,
@@ -265,8 +302,9 @@ pub enum BlendOp {
 }
 
 /// Separate RGB / Alpha blend equation descriptor for [`BlendMode::Custom`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(default, deny_unknown_fields))]
 pub struct CustomBlend {
     pub src_rgb: BlendFactor,
     pub dst_rgb: BlendFactor,
@@ -290,8 +328,9 @@ impl Default for CustomBlend {
 }
 
 /// Material framebuffer blending mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "snake_case"))]
 pub enum BlendMode {
     #[default]
     Opaque,
@@ -303,8 +342,9 @@ pub enum BlendMode {
 }
 
 /// Depth buffer comparison function.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "snake_case"))]
 pub enum DepthFunc {
     Less,
     #[default]
@@ -318,8 +358,9 @@ pub enum DepthFunc {
 }
 
 /// Stencil comparison function for [`StencilState`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "snake_case"))]
 pub enum StencilFunc {
     #[default]
     Always,
@@ -333,8 +374,9 @@ pub enum StencilFunc {
 }
 
 /// Stencil operation performed on test pass or fail in [`StencilState`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "snake_case"))]
 pub enum StencilOp {
     #[default]
     Keep,
@@ -349,8 +391,9 @@ pub enum StencilOp {
 
 /// Per-material or per-pass stencil test and write configuration (e.g. brows-through-bangs
 /// masking or character/FX isolation).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(default, deny_unknown_fields))]
 pub struct StencilState {
     pub func: StencilFunc,
     pub reference: i32,
@@ -376,8 +419,9 @@ impl Default for StencilState {
 }
 
 /// Native `VRMC_materials_mtoon` cel-shading parameters.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(default, deny_unknown_fields))]
 pub struct MToonParams {
     pub shade_color: [f32; 3],
     pub shading_shift: f32,
@@ -388,6 +432,9 @@ pub struct MToonParams {
     pub matcap_factor: [f32; 3],
     pub outline_width: f32,
     pub outline_color: [f32; 3],
+    pub outline_lighting_mix: f32,
+    pub shade_multiply_texture: Option<TextureRef>,
+    pub matcap_texture: Option<TextureRef>,
 }
 
 impl Default for MToonParams {
@@ -402,12 +449,16 @@ impl Default for MToonParams {
             matcap_factor: [1.0; 3],
             outline_width: 0.0,
             outline_color: [0.0; 3],
+            outline_lighting_mix: 1.0,
+            shade_multiply_texture: None,
+            matcap_texture: None,
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(default, deny_unknown_fields))]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Material {
     pub name: String,
@@ -618,164 +669,171 @@ impl Material {
     pub fn has_physical_extensions(&self) -> bool {
         self.has_physical()
     }
+}
 
-    /// Validate all material parameters and texture indices.
+#[inline(never)]
+fn check(ok: bool, msg: &'static str) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(anyhow::Error::msg(msg))
+    }
+}
+
+#[inline(never)]
+fn check_finite(vals: &[f32], msg: &'static str) -> Result<()> {
+    check(vals.iter().all(|v| v.is_finite()), msg)
+}
+
+#[inline(never)]
+fn check_nonneg(vals: &[f32], msg: &'static str) -> Result<()> {
+    check(vals.iter().all(|v| v.is_finite() && *v >= 0.0), msg)
+}
+
+#[inline(never)]
+fn check_ranges(items: &[(f32, f32, f32)], msg: &'static str) -> Result<()> {
+    check(
+        items
+            .iter()
+            .all(|&(v, lo, hi)| v.is_finite() && (lo..=hi).contains(&v)),
+        msg,
+    )
+}
+
+impl Material {
+    /// Validate material fields and texture indices.
     ///
     /// # Errors
     /// Rejects non-finite values, out-of-range physical or stylized parameters,
     /// and invalid texture indices.
+    #[inline(never)]
     pub fn validate(&self, textures: usize) -> Result<()> {
-        ensure!(
-            self.base_color
-                .iter()
-                .chain(&self.emissive)
-                .all(|n| n.is_finite())
-                && [
-                    self.roughness,
-                    self.metallic,
-                    self.normal_scale,
-                    self.alpha_cutoff,
-                    self.anisotropy_rotation,
-                    self.stylized_param,
-                    self.time_phase,
-                ]
-                .into_iter()
-                .all(f32::is_finite),
-            "non-finite material"
-        );
-        for (name, val, min, max) in [
-            ("clearcoat", self.clearcoat, 0.0, 1.0),
-            ("clearcoat_roughness", self.clearcoat_roughness, 0.04, 1.0),
-            ("sheen_roughness", self.sheen_roughness, 0.04, 1.0),
-            ("transmission", self.transmission, 0.0, 1.0),
-            ("ior", self.ior, 1.0, 2.5),
-            ("iridescence", self.iridescence, 0.0, 1.0),
-            ("occlusion_strength", self.occlusion_strength, 0.0, 1.0),
-            ("anisotropy", self.anisotropy, 0.0, 1.0),
-            ("specular_intensity", self.specular_intensity, 0.0, 2.0),
-        ] {
-            ensure!(
-                val.is_finite() && (min..=max).contains(&val),
-                "{name} must be in {min}..={max}"
-            );
-        }
-        ensure!(
-            self.sheen_color.iter().all(|c| c.is_finite() && *c >= 0.0),
-            "sheen_color must be finite and non-negative"
-        );
-        ensure!(
-            self.specular_color
-                .iter()
-                .all(|c| c.is_finite() && *c >= 0.0),
-            "specular_color must be finite and non-negative"
-        );
-        ensure!(
-            self.thickness.is_finite() && self.thickness >= 0.0,
-            "thickness must be finite and non-negative"
-        );
-        ensure!(
-            self.attenuation_color
-                .iter()
-                .all(|c| c.is_finite() && (0.0..=1.0).contains(c)),
-            "attenuation_color must be in 0.0..=1.0"
-        );
-        ensure!(
-            self.attenuation_distance.is_finite() && self.attenuation_distance >= 0.0,
-            "attenuation_distance must be finite and non-negative"
-        );
-        ensure!(
+        check_finite(&self.base_color, "non-finite material")?;
+        check_finite(&self.emissive, "non-finite material")?;
+        check_finite(
+            &[
+                self.roughness,
+                self.metallic,
+                self.normal_scale,
+                self.alpha_cutoff,
+                self.anisotropy_rotation,
+                self.stylized_param,
+                self.time_phase,
+            ],
+            "non-finite material",
+        )?;
+        check_ranges(
+            &[
+                (self.clearcoat, 0.0, 1.0),
+                (self.clearcoat_roughness, 0.04, 1.0),
+                (self.sheen_roughness, 0.04, 1.0),
+                (self.transmission, 0.0, 1.0),
+                (self.ior, 1.0, 2.5),
+                (self.iridescence, 0.0, 1.0),
+                (self.occlusion_strength, 0.0, 1.0),
+                (self.anisotropy, 0.0, 1.0),
+                (self.specular_intensity, 0.0, 2.0),
+                (self.attenuation_color[0], 0.0, 1.0),
+                (self.attenuation_color[1], 0.0, 1.0),
+                (self.attenuation_color[2], 0.0, 1.0),
+            ],
+            "material parameter out of range",
+        )?;
+        check_nonneg(&self.sheen_color, "material parameter out of range")?;
+        check_nonneg(&self.specular_color, "material parameter out of range")?;
+        check_nonneg(
+            &[self.thickness, self.attenuation_distance],
+            "material parameter out of range",
+        )?;
+        check(
             self.stylized_mode <= STYLIZED_DISSOLVE,
-            "stylized_mode must be in 0..=4"
-        );
-        ensure!(
-            self.custom_params.iter().all(|v| v.is_finite()),
-            "custom_params must be finite"
-        );
+            "stylized_mode must be in 0..=4",
+        )?;
+        check_finite(&self.custom_params, "custom_params must be finite")?;
         self.validate_pipeline_and_shaders()?;
-        for t in self
-            .maps()
-            .into_iter()
-            .chain(std::iter::once(self.occlusion))
-            .flatten()
+        for t in [
+            self.base_map,
+            self.normal_map,
+            self.mr_map,
+            self.emissive_map,
+            self.occlusion,
+            self.mtoon.and_then(|m| m.shade_multiply_texture),
+            self.mtoon.and_then(|m| m.matcap_texture),
+        ]
+        .into_iter()
+        .flatten()
         {
-            ensure!(
+            check(
                 t.texture < textures
                     && t.rotation.is_finite()
-                    && t.offset.into_iter().chain(t.scale).all(f32::is_finite),
-                "invalid texture reference"
-            );
+                    && t.offset[0].is_finite()
+                    && t.offset[1].is_finite()
+                    && t.scale[0].is_finite()
+                    && t.scale[1].is_finite(),
+                "invalid texture reference",
+            )?;
         }
         Ok(())
     }
 
     fn validate_pipeline_and_shaders(&self) -> Result<()> {
-        if let Some(slot) = self.custom_shader {
-            ensure!(
-                slot < MAX_CUSTOM_SHADERS,
-                "custom_shader must be in 0..{MAX_CUSTOM_SHADERS}"
-            );
+        for slot in [
+            self.custom_shader,
+            self.raw_shader,
+            self.custom_depth_shader,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            check(slot < MAX_CUSTOM_SHADERS, "shader slot out of range")?;
         }
-        if let Some(slot) = self.raw_shader {
-            ensure!(
-                slot < MAX_CUSTOM_SHADERS,
-                "raw_shader must be in 0..{MAX_CUSTOM_SHADERS}"
-            );
-        }
-        if let Some(slot) = self.custom_depth_shader {
-            ensure!(
-                slot < MAX_CUSTOM_SHADERS,
-                "custom_depth_shader must be in 0..{MAX_CUSTOM_SHADERS}"
-            );
-        }
-        if let Some([factor, units]) = self.polygon_offset {
-            ensure!(
-                factor.is_finite() && units.is_finite(),
-                "polygon_offset must be finite"
-            );
+        if let Some(po) = self.polygon_offset {
+            check_finite(&po, "polygon_offset must be finite")?;
         }
         if let Some(m) = self.mtoon {
-            ensure!(
-                m.shade_color
-                    .iter()
-                    .chain(&m.rim_color)
-                    .chain(&m.matcap_factor)
-                    .chain(&m.outline_color)
-                    .all(|v| v.is_finite() && *v >= 0.0)
-                    && m.shading_shift.is_finite()
+            check_nonneg(&m.shade_color, "invalid MToon parameters")?;
+            check_nonneg(&m.rim_color, "invalid MToon parameters")?;
+            check_nonneg(&m.matcap_factor, "invalid MToon parameters")?;
+            check_nonneg(&m.outline_color, "invalid MToon parameters")?;
+            check_nonneg(
+                &[m.rim_fresnel_power, m.outline_width],
+                "invalid MToon parameters",
+            )?;
+            check(
+                m.rim_lift.is_finite()
                     && (-1.0..=1.0).contains(&m.shading_shift)
-                    && m.shading_toony.is_finite()
-                    && (0.0..=1.0).contains(&m.shading_toony)
-                    && m.rim_fresnel_power.is_finite()
-                    && m.rim_fresnel_power >= 0.0
-                    && m.rim_lift.is_finite()
-                    && m.outline_width.is_finite()
-                    && m.outline_width >= 0.0,
-                "invalid MToon parameters"
-            );
+                    && (0.0..=1.0).contains(&m.shading_toony),
+                "invalid MToon parameters",
+            )?;
         }
         Ok(())
     }
 }
 
 /// Kind of analytical scene light in [`SceneLight`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "snake_case"))]
 #[repr(u8)]
 pub enum LightKind {
     #[default]
-    #[serde(alias = "Directional", alias = "dir")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Directional", alias = "dir"))]
     Directional = 0,
-    #[serde(alias = "Point")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Point"))]
     Point = 1,
-    #[serde(alias = "Spot")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Spot"))]
     Spot = 2,
-    #[serde(alias = "Area", alias = "rect_area", alias = "rect")]
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(alias = "Area", alias = "rect_area", alias = "rect")
+    )]
     Area = 3,
 }
 
 /// Dynamic directional, point, spot, or rectangular area light stored in [`EnvironmentConfig::lights`].
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(default, deny_unknown_fields))]
 pub struct SceneLight {
     pub kind: LightKind,
     pub position: [f32; 3],
@@ -1005,50 +1063,59 @@ impl SceneLight {
 }
 
 /// Atmospheric distance and height fog mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "snake_case"))]
 #[repr(u8)]
 pub enum FogMode {
     #[default]
-    #[serde(alias = "None")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "None"))]
     None = 0,
-    #[serde(alias = "Linear")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Linear"))]
     Linear = 1,
-    #[serde(alias = "Exp2")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Exp2"))]
     Exp2 = 2,
 }
 
 /// Background sky rendering mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "snake_case"))]
 #[repr(u8)]
 pub enum SkyMode {
     #[default]
-    #[serde(alias = "Backdrop", alias = "studio")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Backdrop", alias = "studio"))]
     Backdrop = 0,
-    #[serde(alias = "Atmospheric")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Atmospheric"))]
     Atmospheric = 1,
-    #[serde(alias = "Sunset")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Sunset"))]
     Sunset = 2,
-    #[serde(alias = "NightStars", alias = "night")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "NightStars", alias = "night"))]
     NightStars = 3,
-    #[serde(alias = "Solid")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Solid"))]
     Solid = 4,
 }
 
 /// Final display tonemapping curve.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "snake_case"))]
 #[repr(u8)]
 pub enum TonemapMode {
     #[default]
-    #[serde(alias = "Aces", alias = "ACES")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Aces", alias = "ACES"))]
     Aces = 0,
-    #[serde(rename = "agx", alias = "AgX", alias = "ag_x", alias = "AGX")]
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(rename = "agx", alias = "AgX", alias = "ag_x", alias = "AGX")
+    )]
     AgX = 1,
-    #[serde(alias = "Neutral", alias = "pbr_neutral")]
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(alias = "Neutral", alias = "pbr_neutral")
+    )]
     Neutral = 2,
-    #[serde(alias = "Reinhard")]
+    #[cfg_attr(feature = "serde-wire", serde(alias = "Reinhard"))]
     Reinhard = 3,
 }
 
@@ -1056,8 +1123,9 @@ pub enum TonemapMode {
 ///
 /// The default value leaves all Wave 6 and Wave 8 extensions disabled so legacy scenes render
 /// bit-identically with zero extra shader work.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(default, deny_unknown_fields))]
 #[allow(clippy::struct_excessive_bools)]
 pub struct EnvironmentConfig {
     pub lights: Vec<SceneLight>,
@@ -1249,30 +1317,30 @@ impl EnvironmentConfig {
     /// Rejects more than [`MAX_SCENE_LIGHTS`] lights, non-finite values, negative
     /// exposure/bloom/density/color channels, unknown IBL presets, and invalid fog or
     /// light parameters.
+    #[inline(never)]
     pub fn validate(&self) -> Result<()> {
-        ensure!(
+        check(
             self.lights.len() <= MAX_SCENE_LIGHTS,
-            "too many scene lights (max {MAX_SCENE_LIGHTS})"
-        );
+            "too many scene lights",
+        )?;
         for light in &self.lights {
             light.validate()?;
         }
-        ensure!(
-            self.ambient_sky
-                .iter()
-                .chain(&self.ambient_ground)
-                .chain(&self.fog_color)
-                .chain(&self.sky_color)
-                .all(|c| c.is_finite() && *c >= 0.0),
-            "environment colors must be finite and non-negative"
-        );
-        ensure!(
+        for col in [
+            &self.ambient_sky,
+            &self.ambient_ground,
+            &self.fog_color,
+            &self.sky_color,
+        ] {
+            check_nonneg(col, "environment colors must be finite and non-negative")?;
+        }
+        check(
             self.sun_direction.iter().all(|v| v.is_finite())
                 && Vec3::from_array(self.sun_direction).length_squared() > 1e-12,
-            "sun_direction must be finite and non-zero"
-        );
-        ensure!(
-            [
+            "sun_direction must be finite and non-zero",
+        )?;
+        check_nonneg(
+            &[
                 self.ambient_intensity,
                 self.ibl_intensity,
                 self.fog_near,
@@ -1285,88 +1353,79 @@ impl EnvironmentConfig {
                 self.exposure,
                 self.vignette,
                 self.chromatic_aberration,
-            ]
-            .into_iter()
-            .all(|v| v.is_finite() && v >= 0.0),
-            "environment scalar parameters must be finite and non-negative"
-        );
-        ensure!(self.ibl_preset <= IBL_NIGHT, "ibl_preset must be in 0..=3");
-        if self.fog_mode == FogMode::Linear {
-            ensure!(
-                self.fog_far > self.fog_near,
-                "linear fog requires fog_far > fog_near"
-            );
-        }
-        for (name, val, min, max) in [
-            ("ssao_intensity", self.ssao_intensity, 0.0, 2.0),
-            ("ssao_radius", self.ssao_radius, 0.05, 5.0),
-            ("dof_focus", self.dof_focus, 0.1, 500.0),
-            ("dof_aperture", self.dof_aperture, 0.0, 1.0),
-            ("dof_max_blur", self.dof_max_blur, 0.0, 12.0),
-            ("shadow_softness", self.shadow_softness, 0.0, 4.0),
-            ("saturation", self.saturation, 0.0, 2.5),
-            ("contrast", self.contrast, 0.5, 2.0),
-            ("temperature", self.temperature, -1.0, 1.0),
-            ("hdr_env_intensity", self.hdr_env_intensity, 0.0, 10.0),
-            ("ssr_intensity", self.ssr_intensity, 0.0, 1.0),
-        ] {
-            ensure!(
-                val.is_finite() && (min..=max).contains(&val),
-                "{name} must be in {min}..={max}"
-            );
-        }
+            ],
+            "environment scalar parameters must be finite and non-negative",
+        )?;
+        check(self.ibl_preset <= IBL_NIGHT, "ibl_preset must be in 0..=3")?;
+        check(
+            self.fog_mode != FogMode::Linear || self.fog_far > self.fog_near,
+            "linear fog requires fog_far > fog_near",
+        )?;
+        check_ranges(
+            &[
+                (self.ssao_intensity, 0.0, 2.0),
+                (self.ssao_radius, 0.05, 5.0),
+                (self.dof_focus, 0.1, 500.0),
+                (self.dof_aperture, 0.0, 1.0),
+                (self.dof_max_blur, 0.0, 12.0),
+                (self.shadow_softness, 0.0, 4.0),
+                (self.saturation, 0.0, 2.5),
+                (self.contrast, 0.5, 2.0),
+                (self.temperature, -1.0, 1.0),
+                (self.hdr_env_intensity, 0.0, 10.0),
+                (self.ssr_intensity, 0.0, 1.0),
+            ],
+            "environment parameter out of range",
+        )?;
         self.validate_post_and_shadows()
     }
 
     fn validate_post_and_shadows(&self) -> Result<()> {
-        ensure!(
+        check(
             self.clip_planes.len() <= MAX_CLIP_PLANES,
-            "too many clip planes (max {MAX_CLIP_PLANES})"
-        );
-        ensure!(
-            self.clip_planes.iter().flatten().all(|v| v.is_finite()),
-            "clip_planes must be finite"
-        );
-        ensure!(
+            "too many clip planes",
+        )?;
+        for p in &self.clip_planes {
+            check_finite(p, "clip_planes must be finite")?;
+        }
+        check(
             self.hdr_env_rotation.is_finite(),
-            "hdr_env_rotation must be finite"
-        );
-        ensure!(
+            "hdr_env_rotation must be finite",
+        )?;
+        check(
             matches!(self.shadow_map_size, 512 | 1024 | 2048),
-            "shadow_map_size must be 512, 1024, or 2048"
-        );
-        ensure!(
+            "shadow_map_size must be 512, 1024, or 2048",
+        )?;
+        check(
             matches!(self.shadow_cascades, 1..=3),
-            "shadow_cascades must be 1, 2, or 3"
-        );
-        ensure!(
+            "shadow_cascades must be 1, 2, or 3",
+        )?;
+        check(
             (4..=64).contains(&self.ssr_max_steps),
-            "ssr_max_steps must be in 4..=64"
-        );
-        ensure!(
+            "ssr_max_steps must be in 4..=64",
+        )?;
+        check(
             (1..=5).contains(&self.bloom_mip_levels),
-            "bloom_mip_levels must be in 1..=5"
-        );
+            "bloom_mip_levels must be in 1..=5",
+        )?;
         if let Some(idx) = self.spot_shadow_index {
-            ensure!(
+            check(
                 usize::from(idx) < MAX_SCENE_LIGHTS,
-                "spot_shadow_index must be < {MAX_SCENE_LIGHTS}"
-            );
+                "spot_shadow_index out of range",
+            )?;
         }
         if let Some(idx) = self.point_shadow_index {
-            ensure!(
+            check(
                 usize::try_from(idx).is_ok_and(|i| i < MAX_SCENE_LIGHTS),
-                "point_shadow_index must be < {MAX_SCENE_LIGHTS}"
-            );
+                "point_shadow_index out of range",
+            )?;
         }
-        if let Some(bounds) = self.shadow_bounds {
-            ensure!(
-                bounds.iter().all(|v| v.is_finite())
-                    && bounds[1] > bounds[0]
-                    && bounds[3] > bounds[2]
-                    && bounds[5] > bounds[4],
-                "invalid shadow_bounds [min_x, max_x, min_y, max_y, near, far]"
-            );
+        if let Some(b) = self.shadow_bounds {
+            check_finite(&b, "invalid shadow_bounds")?;
+            check(
+                b[1] > b[0] && b[3] > b[2] && b[5] > b[4],
+                "invalid shadow_bounds",
+            )?;
         }
         Ok(())
     }
@@ -1540,7 +1599,9 @@ pub fn pack_sparse_morph_weights(
         .filter(|(_, w)| w.is_finite() && w.abs() > 1e-5)
         .collect();
     if active.len() > MAX_ACTIVE_MORPH_TARGETS {
-        active.sort_unstable_by(|a, b| b.1.abs().total_cmp(&a.1.abs()).then_with(|| a.0.cmp(&b.0)));
+        crate::compact_sort_by(&mut active, |a, b| {
+            b.1.abs().total_cmp(&a.1.abs()).then_with(|| a.0.cmp(&b.0))
+        });
         active.truncate(MAX_ACTIVE_MORPH_TARGETS);
     }
     let mut pairs = [[0.0_f32; 4]; MORPH_PAIR_VEC4S];
@@ -1555,8 +1616,9 @@ pub fn pack_sparse_morph_weights(
 }
 
 /// One live O(1) structural mutation applied to a resident [`Scene`] without full re-import.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize))]
+#[cfg_attr(feature = "serde-wire", serde(tag = "op", rename_all = "snake_case"))]
 pub enum SceneMutation {
     AddMaterial {
         material: Box<Material>,
@@ -1641,11 +1703,13 @@ pub enum SceneMutation {
     },
 }
 
+#[cfg(feature = "serde-wire")]
 enum MaterialOrIndex {
     Obj(Box<Material>),
     Idx(usize),
 }
 
+#[cfg(feature = "serde-wire")]
 impl<'de> Deserialize<'de> for MaterialOrIndex {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Vis;
@@ -1671,10 +1735,11 @@ impl<'de> Deserialize<'de> for MaterialOrIndex {
     }
 }
 
+#[cfg(feature = "serde-wire")]
 impl<'de> Deserialize<'de> for SceneMutation {
     #[allow(clippy::too_many_lines)]
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
+        #[cfg_attr(feature = "serde-wire", derive(Deserialize))]
         struct Wire {
             op: String,
             material: Option<MaterialOrIndex>,
@@ -1786,25 +1851,31 @@ impl<'de> Deserialize<'de> for SceneMutation {
     }
 }
 
+#[cfg(feature = "serde-wire")]
 fn default_identity_mat4() -> [f32; 16] {
     Mat4::IDENTITY.to_cols_array()
 }
 
 /// Handles allocated and socket queries answered during one [`SceneMutation`] batch.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
 pub struct MutationReceipt {
     pub geometry_ids: Vec<usize>,
     pub material_ids: Vec<usize>,
     pub instance_ids: Vec<usize>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
     pub bone_worlds: Vec<[f32; 16]>,
 }
 
 /// Descriptor for attaching a live GPU-skinned mesh onto either an existing actor skeleton
 /// (`actor_id: Some(..)`) or a standalone live bone palette (`actor_id: None`, driven via
 /// `setSkinMatrices(skin_id, matrices)`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(default, deny_unknown_fields))]
 pub struct SidecarSkinSpec {
     /// Material index in `scene.materials` for the attached instance.
     pub material: usize,
@@ -1826,7 +1897,8 @@ pub struct SidecarSkinSpec {
 }
 
 /// Handles returned by `attachSkinnedMesh`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
 pub struct SidecarSkinReceipt {
     pub geometry_id: usize,
     pub instance_id: usize,
@@ -2176,6 +2248,7 @@ pub struct MorphTargetMesh {
     pub weights: Vec<f32>,
 }
 
+#[cfg(any(feature = "extras", feature = "glb-parse"))]
 impl MorphTargetMesh {
     /// Validate morph target buffer lengths, geometry reference, and finite floats.
     ///
@@ -2298,8 +2371,9 @@ pub struct Instance {
 
 /// Per-instance visibility, render-layer bitmask, and render-order state stored
 /// sparsely in [`Scene::instance_states`] (zero overhead when omitted).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(default, deny_unknown_fields))]
 pub struct InstanceState {
     pub visible: bool,
     pub layer_mask: u32,
@@ -2320,13 +2394,14 @@ impl Default for InstanceState {
 
 /// Custom per-vertex (`divisor == 0`) or per-instance (`divisor >= 1`) `vec4` attribute stream
 /// bound at shader locations `13, 14, 15, 11`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
 pub struct CustomVertexAttr {
     pub name: String,
     pub data: Vec<[f32; 4]>,
     /// Instance attribute divisor (`0` = per-vertex, `1` = per-instance, `N > 1` = advance once
     /// every `N` instances, matching WebGL 2 `vertexAttribDivisor` / Three.js `meshPerAttribute`).
-    #[serde(default)]
+    #[cfg_attr(feature = "serde-wire", serde(default))]
     pub divisor: u32,
 }
 
@@ -2339,9 +2414,9 @@ impl CustomVertexAttr {
     /// Rejects non-numeric or oversized (`> 65535`) divisors or empty base attribute names.
     pub fn from_name_and_data(raw_name: &str, data: Vec<[f32; 4]>) -> Result<Self> {
         let (name, divisor) = if let Some((base, suffix)) = raw_name.rsplit_once('@') {
-            let d: u32 = suffix
-                .parse()
-                .map_err(|_| anyhow::anyhow!("invalid custom attribute divisor '@{suffix}'"))?;
+            let d: u32 = suffix.parse().map_err(|_| {
+                crate::mini_json::json_err("invalid custom attribute divisor: ", suffix)
+            })?;
             ensure!(d <= 65_535, "custom attribute divisor exceeds 65535");
             (base.to_string(), d)
         } else {
@@ -2360,8 +2435,9 @@ impl CustomVertexAttr {
 }
 
 /// Texel encoding format for [`Texture3D`] (`Data3DTexture`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde-wire", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde-wire", serde(rename_all = "snake_case"))]
 pub enum Texture3DFormat {
     #[default]
     Rgba8Unorm,
@@ -2489,40 +2565,34 @@ impl Scene {
     /// Check all ranges before changing the resident scene.
     /// # Errors
     /// Rejects invalid resource references, non-finite geometry and excess data.
+    #[inline(never)]
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.front_yaw.is_finite(), "invalid scene orientation");
-        ensure!(!self.instances.is_empty(), "scene has no mesh instances");
-        ensure!(self.instances.len() <= 1_000_000, "too many instances");
+        check(self.front_yaw.is_finite(), "invalid scene orientation")?;
+        check(!self.instances.is_empty(), "scene has no mesh instances")?;
+        check(self.instances.len() <= 1_000_000, "too many instances")?;
         for g in &self.geometries {
-            ensure!(
+            check(
                 !g.vertices.is_empty() && g.vertices.len() <= 2_000_000,
-                "invalid vertex count"
-            );
-            ensure!(
+                "invalid vertex count",
+            )?;
+            check(
                 !g.indices.is_empty()
                     && g.indices.len() <= 9_000_000
                     && g.indices.len().is_multiple_of(3),
-                "invalid triangle count"
-            );
-            ensure!(
+                "invalid triangle count",
+            )?;
+            check(
                 g.indices.iter().all(|i| (*i as usize) < g.vertices.len()),
-                "index outside geometry"
-            );
-            ensure!(
-                bytemuck::cast_slice::<_, f32>(&g.vertices)
-                    .iter()
-                    .all(|v| v.is_finite()),
-                "non-finite vertex"
-            );
+                "index outside geometry",
+            )?;
+            check_finite(bytemuck::cast_slice(&g.vertices), "non-finite vertex")?;
         }
-        ensure!(
-            self.compressed_textures.len() <= self.textures.len(),
-            "compressed_textures exceeds textures length"
-        );
-        ensure!(
-            self.texture_formats.len() <= self.textures.len(),
-            "texture_formats exceeds textures length"
-        );
+        check(
+            self.compressed_textures.len() <= self.textures.len()
+                && self.texture_formats.len() <= self.textures.len()
+                && self.texture_samplers.len() <= self.textures.len(),
+            "texture metadata exceeds textures length",
+        )?;
         for (tex_idx, t) in self.textures.iter().enumerate() {
             let fmt = self.texture_format(tex_idx);
             if let Some(ct) = self
@@ -2531,38 +2601,34 @@ impl Scene {
                 .and_then(Option::as_ref)
             {
                 ct.validate()?;
-                ensure!(
+                check(
                     t.width == ct.width
                         && t.height == ct.height
                         && (t.rgba.is_empty() || t.rgba.len() == (4 * t.width * t.height) as usize),
-                    "invalid compressed texture companion metadata"
-                );
+                    "invalid compressed texture companion metadata",
+                )?;
             } else {
                 let expected = usize::try_from(
                     u64::from(t.width) * u64::from(t.height) * (fmt.bytes_per_pixel() as u64),
                 )
                 .unwrap_or(usize::MAX);
-                ensure!(
+                check(
                     (1..=4096).contains(&t.width)
                         && (1..=4096).contains(&t.height)
                         && t.rgba.len() == expected,
-                    "invalid 2D texture buffer length"
-                );
+                    "invalid 2D texture buffer length",
+                )?;
             }
         }
-        ensure!(
-            self.texture_samplers.len() <= self.textures.len(),
-            "texture_samplers exceeds textures length"
-        );
         for m in &self.materials {
             m.validate(self.textures.len())?;
         }
         for i in &self.instances {
-            ensure!(
+            check(
                 i.geometry < self.geometries.len() && i.material < self.materials.len(),
-                "invalid instance reference"
-            );
-            ensure!(affine(i.transform), "singular or invalid transform");
+                "invalid instance reference",
+            )?;
+            check(affine(i.transform), "singular or invalid transform")?;
         }
         self.environment.validate()?;
         self.validate_extensions()
@@ -2625,6 +2691,7 @@ impl Scene {
                 );
             }
         }
+        #[cfg(feature = "extras")]
         for morph in &self.morph_targets {
             morph.validate(&self.geometries)?;
         }
@@ -2689,6 +2756,7 @@ impl Scene {
         slot: usize,
         attr: CustomVertexAttr,
     ) -> Result<()> {
+        const DEFAULT_NAMES: [&str; 4] = ["a_custom0", "a_custom1", "a_custom2", "a_custom3"];
         ensure!(geom_idx < self.geometries.len(), "unknown geometry index");
         ensure!(
             slot < crate::MAX_CUSTOM_VERTEX_ATTRS,
@@ -2724,8 +2792,13 @@ impl Scene {
         }
         let attrs = &mut self.geometry_custom_attrs[geom_idx];
         while attrs.len() <= slot {
+            let idx = attrs.len();
             attrs.push(CustomVertexAttr {
-                name: format!("a_custom{}", attrs.len()),
+                name: DEFAULT_NAMES
+                    .get(idx)
+                    .copied()
+                    .unwrap_or("a_custom")
+                    .to_owned(),
                 data: vec![[0.0; 4]; vc],
                 divisor: 0,
             });
@@ -2819,6 +2892,7 @@ impl Scene {
     ///
     /// # Errors
     /// Rejects unknown morph entries, non-finite weights, or invalid geometry indices.
+    #[cfg(feature = "extras")]
     pub fn apply_morph_weights(&mut self, morph_index: usize, weights: &[f32]) -> Result<()> {
         let morph = self
             .morph_targets
@@ -2901,7 +2975,7 @@ impl Scene {
         let tex = self
             .textures
             .get_mut(index)
-            .ok_or_else(|| anyhow::anyhow!("unknown texture index {index}"))?;
+            .ok_or_else(|| anyhow::anyhow!("unknown texture index"))?;
         tex.width = width;
         tex.height = height;
         tex.rgba = data;

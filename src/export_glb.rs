@@ -1212,6 +1212,7 @@ mod tests {
                 wrap_v: SamplerWrap::MirroredRepeat,
                 filter: SamplerFilter::Nearest,
                 is_hdr_rgbm: false,
+                mipmaps: false,
             },
         );
         scene.push_texture_with_sampler(
@@ -1221,6 +1222,7 @@ mod tests {
                 wrap_v: SamplerWrap::ClampToEdge,
                 filter: SamplerFilter::Linear,
                 is_hdr_rgbm: false,
+                mipmaps: false,
             },
         );
         scene.push_texture_with_sampler(pixel_tex([180, 180, 180, 255]), TextureSampler::default());
@@ -1310,6 +1312,7 @@ mod tests {
                 wrap_v: SamplerWrap::MirroredRepeat,
                 filter: SamplerFilter::Nearest,
                 is_hdr_rgbm: false,
+                mipmaps: false,
             }
         );
         assert_eq!(
@@ -1319,6 +1322,7 @@ mod tests {
                 wrap_v: SamplerWrap::ClampToEdge,
                 filter: SamplerFilter::Linear,
                 is_hdr_rgbm: false,
+                mipmaps: false,
             }
         );
         assert_eq!(
