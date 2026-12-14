@@ -403,6 +403,7 @@ pub(super) const RAW_UNIFORM_FLOATS: usize = 256;
 /// Deterministically pack named raw shader uniforms in sorted key order into a
 /// 256-float (`array<vec4f, 64>`) uniform buffer with WGSL `std140` alignment.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub(super) fn pack_raw_uniforms(
     uniforms: &BTreeMap<String, UniformValue>,
 ) -> [f32; RAW_UNIFORM_FLOATS] {
@@ -446,6 +447,16 @@ pub(super) fn pack_raw_uniforms(
                     cursor += 4;
                 }
             }
+            UniformValue::Mat3(m) => {
+                cursor = (cursor + 3) & !3;
+                if cursor + 12 <= RAW_UNIFORM_FLOATS {
+                    for (col_idx, col) in m.iter().enumerate() {
+                        let base = cursor + col_idx * 4;
+                        out[base..base + 3].copy_from_slice(col);
+                    }
+                    cursor += 12;
+                }
+            }
             UniformValue::Mat4(m) => {
                 cursor = (cursor + 3) & !3;
                 if cursor + 16 <= RAW_UNIFORM_FLOATS {
@@ -463,12 +474,48 @@ pub(super) fn pack_raw_uniforms(
                     cursor += take;
                 }
             }
+            UniformValue::Vec2Array(vals) => {
+                cursor = (cursor + 1) & !1;
+                for v in vals {
+                    if cursor + 2 <= RAW_UNIFORM_FLOATS {
+                        out[cursor..cursor + 2].copy_from_slice(v);
+                        cursor += 2;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            UniformValue::Vec3Array(vals) => {
+                cursor = (cursor + 3) & !3;
+                for v in vals {
+                    if cursor + 4 <= RAW_UNIFORM_FLOATS {
+                        out[cursor..cursor + 3].copy_from_slice(v);
+                        cursor += 4;
+                    } else {
+                        break;
+                    }
+                }
+            }
             UniformValue::Vec4Array(vals) => {
                 cursor = (cursor + 3) & !3;
                 for v in vals {
                     if cursor + 4 <= RAW_UNIFORM_FLOATS {
                         out[cursor..cursor + 4].copy_from_slice(v);
                         cursor += 4;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            UniformValue::Mat4Array(vals) => {
+                cursor = (cursor + 3) & !3;
+                for m in vals {
+                    if cursor + 16 <= RAW_UNIFORM_FLOATS {
+                        for (col_idx, col) in m.iter().enumerate() {
+                            let base = cursor + col_idx * 4;
+                            out[base..base + 4].copy_from_slice(col);
+                        }
+                        cursor += 16;
                     } else {
                         break;
                     }

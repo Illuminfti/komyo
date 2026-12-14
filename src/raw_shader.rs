@@ -6,7 +6,7 @@
 //! helper directives while allowing raw standalone `#version 300 es` / WGSL code.
 
 use crate::SmallMap;
-use anyhow::{Result, ensure};
+use anyhow::Result;
 #[cfg(feature = "serde-wire")]
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -34,9 +34,13 @@ pub enum UniformValue {
     Vec2([f32; 2]),
     Vec3([f32; 3]),
     Vec4([f32; 4]),
+    Mat3([[f32; 3]; 3]),
     Mat4([[f32; 4]; 4]),
     FloatArray(Vec<f32>),
+    Vec2Array(Vec<[f32; 2]>),
+    Vec3Array(Vec<[f32; 3]>),
     Vec4Array(Vec<[f32; 4]>),
+    Mat4Array(Vec<[[f32; 4]; 4]>),
 }
 
 #[cfg(feature = "serde-wire")]
@@ -44,17 +48,19 @@ enum UniformPayload {
     NumF(f32),
     NumI(i32),
     Floats(Vec<f32>),
-    Vec4s(Vec<[f32; 4]>),
+    Nested(Vec<Vec<f32>>),
+    Nested3(Vec<Vec<Vec<f32>>>),
 }
 
 #[cfg(feature = "serde-wire")]
 impl<'de> Deserialize<'de> for UniformPayload {
+    #[allow(clippy::too_many_lines)]
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct PayVis;
         impl<'de> serde::de::Visitor<'de> for PayVis {
             type Value = UniformPayload;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("number, float array, or vec4 array")
+                f.write_str("number, float array, vector array, or matrix array")
             }
             fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
                 i32::try_from(v)
@@ -70,13 +76,56 @@ impl<'de> Deserialize<'de> for UniformPayload {
             fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
                 Ok(UniformPayload::NumF(v as f32))
             }
+            #[allow(clippy::too_many_lines)]
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
+                enum Inner {
+                    F(f32),
+                    Vec(Vec<f32>),
+                }
+                impl<'de> Deserialize<'de> for Inner {
+                    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                        struct InnerVis;
+                        impl<'de> serde::de::Visitor<'de> for InnerVis {
+                            type Value = Inner;
+                            fn expecting(
+                                &self,
+                                f: &mut std::fmt::Formatter<'_>,
+                            ) -> std::fmt::Result {
+                                f.write_str("float or float vector")
+                            }
+                            #[allow(clippy::cast_precision_loss)]
+                            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Inner, E> {
+                                Ok(Inner::F(v as f32))
+                            }
+                            #[allow(clippy::cast_precision_loss)]
+                            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Inner, E> {
+                                Ok(Inner::F(v as f32))
+                            }
+                            #[allow(clippy::cast_possible_truncation)]
+                            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Inner, E> {
+                                Ok(Inner::F(v as f32))
+                            }
+                            fn visit_seq<S: serde::de::SeqAccess<'de>>(
+                                self,
+                                mut seq_acc: S,
+                            ) -> Result<Inner, S::Error> {
+                                let mut out = Vec::new();
+                                while let Some(x) = seq_acc.next_element::<f32>()? {
+                                    out.push(x);
+                                }
+                                Ok(Inner::Vec(out))
+                            }
+                        }
+                        d.deserialize_any(InnerVis)
+                    }
+                }
                 enum Elem {
                     F(f32),
-                    V4([f32; 4]),
+                    Vec(Vec<f32>),
+                    Mat(Vec<Vec<f32>>),
                 }
                 impl<'de> Deserialize<'de> for Elem {
                     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -87,7 +136,7 @@ impl<'de> Deserialize<'de> for UniformPayload {
                                 &self,
                                 f: &mut std::fmt::Formatter<'_>,
                             ) -> std::fmt::Result {
-                                f.write_str("float or vec4")
+                                f.write_str("float, float vector, or float matrix")
                             }
                             #[allow(clippy::cast_precision_loss)]
                             fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Elem, E> {
@@ -105,19 +154,25 @@ impl<'de> Deserialize<'de> for UniformPayload {
                                 self,
                                 mut seq_acc: S,
                             ) -> Result<Elem, S::Error> {
-                                let v0 = seq_acc
-                                    .next_element()?
-                                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                                let v1 = seq_acc
-                                    .next_element()?
-                                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                                let v2 = seq_acc
-                                    .next_element()?
-                                    .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
-                                let v3 = seq_acc
-                                    .next_element()?
-                                    .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
-                                Ok(Elem::V4([v0, v1, v2, v3]))
+                                let Some(first) = seq_acc.next_element::<Inner>()? else {
+                                    return Ok(Elem::Vec(Vec::new()));
+                                };
+                                match first {
+                                    Inner::F(x) => {
+                                        let mut out = vec![x];
+                                        while let Some(v) = seq_acc.next_element::<f32>()? {
+                                            out.push(v);
+                                        }
+                                        Ok(Elem::Vec(out))
+                                    }
+                                    Inner::Vec(v0) => {
+                                        let mut out = vec![v0];
+                                        while let Some(v) = seq_acc.next_element::<Vec<f32>>()? {
+                                            out.push(v);
+                                        }
+                                        Ok(Elem::Mat(out))
+                                    }
+                                }
                             }
                         }
                         d.deserialize_any(ElemVis)
@@ -134,12 +189,19 @@ impl<'de> Deserialize<'de> for UniformPayload {
                         }
                         Ok(UniformPayload::Floats(out))
                     }
-                    Elem::V4(v0) => {
+                    Elem::Vec(v0) => {
                         let mut out = vec![v0];
-                        while let Some(v) = seq.next_element::<[f32; 4]>()? {
+                        while let Some(v) = seq.next_element::<Vec<f32>>()? {
                             out.push(v);
                         }
-                        Ok(UniformPayload::Vec4s(out))
+                        Ok(UniformPayload::Nested(out))
+                    }
+                    Elem::Mat(m0) => {
+                        let mut out = vec![m0];
+                        while let Some(m) = seq.next_element::<Vec<Vec<f32>>>()? {
+                            out.push(m);
+                        }
+                        Ok(UniformPayload::Nested3(out))
                     }
                 }
             }
@@ -150,6 +212,7 @@ impl<'de> Deserialize<'de> for UniformPayload {
 
 #[cfg(feature = "serde-wire")]
 impl<'de> Deserialize<'de> for UniformValue {
+    #[allow(clippy::too_many_lines)]
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[cfg_attr(feature = "serde-wire", derive(Deserialize))]
         struct Wire {
@@ -171,8 +234,29 @@ impl<'de> Deserialize<'de> for UniformValue {
             ("vec4", UniformPayload::Floats(v)) if v.len() == 4 => {
                 Ok(Self::Vec4([v[0], v[1], v[2], v[3]]))
             }
-            ("mat4", UniformPayload::Vec4s(v)) if v.len() == 4 => {
-                Ok(Self::Mat4([v[0], v[1], v[2], v[3]]))
+            ("mat3", UniformPayload::Nested(v))
+                if v.len() == 3 && v.iter().all(|c| c.len() == 3) =>
+            {
+                Ok(Self::Mat3([
+                    [v[0][0], v[0][1], v[0][2]],
+                    [v[1][0], v[1][1], v[1][2]],
+                    [v[2][0], v[2][1], v[2][2]],
+                ]))
+            }
+            ("mat3", UniformPayload::Floats(v)) if v.len() == 9 => Ok(Self::Mat3([
+                [v[0], v[1], v[2]],
+                [v[3], v[4], v[5]],
+                [v[6], v[7], v[8]],
+            ])),
+            ("mat4", UniformPayload::Nested(v))
+                if v.len() == 4 && v.iter().all(|c| c.len() == 4) =>
+            {
+                Ok(Self::Mat4([
+                    [v[0][0], v[0][1], v[0][2], v[0][3]],
+                    [v[1][0], v[1][1], v[1][2], v[1][3]],
+                    [v[2][0], v[2][1], v[2][2], v[2][3]],
+                    [v[3][0], v[3][1], v[3][2], v[3][3]],
+                ]))
             }
             ("mat4", UniformPayload::Floats(v)) if v.len() == 16 => Ok(Self::Mat4([
                 [v[0], v[1], v[2], v[3]],
@@ -181,12 +265,87 @@ impl<'de> Deserialize<'de> for UniformValue {
                 [v[12], v[13], v[14], v[15]],
             ])),
             ("float_array", UniformPayload::Floats(v)) => Ok(Self::FloatArray(v)),
-            ("vec4_array", UniformPayload::Vec4s(v)) => Ok(Self::Vec4Array(v)),
-            ("vec4_array", UniformPayload::Floats(v)) if v.is_empty() => {
-                Ok(Self::Vec4Array(Vec::new()))
+            ("vec2_array", UniformPayload::Nested(v)) if v.iter().all(|c| c.len() == 2) => Ok(
+                Self::Vec2Array(v.into_iter().map(|c| [c[0], c[1]]).collect()),
+            ),
+            ("vec2_array", UniformPayload::Floats(v)) if v.len().is_multiple_of(2) => Ok(
+                Self::Vec2Array(v.chunks_exact(2).map(|c| [c[0], c[1]]).collect()),
+            ),
+            ("vec3_array", UniformPayload::Nested(v)) if v.iter().all(|c| c.len() == 3) => Ok(
+                Self::Vec3Array(v.into_iter().map(|c| [c[0], c[1], c[2]]).collect()),
+            ),
+            ("vec3_array", UniformPayload::Floats(v)) if v.len().is_multiple_of(3) => Ok(
+                Self::Vec3Array(v.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()),
+            ),
+            ("vec4_array", UniformPayload::Nested(v)) if v.iter().all(|c| c.len() == 4) => Ok(
+                Self::Vec4Array(v.into_iter().map(|c| [c[0], c[1], c[2], c[3]]).collect()),
+            ),
+            ("vec4_array", UniformPayload::Floats(v)) if v.len().is_multiple_of(4) => {
+                Ok(Self::Vec4Array(
+                    v.chunks_exact(4)
+                        .map(|c| [c[0], c[1], c[2], c[3]])
+                        .collect(),
+                ))
+            }
+            ("mat4_array", UniformPayload::Nested3(v))
+                if v.iter()
+                    .all(|m| m.len() == 4 && m.iter().all(|c| c.len() == 4)) =>
+            {
+                Ok(Self::Mat4Array(
+                    v.into_iter()
+                        .map(|m| {
+                            [
+                                [m[0][0], m[0][1], m[0][2], m[0][3]],
+                                [m[1][0], m[1][1], m[1][2], m[1][3]],
+                                [m[2][0], m[2][1], m[2][2], m[2][3]],
+                                [m[3][0], m[3][1], m[3][2], m[3][3]],
+                            ]
+                        })
+                        .collect(),
+                ))
+            }
+            ("mat4_array", UniformPayload::Nested(v)) if v.iter().all(|c| c.len() == 16) => {
+                Ok(Self::Mat4Array(
+                    v.into_iter()
+                        .map(|c| {
+                            [
+                                [c[0], c[1], c[2], c[3]],
+                                [c[4], c[5], c[6], c[7]],
+                                [c[8], c[9], c[10], c[11]],
+                                [c[12], c[13], c[14], c[15]],
+                            ]
+                        })
+                        .collect(),
+                ))
+            }
+            ("mat4_array", UniformPayload::Floats(v)) if v.len().is_multiple_of(16) => {
+                Ok(Self::Mat4Array(
+                    v.chunks_exact(16)
+                        .map(|c| {
+                            [
+                                [c[0], c[1], c[2], c[3]],
+                                [c[4], c[5], c[6], c[7]],
+                                [c[8], c[9], c[10], c[11]],
+                                [c[12], c[13], c[14], c[15]],
+                            ]
+                        })
+                        .collect(),
+                ))
             }
             _ => Err(err("invalid uniform type or value")),
         }
+    }
+}
+
+#[inline(never)]
+fn check_uniform_floats(vals: &[f32], len: usize, max_len: usize) -> Result<()> {
+    if len > max_len {
+        return Err(anyhow::Error::msg("uniform array exceeds element limit"));
+    }
+    if vals.iter().all(|x| x.is_finite()) {
+        Ok(())
+    } else {
+        Err(anyhow::Error::msg("non-finite uniform"))
     }
 }
 
@@ -194,34 +353,24 @@ impl UniformValue {
     /// Validate that all floating-point lanes are finite and array lengths are bounded.
     ///
     /// # Errors
-    /// Rejects `NaN`/infinite floats or oversized uniform arrays (`> 256` floats / `> 64` vec4s).
+    /// Rejects `NaN`/infinite floats or oversized uniform arrays (`> 256` floats / `> 64` vectors/matrices).
+    #[inline(never)]
     pub fn validate(&self) -> Result<()> {
-        match self {
-            Self::Float(v) => ensure!(v.is_finite(), "non-finite float uniform"),
-            Self::Int(_) => {}
-            Self::Vec2(v) => ensure!(v.iter().all(|x| x.is_finite()), "non-finite vec2 uniform"),
-            Self::Vec3(v) => ensure!(v.iter().all(|x| x.is_finite()), "non-finite vec3 uniform"),
-            Self::Vec4(v) => ensure!(v.iter().all(|x| x.is_finite()), "non-finite vec4 uniform"),
-            Self::Mat4(m) => ensure!(
-                m.iter().flatten().all(|x| x.is_finite()),
-                "non-finite mat4 uniform"
-            ),
-            Self::FloatArray(v) => {
-                ensure!(v.len() <= 256, "float uniform array exceeds 256 elements");
-                ensure!(
-                    v.iter().all(|x| x.is_finite()),
-                    "non-finite float array uniform"
-                );
-            }
-            Self::Vec4Array(v) => {
-                ensure!(v.len() <= 64, "vec4 uniform array exceeds 64 elements");
-                ensure!(
-                    v.iter().flatten().all(|x| x.is_finite()),
-                    "non-finite vec4 array uniform"
-                );
-            }
-        }
-        Ok(())
+        let (vals, len, max_len): (&[f32], usize, usize) = match self {
+            Self::Int(_) => return Ok(()),
+            Self::Float(v) => (std::slice::from_ref(v), 1, 1),
+            Self::Vec2(v) => (v, 1, 1),
+            Self::Vec3(v) => (v, 1, 1),
+            Self::Vec4(v) => (v, 1, 1),
+            Self::Mat3(m) => (bytemuck::cast_slice(m), 1, 1),
+            Self::Mat4(m) => (bytemuck::cast_slice(m), 1, 1),
+            Self::FloatArray(v) => (v, v.len(), 256),
+            Self::Vec2Array(v) => (bytemuck::cast_slice(v), v.len(), 64),
+            Self::Vec3Array(v) => (bytemuck::cast_slice(v), v.len(), 64),
+            Self::Vec4Array(v) => (bytemuck::cast_slice(v), v.len(), 64),
+            Self::Mat4Array(v) => (bytemuck::cast_slice(v), v.len(), 64),
+        };
+        check_uniform_floats(vals, len, max_len)
     }
 }
 
@@ -318,6 +467,7 @@ impl Serialize for TextureBindingSource {
 
 #[cfg(feature = "serde-wire")]
 impl<'de> Deserialize<'de> for TextureBindingSource {
+    #[allow(clippy::too_many_lines)]
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[cfg_attr(feature = "serde-wire", derive(Deserialize))]
         struct Wire {
@@ -400,7 +550,7 @@ impl ShaderHooks {
             ("fragment_lighting", &self.fragment_lighting),
             ("fragment_output", &self.fragment_output),
         ] {
-            ensure!(src.len() <= 65_536, "shader hook exceeds 64 KiB limit");
+            crate::scene::check(src.len() <= 65_536, "shader hook exceeds 64 KiB limit")?;
         }
         Ok(())
     }
@@ -451,6 +601,8 @@ const GLSL_PRAGMA_FRAME_VS: &str = r"layout(std140) uniform FrameBlock {
     vec4 u_eye;
     vec4 u_sun;
     vec4 u_options;
+    mat4 u_view;
+    mat4 u_proj;
 };
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_normal;
@@ -474,6 +626,8 @@ const GLSL_PRAGMA_FRAME_FS: &str = r"layout(std140) uniform FrameBlock {
     vec4 u_eye;
     vec4 u_sun;
     vec4 u_options;
+    mat4 u_view;
+    mat4 u_proj;
 };";
 
 #[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
@@ -501,10 +655,21 @@ const GLSL_PRAGMA_LIGHTS: &str = r"layout(std140) uniform LightsBlock {
 };";
 
 #[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
+/// Fragment-only clip-plane discard helper appended to `#pragma komyo_lights` in fragment shaders.
+const GLSL_PRAGMA_CLIP_FS: &str = r"void komyo_clip_discard(vec3 wp) {
+    int cn = int(u_clip_shadow.x + 0.5);
+    for (int ci = 0; ci < 4; ci++) {
+        if (ci < cn && dot(vec4(wp, 1.0), u_clip_planes[ci]) < 0.0) { discard; }
+    }
+}";
+
+#[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
 /// Skinned bone texture helper injected for `#pragma komyo_skin`.
 const GLSL_PRAGMA_SKIN_ON: &str = r"layout(location = 11) in uvec4 a_joints;
 layout(location = 12) in vec4 a_weights;
 uniform highp sampler2D u_bone_tex;
+uvec4 komyo_skin_index() { return a_joints; }
+vec4 komyo_skin_weight() { return a_weights; }
 mat4 komyo_bone_mat(uint j) {
     int y = int(j);
     return mat4(
@@ -529,7 +694,10 @@ mat4 komyo_skin_matrix() {
 }";
 
 #[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
-const GLSL_PRAGMA_SKIN_OFF: &str = r"mat4 komyo_skin_matrix() { return mat4(1.0); }";
+const GLSL_PRAGMA_SKIN_OFF: &str = r"uvec4 komyo_skin_index() { return uvec4(0u); }
+vec4 komyo_skin_weight() { return vec4(1.0, 0.0, 0.0, 0.0); }
+mat4 komyo_bone_mat(uint j) { return mat4(1.0); }
+mat4 komyo_skin_matrix() { return mat4(1.0); }";
 
 #[cfg(not(all(feature = "webgl", not(feature = "extras"))))]
 /// Custom vertex / per-instance attribute bindings injected for `#pragma komyo_custom_attrs`
@@ -750,68 +918,69 @@ impl RawShaderDesc {
     /// excessive sizes, non-finite uniforms, or invalid names.
     pub fn validate(&self) -> Result<()> {
         if let Some(base) = &self.base_material {
-            ensure!(
+            crate::scene::check(
                 matches!(base.as_str(), "pbr" | "mtoon"),
-                "unsupported base_material (expected 'pbr' or 'mtoon')"
-            );
+                "unsupported base_material (expected 'pbr' or 'mtoon')",
+            )?;
         }
         if let Some(hooks) = &self.hooks {
             hooks.validate()?;
         }
         let synth = self.uses_hook_synthesis();
         if !synth {
-            ensure!(
+            crate::scene::check(
                 !self.glsl_vs.trim().is_empty(),
-                "raw shader glsl_vs is empty"
-            );
-            ensure!(
+                "raw shader glsl_vs is empty",
+            )?;
+            crate::scene::check(
                 !self.glsl_fs.trim().is_empty(),
-                "raw shader glsl_fs is empty"
-            );
+                "raw shader glsl_fs is empty",
+            )?;
         }
-        ensure!(
+        crate::scene::check(
             self.glsl_vs.len() <= 262_144 && self.glsl_fs.len() <= 262_144,
-            "raw shader GLSL source exceeds 256 KiB limit"
-        );
+            "raw shader GLSL source exceeds 256 KiB limit",
+        )?;
         if let Some(wgsl) = &self.wgsl {
-            ensure!(!wgsl.trim().is_empty(), "raw shader wgsl is empty");
-            ensure!(
+            crate::scene::check(!wgsl.trim().is_empty(), "raw shader wgsl is empty")?;
+            crate::scene::check(
                 wgsl.len() <= 262_144,
-                "raw shader WGSL source exceeds 256 KiB limit"
-            );
+                "raw shader WGSL source exceeds 256 KiB limit",
+            )?;
         }
-        ensure!(
+        crate::scene::check(
             self.textures.len() <= MAX_RAW_SHADER_TEXTURES,
-            "raw shader exceeds maximum texture bindings"
-        );
-        ensure!(
+            "raw shader exceeds maximum texture bindings",
+        )?;
+        crate::scene::check(
             self.custom_attrs.len() <= MAX_CUSTOM_VERTEX_ATTRS,
-            "raw shader exceeds maximum custom vertex attributes"
-        );
+            "raw shader exceeds maximum custom vertex attributes",
+        )?;
         for (name, val) in &self.uniforms {
-            ensure!(
+            crate::scene::check(
                 !name.is_empty() && name.len() <= 64,
-                "invalid raw shader uniform name"
-            );
+                "invalid raw shader uniform name",
+            )?;
             val.validate()?;
         }
         for name in self.textures.keys() {
-            ensure!(
+            crate::scene::check(
                 !name.is_empty() && name.len() <= 64,
-                "invalid raw shader texture uniform name"
-            );
+                "invalid raw shader texture uniform name",
+            )?;
         }
         for attr in &self.custom_attrs {
-            ensure!(
+            crate::scene::check(
                 !attr.is_empty() && attr.len() <= 64,
-                "invalid raw shader custom attribute name"
-            );
+                "invalid raw shader custom attribute name",
+            )?;
         }
         Ok(())
     }
 
     /// Effective vertex GLSL source (explicit `glsl_vs` when provided, else hook-synthesized).
     #[must_use]
+    #[inline(never)]
     pub fn effective_glsl_vs(&self) -> Cow<'_, str> {
         if !self.glsl_vs.trim().is_empty() {
             return Cow::Borrowed(&self.glsl_vs);
@@ -831,6 +1000,7 @@ impl RawShaderDesc {
     /// Effective fragment GLSL source (explicit `glsl_fs` when provided, else hook-synthesized
     /// PBR or `MToon` template with CSM shadows, SH9/PMREM IBL, and user hooks).
     #[must_use]
+    #[inline(never)]
     pub fn effective_glsl_fs(&self) -> Cow<'_, str> {
         if !self.glsl_fs.trim().is_empty() {
             return Cow::Borrowed(&self.glsl_fs);
@@ -849,7 +1019,7 @@ impl RawShaderDesc {
         Cow::Owned(concat_strs(&[
             "#version 300 es\nprecision highp float;\n#pragma komyo_frame\n#pragma komyo_lights\n#pragma komyo_shadow\n#pragma komyo_ibl\nlayout(std140) uniform MaterialBlock{vec4 u_base;vec4 u_emission;vec4 u_options_m;vec4 u_flags;vec4 u_uv_rows[8];vec4 u_phys0;vec4 u_phys1;vec4 u_phys2;vec4 u_occ_uv[2];vec4 u_phys3;vec4 u_phys4;vec4 u_phys5;vec4 u_stylized;vec4 u_custom_p0;vec4 u_custom_p1;};uniform float u_time;in vec3 v_world_pos;in vec3 v_world_normal;in vec2 v_uv;in vec4 v_color;out vec4 o_col;\n",
             f_pars,
-            "\nvoid main(){vec3 albedo=u_base.rgb*v_color.rgb;float alpha=u_base.a*v_color.a;vec3 normal=normalize(v_world_normal);float metallic=clamp(u_options_m.x,0.0,1.0);float roughness=clamp(u_options_m.y,0.04,1.0);vec3 emissive=u_emission.rgb;\n",
+            "\nvoid main(){komyo_clip_discard(v_world_pos);vec3 albedo=u_base.rgb*v_color.rgb;float alpha=u_base.a*v_color.a;vec3 normal=normalize(v_world_normal);float metallic=clamp(u_options_m.x,0.0,1.0);float roughness=clamp(u_options_m.y,0.04,1.0);vec3 emissive=u_emission.rgb;\n",
             f_surf,
             "\nif(u_options_m.z>0.0&&alpha<u_options_m.z){discard;}vec3 N=normalize(normal);if(!gl_FrontFacing){N=-N;}vec3 V=normalize(u_eye.xyz-v_world_pos);float nv=max(dot(N,V),1e-4);vec3 L=normalize(dot(u_sun.xyz,u_sun.xyz)>1e-6?u_sun.xyz:u_sun_dir.xyz);float sun_rad=max(u_sun.w,1.0);float shadow=komyo_shadow_factor_biased(v_world_pos,N);\n",
             lighting_body,
@@ -889,6 +1059,7 @@ impl RawShaderDesc {
 
     /// Compute a deterministic 64-bit FNV-1a cache hash over the shader sources & layout.
     #[must_use]
+    #[inline(never)]
     pub fn source_hash(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325_u64;
         let mix = |h: &mut u64, bytes: &[u8]| {
@@ -1009,15 +1180,25 @@ impl RawShaderDesc {
     ) -> String {
         let src = self.effective_glsl_fs();
         let mut out = src.replace("#pragma komyo_frame", GLSL_PRAGMA_FRAME_FS);
-        out = out.replace("#pragma komyo_lights", GLSL_PRAGMA_LIGHTS);
-        out = out.replace(
-            "#pragma komyo_shadow",
-            if allow_shadow_sampler {
+        let has_lights = out.contains("#pragma komyo_lights");
+        let has_shadow = out.contains("#pragma komyo_shadow");
+        if has_lights {
+            let lights_fs = concat_strs(&[GLSL_PRAGMA_LIGHTS, "\n", GLSL_PRAGMA_CLIP_FS]);
+            out = out.replace("#pragma komyo_lights", &lights_fs);
+        }
+        if has_shadow {
+            let sh = if allow_shadow_sampler {
                 GLSL_PRAGMA_SHADOW
             } else {
                 GLSL_PRAGMA_SHADOW_OFF
-            },
-        );
+            };
+            if has_lights {
+                out = out.replace("#pragma komyo_shadow", sh);
+            } else {
+                let combined = concat_strs(&[GLSL_PRAGMA_LIGHTS, "\n", sh]);
+                out = out.replace("#pragma komyo_shadow", &combined);
+            }
+        }
         if out.contains("#pragma komyo_ibl") {
             let ibl = concat_strs(&[
                 GLSL_PRAGMA_IBL_SH9,
@@ -1036,13 +1217,42 @@ impl RawShaderDesc {
 
 #[allow(clippy::too_many_lines)]
 fn count_fs_uniform_samplers(bytes: &[u8]) -> usize {
+    fn parse_simple_dim(slice: &[u8]) -> usize {
+        // Parse integer literal or simple sum `A + B` inside `[...]`; fallback 1 for macros.
+        let mut sum = 0usize;
+        let mut cur = 0usize;
+        let mut has_digit = false;
+        let mut has_ident = false;
+        for &b in slice {
+            if b.is_ascii_digit() {
+                cur = cur.saturating_mul(10).saturating_add(usize::from(b - b'0'));
+                has_digit = true;
+            } else if b == b'+' {
+                sum = sum.saturating_add(cur);
+                cur = 0;
+            } else if b.is_ascii_alphabetic() || b == b'_' {
+                has_ident = true;
+            }
+        }
+        sum = sum.saturating_add(cur);
+        if has_digit && !has_ident && sum > 0 {
+            sum
+        } else {
+            1
+        }
+    }
     let len = bytes.len();
     let mut pos = 0usize;
     let mut paren = 0u32;
     let mut brace = 0u32;
     let mut state = 0u8; // 0: start, 1: saw uniform, 2: saw sampler, 3: ignore until ';'
-    let mut cur_arr = 1usize;
+    let mut type_arr = 1usize;
+    let mut decl_arr = 1usize;
+    let mut saw_decl_name = false;
     let mut total = 0usize;
+    // Track preprocessor branch stack: (branch_max, cur_branch_count, is_if_zero)
+    let mut pp_stack: Vec<(usize, usize, bool)> = Vec::new();
+    let mut dead_depth = 0u32;
     while pos < len {
         let ch = bytes[pos];
         if ch == b'/' && pos + 1 < len && bytes[pos + 1] == b'/' {
@@ -1061,9 +1271,46 @@ fn count_fs_uniform_samplers(bytes: &[u8]) -> usize {
             continue;
         }
         if ch == b'#' && paren == 0 && brace == 0 {
+            let line_start = pos + 1;
             while pos < len && bytes[pos] != b'\n' {
                 pos += 1;
             }
+            let line = bytes[line_start..pos].trim_ascii();
+            if line.starts_with(b"if") {
+                let rest = line[2..].trim_ascii_start();
+                let is_zero = !line.starts_with(b"ifdef")
+                    && !line.starts_with(b"ifndef")
+                    && (rest == b"0" || rest.starts_with(b"0 "));
+                if is_zero {
+                    dead_depth += 1;
+                }
+                pp_stack.push((0, 0, is_zero));
+            } else if line.starts_with(b"elif") || line.starts_with(b"else") {
+                if let Some(top) = pp_stack.last_mut() {
+                    if top.2 {
+                        dead_depth = dead_depth.saturating_sub(1);
+                        top.2 = false;
+                    }
+                    top.0 = top.0.max(top.1);
+                    top.1 = 0;
+                }
+            } else if line.starts_with(b"endif")
+                && let Some(top) = pp_stack.pop()
+            {
+                if top.2 {
+                    dead_depth = dead_depth.saturating_sub(1);
+                }
+                let branch_total = top.0.max(top.1);
+                if let Some(parent) = pp_stack.last_mut() {
+                    parent.1 += branch_total;
+                } else {
+                    total += branch_total;
+                }
+            }
+            continue;
+        }
+        if dead_depth > 0 {
+            pos += 1;
             continue;
         }
         match ch {
@@ -1085,32 +1332,34 @@ fn count_fs_uniform_samplers(bytes: &[u8]) -> usize {
                 state = 0;
                 pos += 1;
             }
-            b';' if paren == 0 && brace == 0 => {
+            b';' | b',' if paren == 0 && brace == 0 => {
                 if state == 2 {
-                    total += cur_arr;
+                    let cnt = type_arr.saturating_mul(decl_arr);
+                    if let Some(top) = pp_stack.last_mut() {
+                        top.1 += cnt;
+                    } else {
+                        total += cnt;
+                    }
                 }
-                state = 0;
-                cur_arr = 1;
-                pos += 1;
-            }
-            b',' if paren == 0 && brace == 0 && state == 2 => {
-                total += cur_arr;
-                cur_arr = 1;
+                if ch == b';' {
+                    state = 0;
+                    type_arr = 1;
+                }
+                decl_arr = 1;
+                saw_decl_name = false;
                 pos += 1;
             }
             b'[' if paren == 0 && brace == 0 && state == 2 => {
                 pos += 1;
-                let mut val = 0usize;
-                let mut digits = false;
+                let arr_start = pos;
                 while pos < len && bytes[pos] != b']' {
-                    if bytes[pos].is_ascii_digit() {
-                        val = val * 10 + usize::from(bytes[pos] - b'0');
-                        digits = true;
-                    }
                     pos += 1;
                 }
-                if digits && val > 0 {
-                    cur_arr = val;
+                let dim = parse_simple_dim(&bytes[arr_start..pos]);
+                if saw_decl_name {
+                    decl_arr = dim;
+                } else {
+                    type_arr = dim;
                 }
                 if pos < len {
                     pos += 1;
@@ -1124,20 +1373,27 @@ fn count_fs_uniform_samplers(bytes: &[u8]) -> usize {
                 let tok = &bytes[start..pos];
                 if state == 0 && tok == b"uniform" {
                     state = 1;
+                    type_arr = 1;
+                    decl_arr = 1;
+                    saw_decl_name = false;
                 } else if state == 1 {
                     if tok.starts_with(b"sampler")
                         || tok.starts_with(b"isampler")
                         || tok.starts_with(b"usampler")
                     {
                         state = 2;
-                        cur_arr = 1;
                     } else if !matches!(tok, b"lowp" | b"mediump" | b"highp" | b"layout") {
                         state = 3;
                     }
+                } else if state == 2 {
+                    saw_decl_name = true;
                 }
             }
             _ => pos += 1,
         }
+    }
+    while let Some(top) = pp_stack.pop() {
+        total += top.0.max(top.1);
     }
     total
 }
@@ -1301,5 +1557,57 @@ void main() { o_col = vec4(quadrant(rooms, vec2(0.5)), 1.0); }
         // 1 (featureMap) + 3 (rooms, relief, facades) + 3 (layers[3]) = 7 (NOT 11!)
         assert_eq!(desc.declared_fs_user_samplers(), 7);
         assert_eq!(desc.engine_sampler_budget(16), (true, true));
+    }
+
+    #[test]
+    fn sampler_counter_handles_preproc_branches_type_arrays_and_macros() {
+        let fs = r"#version 300 es
+precision highp float;
+#define NUM_MAPS 2
+#if 0
+uniform sampler2D dead_tex[8];
+#endif
+#ifdef BRANCH_A
+uniform sampler2D[2] a_pair, b_pair;
+#else
+uniform sampler2D alt_tex[NUM_MAPS + 1];
+#endif
+out vec4 o_col;
+void main() { o_col = vec4(1.0); }
+";
+        let desc = RawShaderDesc {
+            name: "preproc_samplers".into(),
+            glsl_vs: "#version 300 es\nvoid main(){gl_Position=vec4(0.0);}".into(),
+            glsl_fs: fs.into(),
+            ..RawShaderDesc::default()
+        };
+        // Branch A = 2*2 = 4, Branch B = 2+1 = 3 -> max(4, 3) = 4, ignoring #if 0 dead_tex[8]
+        assert_eq!(desc.declared_fs_user_samplers(), 4);
+    }
+
+    #[test]
+    fn extended_uniform_types_roundtrip_serde_and_core_json() {
+        let json = r#"{
+            "uGrade": {"type":"mat3","value":[[1,0,0],[0,2,0],[0,0,3]]},
+            "uFront": {"type":"vec2_array","value":[[1,2],[3,4]]},
+            "uCast": {"type":"vec3_array","value":[[1,2,3],[4,5,6]]},
+            "uPose": {"type":"mat4_array","value":[[[1,0,0,0],[0,1,0,0],[0,0,1,0],[5,6,7,1]]]}
+        }"#;
+        let serde_map: BTreeMap<String, UniformValue> = serde_json::from_str(json).unwrap();
+        let core_map = crate::core_json::parse_uniforms_map(json).unwrap();
+        assert_eq!(serde_map.len(), 4);
+        assert_eq!(core_map.len(), 4);
+        for (k, v) in &serde_map {
+            v.validate().unwrap();
+            assert_eq!(core_map.get(k), Some(v));
+        }
+        // Also verify flat array wire encoding and serde re-serialization roundtrip.
+        let re_json = serde_json::to_string(&serde_map).unwrap();
+        let re_serde: BTreeMap<String, UniformValue> = serde_json::from_str(&re_json).unwrap();
+        let re_core = crate::core_json::parse_uniforms_map(&re_json).unwrap();
+        for (k, v) in &serde_map {
+            assert_eq!(re_serde.get(k), Some(v));
+            assert_eq!(re_core.get(k), Some(v));
+        }
     }
 }

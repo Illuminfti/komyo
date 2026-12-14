@@ -124,7 +124,8 @@ pub(super) fn fs_spec_defines(mask: u8) -> String {
     let mut s = String::with_capacity(192);
     // Keep normal-map & physical extensions always enabled on PBR FS_MAIN (wavefront-coherent
     // uniform branches) to avoid 4x shader-compile & PSO-switch explosion per material.
-    s.push_str("#define KOMYO_FS_NORMAL_MAP 1\n#define KOMYO_FS_PHYS_EXT 1\n");
+    #[cfg(feature = "extras")]
+    s.push_str("#define KOMYO_FS_NORMAL_MAP 1\n#define KOMYO_FS_PHYS_EXT 1\n#define KOMYO_FS_LEGACY_FAST 1\n#define KOMYO_FS_FAST_PT 1\n");
     if (mask & FS_SPEC_STYLIZED) != 0 {
         s.push_str("#define KOMYO_FS_STYLIZED 1\n");
     }
@@ -733,6 +734,12 @@ void main() {
 #[cfg(feature = "extras")]
 const FS_FINISH: &str = r"#version 300 es
 precision highp float;
+layout(std140) uniform LightsBlock {
+    vec4 _p[4];
+    vec4 u_fog_params;
+    vec4 u_sky_color;
+    vec4 u_sun_dir;
+};
 uniform sampler2D u_scene;
 in vec2 v_p;
 flat in float v_height;
@@ -778,7 +785,13 @@ float fast_halo(float r2) {
 void main() {
     ivec2 src_xy = ivec2(int(gl_FragCoord.x), int(v_height) - 1 - int(gl_FragCoord.y));
     vec4 data = texelFetch(u_scene, src_xy, 0);
+    bool solid_sky = u_fog_params.w > 3.5;
+    bool no_tm = u_sun_dir.w > 3.5;
     if (data.a <= 0.002) {
+        if (solid_sky) {
+            o_color = vec4(fast_iec_srgb(u_sky_color.rgb), 1.0);
+            return;
+        }
         float halo = fast_halo(dot(v_p, v_p));
         vec2 top_coord = vec2(gl_FragCoord.x, v_height - gl_FragCoord.y);
         float noise = fract(52.982 * fract(dot(top_coord, vec2(0.06711056, 0.00583715)))) - 0.5;
@@ -787,15 +800,29 @@ void main() {
         return;
     }
     if (data.a >= 0.998) {
-        o_color = vec4(film_iec_srgb(data.rgb), 1.0);
+        if (no_tm) {
+            o_color = vec4(clamp(data.rgb, vec3(0.0), vec3(1.0)), 1.0);
+            return;
+        }
+        o_color = vec4(film_iec_srgb(data.rgb * u_sky_color.w), 1.0);
         return;
     }
-    float halo = fast_halo(dot(v_p, v_p));
-    vec2 top_coord = vec2(gl_FragCoord.x, v_height - gl_FragCoord.y);
-    float noise = fract(52.982 * fract(dot(top_coord, vec2(0.06711056, 0.00583715)))) - 0.5;
-    vec3 backdrop = vec3(0.044, 0.046, 0.06) + v_halo_tint * halo + noise / 255.0;
-    vec3 bg_lin = fast_pow_22(backdrop);
-    vec3 lin = max(data.rgb / data.a, vec3(0.0));
+    vec3 bg_lin;
+    if (solid_sky) {
+        bg_lin = max(u_sky_color.rgb, vec3(0.0));
+    } else {
+        float halo = fast_halo(dot(v_p, v_p));
+        vec2 top_coord = vec2(gl_FragCoord.x, v_height - gl_FragCoord.y);
+        float noise = fract(52.982 * fract(dot(top_coord, vec2(0.06711056, 0.00583715)))) - 0.5;
+        vec3 backdrop = vec3(0.044, 0.046, 0.06) + v_halo_tint * halo + noise / 255.0;
+        bg_lin = fast_pow_22(backdrop);
+    }
+    if (no_tm) {
+        vec3 fg = clamp(data.rgb / data.a, vec3(0.0), vec3(1.0));
+        o_color = vec4(mix(fast_iec_srgb(bg_lin), fg, data.a), 1.0);
+        return;
+    }
+    vec3 lin = max(data.rgb / data.a, vec3(0.0)) * u_sky_color.w;
     vec3 body = clamp((lin * (2.51 * lin + 0.03)) / (lin * (2.43 * lin + 0.59) + 0.14), vec3(0.0), vec3(1.0)) * data.a;
     vec3 rgb = bg_lin * (1.0 - data.a) + body;
     o_color = vec4(fast_iec_srgb(rgb), 1.0);
@@ -1785,7 +1812,9 @@ uniform sampler2D u_mr_map;
 uniform sampler2D u_emissive_map;
 uniform sampler2D u_occlusion_map;
 uniform sampler2DShadow u_shadow_map;
+#ifdef KOMYO_FS_POINT_SHADOW
 uniform sampler2DShadow u_point_shadow_map;
+#endif
 uniform sampler2D u_env_map;
 uniform sampler2D u_refraction_map;
 uniform highp sampler2D u_light_tex;
@@ -2484,7 +2513,9 @@ vec3 eval_rect_area_light(
 vec3 eval_scene_light(
     int idx,
     int spot_shadow_idx,
+#ifdef KOMYO_FS_POINT_SHADOW
     int point_shadow_idx,
+#endif
     inout bool used_dir_shadow,
     vec3 world_pos,
     vec3 n,
@@ -2762,7 +2793,7 @@ void main() {
     bool has_hdr = u_hdr_env_params.x > 0.5;
     bool has_pmrem = u_hdr_env_params.x > 2.5;
 
-#if !defined(KOMYO_KSL) && !defined(KOMYO_FS_MTOON_ONLY)
+#if defined(KOMYO_FS_LEGACY_FAST) && !defined(KOMYO_KSL) && !defined(KOMYO_FS_MTOON_ONLY)
     if (legacy_lit && !has_phys && !has_hdr) {
         vec3 l = u_sun.xyz;
         vec3 h = safe_unit(view + l);
@@ -2890,7 +2921,9 @@ void main() {
         } else {
             int light_count = int(u_light_meta.x + 0.5);
             int spot_shadow_idx = int(floor(u_clip_shadow.z + 0.5));
+#ifdef KOMYO_FS_POINT_SHADOW
             int point_shadow_idx = int(floor(u_point_shadow_pos.w + 0.5));
+#endif
             bool used_dir_shadow = false;
             int max_l = min(light_count, 8);
             for (int i = 0; i < 8; i++) {
@@ -3106,11 +3139,34 @@ void main() {
             indirect_spec = studio(reflect(-view, refl_n), a * 0.38) * mix(f0, vec3(1.0), onv5);
             float rim = (onv2 * onv) * clamp(dot(n, normalize(vec3(1.0, 1.0, -0.6))), 0.0, 1.0);
             indirect_spec += sky * rim * 0.6;
+#ifndef KOMYO_FS_LEGACY_FAST
+            if (mode == 3.0) {
+                vec3 h_t = safe_unit(view + u_sun.xyz);
+                float nl_t = clamp(dot(n, u_sun.xyz), 0.0, 1.0);
+                float nh_t = clamp(dot(n, h_t), 0.0, 1.0);
+                float level = smoothstep(0.34, 0.38, nl_t * shadow);
+                float ink = smoothstep(0.08, 0.15, nv);
+                vec3 toon_rgb = mix(
+                    vec3(0.008, 0.006, 0.016),
+                    color * mix(vec3(0.45, 0.35, 0.55), vec3(1.2, 1.13, 0.97), level)
+                        + vec3(0.4) * smoothstep(0.955, 0.97, nh_t) * shadow
+                        + vec3(0.85, 0.43, 0.29) * rim,
+                    ink
+                ) + glow;
+                if (u_ambient_gnd.w > 0.5) {
+                    toon_rgb = apply_fog(toon_rgb, v_world);
+                }
+                emit_fragment(toon_rgb, alpha, v_world);
+                return;
+            }
+#endif
         }
     } else {
         int light_count = int(u_light_meta.x + 0.5);
         int spot_shadow_idx = int(floor(u_clip_shadow.z + 0.5));
+#ifdef KOMYO_FS_POINT_SHADOW
         int point_shadow_idx = int(floor(u_point_shadow_pos.w + 0.5));
+#endif
         bool used_dir_shadow = false;
         bool simple_pbr = true;
 #ifdef KOMYO_FS_PHYS_EXT
@@ -3126,7 +3182,11 @@ void main() {
             for (int i = 0; i < 8; i++) {
                 if (i >= light_count) { break; }
                 result += eval_scene_light(
-                    i, spot_shadow_idx, point_shadow_idx, used_dir_shadow,
+                    i, spot_shadow_idx,
+#ifdef KOMYO_FS_POINT_SHADOW
+                    point_shadow_idx,
+#endif
+                    used_dir_shadow,
                     v_world, n, n_geo, view, nv, cc_nv, diffuse, diff_pi, f0, rough, a,
                     a2, k_vis, inv_nv_vis, simple_pbr,
                     aniso, t_aniso, b_aniso, at, ab,
@@ -3150,6 +3210,7 @@ void main() {
                     bits &= bits - 1u;
                     int idx = base + b;
                     if (idx < light_count) {
+#ifdef KOMYO_FS_FAST_PT
                         vec4 r0 = texelFetch(u_light_tex, ivec2(idx, 0), 0);
 #ifdef KOMYO_FS_POINT_SHADOW
                         bool fast_pt = (r0.w < 0.0 && simple_pbr && idx != point_shadow_idx);
@@ -3186,14 +3247,21 @@ void main() {
                                 }
                             }
                         } else {
+#endif
                             result += eval_scene_light(
-                                idx, spot_shadow_idx, point_shadow_idx, used_dir_shadow,
+                                idx, spot_shadow_idx,
+#ifdef KOMYO_FS_POINT_SHADOW
+                                point_shadow_idx,
+#endif
+                                used_dir_shadow,
                                 v_world, n, n_geo, view, nv, cc_nv, diffuse, diff_pi, f0, rough, a,
                                 a2, k_vis, inv_nv_vis, simple_pbr,
                                 aniso, t_aniso, b_aniso, at, ab,
                                 cc, cc_rough, cc_a, sheen_col, has_sheen, sheen_rough
                             );
+#ifdef KOMYO_FS_FAST_PT
                         }
+#endif
                     }
                 }
             }
@@ -4118,25 +4186,9 @@ layout(std140) uniform MaterialBlock {
     vec4 u_custom_p1;
 };
 layout(std140) uniform LightsBlock {
-    vec4 u_light_meta;
-    vec4 u_ambient_sky;
-    vec4 u_ambient_gnd;
-    vec4 u_fog_color;
-    vec4 u_fog_params;
-    vec4 u_sky_color;
-    vec4 u_sun_dir;
-    vec4 u_post_params;
-    vec4 u_post_extra;
-    vec4 u_ssao_dof;
-    vec4 u_grade_dof;
-    vec4 u_hdr_env_params;
+    vec4 _p[12];
     vec4 u_clip_planes[4];
     vec4 u_clip_shadow;
-    vec4 u_point_shadow_pos;
-    vec4 u_point_shadow_cfg;
-    vec4 u_csm_splits;
-    mat4 u_csm_vp[3];
-    vec4 u_sh9[9];
 };
 uniform sampler2D u_base_map;
 in vec3 v_world;
@@ -4731,6 +4783,9 @@ vec3 grade_and_tonemap(vec3 lin, float v_att) {
         lin = max(lin * wb, vec3(0.0));
     }
     int tm = int(u_sun_dir.w + 0.5);
+    if (tm == 4) {
+        return clamp(lin * v_att, vec3(0.0), vec3(1.0));
+    }
     vec3 mapped;
     if (tm == 1) {
         mapped = tonemap_agx(lin);
@@ -5006,18 +5061,30 @@ layout(std140) uniform FrameBlock {
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec4 a_color;
 out vec4 v_color;
+out vec3 v_world;
 void main() {
     gl_Position = u_vp * vec4(a_pos, 1.0);
     v_color = a_color;
+    v_world = a_pos;
 }
 ";
 
 #[cfg(feature = "extras")]
 const FS_LINE: &str = r"#version 300 es
 precision highp float;
+layout(std140) uniform LightsBlock {
+    vec4 _p[12];
+    vec4 u_clip_planes[4];
+    vec4 u_clip_shadow;
+};
 in vec4 v_color;
+in vec3 v_world;
 out vec4 o_color;
 void main() {
+    int cn = int(u_clip_shadow.x + 0.5);
+    for (int ci = 0; ci < 4; ci++) {
+        if (ci < cn && dot(vec4(v_world, 1.0), u_clip_planes[ci]) < 0.0) { discard; }
+    }
     if (v_color.a < 0.004) { discard; }
     o_color = v_color;
 }
@@ -5042,6 +5109,7 @@ layout(location = 2) in vec4 a_color;
 layout(location = 3) in vec4 a_uv_rect;
 out vec2 v_uv;
 out vec4 v_color;
+out vec3 v_world;
 void main() {
     float size = max(a_pos_size.w, 0.0);
     vec3 world = a_pos_size.xyz
@@ -5051,17 +5119,28 @@ void main() {
     vec2 q = vec2(a_corner.x + 0.5, 0.5 - a_corner.y);
     v_uv = mix(a_uv_rect.xy, a_uv_rect.zw, q);
     v_color = a_color;
+    v_world = world;
 }
 ";
 
 #[cfg(feature = "extras")]
 const FS_SPRITE: &str = r"#version 300 es
 precision highp float;
+layout(std140) uniform LightsBlock {
+    vec4 _p[12];
+    vec4 u_clip_planes[4];
+    vec4 u_clip_shadow;
+};
 uniform sampler2D u_base_map;
 in vec2 v_uv;
 in vec4 v_color;
+in vec3 v_world;
 out vec4 o_color;
 void main() {
+    int cn = int(u_clip_shadow.x + 0.5);
+    for (int ci = 0; ci < 4; ci++) {
+        if (ci < cn && dot(vec4(v_world, 1.0), u_clip_planes[ci]) < 0.0) { discard; }
+    }
     vec4 c = texture(u_base_map, v_uv) * v_color;
     if (c.a < 0.01) { discard; }
     o_color = c;
@@ -5082,19 +5161,31 @@ layout(std140) uniform FrameBlock {
 layout(location = 0) in vec4 a_pos_size;
 layout(location = 1) in vec4 a_color;
 out vec4 v_color;
+out vec3 v_world;
 void main() {
     gl_Position = u_vp * vec4(a_pos_size.xyz, 1.0);
     gl_PointSize = clamp(a_pos_size.w, 1.0, 128.0);
     v_color = a_color;
+    v_world = a_pos_size.xyz;
 }
 ";
 
 #[cfg(feature = "extras")]
 const FS_POINT: &str = r"#version 300 es
 precision highp float;
+layout(std140) uniform LightsBlock {
+    vec4 _p[12];
+    vec4 u_clip_planes[4];
+    vec4 u_clip_shadow;
+};
 in vec4 v_color;
+in vec3 v_world;
 out vec4 o_color;
 void main() {
+    int cn = int(u_clip_shadow.x + 0.5);
+    for (int ci = 0; ci < 4; ci++) {
+        if (ci < cn && dot(vec4(v_world, 1.0), u_clip_planes[ci]) < 0.0) { discard; }
+    }
     vec2 d = gl_PointCoord * 2.0 - 1.0;
     float r2 = dot(d, d);
     if (r2 > 1.0) { discard; }

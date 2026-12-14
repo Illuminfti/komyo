@@ -5100,6 +5100,7 @@ fn eval_tonemap(stage: &mut Stage, call: &Call) -> Result<(), StageError> {
             "aces" => TonemapMode::Aces,
             "neutral" | "pbr_neutral" => TonemapMode::Neutral,
             "reinhard" => TonemapMode::Reinhard,
+            "none" | "linear" | "passthrough" => TonemapMode::None,
             _ => {
                 return Err(pipe_err(
                     "INVALID_ENVIRONMENT",

@@ -9,6 +9,11 @@
 use crate::SmallMap;
 
 use anyhow::{Context, Result, bail};
+
+#[inline]
+fn check_json(ok: bool, msg: &'static str) -> Result<()> {
+    crate::scene::check(ok, msg)
+}
 use glam::Mat4;
 
 #[cfg(feature = "glb-parse")]
@@ -444,7 +449,13 @@ pub(crate) fn patch_material_json(m: &mut Material, json: &str) -> Result<()> {
 #[inline(never)]
 pub(crate) fn parse_instance_state_val(v: &JsonVal) -> Result<InstanceState> {
     v.reject_unknown(
-        &["visible", "layer_mask", "render_order", "cast_shadow"],
+        &[
+            "visible",
+            "layer_mask",
+            "render_order",
+            "cast_shadow",
+            "frustum_culled",
+        ],
         "InstanceState",
     )?;
     let mut st = InstanceState::default();
@@ -452,6 +463,7 @@ pub(crate) fn parse_instance_state_val(v: &JsonVal) -> Result<InstanceState> {
     v.set_u32("layer_mask", &mut st.layer_mask)?;
     v.set_opt_i32("render_order", &mut st.render_order)?;
     v.set_bool("cast_shadow", &mut st.cast_shadow)?;
+    v.set_bool("frustum_culled", &mut st.frustum_culled)?;
     Ok(st)
 }
 
@@ -622,6 +634,7 @@ pub(crate) fn parse_environment(json: &str) -> Result<EnvironmentConfig> {
                     "agx" | "AgX" | "ag_x" | "AGX" => TonemapMode::AgX,
                     "neutral" | "Neutral" | "pbr_neutral" => TonemapMode::Neutral,
                     "reinhard" | "Reinhard" => TonemapMode::Reinhard,
+                    "none" | "None" | "linear" | "passthrough" => TonemapMode::None,
                     other => return Err(json_err("unknown TonemapMode: ", other)),
                 };
             }
@@ -645,6 +658,40 @@ pub(crate) fn parse_environment(json: &str) -> Result<EnvironmentConfig> {
     Ok(env)
 }
 
+#[inline(never)]
+fn parse_f32_tuples(val: &JsonVal, stride: usize, ctx: &str) -> Result<Vec<f32>> {
+    let arr = val.req_arr(ctx)?;
+    if arr.is_empty() {
+        return Ok(Vec::new());
+    }
+    if arr[0].as_arr().is_some() {
+        let mut out = Vec::with_capacity(arr.len().saturating_mul(stride));
+        for item in arr {
+            let sub = item.req_arr(ctx)?;
+            if stride == 16 && sub.len() == 4 && sub[0].as_arr().is_some() {
+                for col in sub {
+                    let c: [f32; 4] = col.req_f32_arr(ctx)?;
+                    out.extend_from_slice(&c);
+                }
+            } else {
+                check_json(sub.len() == stride, "uniform array element length mismatch")?;
+                for x in sub {
+                    out.push(x.req_f32(ctx)?);
+                }
+            }
+        }
+        Ok(out)
+    } else {
+        let flat = val.req_vec_f32(ctx)?;
+        check_json(
+            flat.len().is_multiple_of(stride),
+            "uniform flat array length mismatch",
+        )?;
+        Ok(flat)
+    }
+}
+
+#[inline(never)]
 pub(crate) fn parse_uniform_value_val(v: &JsonVal) -> Result<UniformValue> {
     let _ = v.req_obj("UniformValue")?;
     let kind = v
@@ -653,37 +700,41 @@ pub(crate) fn parse_uniform_value_val(v: &JsonVal) -> Result<UniformValue> {
         .req_str("UniformValue.type")?;
     let val = v.get("value").context("UniformValue missing 'value'")?;
     match kind {
-        "float" => Ok(UniformValue::Float(val.req_f32("float uniform")?)),
-        "int" => Ok(UniformValue::Int(val.req_i32("int uniform")?)),
-        "vec2" => Ok(UniformValue::Vec2(val.req_f32_arr("vec2 uniform")?)),
-        "vec3" => Ok(UniformValue::Vec3(val.req_f32_arr("vec3 uniform")?)),
-        "vec4" => Ok(UniformValue::Vec4(val.req_f32_arr("vec4 uniform")?)),
+        "float" => Ok(UniformValue::Float(val.req_f32("float")?)),
+        "int" => Ok(UniformValue::Int(val.req_i32("int")?)),
+        "vec2" => Ok(UniformValue::Vec2(val.req_f32_arr("vec2")?)),
+        "vec3" => Ok(UniformValue::Vec3(val.req_f32_arr("vec3")?)),
+        "vec4" => Ok(UniformValue::Vec4(val.req_f32_arr("vec4")?)),
+        "mat3" => {
+            let f = parse_f32_tuples(val, 3, "mat3")?;
+            check_json(f.len() == 9, "mat3 requires 9 floats")?;
+            Ok(UniformValue::Mat3(*bytemuck::from_bytes(
+                bytemuck::cast_slice(&f),
+            )))
+        }
         "mat4" => {
-            let arr = val.req_arr("mat4 uniform")?;
-            if arr.len() == 4 && arr[0].as_arr().is_some() {
-                let mut cols = [[0.0_f32; 4]; 4];
-                for (dst, c) in cols.iter_mut().zip(arr) {
-                    *dst = c.req_f32_arr("mat4 column")?;
-                }
-                Ok(UniformValue::Mat4(cols))
-            } else {
-                let flat: [f32; 16] = val.req_f32_arr("mat4 flat uniform")?;
-                Ok(UniformValue::Mat4([
-                    [flat[0], flat[1], flat[2], flat[3]],
-                    [flat[4], flat[5], flat[6], flat[7]],
-                    [flat[8], flat[9], flat[10], flat[11]],
-                    [flat[12], flat[13], flat[14], flat[15]],
-                ]))
-            }
+            let f = parse_f32_tuples(val, 4, "mat4")?;
+            check_json(f.len() == 16, "mat4 requires 16 floats")?;
+            Ok(UniformValue::Mat4(*bytemuck::from_bytes(
+                bytemuck::cast_slice(&f),
+            )))
         }
         "float_array" => Ok(UniformValue::FloatArray(val.req_vec_f32("float_array")?)),
+        "vec2_array" => {
+            let f = parse_f32_tuples(val, 2, "vec2_array")?;
+            Ok(UniformValue::Vec2Array(bytemuck::cast_slice(&f).to_vec()))
+        }
+        "vec3_array" => {
+            let f = parse_f32_tuples(val, 3, "vec3_array")?;
+            Ok(UniformValue::Vec3Array(bytemuck::cast_slice(&f).to_vec()))
+        }
         "vec4_array" => {
-            let arr = val.req_arr("vec4_array")?;
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                out.push(item.req_f32_arr("vec4_array item")?);
-            }
-            Ok(UniformValue::Vec4Array(out))
+            let f = parse_f32_tuples(val, 4, "vec4_array")?;
+            Ok(UniformValue::Vec4Array(bytemuck::cast_slice(&f).to_vec()))
+        }
+        "mat4_array" => {
+            let f = parse_f32_tuples(val, 16, "mat4_array")?;
+            Ok(UniformValue::Mat4Array(bytemuck::cast_slice(&f).to_vec()))
         }
         other => Err(json_err("unknown UniformValue type: ", other)),
     }
@@ -806,13 +857,13 @@ pub(crate) fn parse_raw_shader_desc(json: &str) -> Result<RawShaderDesc> {
 
 fn parse_rt_format(v: &JsonVal) -> Result<RenderTargetFormat> {
     match v.req_str("RenderTargetFormat")? {
-        "rgba8_unorm" => Ok(RenderTargetFormat::Rgba8Unorm),
-        "rgba16_float" => Ok(RenderTargetFormat::Rgba16Float),
-        "rg32_float" => Ok(RenderTargetFormat::Rg32Float),
-        "r8_unorm" => Ok(RenderTargetFormat::R8Unorm),
-        "r16_float" => Ok(RenderTargetFormat::R16Float),
-        "rg16_float" => Ok(RenderTargetFormat::Rg16Float),
-        "rgba32_uint" => Ok(RenderTargetFormat::Rgba32Uint),
+        "rgba8_unorm" | "rgba8" => Ok(RenderTargetFormat::Rgba8Unorm),
+        "rgba16_float" | "rgba16f" => Ok(RenderTargetFormat::Rgba16Float),
+        "rg32_float" | "rg32f" => Ok(RenderTargetFormat::Rg32Float),
+        "r8_unorm" | "r8" => Ok(RenderTargetFormat::R8Unorm),
+        "r16_float" | "r16f" => Ok(RenderTargetFormat::R16Float),
+        "rg16_float" | "rg16f" => Ok(RenderTargetFormat::Rg16Float),
+        "rgba32_uint" | "rgba32ui" => Ok(RenderTargetFormat::Rgba32Uint),
         other => Err(json_err("unknown RenderTargetFormat: ", other)),
     }
 }

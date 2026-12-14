@@ -1,5 +1,5 @@
 struct Frame {
-    vp: mat4x4f, light_vp: mat4x4f, eye: vec4f, sun: vec4f, options: vec4f,
+    vp: mat4x4f, light_vp: mat4x4f, eye: vec4f, sun: vec4f, options: vec4f, view: mat4x4f, proj: mat4x4f,
 }
 struct EnvBlock {
     inv_vp: mat4x4f,
@@ -122,6 +122,9 @@ fn apply_tonemap(c: vec3f, mode: u32) -> vec3f {
     }
     if mode == 3u {
         return tonemap_reinhard(c);
+    }
+    if mode == 4u {
+        return saturate(c);
     }
     return film(c);
 }

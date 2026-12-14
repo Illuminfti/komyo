@@ -2586,6 +2586,7 @@ fn apply_tonemap(c: Vec3, mode: TonemapMode) -> Vec3 {
         TonemapMode::AgX => tonemap_agx(c),
         TonemapMode::Neutral => tonemap_neutral(c),
         TonemapMode::Reinhard => tonemap_reinhard(c),
+        TonemapMode::None => c.clamp(Vec3::ZERO, Vec3::ONE),
     }
 }
 

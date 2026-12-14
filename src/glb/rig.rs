@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 #[cfg(feature = "glb-parse")]
 use anyhow::Context;
-use anyhow::{Result, ensure};
+use anyhow::Result;
 #[cfg(feature = "glb-parse")]
 use glam::Vec4;
 use glam::{Mat3, Mat4, Quat, Vec3};
@@ -49,16 +49,16 @@ impl Palette {
         data: &Data<'_>,
         live: bool,
     ) -> Result<Self> {
-        ensure!(!source.joints.is_empty(), "empty skin");
+        crate::scene::check(!source.joints.is_empty(), "empty skin")?;
         let matrices = source
             .inverse_bind_matrices
             .map(|id| data.elements(id, "MAT4"))
             .transpose()?;
         if let Some(binds) = &matrices {
-            ensure!(
+            crate::scene::check(
                 binds.len() >= source.joints.len(),
-                "too few inverse bind matrices"
-            );
+                "too few inverse bind matrices",
+            )?;
         }
         let mut binds = Vec::with_capacity(source.joints.len());
         for (i, &id) in source.joints.iter().enumerate() {
@@ -66,7 +66,7 @@ impl Palette {
                 Some(b) => Mat4::from_cols_array(&b.read(i)?),
                 None => Mat4::IDENTITY,
             };
-            ensure!(bind.row(3) == Vec4::W, "non-affine inverse bind matrix");
+            crate::scene::check(bind.row(3) == Vec4::W, "non-affine inverse bind matrix")?;
             binds.push((id, bind));
         }
         let mut palette = Self {
@@ -93,7 +93,7 @@ impl Palette {
                 .flatten()
                 .context("missing skin joint")?;
             *matrix = world * bind;
-            ensure!(matrix.is_finite(), "invalid skin transform");
+            crate::scene::check(matrix.is_finite(), "invalid skin transform")?;
         }
         Ok(())
     }
@@ -101,7 +101,7 @@ impl Palette {
     fn stage_flat(&mut self, worlds: &[Mat4]) -> Result<()> {
         for (&(id, bind), matrix) in self.binds.iter().zip(&mut self.staged) {
             *matrix = worlds[id] * bind;
-            ensure!(matrix.is_finite(), "invalid skin transform");
+            crate::scene::check(matrix.is_finite(), "invalid skin transform")?;
         }
         Ok(())
     }
@@ -411,6 +411,15 @@ pub struct Rig {
     /// `true` when imported from VRM 0.x (`extensions.VRM`), requiring VRM 1.0->0.x
     /// Y-180 handedness conversion `(-x, y, -z, w)` / `(-tx, ty, -tz)` in normalized posing.
     pub(crate) is_vrm0: bool,
+    /// Number of authored base-actor nodes prior to any dynamically appended outfit spring bones.
+    pub(super) base_node_count: usize,
+    /// Ownership tags for `spring_bones.colliders` (`None` = base actor, `Some(tag)` = outfit).
+    pub(super) spring_col_owners: Vec<Option<u32>>,
+    /// Ownership tags for `spring_bones.chains` (`None` = base actor, `Some(tag)` = outfit).
+    pub(super) spring_chain_owners: Vec<Option<u32>>,
+    /// `(tag, node_start, node_count)` ranges appended by attached sidecar outfits.
+    pub(super) sidecar_spring_node_blocks: Vec<(u32, usize, usize)>,
+    pub(super) next_sidecar_tag: u32,
 }
 
 /// Decode a GLB once and keep reusable rest geometry for live poses.
@@ -489,6 +498,7 @@ impl Rig {
         }
 
         let node_count = self.nodes.len();
+        self.base_node_count = node_count;
         self.committed_worlds = vec![Mat4::IDENTITY; node_count];
         for (dst, src) in self.committed_worlds.iter_mut().zip(&self.staged_worlds) {
             if let Some(world) = src {
@@ -534,7 +544,7 @@ impl Rig {
                 if y.is_finite() && y > 0.05 { y } else { 1.0 }
             });
         self.current_rotations = self.rotations();
-        self.spring_solver = None;
+        self.rebuild_spring_solver_from_rest();
 
         self.node_cache = build_node_cache(&self.order, &self.nodes);
         self.overflow_safe = is_overflow_safe(&self.node_cache, &self.palette_list, node_count);
@@ -665,20 +675,21 @@ impl Rig {
 
     /// Append unmatched outfit `SpringBone` chain/collider nodes onto this live rig (parented to
     /// their nearest matched actor ancestor) and merge outfit spring chains/colliders into this
-    /// rig's live `SpringBoneSolver`. Updates `bone_map` in place with newly added node indices.
+    /// rig's live `SpringBoneSolver`. Updates `bone_map` in place with newly added node indices
+    /// and returns an ownership tag for clean teardown in [`Self::detach_sidecar_spring_bones`].
     #[allow(dead_code, clippy::too_many_lines)]
     #[inline(never)]
     pub(crate) fn append_sidecar_spring_bones(
         &mut self,
         outfit: &Self,
         bone_map: &mut [Option<usize>],
-    ) {
-        let Some(outfit_sb) = outfit.spring_bones.as_ref() else {
-            return;
-        };
+    ) -> Option<u32> {
+        let outfit_sb = outfit.spring_bones.as_ref()?;
         if outfit_sb.chains.is_empty() && outfit_sb.colliders.is_empty() {
-            return;
+            return None;
         }
+        self.next_sidecar_tag = self.next_sidecar_tag.wrapping_add(1).max(1);
+        let tag = self.next_sidecar_tag;
         // Mark all outfit nodes needed by spring chains, centers, or colliders, plus unmatched
         // ancestors up to the nearest matched actor bone.
         let on = outfit.nodes.len();
@@ -759,19 +770,30 @@ impl Rig {
             bone_map[o_idx] = Some(new_idx);
         }
         if self.nodes.len() > prev_n {
+            self.sidecar_spring_node_blocks
+                .push((tag, prev_n, self.nodes.len() - prev_n));
             self.node_cache = build_node_cache(&self.order, &self.nodes);
             self.overflow_safe =
                 is_overflow_safe(&self.node_cache, &self.palette_list, self.nodes.len());
         }
-        // Merge outfit colliders and chains into this actor's spring bone config and rebuild solver.
+        // Merge outfit colliders and chains into this actor's spring bone config with exact
+        // old-to-new collider index remapping so skipped unmapped colliders never shift indices.
         let mut merged = self.spring_bones.take().unwrap_or_default();
+        self.spring_col_owners.resize(merged.colliders.len(), None);
+        self.spring_chain_owners.resize(merged.chains.len(), None);
         let col_offset = merged.colliders.len();
+        let mut old_to_new_col: Vec<Option<usize>> = Vec::with_capacity(outfit_sb.colliders.len());
         for col in &outfit_sb.colliders {
             if let Some(mapped_n) = bone_map.get(col.node).copied().flatten() {
+                let new_ci = merged.colliders.len();
                 merged.colliders.push(SpringCollider {
                     node: mapped_n,
                     shape: col.shape,
                 });
+                self.spring_col_owners.push(Some(tag));
+                old_to_new_col.push(Some(new_ci));
+            } else {
+                old_to_new_col.push(None);
             }
         }
         for ch in &outfit_sb.chains {
@@ -789,14 +811,22 @@ impl Rig {
             let center = ch.center.and_then(|c| bone_map.get(c).copied().flatten());
             let mut collider_indices = Vec::with_capacity(ch.collider_indices.len() + col_offset);
             for &ci in &ch.collider_indices {
-                let mapped = col_offset + ci;
-                if mapped < merged.colliders.len() {
-                    collider_indices.push(mapped);
+                if let Some(Some(mapped)) = old_to_new_col.get(ci)
+                    && !collider_indices.contains(mapped)
+                {
+                    collider_indices.push(*mapped);
                 }
             }
-            // Also include the host actor's body colliders so outfit fabrics collide with the body!
+            // Include base actor's body colliders so outfit fabrics collide with the body.
             for host_ci in 0..col_offset {
-                if !collider_indices.contains(&host_ci) {
+                if self
+                    .spring_col_owners
+                    .get(host_ci)
+                    .copied()
+                    .flatten()
+                    .is_none()
+                    && !collider_indices.contains(&host_ci)
+                {
                     collider_indices.push(host_ci);
                 }
             }
@@ -806,11 +836,136 @@ impl Rig {
                 collider_indices,
                 center,
             });
+            self.spring_chain_owners.push(Some(tag));
         }
         if !merged.is_empty() {
-            self.set_spring_bones(merged);
-            self.reset_spring_bones();
+            self.spring_bones = Some(merged);
+            self.rebuild_spring_solver_from_rest();
         }
+        Some(tag)
+    }
+
+    /// Remove sidecar outfit spring chains, colliders, and trailing appended nodes owned by `tag`
+    /// (or all sidecar outfits when `tag` is `None`).
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub(crate) fn detach_sidecar_spring_bones(&mut self, tag: Option<u32>) {
+        let should_remove = |owner: Option<u32>| match tag {
+            Some(t) => owner == Some(t),
+            None => owner.is_some(),
+        };
+        if let Some(mut cfg) = self.spring_bones.take() {
+            self.spring_col_owners.resize(cfg.colliders.len(), None);
+            self.spring_chain_owners.resize(cfg.chains.len(), None);
+            let mut col_remap = vec![None; cfg.colliders.len()];
+            let mut dst = 0usize;
+            for (i, remap) in col_remap.iter_mut().enumerate() {
+                if !should_remove(self.spring_col_owners[i]) {
+                    *remap = Some(dst);
+                    cfg.colliders.swap(dst, i);
+                    self.spring_col_owners.swap(dst, i);
+                    dst += 1;
+                }
+            }
+            cfg.colliders.truncate(dst);
+            self.spring_col_owners.truncate(dst);
+            let mut c_dst = 0usize;
+            for i in 0..cfg.chains.len() {
+                if !should_remove(self.spring_chain_owners[i]) {
+                    cfg.chains[i].collider_indices.retain_mut(|ci| {
+                        if let Some(Some(mapped)) = col_remap.get(*ci) {
+                            *ci = *mapped;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    cfg.chains.swap(c_dst, i);
+                    self.spring_chain_owners.swap(c_dst, i);
+                    c_dst += 1;
+                }
+            }
+            cfg.chains.truncate(c_dst);
+            self.spring_chain_owners.truncate(c_dst);
+            if !cfg.is_empty() {
+                self.spring_bones = Some(cfg);
+            }
+        }
+        match tag {
+            Some(t) => self
+                .sidecar_spring_node_blocks
+                .retain(|&(bt, _, _)| bt != t),
+            None => self.sidecar_spring_node_blocks.clear(),
+        }
+        let base_n = self.base_node_count.min(self.nodes.len());
+        let keep_n = self
+            .sidecar_spring_node_blocks
+            .iter()
+            .map(|&(_, s, c)| s + c)
+            .max()
+            .unwrap_or(base_n)
+            .max(base_n);
+        if keep_n < self.nodes.len() {
+            self.nodes.truncate(keep_n);
+            self.order.retain(|&(id, _)| id < keep_n);
+            self.node_parents.truncate(keep_n);
+            self.rest_translations.truncate(keep_n);
+            self.rest_rotations.truncate(keep_n);
+            self.rest_scales.truncate(keep_n);
+            self.current_translations.truncate(keep_n);
+            self.current_scales.truncate(keep_n);
+            self.current_rotations.truncate(4 * keep_n);
+            self.rest_world_rotations.truncate(keep_n);
+            self.committed_worlds.truncate(keep_n);
+            self.scratch_worlds.truncate(keep_n);
+            self.node_cache = build_node_cache(&self.order, &self.nodes);
+            self.overflow_safe =
+                is_overflow_safe(&self.node_cache, &self.palette_list, self.nodes.len());
+        }
+        self.rebuild_spring_solver_from_rest();
+    }
+
+    fn compute_rest_worlds(&self) -> Vec<Mat4> {
+        let n = self.nodes.len();
+        let mut worlds = vec![Mat4::IDENTITY; n];
+        for &(id, parent) in &self.order {
+            if id >= n {
+                continue;
+            }
+            let local = self.node_local_rest(id);
+            worlds[id] = match parent {
+                Some(p) if p < n => worlds[p] * local,
+                _ => local,
+            };
+        }
+        worlds
+    }
+
+    fn rebuild_spring_solver_from_rest(&mut self) {
+        let Some(cfg) = self.spring_bones.as_ref().filter(|c| !c.is_empty()) else {
+            self.spring_solver = None;
+            return;
+        };
+        if self.nodes.is_empty() || self.node_parents.len() != self.nodes.len() {
+            self.spring_solver = None;
+            return;
+        }
+        let rest_worlds = self.compute_rest_worlds();
+        let mut solver = SpringBoneSolver::new(cfg.clone(), &rest_worlds, &self.node_parents);
+        if self.committed_worlds.len() == self.nodes.len() {
+            solver.reset(&self.committed_worlds);
+        }
+        self.spring_solver = Some(solver);
+    }
+
+    /// Re-evaluate `committed_worlds` directly from `current_rotations`/`current_translations`/`current_scales`.
+    pub(crate) fn eval_current_worlds(&mut self) {
+        let n = self.nodes.len();
+        if self.current_rotations.len() != 4 * n {
+            self.current_rotations = self.rotations();
+        }
+        let rots = self.current_rotations.clone();
+        self.eval_committed_worlds(&rots);
     }
 
     /// Rebase material indices inside VRM expression `material_color_binds` when appending into a `World`.
@@ -838,6 +993,11 @@ impl Rig {
         scales: Option<&[f32]>,
     ) -> Result<()> {
         let n = self.nodes.len();
+        let base_n = if self.base_node_count > 0 {
+            self.base_node_count.min(n)
+        } else {
+            n
+        };
         if self.current_translations.len() != n {
             self.current_translations
                 .clone_from(&self.rest_translations);
@@ -846,23 +1006,34 @@ impl Rig {
             self.current_scales.clone_from(&self.rest_scales);
         }
         if let Some(ts) = translations {
-            ensure!(
-                ts.len() == 3 * n,
-                "expected 3 floats per node for translations"
-            );
-            ensure!(
+            crate::scene::check(
+                ts.len() == 3 * n || ts.len() == 3 * base_n,
+                "expected 3 floats per node for translations",
+            )?;
+            crate::scene::check(
                 ts.iter().all(|v| v.is_finite()),
-                "non-finite bone translation"
-            );
-            for (dst, chunk) in self.current_translations.iter_mut().zip(ts.chunks_exact(3)) {
+                "non-finite bone translation",
+            )?;
+            let count = ts.len() / 3;
+            for (dst, chunk) in self.current_translations[..count]
+                .iter_mut()
+                .zip(ts.chunks_exact(3))
+            {
                 *dst = Vec3::new(chunk[0], chunk[1], chunk[2]);
             }
             self.has_trs_overrides = true;
         }
         if let Some(ss) = scales {
-            ensure!(ss.len() == 3 * n, "expected 3 floats per node for scales");
-            ensure!(ss.iter().all(|v| v.is_finite()), "non-finite bone scale");
-            for (dst, chunk) in self.current_scales.iter_mut().zip(ss.chunks_exact(3)) {
+            crate::scene::check(
+                ss.len() == 3 * n || ss.len() == 3 * base_n,
+                "expected 3 floats per node for scales",
+            )?;
+            crate::scene::check(ss.iter().all(|v| v.is_finite()), "non-finite bone scale")?;
+            let count = ss.len() / 3;
+            for (dst, chunk) in self.current_scales[..count]
+                .iter_mut()
+                .zip(ss.chunks_exact(3))
+            {
                 *dst = Vec3::new(chunk[0], chunk[1], chunk[2]);
             }
             self.has_trs_overrides = true;
@@ -882,7 +1053,7 @@ impl Rig {
         scale: Option<[f32; 3]>,
     ) -> Result<()> {
         let n = self.nodes.len();
-        ensure!(node_idx < n, "bone node index out of range");
+        crate::scene::check(node_idx < n, "bone node index out of range")?;
         if self.current_translations.len() != n {
             self.current_translations
                 .clone_from(&self.rest_translations);
@@ -894,24 +1065,24 @@ impl Rig {
             self.current_rotations = self.rotations();
         }
         if let Some(t) = translation {
-            ensure!(
+            crate::scene::check(
                 t.iter().all(|v| v.is_finite()),
-                "non-finite bone translation"
-            );
+                "non-finite bone translation",
+            )?;
             self.current_translations[node_idx] = Vec3::from_array(t);
             self.has_trs_overrides = true;
         }
         if let Some(r) = rotation {
             let q = Quat::from_array(r);
-            ensure!(
+            crate::scene::check(
                 q.is_finite() && q.length_squared() > 1e-8,
-                "invalid bone quaternion"
-            );
+                "invalid bone quaternion",
+            )?;
             let qn = q.normalize().to_array();
             self.current_rotations[4 * node_idx..4 * node_idx + 4].copy_from_slice(&qn);
         }
         if let Some(s) = scale {
-            ensure!(s.iter().all(|v| v.is_finite()), "non-finite bone scale");
+            crate::scene::check(s.iter().all(|v| v.is_finite()), "non-finite bone scale")?;
             self.current_scales[node_idx] = Vec3::from_array(s);
             self.has_trs_overrides = true;
         }
@@ -930,10 +1101,10 @@ impl Rig {
         hips_delta: Option<Vec3>,
         source_hips_height: f32,
     ) -> Result<()> {
-        ensure!(
+        crate::scene::check(
             bone_names.len() == norm_quats.len(),
-            "bone_names and norm_quats length mismatch"
-        );
+            "bone_names and norm_quats length mismatch",
+        )?;
         let n = self.nodes.len();
         if self.current_rotations.len() != 4 * n {
             self.current_rotations = self.rotations();
@@ -943,7 +1114,7 @@ impl Rig {
                 .clone_from(&self.rest_translations);
         }
         for (&name, &q_in) in bone_names.iter().zip(norm_quats.iter()) {
-            ensure!(q_in.is_finite(), "non-finite normalized bone quaternion");
+            crate::scene::check(q_in.is_finite(), "non-finite normalized bone quaternion")?;
             let Some(&node_id) = self.humanoid.get(name) else {
                 continue;
             };
@@ -973,7 +1144,7 @@ impl Rig {
             self.current_rotations[4 * node_id..4 * node_id + 4].copy_from_slice(&q_raw.to_array());
         }
         if let Some(delta_in) = hips_delta {
-            ensure!(delta_in.is_finite(), "non-finite hips translation delta");
+            crate::scene::check(delta_in.is_finite(), "non-finite hips translation delta")?;
             if let Some(&hips_id) = self.humanoid.get("hips")
                 && hips_id < n
             {
@@ -987,8 +1158,26 @@ impl Rig {
                 } else {
                     1.0
                 };
-                self.current_translations[hips_id] =
-                    self.rest_translations[hips_id] + delta * ratio;
+                // Convert actor-space hips delta into hips's parent local space (handles
+                // rotated or scaled parent root nodes such as 0.01x/100x FBX/Blender rigs).
+                let mut parent_chain = Vec::new();
+                let mut cur = self.node_parents.get(hips_id).copied().flatten();
+                while let Some(p) = cur {
+                    parent_chain.push(p);
+                    cur = self.node_parents.get(p).copied().flatten();
+                }
+                let mut parent_world = Mat4::IDENTITY;
+                for &p in parent_chain.iter().rev() {
+                    parent_world *= self.node_local_rest(p);
+                }
+                let inv_parent = parent_world.inverse();
+                let scaled_delta = delta * ratio;
+                let local_delta = if inv_parent.is_finite() {
+                    inv_parent.transform_vector3(scaled_delta)
+                } else {
+                    scaled_delta
+                };
+                self.current_translations[hips_id] = self.rest_translations[hips_id] + local_delta;
                 self.has_trs_overrides = true;
             }
         }
@@ -1083,19 +1272,19 @@ impl Rig {
     }
 
     /// Compute `(blink_mult, look_at_mult, mouth_mult)` suppression multipliers from active
-    /// VRM 1.0 `overrideBlink` / `overrideLookAt` / `overrideMouth` expressions.
+    /// VRM 1.0 `overrideBlink` / `overrideLookAt` / `overrideMouth` expressions (additive blend).
     #[must_use]
     pub fn expression_override_multipliers(&self) -> (f32, f32, f32) {
-        let mut blink = 1.0_f32;
-        let mut look_at = 1.0_f32;
-        let mut mouth = 1.0_f32;
-        let apply = |mult: &mut f32, mode: Option<&str>, w: f32| {
+        let mut blink = (false, 0.0_f32);
+        let mut look_at = (false, 0.0_f32);
+        let mut mouth = (false, 0.0_f32);
+        let apply = |acc: &mut (bool, f32), mode: Option<&str>, w: f32| {
             if w <= 0.0 {
                 return;
             }
             match mode {
-                Some("block") => *mult = 0.0,
-                Some("blend") => *mult *= (1.0 - w).clamp(0.0, 1.0),
+                Some("block") => acc.0 = true,
+                Some("blend") => acc.1 += w,
                 _ => {}
             }
         };
@@ -1105,7 +1294,14 @@ impl Rig {
             apply(&mut look_at, expr.override_look_at.as_deref(), w);
             apply(&mut mouth, expr.override_mouth.as_deref(), w);
         }
-        (blink, look_at, mouth)
+        let finish = |(blocked, sum): (bool, f32)| -> f32 {
+            if blocked {
+                0.0
+            } else {
+                (1.0 - sum).clamp(0.0, 1.0)
+            }
+        };
+        (finish(blink), finish(look_at), finish(mouth))
     }
 
     /// Evaluate all active VRM expressions (respecting `is_binary` and `overrideBlink` /
@@ -1172,34 +1368,33 @@ impl Rig {
         if !yaw_deg.is_finite() || !pitch_deg.is_finite() {
             return false;
         }
-        let (_, look_mult, _) = self.expression_override_multipliers();
-        let eff_yaw = yaw_deg * look_mult;
-        let eff_pitch = pitch_deg * look_mult;
-        self.look_at_yaw_deg = eff_yaw;
-        self.look_at_pitch_deg = eff_pitch;
         let cfg = self.look_at.clone().unwrap_or_default();
         let map_curve = |deg: f32, r: super::vrm::VrmLookAtRangeMap| -> f32 {
             let max_in = r.input_max_value.abs().max(1e-3);
             (deg.abs() / max_in).clamp(0.0, 1.0) * r.output_scale
         };
         if cfg.kind.eq_ignore_ascii_case("expression") {
-            let left_w = if eff_yaw > 0.0 {
-                map_curve(eff_yaw, cfg.horizontal_outer).clamp(0.0, 1.0)
+            // In expression mode, write raw unscaled gaze weights here so `evaluate_expressions`
+            // applies `overrideLookAt` exactly ONCE (no double-suppression).
+            self.look_at_yaw_deg = yaw_deg;
+            self.look_at_pitch_deg = pitch_deg;
+            let left_w = if yaw_deg > 0.0 {
+                map_curve(yaw_deg, cfg.horizontal_outer).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let right_w = if eff_yaw < 0.0 {
-                map_curve(-eff_yaw, cfg.horizontal_outer).clamp(0.0, 1.0)
+            let right_w = if yaw_deg < 0.0 {
+                map_curve(-yaw_deg, cfg.horizontal_outer).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let up_w = if eff_pitch > 0.0 {
-                map_curve(eff_pitch, cfg.vertical_up).clamp(0.0, 1.0)
+            let up_w = if pitch_deg > 0.0 {
+                map_curve(pitch_deg, cfg.vertical_up).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let down_w = if eff_pitch < 0.0 {
-                map_curve(-eff_pitch, cfg.vertical_down).clamp(0.0, 1.0)
+            let down_w = if pitch_deg < 0.0 {
+                map_curve(-pitch_deg, cfg.vertical_down).clamp(0.0, 1.0)
             } else {
                 0.0
             };
@@ -1209,6 +1404,11 @@ impl Rig {
             self.set_expression_weight("lookDown", down_w);
             return false;
         }
+        let (_, look_mult, _) = self.expression_override_multipliers();
+        let eff_yaw = yaw_deg * look_mult;
+        let eff_pitch = pitch_deg * look_mult;
+        self.look_at_yaw_deg = eff_yaw;
+        self.look_at_pitch_deg = eff_pitch;
         let pitch_rad = if eff_pitch >= 0.0 {
             map_curve(eff_pitch, cfg.vertical_up).to_radians()
         } else {
@@ -1233,7 +1433,12 @@ impl Rig {
             if let Some(&id) = self.humanoid.get(bone_name)
                 && id < n
             {
-                let delta = Quat::from_euler(glam::EulerRot::YXZ, yaw_r, -pitch_rad, 0.0);
+                let q_vrm1 = Quat::from_rotation_y(yaw_r) * Quat::from_rotation_x(-pitch_rad);
+                let delta = if self.is_vrm0 {
+                    Quat::from_xyzw(-q_vrm1.x, q_vrm1.y, -q_vrm1.z, q_vrm1.w)
+                } else {
+                    q_vrm1
+                };
                 let q = (self.rest_rotations[id] * delta).normalize();
                 self.current_rotations[4 * id..4 * id + 4].copy_from_slice(&q.to_array());
                 rotated = true;
@@ -1251,7 +1456,7 @@ impl Rig {
         target_world: Vec3,
         actor_placement: Mat4,
     ) -> Result<bool> {
-        ensure!(target_world.is_finite(), "non-finite lookAt target");
+        crate::scene::check(target_world.is_finite(), "non-finite lookAt target")?;
         let cfg = self.look_at.clone().unwrap_or_default();
         let head_node = cfg
             .first_person_bone
@@ -1264,11 +1469,17 @@ impl Rig {
                 .copied()
                 .unwrap_or(Mat4::IDENTITY);
         let inv_head = head_world.inverse();
-        ensure!(inv_head.is_finite(), "singular head transform for lookAt");
+        crate::scene::check(inv_head.is_finite(), "singular head transform for lookAt")?;
         let local_target =
             inv_head.transform_point3(target_world) - Vec3::from_array(cfg.offset_from_head);
-        let dir = local_target.try_normalize().unwrap_or(Vec3::Z);
-        let yaw_deg = dir.x.atan2(dir.z).to_degrees();
+        let default_fwd = if self.is_vrm0 { Vec3::NEG_Z } else { Vec3::Z };
+        let dir = local_target.try_normalize().unwrap_or(default_fwd);
+        let (fwd, left) = if self.is_vrm0 {
+            (-dir.z, -dir.x)
+        } else {
+            (dir.z, dir.x)
+        };
+        let yaw_deg = left.atan2(fwd).to_degrees();
         let horiz = (dir.x * dir.x + dir.z * dir.z).sqrt().max(1e-5);
         let pitch_deg = dir.y.atan2(horiz).to_degrees();
         Ok(self.apply_look_at_angles(yaw_deg, pitch_deg))
@@ -1374,16 +1585,23 @@ impl Rig {
     }
 
     /// Attach or replace VRM `SpringBone` secondary-motion chains on this rig.
+    /// Eagerly constructs the solver from the true rest pose and resets Verlet tails to the
+    /// current live pose so `reset_spring_bones` works immediately without baking animated poses.
     pub fn set_spring_bones(&mut self, config: VrmSpringBoneConfig) {
         if config.is_empty() {
             self.spring_bones = None;
+            self.spring_col_owners.clear();
+            self.spring_chain_owners.clear();
+            self.spring_solver = None;
         } else {
+            self.spring_col_owners = vec![None; config.colliders.len()];
+            self.spring_chain_owners = vec![None; config.chains.len()];
             self.spring_bones = Some(config);
             if self.current_rotations.len() != 4 * self.nodes.len() {
                 self.current_rotations = self.rotations();
             }
+            self.rebuild_spring_solver_from_rest();
         }
-        self.spring_solver = None;
     }
 
     #[must_use]
@@ -1411,21 +1629,21 @@ impl Rig {
         if config.is_empty() {
             return Ok(false);
         }
-        ensure!(
+        crate::scene::check(
             instances.len() == self.draws.len(),
-            "rig instance count mismatch"
-        );
+            "rig instance count mismatch",
+        )?;
         for (&(geometry, _), instance) in self.draws.iter().zip(instances.iter()) {
-            ensure!(
+            crate::scene::check(
                 geometry == instance.geometry && geometry < geometries.len(),
-                "rig geometry mismatch"
-            );
+                "rig geometry mismatch",
+            )?;
         }
         for binding in &self.bindings {
-            ensure!(
+            crate::scene::check(
                 geometries[binding.geometry].vertices.len() == binding.rest.len(),
-                "rig vertex count mismatch"
-            );
+                "rig vertex count mismatch",
+            )?;
         }
 
         if self.current_rotations.len() != 4 * self.nodes.len() {
@@ -1515,82 +1733,117 @@ impl Rig {
         geometries: &[crate::Geometry],
         local_rotations: &[f32],
     ) -> Result<()> {
-        ensure!(self.gpu_ok, "rig requires CPU skinning");
-        ensure!(
-            local_rotations.len() == 4 * self.nodes.len(),
-            "expected one quaternion per node"
-        );
-        ensure!(
+        crate::scene::check(self.gpu_ok, "rig requires CPU skinning")?;
+        let base_n = if self.base_node_count > 0 {
+            self.base_node_count.min(self.nodes.len())
+        } else {
+            self.nodes.len()
+        };
+        crate::scene::check(
+            local_rotations.len() == 4 * self.nodes.len() || local_rotations.len() == 4 * base_n,
+            "expected one quaternion per node",
+        )?;
+        let rot_nodes = local_rotations.len() / 4;
+        crate::scene::check(
             instances.len() == self.draws.len(),
-            "rig instance count mismatch"
-        );
+            "rig instance count mismatch",
+        )?;
         let nc = &self.node_cache;
         if !nc.has_matrix_node && nc.all_reachable {
             for chunk in local_rotations.chunks_exact(4) {
                 let len_sq = Quat::from_slice(chunk).length_squared();
-                ensure!((len_sq - 1.0).abs() < 0.01, "invalid node quaternion");
+                crate::scene::check((len_sq - 1.0).abs() < 0.01, "invalid node quaternion")?;
             }
         } else {
             for node in &nc.nodes {
                 let id = node.id as usize;
+                if id >= rot_nodes {
+                    continue;
+                }
                 let rotation = Quat::from_slice(&local_rotations[4 * id..4 * id + 4]);
                 if node.matrix_idx == NO_MATRIX {
-                    ensure!(
+                    crate::scene::check(
                         (rotation.length_squared() - 1.0).abs() < 0.01,
-                        "invalid node quaternion"
-                    );
+                        "invalid node quaternion",
+                    )?;
                 } else {
-                    ensure!(rotation == Quat::IDENTITY, "cannot rotate a matrix node");
+                    crate::scene::check(rotation == Quat::IDENTITY, "cannot rotate a matrix node")?;
                 }
             }
         }
         for (&(geometry, _), instance) in self.draws.iter().zip(instances.iter()) {
-            ensure!(
+            crate::scene::check(
                 geometry == instance.geometry && geometry < geometries.len(),
-                "rig geometry mismatch"
-            );
+                "rig geometry mismatch",
+            )?;
         }
         for binding in &self.bindings {
-            ensure!(
+            crate::scene::check(
                 geometries[binding.geometry].vertices.len() == binding.rest.len(),
-                "rig vertex count mismatch"
-            );
+                "rig vertex count mismatch",
+            )?;
         }
         Ok(())
     }
 
     fn sync_current_rotations(&mut self, local_rotations: &[f32]) {
-        if self.current_rotations.len() == local_rotations.len() {
-            self.current_rotations.copy_from_slice(local_rotations);
+        let full_len = 4 * self.nodes.len();
+        if self.current_rotations.len() != full_len {
+            self.current_rotations = self.rotations();
+        }
+        let copy_len = local_rotations.len().min(full_len);
+        self.current_rotations[..copy_len].copy_from_slice(&local_rotations[..copy_len]);
+    }
+
+    fn rotation_for_node(&self, id: usize, local_rotations: &[f32]) -> Quat {
+        let start = 4 * id;
+        if start + 4 <= local_rotations.len() {
+            Quat::from_slice(&local_rotations[start..start + 4])
+        } else if start + 4 <= self.current_rotations.len() {
+            Quat::from_slice(&self.current_rotations[start..start + 4])
         } else {
-            self.current_rotations.clear();
-            self.current_rotations.extend_from_slice(local_rotations);
+            self.rest_rotations
+                .get(id)
+                .copied()
+                .unwrap_or(Quat::IDENTITY)
         }
     }
 
     /// Evaluate the pre-validated deferred pose directly into `committed_worlds`.
     pub(crate) fn eval_committed_worlds(&mut self, local_rotations: &[f32]) {
-        let nc = &self.node_cache;
-        let worlds = &mut self.committed_worlds;
-        if !self.has_trs_overrides && !nc.has_matrix_node && nc.all_unit_scale {
-            for node in &nc.nodes {
+        let rot_nodes = local_rotations.len() / 4;
+        if !self.has_trs_overrides
+            && !self.node_cache.has_matrix_node
+            && self.node_cache.all_unit_scale
+        {
+            for idx in 0..self.node_cache.nodes.len() {
+                let node = self.node_cache.nodes[idx];
                 let id = node.id as usize;
-                let q = Quat::from_slice(&local_rotations[4 * id..4 * id + 4]).normalize();
+                let q = if id < rot_nodes {
+                    Quat::from_slice(&local_rotations[4 * id..4 * id + 4]).normalize()
+                } else {
+                    self.rotation_for_node(id, local_rotations).normalize()
+                };
                 let local = Mat4::from_rotation_translation(q, node.translation);
-                worlds[id] = if node.parent == NO_PARENT {
+                self.committed_worlds[id] = if node.parent == NO_PARENT {
                     local
                 } else {
-                    worlds[node.parent as usize] * local
+                    self.committed_worlds[node.parent as usize] * local
                 };
             }
         } else {
             let use_trs = self.has_trs_overrides
                 && self.current_translations.len() == self.nodes.len()
                 && self.current_scales.len() == self.nodes.len();
-            for node in &nc.nodes {
+            for idx in 0..self.node_cache.nodes.len() {
+                let node = self.node_cache.nodes[idx];
                 let id = node.id as usize;
                 let local = if node.matrix_idx == NO_MATRIX {
-                    let q = Quat::from_slice(&local_rotations[4 * id..4 * id + 4]).normalize();
+                    let q = if id < rot_nodes {
+                        Quat::from_slice(&local_rotations[4 * id..4 * id + 4]).normalize()
+                    } else {
+                        self.rotation_for_node(id, local_rotations).normalize()
+                    };
                     let t = if use_trs {
                         self.current_translations[id]
                     } else {
@@ -1607,12 +1860,12 @@ impl Rig {
                         Mat4::from_scale_rotation_translation(s, q, t)
                     }
                 } else {
-                    nc.matrices[node.matrix_idx as usize]
+                    self.node_cache.matrices[node.matrix_idx as usize]
                 };
-                worlds[id] = if node.parent == NO_PARENT {
+                self.committed_worlds[id] = if node.parent == NO_PARENT {
                     local
                 } else {
-                    worlds[node.parent as usize] * local
+                    self.committed_worlds[node.parent as usize] * local
                 };
             }
         }
@@ -1671,6 +1924,7 @@ impl Rig {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn pose_parts(
         &mut self,
         instances: &mut [crate::Instance],
@@ -1679,31 +1933,39 @@ impl Rig {
         root: Mat4,
         skinning: Skinning,
     ) -> Result<()> {
-        ensure!(
+        crate::scene::check(
             skinning == Skinning::Cpu || self.gpu_ok,
-            "rig requires CPU skinning"
-        );
-        ensure!(
-            local_rotations.len() == 4 * self.nodes.len(),
-            "expected one quaternion per node"
-        );
-        ensure!(
+            "rig requires CPU skinning",
+        )?;
+        let base_n = if self.base_node_count > 0 {
+            self.base_node_count.min(self.nodes.len())
+        } else {
+            self.nodes.len()
+        };
+        crate::scene::check(
+            local_rotations.len() == 4 * self.nodes.len() || local_rotations.len() == 4 * base_n,
+            "expected one quaternion per node",
+        )?;
+        crate::scene::check(
             instances.len() == self.draws.len(),
-            "rig instance count mismatch"
-        );
+            "rig instance count mismatch",
+        )?;
 
-        let nc = &self.node_cache;
+        let rot_nodes = local_rotations.len() / 4;
         let use_trs = self.has_trs_overrides
             && self.current_translations.len() == self.nodes.len()
             && self.current_scales.len() == self.nodes.len();
-        for node in &nc.nodes {
+        for idx in 0..self.node_cache.nodes.len() {
+            let node = self.node_cache.nodes[idx];
             let id = node.id as usize;
-            let rotation = Quat::from_slice(&local_rotations[4 * id..4 * id + 4]);
+            let rotation = self.rotation_for_node(id, local_rotations);
             let local = if node.matrix_idx == NO_MATRIX {
-                ensure!(
-                    (rotation.length_squared() - 1.0).abs() < 0.01,
-                    "invalid node quaternion"
-                );
+                if id < rot_nodes {
+                    crate::scene::check(
+                        (rotation.length_squared() - 1.0).abs() < 0.01,
+                        "invalid node quaternion",
+                    )?;
+                }
                 let q = rotation.normalize();
                 let t = if use_trs {
                     self.current_translations[id]
@@ -1721,29 +1983,31 @@ impl Rig {
                     Mat4::from_scale_rotation_translation(s, q, t)
                 }
             } else {
-                ensure!(rotation == Quat::IDENTITY, "cannot rotate a matrix node");
-                nc.matrices[node.matrix_idx as usize]
+                if id < rot_nodes {
+                    crate::scene::check(rotation == Quat::IDENTITY, "cannot rotate a matrix node")?;
+                }
+                self.node_cache.matrices[node.matrix_idx as usize]
             };
             let world = if node.parent == NO_PARENT {
                 local
             } else {
                 self.scratch_worlds[node.parent as usize] * local
             };
-            ensure!(world.is_finite(), "non-finite node transform");
+            crate::scene::check(world.is_finite(), "non-finite node transform")?;
             self.scratch_worlds[id] = world;
         }
 
         for (&(geometry, node), instance) in self.draws.iter().zip(instances.iter()) {
-            ensure!(
+            crate::scene::check(
                 geometry == instance.geometry && geometry < geometries.len(),
-                "rig geometry mismatch"
-            );
+                "rig geometry mismatch",
+            )?;
             if let Some(id) = node {
                 let world = self.scratch_worlds[id];
-                ensure!(
+                crate::scene::check(
                     crate::scene::affine(world) && crate::scene::affine(root * world),
-                    "invalid rigid transform"
-                );
+                    "invalid rigid transform",
+                )?;
             }
         }
 
@@ -1753,10 +2017,10 @@ impl Rig {
 
         for binding in &mut self.bindings {
             let target = &geometries[binding.geometry];
-            ensure!(
+            crate::scene::check(
                 target.vertices.len() == binding.rest.len(),
-                "rig vertex count mismatch"
-            );
+                "rig vertex count mismatch",
+            )?;
             if skinning == Skinning::Cpu {
                 binding.stage(&self.palette_list[binding.palette_slot].staged)?;
             }

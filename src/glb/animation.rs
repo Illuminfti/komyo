@@ -1055,6 +1055,7 @@ impl VrmaClip {
     /// # Errors
     /// Rejects malformed GLBs, missing `VRMC_vrm_animation` metadata, or invalid animation tracks.
     #[cfg(feature = "glb-parse")]
+    #[allow(clippy::too_many_lines)]
     pub fn from_glb(bytes: &[u8], clip_index: usize, looping: bool) -> Result<Self> {
         let clip = FullClip::from_glb(bytes, clip_index, looping)?;
         let (json, _) = data::split(bytes)?;
@@ -1080,9 +1081,43 @@ impl VrmaClip {
                 }
             }
         }
+        let decompose_node = |nd: &super::Node| -> (Vec3, Quat, glam::Mat4) {
+            if let Some(raw) = nd.matrix {
+                let mat = glam::Mat4::from_cols_array(&raw);
+                let t = mat.w_axis.truncate();
+                let sx = mat.x_axis.truncate().length();
+                let sy = mat.y_axis.truncate().length();
+                let sz = mat.z_axis.truncate().length();
+                let r = if sx > 1e-6 && sy > 1e-6 && sz > 1e-6 {
+                    let mut lin = glam::Mat3::from_cols(
+                        mat.x_axis.truncate() / sx,
+                        mat.y_axis.truncate() / sy,
+                        mat.z_axis.truncate() / sz,
+                    );
+                    if lin.determinant() < 0.0 {
+                        lin.x_axis = -lin.x_axis;
+                    }
+                    let q = Quat::from_mat3(&lin);
+                    if q.is_finite() && q.length_squared() > 1e-12 {
+                        q.normalize()
+                    } else {
+                        Quat::IDENTITY
+                    }
+                } else {
+                    Quat::IDENTITY
+                };
+                (t, r, mat)
+            } else {
+                let t = Vec3::from_array(nd.translation.unwrap_or([0.0; 3]));
+                let r = Quat::from_array(nd.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0])).normalize();
+                let s = Vec3::from_array(nd.scale.unwrap_or([1.0; 3]));
+                (t, r, glam::Mat4::from_scale_rotation_translation(s, r, t))
+            }
+        };
         let mut rest_world_rotations = vec![Quat::IDENTITY; n];
-        let mut rest_world_pos = vec![Vec3::ZERO; n];
-        // Simple iterative depth pass to compute rest world rotations & positions.
+        let mut rest_world_mats = vec![glam::Mat4::IDENTITY; n];
+        let mut rest_local_trans = vec![Vec3::ZERO; n];
+        // Simple iterative depth pass to compute rest world rotations & full scaled transforms.
         let mut visited = vec![false; n];
         for _ in 0..n.max(1) {
             let mut progress = false;
@@ -1092,16 +1127,14 @@ impl VrmaClip {
                 }
                 let ready = node_parents[i].is_none_or(|p| visited[p]);
                 if ready {
-                    let lr =
-                        Quat::from_array(doc.nodes[i].rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]))
-                            .normalize();
-                    let lt = Vec3::from_array(doc.nodes[i].translation.unwrap_or([0.0; 3]));
+                    let (lt, lr, lmat) = decompose_node(&doc.nodes[i]);
+                    rest_local_trans[i] = lt;
                     if let Some(p) = node_parents[i] {
                         rest_world_rotations[i] = (rest_world_rotations[p] * lr).normalize();
-                        rest_world_pos[i] = rest_world_pos[p] + rest_world_rotations[p] * lt;
+                        rest_world_mats[i] = rest_world_mats[p] * lmat;
                     } else {
                         rest_world_rotations[i] = lr;
-                        rest_world_pos[i] = lt;
+                        rest_world_mats[i] = lmat;
                     }
                     visited[i] = true;
                     progress = true;
@@ -1121,11 +1154,9 @@ impl VrmaClip {
                 human_bones.push((name, bref.node));
             }
         }
-        let rest_hips_translation = hips_node.map_or(Vec3::ZERO, |h| {
-            Vec3::from_array(doc.nodes[h].translation.unwrap_or([0.0; 3]))
-        });
+        let rest_hips_translation = hips_node.map_or(Vec3::ZERO, |h| rest_local_trans[h]);
         let source_hips_height = hips_node
-            .map(|h| rest_world_pos[h].y.abs())
+            .map(|h| rest_world_mats[h].w_axis.y.abs())
             .filter(|&y| y.is_finite() && y > 0.05)
             .unwrap_or(1.0);
         let expression_nodes: Vec<(String, usize)> = raw_expressions
@@ -1209,10 +1240,12 @@ impl VrmaClip {
             }
         }
         // Per VRMC_vrm_animation 1.0 spec, lookAt node's translation defines the gaze target.
+        // Update `committed_worlds` first so `apply_look_at_world` observes the newly posed head!
         if let Some(la_node) = self.look_at_node
             && let Some(&target_in) = sampled.translations.get(la_node)
             && target_in.is_finite()
         {
+            target_rig.eval_current_worlds();
             let target = if target_rig.is_vrm0() {
                 Vec3::new(-target_in.x, target_in.y, -target_in.z)
             } else {

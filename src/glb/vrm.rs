@@ -856,7 +856,7 @@ impl SpringBoneSolver {
         let drag_exp = sub_dt * 60.0;
 
         let mut any_updated = false;
-        #[inline]
+        #[inline(never)]
         #[allow(clippy::items_after_statements)]
         fn fast_affine_inverse(mat: Mat4) -> Mat4 {
             let ax = mat.x_axis.truncate();
@@ -1983,6 +1983,7 @@ mod parse_raw {
     }
 
     impl RawVrm0BlendShapeMaster {
+        #[allow(clippy::too_many_lines)]
         pub(in crate::glb) fn into_expressions(self) -> Vec<VrmExpression> {
             let mut out = Vec::with_capacity(self.blend_shape_groups.len());
             for group in self.blend_shape_groups {
@@ -2039,24 +2040,75 @@ mod parse_raw {
                     {
                         continue;
                     }
-                    let kind = match mv.property_name.as_str() {
-                        "_ShadeColor" => "shadeColor",
-                        "_EmissionColor" => "emissionColor",
-                        "_RimColor" => "rimColor",
-                        "_OutlineColor" => "outlineColor",
-                        _ => "color",
-                    }
-                    .to_owned();
+                    let (kind, target_value) = match mv.property_name.as_str() {
+                        "_Color" => (
+                            "color",
+                            [
+                                mv.target_value[0],
+                                mv.target_value[1],
+                                mv.target_value[2],
+                                mv.target_value.get(3).copied().unwrap_or(1.0),
+                            ],
+                        ),
+                        "_ShadeColor" => (
+                            "shadeColor",
+                            [
+                                mv.target_value[0],
+                                mv.target_value[1],
+                                mv.target_value[2],
+                                mv.target_value.get(3).copied().unwrap_or(1.0),
+                            ],
+                        ),
+                        "_EmissionColor" => (
+                            "emissionColor",
+                            [
+                                mv.target_value[0],
+                                mv.target_value[1],
+                                mv.target_value[2],
+                                mv.target_value.get(3).copied().unwrap_or(1.0),
+                            ],
+                        ),
+                        "_RimColor" => (
+                            "rimColor",
+                            [
+                                mv.target_value[0],
+                                mv.target_value[1],
+                                mv.target_value[2],
+                                mv.target_value.get(3).copied().unwrap_or(1.0),
+                            ],
+                        ),
+                        "_OutlineColor" => (
+                            "outlineColor",
+                            [
+                                mv.target_value[0],
+                                mv.target_value[1],
+                                mv.target_value[2],
+                                mv.target_value.get(3).copied().unwrap_or(1.0),
+                            ],
+                        ),
+                        "_MatCapColor" => (
+                            "matcapColor",
+                            [
+                                mv.target_value[0],
+                                mv.target_value[1],
+                                mv.target_value[2],
+                                mv.target_value.get(3).copied().unwrap_or(1.0),
+                            ],
+                        ),
+                        "_MainTex_ST" if mv.target_value.len() >= 4 => {
+                            let sx = mv.target_value[0];
+                            let sy = mv.target_value[1];
+                            let ox = mv.target_value[2];
+                            let oy = 1.0 - sy - mv.target_value[3];
+                            ("textureTransform", [sx, sy, ox, oy])
+                        }
+                        _ => continue,
+                    };
                     material_color_binds.push(VrmMaterialColorBind {
                         material: None,
                         material_name: Some(mv.material_name),
-                        kind,
-                        target_value: [
-                            mv.target_value[0],
-                            mv.target_value[1],
-                            mv.target_value[2],
-                            mv.target_value.get(3).copied().unwrap_or(1.0),
-                        ],
+                        kind: kind.to_owned(),
+                        target_value,
                     });
                 }
                 out.push(VrmExpression {
@@ -2127,6 +2179,21 @@ mod parse_raw {
                         .get("targetValue")
                         .and_then(|x| x.req_f32_arr("targetValue").ok())
                         .unwrap_or([0.0; 4]),
+                });
+            }
+            for tb in v.opt_bounded_arr("textureTransformBinds", 1024)? {
+                let scale: [f32; 2] = tb
+                    .get("scale")
+                    .and_then(|x| x.req_f32_arr("scale").ok())
+                    .unwrap_or([1.0, 1.0]);
+                let offset: [f32; 2] = tb
+                    .get("offset")
+                    .and_then(|x| x.req_f32_arr("offset").ok())
+                    .unwrap_or([0.0, 0.0]);
+                material_color_binds.push(RawVrm1MaterialColorBind {
+                    material: tb.get("material").and_then(JsonVal::as_usize).unwrap_or(0),
+                    kind: "textureTransform".to_owned(),
+                    target_value: [scale[0], scale[1], offset[0], offset[1]],
                 });
             }
             Ok(Self {
@@ -3645,6 +3712,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn append_sidecar_spring_bones_adds_chains_and_steps_under_gravity() {
         let mut tri_bin = Vec::new();
         for p in [[0.0_f32, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0]] {
@@ -3712,8 +3780,11 @@ mod tests {
         assert!(base_rig.spring_bones_config().is_none());
         assert!(outfit_rig.spring_bones_config().is_some());
 
+        let base_rots = base_rig.rotations();
+        let base_node_len = base_rig.node_count();
         let mut bone_map = vec![Some(0), None, None];
-        base_rig.append_sidecar_spring_bones(&outfit_rig, &mut bone_map);
+        let tag = base_rig.append_sidecar_spring_bones(&outfit_rig, &mut bone_map);
+        assert!(tag.is_some());
         assert!(
             bone_map[1].is_some(),
             "outfit spring joint 1 must be appended and mapped"
@@ -3723,6 +3794,8 @@ mod tests {
             "outfit spring joint 2 must be appended and mapped"
         );
         assert!(base_rig.spring_bones_config().is_some());
+        // Base-actor pose arrays allocated BEFORE outfit attach must still succeed!
+        base_rig.pose(&mut base_scene, &base_rots).unwrap();
 
         let sb_node = bone_map[1].unwrap();
         let before = base_rig.node_worlds()[sb_node];
@@ -3745,6 +3818,74 @@ mod tests {
             (before.y_axis - after.y_axis).length() > 1e-3
                 || (before.z_axis - after.z_axis).length() > 1e-3,
             "gravity must rotate appended outfit skirt bone"
+        );
+        // Detaching outfit spring bones restores base node count and clears outfit chains/colliders.
+        base_rig.detach_sidecar_spring_bones(tag);
+        assert_eq!(base_rig.node_count(), base_node_len);
+        assert!(base_rig.spring_bones_config().is_none());
+    }
+
+    #[test]
+    fn vrm0_main_tex_st_and_look_at_and_override_additive_blend() {
+        use crate::glb::tests::{pack, triangle};
+        use crate::rigged_glb;
+        use serde_json::json;
+
+        let (mut doc, bin) = triangle();
+        doc["materials"] = json!([{ "name": "EyeMat" }]);
+        doc["nodes"] = json!([
+            { "name": "hips", "mesh": 0, "children": [1] },
+            { "name": "head", "translation": [0.0, 1.5, 0.0], "children": [2] },
+            { "name": "leftEye", "translation": [-0.03, 0.05, -0.05] }
+        ]);
+        doc["extensions"] = json!({
+            "VRM": {
+                "humanoid": {
+                    "humanBones": [
+                        { "bone": "hips", "node": 0 },
+                        { "bone": "head", "node": 1 },
+                        { "bone": "leftEye", "node": 2 }
+                    ]
+                },
+                "firstPerson": {
+                    "firstPersonBone": 1,
+                    "lookAtTypeName": "Bone"
+                },
+                "blendShapeMaster": {
+                    "blendShapeGroups": [{
+                        "name": "Blink",
+                        "presetName": "blink",
+                        "materialValues": [
+                            { "materialName": "EyeMat", "propertyName": "_MainTex_ST", "targetValue": [1.0, 1.0, 0.25, 0.0] },
+                            { "materialName": "EyeMat", "propertyName": "_UnknownUnityProp", "targetValue": [0.0, 0.0, 0.0, 0.0] },
+                            { "materialName": "EyeMat", "propertyName": "_MatCapColor", "targetValue": [0.5, 0.6, 0.7, 1.0] }
+                        ]
+                    }]
+                }
+            }
+        });
+        let (_scene, mut rig) = rigged_glb(&pack(doc, bin)).unwrap();
+        assert!(rig.is_vrm0());
+        let binds = &rig.expressions()[0].material_color_binds;
+        // _UnknownUnityProp skipped (never mapped to "color"!), _MainTex_ST -> "textureTransform", _MatCapColor -> "matcapColor"
+        assert_eq!(binds.len(), 2);
+        assert_eq!(binds[0].kind, "textureTransform");
+        for (got, want) in binds[0].target_value.iter().zip([1.0_f32, 1.0, 0.25, 0.0]) {
+            assert!((got - want).abs() < 1e-6);
+        }
+        assert_eq!(binds[1].kind, "matcapColor");
+
+        // VRM 0.x character faces -Z in rig space, rotated by Ry(PI) in World placement so world +Z is straight ahead!
+        let placement = Mat4::from_rotation_y(std::f32::consts::PI);
+        assert!(
+            rig.apply_look_at_world(Vec3::new(0.0, 1.5, 5.0), placement)
+                .unwrap()
+        );
+        // Straight ahead in world +Z must produce ~0 deg yaw (NOT 180 deg backwards!).
+        let eye_rot = Quat::from_slice(&rig.current_rotations()[8..12]);
+        assert!(
+            eye_rot.dot(Quat::IDENTITY).abs() > 0.999,
+            "VRM 0.x straight-ahead lookAt should be near identity, got {eye_rot:?}"
         );
     }
 }

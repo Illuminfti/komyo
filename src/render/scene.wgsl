@@ -1,5 +1,5 @@
 struct Frame {
-    vp: mat4x4f, light_vp: mat4x4f, eye: vec4f, sun: vec4f, options: vec4f,
+    vp: mat4x4f, light_vp: mat4x4f, eye: vec4f, sun: vec4f, options: vec4f, view: mat4x4f, proj: mat4x4f,
 }
 struct Material {
     base: vec4f,

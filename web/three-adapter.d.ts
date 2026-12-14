@@ -69,6 +69,14 @@ export type UniformValue =
   | { type: 'vec3'; value: [number, number, number] }
   | { type: 'vec4'; value: [number, number, number, number] }
   | {
+      type: 'mat3';
+      value: [
+        [number, number, number],
+        [number, number, number],
+        [number, number, number],
+      ];
+    }
+  | {
       type: 'mat4';
       value: [
         [number, number, number, number],
@@ -78,7 +86,18 @@ export type UniformValue =
       ];
     }
   | { type: 'float_array'; value: number[] }
-  | { type: 'vec4_array'; value: [number, number, number, number][] };
+  | { type: 'vec2_array'; value: [number, number][] }
+  | { type: 'vec3_array'; value: [number, number, number][] }
+  | { type: 'vec4_array'; value: [number, number, number, number][] }
+  | {
+      type: 'mat4_array';
+      value: [
+        [number, number, number, number],
+        [number, number, number, number],
+        [number, number, number, number],
+        [number, number, number, number],
+      ][];
+    };
 
 export type TextureBindingSource =
   | { kind: 'scene2_d'; index: number }
@@ -136,6 +155,9 @@ export interface UploadTarget {
   setSkinMatrices?(skinId: number, matrices: Float32Array): void;
   stepSpringBones?(actorId: number, dt: number): boolean;
   renderGraph?(cmdJson: string): string;
+  setCameraViewProj?(view: Float32Array | null, proj: Float32Array | null): void;
+  setOverrideMaterial?(matIdx: number | null): void;
+  detachOutfit?(actorId: number, instanceIds?: Uint32Array | null): number;
   uploadKtx2?(bytes: Uint8Array): number;
   prewarmShaders?(): number;
   pendingShaderCompiles?(): number;
@@ -186,6 +208,7 @@ export interface TranslatedShader {
   customAttrs: string[];
   supportsSkinning: boolean;
   supportsMorph: boolean;
+  usesInstMatrix?: boolean;
   translated: boolean;
 }
 
@@ -193,6 +216,10 @@ export interface TranslateShaderOptions {
   defines?: Record<string, string | number | boolean | null | undefined>;
   customAttrs?: string[];
   instanceColorSlot?: number | null;
+  isInstanced?: boolean;
+  forceFullscreenQuad?: boolean;
+  applyTonemap?: boolean;
+  applyColorspace?: boolean;
   supportsSkinning?: boolean;
   supportsMorph?: boolean;
   needsShadow?: boolean;
@@ -211,6 +238,9 @@ export class KomyoWebGLRenderer {
   readonly viewer: UploadTarget;
   domElement: HTMLCanvasElement | null;
   autoClear: boolean;
+  autoClearColor: boolean;
+  autoClearDepth: boolean;
+  autoClearStencil: boolean;
   outputColorSpace: string;
   toneMapping: number;
   toneMappingExposure: number;
@@ -227,15 +257,27 @@ export class KomyoWebGLRenderer {
     programs: Array<Record<string, unknown>>;
   };
   constructor(viewer: UploadTarget, options?: { canvas?: HTMLCanvasElement; pixelRatio?: number; width?: number; height?: number });
+  getContext(): WebGL2RenderingContext | null;
   getPixelRatio(): number;
   setPixelRatio(value: number): void;
   getSize(target?: { x: number; y: number }): { x: number; y: number };
   getDrawingBufferSize(target?: { x: number; y: number }): { x: number; y: number };
   setSize(width: number, height: number, updateStyle?: boolean): void;
+  setViewport(x: number | { x?: number; y?: number; z?: number; w?: number; width?: number; height?: number }, y?: number, width?: number, height?: number): void;
+  getViewport(target?: { x: number; y: number; z: number; w: number }): { x: number; y: number; z: number; w: number };
+  setScissor(x: number | { x?: number; y?: number; z?: number; w?: number; width?: number; height?: number }, y?: number, width?: number, height?: number): void;
+  getScissor(target?: { x: number; y: number; z: number; w: number }): { x: number; y: number; z: number; w: number };
+  setScissorTest(enabled: boolean): void;
+  getScissorTest(): boolean;
   setClearColor(color: number | { r?: number; g?: number; b?: number }, alpha?: number): void;
+  getClearColor(target?: { r: number; g: number; b: number }): { r: number; g: number; b: number };
+  getClearAlpha(): number;
   getRenderTarget(): unknown;
   setRenderTarget(renderTarget: unknown): void;
-  clear(): void;
+  clear(color?: boolean, depth?: boolean, stencil?: boolean): void;
+  clearColor(): void;
+  clearDepth(): void;
+  clearStencil(): void;
   compile(scene: SceneRoot, camera: SourceCamera): void;
   compileAsync(scene: SceneRoot, camera: SourceCamera): Promise<SceneRoot>;
   render(scene: SceneRoot, camera: SourceCamera): void;

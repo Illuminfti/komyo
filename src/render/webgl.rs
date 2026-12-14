@@ -7,7 +7,7 @@
 //! IEC 61966-2-1 sRGB tone mapping and studio backdrop.
 
 use crate::SmallMap;
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3};
 use js_sys::{Array, Float32Array, Object, Reflect, Uint16Array, Uint32Array};
@@ -72,6 +72,7 @@ use crate::{
 const GL_TILE_GRID_X: usize = 24;
 const GL_TILE_GRID_Y: usize = 18;
 
+#[cfg(feature = "extras")]
 const UNMASKED_RENDERER_WEBGL: u32 = 0x9246;
 const COMPLETION_STATUS_KHR: u32 = 0x91B1;
 const TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FE;
@@ -222,6 +223,7 @@ fn compact_indices(vertex_count: usize) -> bool {
     u16::try_from(vertex_count).is_ok()
 }
 
+#[cfg(feature = "extras")]
 fn build_wire_indices(indices: &[u32]) -> Vec<u32> {
     let mut lines = Vec::with_capacity(indices.len() * 2);
     for tri in indices.chunks_exact(3) {
@@ -1715,13 +1717,9 @@ fn link_spec_programs_batch(
     Ok(warmed)
 }
 
-#[inline(never)]
+#[inline]
 fn bail_if(ok: bool, msg: &'static str) -> Result<()> {
-    if ok {
-        Ok(())
-    } else {
-        Err(anyhow::Error::msg(msg))
-    }
+    crate::scene::check(ok, msg)
 }
 
 #[inline(never)]
@@ -1787,6 +1785,7 @@ fn create_tile_grid_texture(gl: &GL, state: &mut GlState) -> Result<(WebGlTextur
     )
 }
 
+#[inline(never)]
 fn create_buffer_data(gl: &GL, target: u32, data: &[u8], usage: u32) -> Result<WebGlBuffer> {
     let buffer = gl
         .create_buffer()
@@ -1796,6 +1795,7 @@ fn create_buffer_data(gl: &GL, target: u32, data: &[u8], usage: u32) -> Result<W
     Ok(buffer)
 }
 
+#[inline(never)]
 fn create_buffer_sized(gl: &GL, target: u32, byte_len: usize, usage: u32) -> Result<WebGlBuffer> {
     let buffer = gl
         .create_buffer()
@@ -1881,6 +1881,7 @@ fn configure_pose_attribs(gl: &GL, poses_vbo: &WebGlBuffer, pose_start: u32) {
     );
 }
 
+#[cfg(feature = "extras")]
 fn update_model_attrib_offsets(gl: &GL, models_vbo: &WebGlBuffer, model_start: u32) {
     set_inst_mat_attribs(
         gl,
@@ -1892,6 +1893,7 @@ fn update_model_attrib_offsets(gl: &GL, models_vbo: &WebGlBuffer, model_start: u
     );
 }
 
+#[cfg(feature = "extras")]
 fn configure_model_attribs(gl: &GL, models_vbo: &WebGlBuffer, model_start: u32) {
     set_inst_mat_attribs(
         gl,
@@ -1920,6 +1922,7 @@ fn bind_vertex_attribs(gl: &GL, vbo: &WebGlBuffer, dyn_pn_vbo: Option<&WebGlBuff
     attrib_f32(gl, 3, 4, stride, 32, None);
 }
 
+#[cfg(feature = "extras")]
 #[inline(never)]
 fn bind_compact_vertex_attribs(gl: &GL, vbo: &WebGlBuffer, dyn_pn_vbo: Option<&WebGlBuffer>) {
     let stride = usize_i32(size_of::<Vertex>());
@@ -2019,12 +2022,15 @@ struct GlMesh {
     dyn_pn_vbo_id: u32,
     shared_from: Option<usize>,
     solid_ibo: Option<std::rc::Rc<WebGlBuffer>>,
+    #[cfg(feature = "extras")]
     wire_ibo: Option<WebGlBuffer>,
     custom_attr_vbos: [Option<WebGlBuffer>; MAX_CUSTOM_VERTEX_ATTRS],
     custom_attr_divisors: [u32; MAX_CUSTOM_VERTEX_ATTRS],
     custom_attr_caps: [usize; MAX_CUSTOM_VERTEX_ATTRS],
     solid_pose_vaos: Vec<CachedVao>,
+    #[cfg(feature = "extras")]
     solid_model_vaos: Vec<CachedVao>,
+    #[cfg(feature = "extras")]
     wire_vaos: Vec<CachedVao>,
     index_type: u32,
     count: i32,
@@ -2035,11 +2041,25 @@ struct GlMesh {
     fp_body_draw_count: Option<i32>,
     white: bool,
     has_normals: bool,
+    #[cfg(feature = "extras")]
     reordered: bool,
     dynamic_vbo: bool,
 }
 
 impl GlMesh {
+    #[allow(clippy::unused_self)]
+    const fn is_reordered(&self) -> bool {
+        #[cfg(feature = "extras")]
+        {
+            self.reordered
+        }
+        #[cfg(not(feature = "extras"))]
+        {
+            false
+        }
+    }
+
+    #[inline(never)]
     fn new(
         gl: &GL,
         geometry: &Geometry,
@@ -2110,12 +2130,15 @@ impl GlMesh {
             dyn_pn_vbo_id: 0,
             shared_from: None,
             solid_ibo,
+            #[cfg(feature = "extras")]
             wire_ibo: None,
             custom_attr_vbos,
             custom_attr_divisors,
             custom_attr_caps,
             solid_pose_vaos: Vec::new(),
+            #[cfg(feature = "extras")]
             solid_model_vaos: Vec::new(),
+            #[cfg(feature = "extras")]
             wire_vaos: Vec::new(),
             index_type,
             count: usize_i32(geometry.indices.len()),
@@ -2124,6 +2147,7 @@ impl GlMesh {
             fp_body_draw_count: None,
             white: all_white(&geometry.vertices),
             has_normals: all_have_normals(&geometry.vertices),
+            #[cfg(feature = "extras")]
             reordered: false,
             dynamic_vbo: false,
         })
@@ -2133,9 +2157,11 @@ impl GlMesh {
         for cached in self.solid_pose_vaos.drain(..) {
             cached.destroy(gl);
         }
+        #[cfg(feature = "extras")]
         for cached in self.solid_model_vaos.drain(..) {
             cached.destroy(gl);
         }
+        #[cfg(feature = "extras")]
         for cached in self.wire_vaos.drain(..) {
             cached.destroy(gl);
         }
@@ -2145,9 +2171,11 @@ impl GlMesh {
         for cached in &self.solid_pose_vaos {
             cached.destroy(gl);
         }
+        #[cfg(feature = "extras")]
         for cached in &self.solid_model_vaos {
             cached.destroy(gl);
         }
+        #[cfg(feature = "extras")]
         for cached in &self.wire_vaos {
             cached.destroy(gl);
         }
@@ -2164,6 +2192,7 @@ impl GlMesh {
         {
             gl.delete_buffer(Some(ibo));
         }
+        #[cfg(feature = "extras")]
         if let Some(wire) = &self.wire_ibo {
             gl.delete_buffer(Some(wire));
         }
@@ -2469,16 +2498,16 @@ fn upload_compressed_texture_2d(
     max_aniso: f32,
     state: &mut GlState,
 ) -> Result<WebGlTexture> {
-    ensure!(
+    crate::scene::check(
         !ct.levels.is_empty(),
-        "compressed texture has no mip levels"
-    );
+        "compressed texture has no mip levels",
+    )?;
     for lvl in &ct.levels {
         let expected = ct.format.expected_level_bytes(lvl.width, lvl.height);
-        ensure!(
+        crate::scene::check(
             lvl.bytes.len() >= expected,
-            "compressed mip level truncated"
-        );
+            "compressed mip level truncated",
+        )?;
     }
     let handle = gl
         .create_texture()
@@ -2774,7 +2803,7 @@ impl GlSurfaces {
             let mat = surfaces.build_material(gl, scene, material, bitmaps, state)?;
             surfaces.materials.push(mat);
         }
-        surfaces.ensure_env_texture(gl, scene, state)?;
+        surfaces.ensure_env_texture(gl, scene, bitmaps, state)?;
         Ok(surfaces)
     }
 
@@ -2884,13 +2913,19 @@ impl GlSurfaces {
         Ok(())
     }
 
-    fn ensure_env_texture(&mut self, gl: &GL, scene: &Scene, state: &mut GlState) -> Result<()> {
+    fn ensure_env_texture(
+        &mut self,
+        gl: &GL,
+        scene: &Scene,
+        bitmaps: &[Option<web_sys::ImageBitmap>],
+        state: &mut GlState,
+    ) -> Result<()> {
         if let Some(idx) = scene.environment.hdr_env_texture
             && idx < scene.textures.len()
         {
             let srgb = !scene.texture_sampler(idx).is_hdr_rgbm
                 && scene.texture_format(idx) == TextureFormat2D::Rgba8;
-            self.ensure_texture(gl, scene, &[], idx, srgb, state)?;
+            self.ensure_texture(gl, scene, bitmaps, idx, srgb, state)?;
         }
         Ok(())
     }
@@ -3035,18 +3070,25 @@ impl GlSurfaces {
                 "updateTextureFromSource requires HTMLCanvasElement, OffscreenCanvas, ImageBitmap, HTMLImageElement, or HTMLVideoElement"
             ));
         };
-        ensure!(
+        crate::scene::check(
             (1..=4096).contains(&src_w) && (1..=4096).contains(&src_h),
-            "source texture dimensions out of range"
-        );
+            "source texture dimensions out of range",
+        )?;
         let Some(slot) = self.textures.get_mut(index) else {
             return Err(anyhow!("unknown texture index"));
         };
-        if slot.srgb.is_none() && slot.linear.is_none() {
+        let is_bitmap = source.dyn_ref::<web_sys::ImageBitmap>().is_some();
+        if slot.srgb.is_none() && (slot.linear.is_none() || is_bitmap) {
             let handle = gl
                 .create_texture()
                 .context("failed to allocate texture for DOM source")?;
             slot.srgb = Some((handle, state.alloc_tag()));
+        }
+        if is_bitmap && slot.linear.is_none() {
+            let handle = gl
+                .create_texture()
+                .context("failed to allocate linear texture for ImageBitmap")?;
+            slot.linear = Some((handle, state.alloc_tag()));
         }
         let same = !slot.compressed
             && slot.format == TextureFormat2D::Rgba8
@@ -3328,6 +3370,7 @@ impl GlSurfaces {
     }
 }
 
+#[inline(never)]
 fn joint_bounds_compact(
     rest: &[Vertex],
     influences: &[crate::motion::Influence],
@@ -3361,6 +3404,7 @@ fn joint_bounds_compact(
         .collect()
 }
 
+#[inline(never)]
 fn animated_bounds(extents: &[(u8, Bounds)], matrices: &[Mat4]) -> Bounds {
     let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
     for &(idx, b) in extents {
@@ -3376,6 +3420,7 @@ fn animated_bounds(extents: &[(u8, Bounds)], matrices: &[Mat4]) -> Bounds {
     }
 }
 
+#[inline(never)]
 fn create_bone_texture(gl: &GL, rows: usize, state: &mut GlState) -> Result<WebGlTexture> {
     let tex = gl
         .create_texture()
@@ -3400,6 +3445,7 @@ fn create_bone_texture(gl: &GL, rows: usize, state: &mut GlState) -> Result<WebG
 enum BoneTexContents {
     Empty,
     RawSkin,
+    #[cfg(feature = "extras")]
     Projected(Mat4),
 }
 
@@ -3419,24 +3465,12 @@ struct GlSkinPalette {
 
 impl GlSkinPalette {
     fn new(gl: &GL, entries: Vec<(usize, usize)>, state: &mut GlState) -> Result<Self> {
-        let len = entries.len();
-        let bone_tex = create_bone_texture(gl, len, state)?;
-        let bone_f32 = Float32Array::new_with_length(usize_u32(len.max(1) * 16));
-        Ok(Self {
-            entries,
-            bone_tex,
-            bone_tex_tag: state.alloc_tag(),
-            bone_f32,
-            skin_ubo: None,
-            skin_matrices: vec![Mat4::IDENTITY; len],
-            skin_rows: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]; len],
-            has_non_uniform_scale: false,
-            skin_dirty: true,
-            pose_rev: 1,
-            bone_tex_contents: BoneTexContents::Empty,
-        })
+        let mut pal = Self::new_with_count(gl, entries.len(), state)?;
+        pal.entries = entries;
+        Ok(pal)
     }
 
+    #[inline(never)]
     fn new_with_count(gl: &GL, joint_count: usize, state: &mut GlState) -> Result<Self> {
         let bone_tex = create_bone_texture(gl, joint_count, state)?;
         let bone_f32 = Float32Array::new_with_length(usize_u32(joint_count.max(1) * 16));
@@ -3552,6 +3586,7 @@ enum GlSkinSource {
 }
 
 struct GlSidecarSkin {
+    active: bool,
     actor: usize,
     geom_idx: usize,
     instance_idx: usize,
@@ -3566,6 +3601,9 @@ struct GlSidecarSkin {
 
 impl GlSidecarSkin {
     fn refresh_from_actor(&mut self, actor: &Actor) {
+        if !self.active {
+            return;
+        }
         if let Some(rig) = actor.rig.as_ref() {
             for (&(node_idx, inv_bind), dst) in
                 self.binds.iter().zip(self.palette.skin_matrices.iter_mut())
@@ -3578,6 +3616,9 @@ impl GlSidecarSkin {
     }
 
     fn destroy(&self, gl: &GL) {
+        if !self.active {
+            return;
+        }
         gl.delete_buffer(Some(&self.packed_vbo));
         self.palette.destroy(gl);
     }
@@ -3604,7 +3645,9 @@ struct GlSkinStream {
     vert_byte_offset: i32,
     max_bones: u8,
     extents: Vec<(u8, Bounds)>,
+    #[cfg(feature = "extras")]
     opt_indices: Vec<u32>,
+    #[cfg(feature = "extras")]
     new_to_old: Option<Vec<usize>>,
 }
 
@@ -3624,7 +3667,9 @@ impl GlSkinStream {
             vert_byte_offset: 0,
             max_bones,
             extents,
+            #[cfg(feature = "extras")]
             opt_indices: Vec::new(),
+            #[cfg(feature = "extras")]
             new_to_old: None,
         }
     }
@@ -3636,6 +3681,7 @@ struct GlSkins {
     sidecars: Vec<GlSidecarSkin>,
     standalone: Vec<StandaloneGlSkin>,
     streams: Vec<Option<GlSkinStream>>,
+    #[cfg(feature = "extras")]
     projected_geoms: Vec<bool>,
     bytes: usize,
     independent: bool,
@@ -3661,6 +3707,7 @@ impl GlSkins {
     ) {
         let palette_len = palette.skin_matrices.len();
         let mut sidecar = GlSidecarSkin {
+            active: true,
             actor: actor_id,
             geom_idx,
             instance_idx,
@@ -3702,6 +3749,7 @@ impl GlSkins {
     ) -> Result<Self> {
         let mut this = Self::default();
         this.streams.resize_with(meshes.len(), || None);
+        #[cfg(feature = "extras")]
         this.projected_geoms.resize(meshes.len(), false);
         state.unbind_vao(gl);
 
@@ -3760,7 +3808,10 @@ impl GlSkins {
                     let palette_idx = skin_to_palette[skin].expect("skin mapped to palette");
                     meshes[geom_index].white = meshes[src_geom_index].white;
                     meshes[geom_index].has_normals = meshes[src_geom_index].has_normals;
-                    meshes[geom_index].reordered = meshes[src_geom_index].reordered;
+                    #[cfg(feature = "extras")]
+                    {
+                        meshes[geom_index].reordered = meshes[src_geom_index].reordered;
+                    }
                     meshes[geom_index].fp_body_draw_count =
                         rig.first_person_body_index_count(local_geom).map(usize_i32);
                     if let Some(src_stream) = this.streams[src_geom_index].as_ref() {
@@ -3775,11 +3826,16 @@ impl GlSkins {
                             vert_byte_offset: src_stream.vert_byte_offset,
                             max_bones: src_stream.max_bones,
                             extents: src_stream.extents.clone(),
+                            #[cfg(feature = "extras")]
                             opt_indices: src_stream.opt_indices.clone(),
+                            #[cfg(feature = "extras")]
                             new_to_old: src_stream.new_to_old.clone(),
                         };
                         this.streams[geom_index] = Some(cloned_stream);
-                        this.projected_geoms[geom_index] = this.projected_geoms[src_geom_index];
+                        #[cfg(feature = "extras")]
+                        {
+                            this.projected_geoms[geom_index] = this.projected_geoms[src_geom_index];
+                        }
                     }
                 }
                 shared_packed
@@ -3841,20 +3897,22 @@ impl GlSkins {
                         }
                     };
                     #[cfg(not(feature = "extras"))]
-                    let (use_opt, opt_indices, new_to_old_opt) = {
+                    {
                         let _ = (optimize_cache, scene);
                         for (v, inf) in rest.iter().zip(influences.iter()) {
                             let (packed, active) = pack_skin_vertex(v, inf, remap);
                             max_bones = max_bones.max(active);
                             packed_verts.push(packed);
                         }
-                        (false, Vec::new(), None)
-                    };
+                    }
 
                     let mesh = &mut meshes[geom_index];
                     mesh.white = all_white(rest);
                     mesh.has_normals = all_have_normals(rest);
-                    mesh.reordered = use_opt;
+                    #[cfg(feature = "extras")]
+                    {
+                        mesh.reordered = use_opt;
+                    }
                     mesh.fp_body_draw_count =
                         rig.first_person_body_index_count(local_geom).map(usize_i32);
 
@@ -3876,11 +3934,16 @@ impl GlSkins {
                             vert_byte_offset,
                             max_bones,
                             extents,
+                            #[cfg(feature = "extras")]
                             opt_indices,
+                            #[cfg(feature = "extras")]
                             new_to_old: new_to_old_opt,
                         });
                     }
-                    this.projected_geoms[geom_index] = mesh.white;
+                    #[cfg(feature = "extras")]
+                    {
+                        this.projected_geoms[geom_index] = mesh.white;
+                    }
                 }
 
                 let vertex_buffer = create_buffer_data(
@@ -3951,17 +4014,27 @@ impl GlSkins {
         self.actors.get(actor_id).is_some_and(Option::is_some)
     }
 
+    #[allow(clippy::unused_self)]
     fn new_to_old(&self, geom_idx: usize) -> Option<&[usize]> {
-        self.streams
-            .get(geom_idx)
-            .and_then(Option::as_ref)
-            .and_then(|s| s.new_to_old.as_deref())
+        #[cfg(feature = "extras")]
+        {
+            self.streams
+                .get(geom_idx)
+                .and_then(Option::as_ref)
+                .and_then(|s| s.new_to_old.as_deref())
+        }
+        #[cfg(not(feature = "extras"))]
+        {
+            let _ = geom_idx;
+            None
+        }
     }
 
     fn ensure_geometry_len(&mut self, len: usize) {
         if self.streams.len() < len {
             self.streams.resize_with(len, || None);
         }
+        #[cfg(feature = "extras")]
         if self.projected_geoms.len() < len {
             self.projected_geoms.resize(len, false);
         }
@@ -4043,7 +4116,7 @@ impl GlSkins {
         plan: &mut Plan,
     ) {
         for sidecar in &mut self.sidecars {
-            if sidecar.actor != actor_id {
+            if !sidecar.active || sidecar.actor != actor_id {
                 continue;
             }
             sidecar.refresh_from_actor(actor);
@@ -4062,6 +4135,9 @@ impl GlSkins {
         plan: &mut Plan,
     ) {
         for sidecar in &self.sidecars {
+            if !sidecar.active {
+                continue;
+            }
             let geom_index = sidecar.geom_idx;
             if let Some(stream) = self.streams.get(geom_index).and_then(Option::as_ref) {
                 let base = animated_bounds(&stream.extents, &sidecar.palette.skin_matrices);
@@ -5065,6 +5141,7 @@ impl GlMegaBatch {
         gl.delete_buffer(Some(&self.vbo));
         gl.delete_buffer(Some(&self.draw_id_vbo));
         gl.delete_buffer(Some(&self.ibo));
+        #[cfg(feature = "extras")]
         if let Some(wire) = &self.wire_ibo {
             gl.delete_buffer(Some(wire));
         }
@@ -5232,10 +5309,10 @@ impl GlMorphTarget {
             .and_then(|n| n.checked_mul(stride))
             .context("morph delta texture size overflow")?;
         let rows = total_texels.div_ceil(MORPH_TEX_WIDTH).max(1);
-        ensure!(
+        crate::scene::check(
             rows <= max_texture_size as usize,
-            "morph target data exceeds GPU max texture height"
-        );
+            "morph target data exceeds GPU max texture height",
+        )?;
         let mut packed = vec![0u16; MORPH_TEX_WIDTH * rows * 4];
         let mut max_sq = 0.0_f32;
         let pos_slice = data.position_deltas.as_slice();
@@ -5860,14 +5937,26 @@ fn upload_uniform_value(cmd: &mut GlCmdBuf, loc_id: u32, val: &UniformValue) {
         UniformValue::Vec2(v) => cmd.uniform_2f(loc_id, v[0], v[1]),
         UniformValue::Vec3(v) => cmd.uniform_3f(loc_id, v[0], v[1], v[2]),
         UniformValue::Vec4(v) => cmd.uniform_4f(loc_id, *v),
+        UniformValue::Mat3(m) => {
+            cmd.uniform_mat3(loc_id, bytemuck::cast_ref(m));
+        }
         UniformValue::Mat4(m) => {
             cmd.uniform_mat4(loc_id, bytemuck::cast_ref(m));
         }
         UniformValue::FloatArray(v) => {
             cmd.uniform_1fv(loc_id, v);
         }
+        UniformValue::Vec2Array(v) => {
+            cmd.uniform_2fv(loc_id, bytemuck::cast_slice(v));
+        }
+        UniformValue::Vec3Array(v) => {
+            cmd.uniform_3fv(loc_id, bytemuck::cast_slice(v));
+        }
         UniformValue::Vec4Array(v) => {
             cmd.uniform_4fv(loc_id, bytemuck::cast_slice(v));
+        }
+        UniformValue::Mat4Array(v) => {
+            cmd.uniform_mat4v(loc_id, bytemuck::cast_slice(v));
         }
     }
 }
@@ -5886,6 +5975,7 @@ impl GlRawShader {
         (if skinned { 2 } else { 0 }) | (if morphed { 1 } else { 0 })
     }
 
+    #[inline(never)]
     fn new(
         gl: &GL,
         desc: RawShaderDesc,
@@ -6147,6 +6237,7 @@ fn delete_rt_textures(
 
 impl GlUserRenderTarget {
     #[allow(clippy::too_many_lines)]
+    #[inline(never)]
     fn new(
         gl: &GL,
         desc: &RenderTargetDesc,
@@ -6745,6 +6836,7 @@ fn inv_dim(n: i32) -> f32 {
     1.0 / n.max(1) as f32
 }
 
+#[cfg(feature = "extras")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InstanceStream {
     Poses,
@@ -6768,11 +6860,16 @@ struct MaterialColorSnapshot {
     rim_color: [f32; 3],
     matcap_factor: [f32; 3],
     outline_color: [f32; 3],
+    base_uv_scale: [f32; 2],
+    base_uv_offset: [f32; 2],
 }
 
 impl MaterialColorSnapshot {
     fn from_material(mat: &Material) -> Self {
         let mt = mat.mtoon.unwrap_or_default();
+        let (base_uv_scale, base_uv_offset) = mat
+            .base_map
+            .map_or(([1.0, 1.0], [0.0, 0.0]), |bm| (bm.scale, bm.offset));
         Self {
             base_color: mat.base_color,
             emissive: mat.emissive,
@@ -6780,12 +6877,18 @@ impl MaterialColorSnapshot {
             rim_color: mt.rim_color,
             matcap_factor: mt.matcap_factor,
             outline_color: mt.outline_color,
+            base_uv_scale,
+            base_uv_offset,
         }
     }
 
     fn apply_to(self, mat: &mut Material) {
         mat.base_color = self.base_color;
         mat.emissive = self.emissive;
+        if let Some(bm) = mat.base_map.as_mut() {
+            bm.scale = self.base_uv_scale;
+            bm.offset = self.base_uv_offset;
+        }
         if let Some(mt) = mat.mtoon.as_mut() {
             mt.shade_color = self.shade_color;
             mt.rim_color = self.rim_color;
@@ -6819,10 +6922,15 @@ struct Resident {
     /// Starting `Pose` index in `poses_vbo` for the currently active pass's `plan.poses`.
     poses_base: u32,
     poses_frame_orphaned: bool,
+    #[cfg(feature = "extras")]
     models_vbo: Option<WebGlBuffer>,
+    #[cfg(feature = "extras")]
     models_vbo_id: u32,
+    #[cfg(feature = "extras")]
     models_cap: usize,
+    #[cfg(feature = "extras")]
     instance_stream: InstanceStream,
+    #[cfg(feature = "extras")]
     models_vbo_synced_world: bool,
     plan: Plan,
     extent: Bounds,
@@ -6834,7 +6942,7 @@ impl Resident {
     #[allow(clippy::too_many_arguments)]
     fn new(
         gl: &GL,
-        scene: Scene,
+        mut scene: Scene,
         deferred_geoms: &[bool],
         max_texture_size: u32,
         has_float_linear: bool,
@@ -6846,7 +6954,7 @@ impl Resident {
         scene.validate()?;
         Self::new_validated(
             gl,
-            scene,
+            &mut scene,
             deferred_geoms,
             &[],
             &[],
@@ -6862,7 +6970,7 @@ impl Resident {
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn new_validated(
         gl: &GL,
-        scene: Scene,
+        scene: &mut Scene,
         deferred_geoms: &[bool],
         clone_geom_source: &[Option<usize>],
         bitmaps: &[Option<web_sys::ImageBitmap>],
@@ -6873,7 +6981,7 @@ impl Resident {
         compressed_caps: GlCompressedCaps,
         state: &mut GlState,
     ) -> Result<Self> {
-        ensure!(!scene.instances.is_empty(), "scene has no mesh instances");
+        bail_if(!scene.instances.is_empty(), "scene has no mesh instances")?;
         let mut bounds: Vec<Bounds> = Vec::with_capacity(scene.geometries.len());
         for (idx, geom) in scene.geometries.iter().enumerate() {
             if let Some(src_g) = clone_geom_source.get(idx).copied().flatten()
@@ -6885,11 +6993,11 @@ impl Resident {
             }
         }
         let extent = scene.extent(&bounds);
-        ensure!(
+        bail_if(
             extent.center.is_finite() && extent.half.length().is_finite(),
-            "invalid scene bounds"
-        );
-        let mut plan = Plan::new(&scene, bounds);
+            "invalid scene bounds",
+        )?;
+        let mut plan = Plan::new(scene, bounds);
 
         let mut morphs = Vec::with_capacity(scene.geometries.len());
         morphs.resize_with(scene.geometries.len(), || None);
@@ -6901,7 +7009,7 @@ impl Resident {
             if scene.morph_targets_for(geom_idx).is_some() {
                 match build_cached_morph_target(
                     gl,
-                    &scene,
+                    scene,
                     None,
                     geom_idx,
                     max_texture_size,
@@ -6940,13 +7048,13 @@ impl Resident {
                     || has_custom_attrs;
             }
             let max_mega_rows = (max_texture_size as usize).min(4096);
-            plan.enable_mega_batching(&scene, &excluded_geoms, max_mega_rows);
+            plan.enable_mega_batching(scene, &excluded_geoms, max_mega_rows);
 
             let mut mega_batches = Vec::with_capacity(plan.mega_groups.len());
             let mut instance_mega_map = vec![None; scene.instances.len()];
             let mut mega_geoms = vec![false; scene.geometries.len()];
             for (group_idx, group) in plan.mega_groups.iter().enumerate() {
-                match GlMegaBatch::build(gl, &scene, group, state) {
+                match GlMegaBatch::build(gl, scene, group, state) {
                     Ok(batch) => {
                         for (row, &inst_idx) in group.instances.iter().enumerate() {
                             instance_mega_map[inst_idx] = Some((group_idx, row));
@@ -6986,12 +7094,15 @@ impl Resident {
                     dyn_pn_vbo_id: 0,
                     shared_from: Some(src_g),
                     solid_ibo: None,
+                    #[cfg(feature = "extras")]
                     wire_ibo: None,
                     custom_attr_vbos: std::array::from_fn(|_| None),
                     custom_attr_divisors: [0u32; MAX_CUSTOM_VERTEX_ATTRS],
                     custom_attr_caps: [0usize; MAX_CUSTOM_VERTEX_ATTRS],
                     solid_pose_vaos: Vec::new(),
+                    #[cfg(feature = "extras")]
                     solid_model_vaos: Vec::new(),
+                    #[cfg(feature = "extras")]
                     wire_vaos: Vec::new(),
                     index_type: meshes[src_g].index_type,
                     count: meshes[src_g].count,
@@ -7000,6 +7111,7 @@ impl Resident {
                     fp_body_draw_count: meshes[src_g].fp_body_draw_count,
                     white: meshes[src_g].white,
                     has_normals: meshes[src_g].has_normals,
+                    #[cfg(feature = "extras")]
                     reordered: false,
                     dynamic_vbo: false,
                 });
@@ -7012,7 +7124,6 @@ impl Resident {
                     for built in &meshes {
                         built.destroy(gl);
                     }
-                    #[cfg(feature = "extras")]
                     #[cfg(feature = "extras")]
                     for built in &mega_batches {
                         built.destroy(gl);
@@ -7036,7 +7147,6 @@ impl Resident {
                         built.destroy(gl);
                     }
                     #[cfg(feature = "extras")]
-                    #[cfg(feature = "extras")]
                     for built in &mega_batches {
                         built.destroy(gl);
                     }
@@ -7049,7 +7159,7 @@ impl Resident {
         }
         let surfaces = match GlSurfaces::new(
             gl,
-            &scene,
+            scene,
             bitmaps,
             compressed_caps,
             has_float_linear,
@@ -7066,7 +7176,6 @@ impl Resident {
                     built.destroy(gl);
                 }
                 #[cfg(feature = "extras")]
-                #[cfg(feature = "extras")]
                 for built in &mega_batches {
                     built.destroy(gl);
                 }
@@ -7082,7 +7191,7 @@ impl Resident {
             bone_attachments: Vec::new(),
             expression_material_rest: SmallMap::new(),
             skins: GlSkins::default(),
-            scene,
+            scene: std::mem::take(scene),
             meshes,
             #[cfg(feature = "extras")]
             mega_batches,
@@ -7097,10 +7206,15 @@ impl Resident {
             poses_cursor: 0,
             poses_base: 0,
             poses_frame_orphaned: false,
+            #[cfg(feature = "extras")]
             models_vbo: None,
+            #[cfg(feature = "extras")]
             models_vbo_id: 0,
+            #[cfg(feature = "extras")]
             models_cap: 0,
+            #[cfg(feature = "extras")]
             instance_stream: InstanceStream::Poses,
+            #[cfg(feature = "extras")]
             models_vbo_synced_world: false,
             plan,
             extent,
@@ -7183,8 +7297,18 @@ impl Resident {
         if let Some(vbo) = &self.poses_vbo {
             gl.delete_buffer(Some(vbo));
         }
+        #[cfg(feature = "extras")]
         if let Some(vbo) = &self.models_vbo {
             gl.delete_buffer(Some(vbo));
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::unused_self)]
+    fn invalidate_models_vbo(&mut self) {
+        #[cfg(feature = "extras")]
+        {
+            self.models_vbo_synced_world = false;
         }
     }
 }
@@ -7544,6 +7668,7 @@ fn create_context_with_options(canvas: &HtmlCanvasElement, opts: &ContextOptions
         .map_err(|_| anyhow!("canvas returned a non-WebGL2 context"))
 }
 
+#[cfg(feature = "extras")]
 fn detect_software_gl(gl: &GL) -> bool {
     let renderer = if gl
         .get_extension("WEBGL_debug_renderer_info")
@@ -7572,6 +7697,7 @@ fn detect_software_gl(gl: &GL) -> bool {
     })
 }
 
+#[cfg(feature = "extras")]
 fn ensure_models_vbo_cap(
     gl: &GL,
     c: &mut Resident,
@@ -7648,6 +7774,7 @@ fn upload_instance_stream(
     direct_raw: bool,
     state: &mut GlState,
 ) -> Result<()> {
+    #[cfg(feature = "extras")]
     if direct_raw {
         let needed = c.plan.single_models.len().max(c.scene.instances.len());
         ensure_models_vbo_cap(gl, c, needed, state)?;
@@ -7661,6 +7788,7 @@ fn upload_instance_stream(
             c.models_vbo_synced_world = true;
         }
         c.instance_stream = InstanceStream::WorldModels;
+        return Ok(());
     } else if c.plan.use_compact_models() {
         let needed = c.plan.unlit_models.len().max(c.scene.instances.len());
         ensure_models_vbo_cap(gl, c, needed, state)?;
@@ -7674,7 +7802,11 @@ fn upload_instance_stream(
         }
         c.models_vbo_synced_world = false;
         c.instance_stream = InstanceStream::MvpModels;
-    } else if c.plan.need_poses {
+        return Ok(());
+    }
+    #[cfg(not(feature = "extras"))]
+    let _ = direct_raw;
+    if c.plan.need_poses {
         let n = c.plan.poses.len();
         let needed = c
             .poses_cursor
@@ -7711,9 +7843,11 @@ fn upload_instance_stream(
         } else {
             c.poses_base = 0;
         }
-        c.instance_stream = InstanceStream::Poses;
     } else {
         c.poses_base = 0;
+    }
+    #[cfg(feature = "extras")]
+    {
         c.instance_stream = InstanceStream::Poses;
     }
     Ok(())
@@ -7825,6 +7959,7 @@ struct RawTextureBindEnv<'a> {
     #[cfg(feature = "extras")]
     point_shadow: Option<&'a GlPointShadow>,
     ibl_prefilter: Option<&'a GlIblPrefilter>,
+    retained_bitmaps: &'a [Option<web_sys::ImageBitmap>],
     white_tex: &'a (WebGlTexture, u64),
     black_tex: &'a (WebGlTexture, u64),
     white_3d_tex: &'a (WebGlTexture, u64),
@@ -7853,7 +7988,7 @@ fn bind_raw_texture_source(
                     content.surfaces.ensure_texture(
                         env.gl,
                         &content.scene,
-                        &[],
+                        env.retained_bitmaps,
                         tex_idx,
                         srgb,
                         state,
@@ -8011,6 +8146,7 @@ pub(crate) struct WebGl2Renderer {
     max_texture_units: u32,
     max_combined_texture_units: u32,
     samples: i32,
+    #[cfg(feature = "extras")]
     is_software_gl: bool,
     has_float_rt: bool,
     has_half_float_rt: bool,
@@ -8060,6 +8196,8 @@ pub(crate) struct WebGl2Renderer {
     retained_ibl_prefilter: Option<IblPrefilter>,
     retained_bitmaps: Vec<Option<web_sys::ImageBitmap>>,
     retained_dom_sources: Vec<Option<JsValue>>,
+    explicit_view_proj: Option<(Mat4, Mat4)>,
+    last_main_view: Option<[f32; 19]>,
     #[cfg(feature = "extras")]
     custom_shaders: Vec<Option<GlCustomShader>>,
     raw_shaders: Vec<Option<GlRawShader>>,
@@ -8286,6 +8424,67 @@ fn create_base_textures(
     })
 }
 
+#[inline(never)]
+fn rebuild_deferred_morphs(
+    gl: &GL,
+    replacement: &mut Resident,
+    skins: &mut GlSkins,
+    clone_geom_source: &[Option<usize>],
+    max_texture_size: u32,
+    state: &mut GlState,
+) -> Result<()> {
+    let mut morph_cache: Vec<SharedMorphCacheEntry> = Vec::new();
+    for geom_idx in 0..replacement.scene.geometries.len() {
+        let clone_src = clone_geom_source.get(geom_idx).copied().flatten();
+        let map = skins.new_to_old(geom_idx);
+        if (replacement.morphs[geom_idx].is_none() || map.is_some())
+            && let Some(mdata) = replacement.scene.morph_targets_for(geom_idx)
+        {
+            let next_morph = if let Some(src_g) = clone_src
+                && let Some(src_morph) = replacement.morphs.get(src_g).and_then(Option::as_ref)
+                && skins.new_to_old(src_g) == map
+            {
+                GlMorphTarget::from_shared(
+                    std::rc::Rc::clone(&src_morph.tex),
+                    usize::try_from(src_morph.vert_count).unwrap_or(0),
+                    mdata,
+                    src_morph.max_delta_radius,
+                )
+            } else {
+                build_cached_morph_target(
+                    gl,
+                    &replacement.scene,
+                    Some(skins),
+                    geom_idx,
+                    max_texture_size,
+                    &mut morph_cache,
+                    state,
+                )?
+            };
+            if let Some(old) = replacement.morphs[geom_idx].replace(next_morph) {
+                if std::rc::Rc::strong_count(&old.tex) == 1 {
+                    state.unbind_texture_tag(gl, old.tex.1);
+                }
+                old.destroy(gl);
+            }
+        }
+        if replacement.morphs[geom_idx].is_some() {
+            #[cfg(feature = "extras")]
+            if let Some(proj) = skins.projected_geoms.get_mut(geom_idx) {
+                *proj = false;
+            }
+            let base = if let Some(stream) = skins.streams.get(geom_idx).and_then(Option::as_ref) {
+                animated_bounds(&stream.extents, skins.palette_matrices(stream.source))
+            } else {
+                replacement.scene.geometries[geom_idx].bounds()
+            };
+            let inflated = inflate_bound_for_morph(base, replacement.morphs[geom_idx].as_ref());
+            replacement.plan.update_bound(geom_idx, inflated);
+        }
+    }
+    Ok(())
+}
+
 impl WebGl2Renderer {
     #[allow(dead_code)]
     pub fn new(canvas: &HtmlCanvasElement, scene: Scene) -> Result<Self> {
@@ -8300,6 +8499,7 @@ impl WebGl2Renderer {
         context_options: ContextOptions,
     ) -> Result<Self> {
         let gl = create_context_with_options(canvas, &context_options)?;
+        #[cfg(feature = "extras")]
         let is_software_gl = detect_software_gl(&gl);
         let caps = probe_gl_caps(&gl);
         let has_float_rt = caps.has_float_rt;
@@ -8424,6 +8624,7 @@ impl WebGl2Renderer {
             max_texture_units,
             max_combined_texture_units,
             samples,
+            #[cfg(feature = "extras")]
             is_software_gl,
             has_float_rt: effective_float_rt,
             has_half_float_rt,
@@ -8473,6 +8674,8 @@ impl WebGl2Renderer {
             retained_ibl_prefilter: None,
             retained_bitmaps: Vec::new(),
             retained_dom_sources: Vec::new(),
+            explicit_view_proj: None,
+            last_main_view: None,
             #[cfg(feature = "extras")]
             custom_shaders: Vec::new(),
             raw_shaders: Vec::new(),
@@ -8733,15 +8936,14 @@ impl WebGl2Renderer {
         Ok(())
     }
 
-    /// Mount a prefiltered split-sum GGX PMREM atlas + L2 spherical harmonics (`SH9`) IBL probe.
-    #[allow(dead_code, clippy::needless_pass_by_value)]
-    pub fn set_ibl_prefilter(&mut self, prefilter: IblPrefilter) -> Result<()> {
-        ensure!(
+    #[inline(never)]
+    fn upload_ibl_prefilter_ref(&mut self, prefilter: &IblPrefilter) -> Result<()> {
+        crate::scene::check(
             prefilter.mip_count >= 1
                 && prefilter.pmrem_atlas.width > 0
                 && prefilter.pmrem_atlas.height > 0,
-            "invalid IblPrefilter dimensions"
-        );
+            "invalid IblPrefilter dimensions",
+        )?;
         let tex = upload_texture_2d(
             &self.gl,
             &prefilter.pmrem_atlas,
@@ -8761,6 +8963,13 @@ impl WebGl2Renderer {
             mip_count: prefilter.mip_count,
             source_env_tex: self.content.scene.environment.hdr_env_texture,
         });
+        Ok(())
+    }
+
+    /// Mount a prefiltered split-sum GGX PMREM atlas + L2 spherical harmonics (`SH9`) IBL probe.
+    #[allow(dead_code, clippy::needless_pass_by_value)]
+    pub fn set_ibl_prefilter(&mut self, prefilter: IblPrefilter) -> Result<()> {
+        self.upload_ibl_prefilter_ref(&prefilter)?;
         self.retained_ibl_prefilter = Some(prefilter);
         self.sync_environment_gpu()?;
         self.content.previous = None;
@@ -8783,10 +8992,10 @@ impl WebGl2Renderer {
     #[cfg(feature = "extras")]
     #[allow(dead_code)]
     pub fn set_custom_shader(&mut self, slot: usize, compiled: CompiledKslMaterial) -> Result<()> {
-        ensure!(
+        crate::scene::check(
             slot < MAX_CUSTOM_SHADERS as usize,
-            "custom shader slot out of range"
-        );
+            "custom shader slot out of range",
+        )?;
         if self.custom_shaders.len() <= slot {
             self.custom_shaders.resize_with(slot + 1, || None);
         }
@@ -8822,7 +9031,7 @@ impl WebGl2Renderer {
     #[allow(dead_code)]
     #[inline(never)]
     pub fn set_raw_shader(&mut self, slot: usize, desc: RawShaderDesc) -> Result<()> {
-        ensure!(slot < MAX_RAW_SHADERS, "raw shader slot out of range");
+        crate::scene::check(slot < MAX_RAW_SHADERS, "raw shader slot out of range")?;
         desc.validate()?;
         if self.raw_shaders.len() <= slot {
             self.raw_shaders.resize_with(slot + 1, || None);
@@ -8884,12 +9093,12 @@ impl WebGl2Renderer {
         slot: usize,
         uniforms: SmallMap<String, UniformValue>,
     ) -> Result<()> {
-        ensure!(slot < MAX_RAW_SHADERS, "raw shader slot out of range");
+        crate::scene::check(slot < MAX_RAW_SHADERS, "raw shader slot out of range")?;
         for (name, val) in &uniforms {
-            ensure!(
+            crate::scene::check(
                 !name.is_empty() && name.len() <= 64,
-                "invalid raw shader uniform name"
-            );
+                "invalid raw shader uniform name",
+            )?;
             val.validate()?;
         }
         let raw = self
@@ -8922,11 +9131,11 @@ impl WebGl2Renderer {
         name: &str,
         val: UniformValue,
     ) -> Result<()> {
-        ensure!(slot < MAX_RAW_SHADERS, "raw shader slot out of range");
-        ensure!(
+        crate::scene::check(slot < MAX_RAW_SHADERS, "raw shader slot out of range")?;
+        crate::scene::check(
             !name.is_empty() && name.len() <= 64,
-            "invalid raw shader uniform name"
-        );
+            "invalid raw shader uniform name",
+        )?;
         val.validate()?;
         let raw = self
             .raw_shaders
@@ -9018,37 +9227,8 @@ impl WebGl2Renderer {
         let mut state = GlState::new(gl);
         init_default_gl_state(gl, &mut state);
 
-        self.programs = std::array::from_fn(|_| None);
-        self.spec_programs.clear();
-        self.programs_pso_warmed = [false; ProgramKind::COUNT];
-        self.pso_prewarm_active = false;
-        self.shadow = None;
-        self.shadow_fbo_id = 0;
-        #[cfg(feature = "extras")]
-        {
-            self.point_shadow = None;
-        }
-        self.ibl_prefilter = None;
-        #[cfg(feature = "extras")]
-        {
-            self.wboit = None;
-            self.bloom = None;
-        }
-        self.targets = None;
-        self.refraction = None;
-        self.particle_quad = None;
-        #[cfg(feature = "extras")]
-        {
-            self.custom_shaders.clear();
-            self.custom_post = None;
-            self.splats = None;
-            self.rtt = None;
-            self.particle_batches.clear();
-        }
-        let old_lines = std::mem::take(&mut self.line_batches);
-        let old_points = std::mem::take(&mut self.point_batches);
-        let old_sprites = std::mem::take(&mut self.sprite_batches);
-
+        // Phase 1: perform all fallible GL allocations into locals without wiping retained CPU
+        // scene/shader/RT/overlay state if any call fails mid-restore.
         let need_pro = self.content.scene.environment.needs_finish_pro();
         let want_hdr = (self.has_float_rt || self.has_half_float_rt) && need_pro;
         let (frame_ubo, frame_ubo_id, lights_ubo, lights_ubo_id, initial_lights) =
@@ -9061,74 +9241,56 @@ impl WebGl2Renderer {
                 self.csm_vp,
                 self.csm_splits,
             )?;
-        self.frame_ubo = frame_ubo;
-        self.frame_ubo_id = frame_ubo_id;
-        self.frame_ubo_cursor = 0;
-        self.lights_ubo = lights_ubo;
-        self.lights_ubo_id = lights_ubo_id;
-        self.last_lights = Some(initial_lights);
-        self.last_gl_frame = None;
-        self.last_tile_key = None;
-        self.last_light_data.fill(f32::NAN);
-        self.lights_dirty = true;
-
         let base = create_base_textures(gl, self.has_float_linear, &mut state)?;
-        self.empty_vao = base.empty_vao;
-        self.empty_vao_tag = base.empty_vao_tag;
-        self.white_tex = base.white_tex;
-        self.black_tex = base.black_tex;
-        self.white_3d_tex = base.white_3d_tex;
-        self.light_data_tex = base.light_data_tex;
-        self.tile_grid_tex = base.tile_grid_tex;
-        self.dummy_f32_tex = base.dummy_f32_tex;
 
-        // Rebuild user render targets by moving retained CPU descriptions (zero clone).
-        let old_rts = std::mem::take(&mut self.render_targets);
-        for rt_opt in old_rts {
-            if let Some(rt) = rt_opt {
+        let mut rebuilt_rts = Vec::with_capacity(self.render_targets.len());
+        for rt_opt in &self.render_targets {
+            if let Some(rt) = rt_opt.as_ref() {
+                let mut desc = rt.desc.clone();
+                if desc.auto_resize && (desc.width != self.size[0] || desc.height != self.size[1]) {
+                    desc.width = self.size[0];
+                    desc.height = self.size[1];
+                }
                 let rebuilt = GlUserRenderTarget::new(
                     gl,
-                    &rt.desc,
+                    &desc,
                     self.has_float_rt,
                     self.has_half_float_rt,
                     self.samples,
                     &mut state,
                 )?;
-                self.render_targets.push(Some(rebuilt));
+                rebuilt_rts.push(Some(rebuilt));
             } else {
-                self.render_targets.push(None);
+                rebuilt_rts.push(None);
             }
         }
 
-        // Rebuild raw shaders by moving retained CPU descriptions (zero clone).
-        let old_raws = std::mem::take(&mut self.raw_shaders);
-        self.active_raw_shaders = 0;
-        for raw_opt in old_raws {
-            if let Some(raw) = raw_opt {
+        let mut rebuilt_raws = Vec::with_capacity(self.raw_shaders.len());
+        let mut new_active_raw = 0u32;
+        for raw_opt in &self.raw_shaders {
+            if let Some(raw) = raw_opt.as_ref() {
                 let rebuilt = GlRawShader::new(
                     gl,
-                    raw.desc,
+                    raw.desc.clone(),
                     self.max_texture_units,
                     self.has_parallel_compile,
                     &mut state,
                 )?;
-                self.raw_shaders.push(Some(rebuilt));
-                self.active_raw_shaders += 1;
+                rebuilt_raws.push(Some(rebuilt));
+                new_active_raw += 1;
             } else {
-                self.raw_shaders.push(None);
+                rebuilt_raws.push(None);
             }
         }
 
-        // Rebuild Resident scene, actors, skins, sidecar outfits, morph targets, and draw ranges.
         self.content
             .plan
             .sync_single_models_to_scene(&mut self.content.scene);
-        let mut saved_scene = std::mem::take(&mut self.content.scene);
-        for idx in 0..saved_scene.textures.len() {
-            let fmt = saved_scene.texture_format(idx);
-            let is_compressed = saved_scene.compressed_texture_for(idx).is_some();
+        for idx in 0..self.content.scene.textures.len() {
+            let fmt = self.content.scene.texture_format(idx);
+            let is_compressed = self.content.scene.compressed_texture_for(idx).is_some();
             if !is_compressed && fmt == TextureFormat2D::Rgba8 {
-                let tex = &mut saved_scene.textures[idx];
+                let tex = &mut self.content.scene.textures[idx];
                 let expected = (tex.width as usize)
                     .saturating_mul(tex.height as usize)
                     .saturating_mul(4);
@@ -9139,16 +9301,8 @@ impl WebGl2Renderer {
                 }
             }
         }
-        let saved_actors = std::mem::take(&mut self.content.actors);
-        let saved_attachments = std::mem::take(&mut self.content.bone_attachments);
-        let saved_expr_rest = std::mem::take(&mut self.content.expression_material_rest);
-        let old_morphs = std::mem::take(&mut self.content.morphs);
-        let old_meshes = std::mem::take(&mut self.content.meshes);
-        let saved_sidecars = std::mem::take(&mut self.content.skins.sidecars);
-        let saved_standalone = std::mem::take(&mut self.content.skins.standalone);
-
-        let mut deferred = vec![false; saved_scene.geometries.len()];
-        for actor in &saved_actors {
+        let mut deferred = vec![false; self.content.scene.geometries.len()];
+        for actor in &self.content.actors {
             if let Some(rig) = actor.rig.as_ref() {
                 for (local_geom, _, _, _) in rig.gpu_bindings() {
                     if let Some(slot) = deferred.get_mut(actor.geometry.start + local_geom) {
@@ -9157,12 +9311,14 @@ impl WebGl2Renderer {
                 }
             }
         }
-        for s in &saved_sidecars {
-            if let Some(slot) = deferred.get_mut(s.geom_idx) {
+        for s in &self.content.skins.sidecars {
+            if s.active
+                && let Some(slot) = deferred.get_mut(s.geom_idx)
+            {
                 *slot = true;
             }
         }
-        for st in &saved_standalone {
+        for st in &self.content.skins.standalone {
             for (g_idx, _, _, _) in &st.geom_packed {
                 if let Some(slot) = deferred.get_mut(*g_idx) {
                     *slot = true;
@@ -9172,7 +9328,7 @@ impl WebGl2Renderer {
         let can_half_mip = self.has_float_rt || self.has_half_float_rt;
         let mut replacement = Resident::new_validated(
             gl,
-            saved_scene,
+            &mut self.content.scene,
             &deferred,
             &[],
             &self.retained_bitmaps,
@@ -9183,97 +9339,152 @@ impl WebGl2Renderer {
             self.compressed_caps,
             &mut state,
         )?;
-        for (mesh, old_m) in replacement.meshes.iter_mut().zip(old_meshes) {
+        for (mesh, old_m) in replacement.meshes.iter_mut().zip(&self.content.meshes) {
             mesh.draw_start = old_m.draw_start;
             mesh.draw_count = old_m.draw_count;
         }
-        let mut skins = GlSkins::new(
-            gl,
-            &saved_actors,
-            &mut replacement.meshes,
-            &replacement.scene,
-            &mut replacement.plan,
-            self.is_software_gl,
-            &mut state,
-        )?;
-        skins.ensure_geometry_len(replacement.scene.geometries.len());
-
-        // Restore sidecar outfit GPU skins.
-        for s in saved_sidecars {
-            let packed_vbo =
-                create_buffer_data(gl, GL::ARRAY_BUFFER, &s.packed_bytes, GL::STATIC_DRAW)?;
-            let palette = GlSkinPalette::new_with_count(gl, s.binds.len().max(1), &mut state)?;
-            skins.register_sidecar(
+        let build_skins_and_morphs = (|| -> Result<GlSkins> {
+            let mut skins = GlSkins::new(
+                gl,
+                &self.content.actors,
+                &mut replacement.meshes,
+                &replacement.scene,
                 &mut replacement.plan,
-                saved_actors.get(s.actor),
-                s.actor,
-                s.geom_idx,
-                s.instance_idx,
-                s.follow_actor,
-                s.binds,
-                s.packed_bytes,
-                s.max_bones,
-                s.extents,
-                packed_vbo,
-                palette,
-            );
-        }
-        // Restore standalone GPU skins.
-        for st in saved_standalone {
-            let matrices = st.palette.skin_matrices;
-            let mut palette = GlSkinPalette::new_with_count(gl, matrices.len().max(1), &mut state)?;
-            palette.skin_matrices = matrices;
-            palette.skin_dirty = true;
-            let standalone_id = skins.standalone.len();
-            skins.bytes += palette.skin_matrices.len() * size_of::<Mat4>();
-            for &(geom_idx, ref packed_bytes, max_bones, ref extents) in &st.geom_packed {
-                let packed_vbo =
-                    create_buffer_data(gl, GL::ARRAY_BUFFER, packed_bytes, GL::STATIC_DRAW)?;
-                let anim_bounds = animated_bounds(extents, &palette.skin_matrices);
-                replacement.plan.update_bound(geom_idx, anim_bounds);
-                skins.streams[geom_idx] = Some(GlSkinStream::simple(
-                    GlSkinSource::Standalone {
-                        skin_id: standalone_id,
-                    },
-                    Some(packed_vbo),
-                    max_bones,
-                    extents.clone(),
-                ));
-            }
-            skins.standalone.push(StandaloneGlSkin {
-                geom_indices: st.geom_indices,
-                geom_packed: st.geom_packed,
-                palette,
-            });
-        }
+                #[cfg(feature = "extras")]
+                self.is_software_gl,
+                #[cfg(not(feature = "extras"))]
+                false,
+                &mut state,
+            )?;
+            skins.ensure_geometry_len(replacement.scene.geometries.len());
 
-        // Rebuild GPU morph targets for skinned/deferred geometries.
-        let mut morph_cache: Vec<SharedMorphCacheEntry> = Vec::new();
-        for geom_idx in 0..replacement.scene.geometries.len() {
-            let map = skins.new_to_old(geom_idx);
-            if (replacement.morphs[geom_idx].is_none() || map.is_some())
-                && replacement.scene.morph_targets_for(geom_idx).is_some()
-            {
-                let gpu_morph = build_cached_morph_target(
-                    gl,
-                    &replacement.scene,
-                    Some(&skins),
-                    geom_idx,
-                    self.max_texture_size,
-                    &mut morph_cache,
-                    &mut state,
-                )?;
-                replacement.morphs[geom_idx] = Some(gpu_morph);
+            // Restore active sidecar outfit GPU skins.
+            for s in &self.content.skins.sidecars {
+                if !s.active {
+                    continue;
+                }
+                let packed_vbo =
+                    create_buffer_data(gl, GL::ARRAY_BUFFER, &s.packed_bytes, GL::STATIC_DRAW)?;
+                let palette = GlSkinPalette::new_with_count(gl, s.binds.len().max(1), &mut state)?;
+                skins.register_sidecar(
+                    &mut replacement.plan,
+                    self.content.actors.get(s.actor),
+                    s.actor,
+                    s.geom_idx,
+                    s.instance_idx,
+                    s.follow_actor,
+                    s.binds.clone(),
+                    s.packed_bytes.clone(),
+                    s.max_bones,
+                    s.extents.clone(),
+                    packed_vbo,
+                    palette,
+                );
             }
-        }
-        for (morph_opt, old_opt) in replacement.morphs.iter_mut().zip(old_morphs) {
-            if let (Some(m), Some(old)) = (morph_opt, old_opt) {
-                m.set_weights(&old.weights);
+            // Restore standalone GPU skins.
+            for st in &self.content.skins.standalone {
+                let matrices = st.palette.skin_matrices.clone();
+                let mut palette =
+                    GlSkinPalette::new_with_count(gl, matrices.len().max(1), &mut state)?;
+                palette.skin_matrices = matrices;
+                palette.skin_dirty = true;
+                let standalone_id = skins.standalone.len();
+                skins.bytes += palette.skin_matrices.len() * size_of::<Mat4>();
+                for &(geom_idx, ref packed_bytes, max_bones, ref extents) in &st.geom_packed {
+                    let packed_vbo =
+                        create_buffer_data(gl, GL::ARRAY_BUFFER, packed_bytes, GL::STATIC_DRAW)?;
+                    let anim_bounds = animated_bounds(extents, &palette.skin_matrices);
+                    replacement.plan.update_bound(geom_idx, anim_bounds);
+                    skins.streams[geom_idx] = Some(GlSkinStream::simple(
+                        GlSkinSource::Standalone {
+                            skin_id: standalone_id,
+                        },
+                        Some(packed_vbo),
+                        max_bones,
+                        extents.clone(),
+                    ));
+                }
+                skins.standalone.push(StandaloneGlSkin {
+                    geom_indices: st.geom_indices.clone(),
+                    geom_packed: st.geom_packed.clone(),
+                    palette,
+                });
             }
+
+            // Rebuild GPU morph targets for skinned/deferred geometries.
+            rebuild_deferred_morphs(
+                gl,
+                &mut replacement,
+                &mut skins,
+                &[],
+                self.max_texture_size,
+                &mut state,
+            )?;
+            for (morph_opt, old_opt) in replacement.morphs.iter_mut().zip(&self.content.morphs) {
+                if let (Some(m), Some(old)) = (morph_opt, old_opt) {
+                    m.set_weights(&old.weights);
+                }
+            }
+            Ok(skins)
+        })();
+        let skins = match build_skins_and_morphs {
+            Ok(s) => s,
+            Err(err) => {
+                // Return retained CPU scene so a failed restore remains completely non-destructive.
+                self.content.scene = replacement.scene;
+                return Err(err);
+            }
+        };
+
+        // Phase 2: all fallible scene/RT/raw-shader builds succeeded; atomically commit new state.
+        self.programs = std::array::from_fn(|_| None);
+        self.spec_programs.clear();
+        self.programs_pso_warmed = [false; ProgramKind::COUNT];
+        self.pso_prewarm_active = false;
+        self.shadow = None;
+        self.shadow_fbo_id = 0;
+        #[cfg(feature = "extras")]
+        {
+            self.point_shadow = None;
+            self.wboit = None;
+            self.bloom = None;
+            self.custom_shaders.clear();
+            self.custom_post = None;
+            self.splats = None;
+            self.rtt = None;
+            self.particle_batches.clear();
         }
-        replacement.actors = saved_actors;
-        replacement.bone_attachments = saved_attachments;
-        replacement.expression_material_rest = saved_expr_rest;
+        self.ibl_prefilter = None;
+        self.targets = None;
+        self.refraction = None;
+        self.particle_quad = None;
+
+        self.frame_ubo = frame_ubo;
+        self.frame_ubo_id = frame_ubo_id;
+        self.frame_ubo_cursor = 0;
+        self.lights_ubo = lights_ubo;
+        self.lights_ubo_id = lights_ubo_id;
+        self.last_lights = Some(initial_lights);
+        self.last_gl_frame = None;
+        self.last_tile_key = None;
+        self.last_light_data.fill(f32::NAN);
+        self.lights_dirty = true;
+        self.empty_vao = base.empty_vao;
+        self.empty_vao_tag = base.empty_vao_tag;
+        self.white_tex = base.white_tex;
+        self.black_tex = base.black_tex;
+        self.white_3d_tex = base.white_3d_tex;
+        self.light_data_tex = base.light_data_tex;
+        self.tile_grid_tex = base.tile_grid_tex;
+        self.dummy_f32_tex = base.dummy_f32_tex;
+        self.render_targets = rebuilt_rts;
+        self.raw_shaders = rebuilt_raws;
+        self.active_raw_shaders = new_active_raw;
+
+        replacement.actors = std::mem::take(&mut self.content.actors);
+        replacement.bone_attachments = std::mem::take(&mut self.content.bone_attachments);
+        replacement.expression_material_rest =
+            std::mem::take(&mut self.content.expression_material_rest);
         replacement.skins = skins;
 
         self.state = state;
@@ -9298,9 +9509,14 @@ impl WebGl2Renderer {
         self.retained_dom_sources = dom_sources;
         // Rebuild retained PMREM + SH9 IBL atlas if one was active before context loss (zero clone).
         if let Some(pref) = self.retained_ibl_prefilter.take() {
-            self.set_ibl_prefilter(pref)?;
+            let res = self.upload_ibl_prefilter_ref(&pref);
+            self.retained_ibl_prefilter = Some(pref);
+            res?;
         }
         // Rebuild retained Lines / Points / Sprites batches without JS Float32Array round-trips.
+        let old_lines = std::mem::take(&mut self.line_batches);
+        let old_points = std::mem::take(&mut self.point_batches);
+        let old_sprites = std::mem::take(&mut self.sprite_batches);
         for (slot, b) in old_lines.into_iter().enumerate() {
             if let Some(b) = b
                 && b.count > 0
@@ -9425,19 +9641,24 @@ impl WebGl2Renderer {
         let env = &self.content.scene.environment;
         let fog_active = env.fog_mode != FogMode::None;
         let clip_active = !env.clip_planes.is_empty();
-        let hdr_env_active = env.hdr_env_texture.is_some() || self.ibl_prefilter.is_some();
-        let env_lit_legacy = env.lights.is_empty()
-            && env.ambient_intensity <= 0.0
-            && env.ibl_intensity <= 0.0
-            && !fog_active
-            && !clip_active
-            && !hdr_env_active
-            && env.shadow_softness <= 0.001
-            && env.shadow_map_size == 1024
-            && env.spot_shadow_index.is_none()
-            && env.shadow_cascades == 1
-            && env.point_shadow_index.is_none()
-            && !env.oit_enabled;
+        #[cfg(feature = "extras")]
+        let env_lit_legacy = {
+            let hdr_env_active = env.hdr_env_texture.is_some() || self.ibl_prefilter.is_some();
+            env.lights.is_empty()
+                && env.ambient_intensity <= 0.0
+                && env.ibl_intensity <= 0.0
+                && !fog_active
+                && !clip_active
+                && !hdr_env_active
+                && env.shadow_softness <= 0.001
+                && env.shadow_map_size == 1024
+                && env.spot_shadow_index.is_none()
+                && env.shadow_cascades == 1
+                && env.point_shadow_index.is_none()
+                && !env.oit_enabled
+        };
+        #[cfg(not(feature = "extras"))]
+        let env_lit_legacy = false;
         let has_lit = self
             .content
             .scene
@@ -9984,7 +10205,7 @@ impl WebGl2Renderer {
             self.content
                 .rebuild_mega_batches(&self.gl, self.max_texture_size, &mut self.state)?;
         }
-        let reorder = if self.content.meshes[geom_idx].reordered {
+        let reorder = if self.content.meshes[geom_idx].is_reordered() {
             self.content.skins.new_to_old(geom_idx)
         } else {
             None
@@ -10078,10 +10299,10 @@ impl WebGl2Renderer {
     /// Update an instance's visibility, layer bitmask, and render order live without reloading the scene.
     #[allow(dead_code)]
     pub fn set_instance_state(&mut self, idx: usize, state: InstanceState) -> Result<()> {
-        ensure!(
+        crate::scene::check(
             idx < self.content.scene.instances.len(),
-            "unknown instance index"
-        );
+            "unknown instance index",
+        )?;
         let old = self.content.scene.instance_state(idx);
         if old == state {
             return Ok(());
@@ -10200,6 +10421,7 @@ impl WebGl2Renderer {
                 .morphs
                 .resize_with(self.content.scene.geometries.len(), || None);
         }
+        #[cfg(feature = "extras")]
         if let Some(proj) = self.content.skins.projected_geoms.get_mut(geom_idx) {
             *proj = false;
         }
@@ -10244,6 +10466,7 @@ impl WebGl2Renderer {
             && self.content.scene.environment.hdr_env_texture.is_some()
         {
             let old = self.ibl_prefilter.take().expect("prefilter present");
+            self.retained_ibl_prefilter = None;
             self.state.unbind_texture_tag(&self.gl, old.pmrem_tex.1);
             old.destroy(&self.gl);
         }
@@ -10288,9 +10511,12 @@ impl WebGl2Renderer {
             self.shadow_size = target_shadow;
             self.content.previous = None;
         }
-        self.content
-            .surfaces
-            .ensure_env_texture(&self.gl, &self.content.scene, &mut self.state)?;
+        self.content.surfaces.ensure_env_texture(
+            &self.gl,
+            &self.content.scene,
+            &self.retained_bitmaps,
+            &mut self.state,
+        )?;
         self.update_light_data_texture()?;
         self.upload_lights_ubo();
         self.lights_dirty = false;
@@ -10321,13 +10547,13 @@ impl WebGl2Renderer {
 
     #[inline(never)]
     fn set_line_batch_vec(&mut self, slot: usize, mut data: Vec<f32>) -> Result<()> {
-        ensure!(slot < MAX_LINE_SLOTS, "line slot out of range");
-        ensure!(
+        crate::scene::check(slot < MAX_LINE_SLOTS, "line slot out of range")?;
+        crate::scene::check(
             data.len().is_multiple_of(7),
-            "expected 7 floats per line vertex [x,y,z,r,g,b,a]"
-        );
+            "expected 7 floats per line vertex [x,y,z,r,g,b,a]",
+        )?;
         let vert_count = (data.len() / 7) & !1;
-        ensure!(vert_count <= MAX_LINE_VERTICES, "too many line vertices");
+        crate::scene::check(vert_count <= MAX_LINE_VERTICES, "too many line vertices")?;
         data.truncate(vert_count * 7);
         if vert_count == 0 {
             if let Some(Some(batch)) = self.line_batches.get_mut(slot) {
@@ -10380,13 +10606,13 @@ impl WebGl2Renderer {
 
     #[inline(never)]
     fn set_point_batch_vec(&mut self, slot: usize, data: Vec<f32>) -> Result<()> {
-        ensure!(slot < MAX_POINT_SLOTS, "point slot out of range");
-        ensure!(
+        crate::scene::check(slot < MAX_POINT_SLOTS, "point slot out of range")?;
+        crate::scene::check(
             data.len().is_multiple_of(8),
-            "expected 8 floats per point [x,y,z,size,r,g,b,a]"
-        );
+            "expected 8 floats per point [x,y,z,size,r,g,b,a]",
+        )?;
         let point_count = data.len() / 8;
-        ensure!(point_count <= MAX_POINT_VERTICES, "too many point vertices");
+        crate::scene::check(point_count <= MAX_POINT_VERTICES, "too many point vertices")?;
         if point_count == 0 {
             if let Some(Some(batch)) = self.point_batches.get_mut(slot) {
                 batch.count = 0;
@@ -10445,25 +10671,25 @@ impl WebGl2Renderer {
         data: Vec<f32>,
         texture: Option<usize>,
     ) -> Result<()> {
-        ensure!(slot < MAX_SPRITE_SLOTS, "sprite slot out of range");
-        ensure!(
+        crate::scene::check(slot < MAX_SPRITE_SLOTS, "sprite slot out of range")?;
+        crate::scene::check(
             data.len().is_multiple_of(12),
-            "expected 12 floats per sprite [x,y,z,size,r,g,b,a,u0,v0,u1,v1]"
-        );
+            "expected 12 floats per sprite [x,y,z,size,r,g,b,a,u0,v0,u1,v1]",
+        )?;
         let sprite_count = data.len() / 12;
-        ensure!(
+        crate::scene::check(
             sprite_count <= MAX_SPRITE_INSTANCES,
-            "too many sprite instances"
-        );
+            "too many sprite instances",
+        )?;
         if let Some(tex_idx) = texture {
-            ensure!(
+            crate::scene::check(
                 tex_idx < self.content.scene.textures.len(),
-                "sprite texture index out of range"
-            );
+                "sprite texture index out of range",
+            )?;
             self.content.surfaces.ensure_texture(
                 &self.gl,
                 &self.content.scene,
-                &[],
+                &self.retained_bitmaps,
                 tex_idx,
                 true,
                 &mut self.state,
@@ -10682,15 +10908,15 @@ impl WebGl2Renderer {
         data: Vec<u8>,
         sampler: TextureSampler,
     ) -> Result<usize> {
-        ensure!(
+        crate::scene::check(
             (1..=4096).contains(&width) && (1..=4096).contains(&height),
-            "invalid texture dimensions"
-        );
+            "invalid texture dimensions",
+        )?;
         let expected = usize::try_from(
             u64::from(width) * u64::from(height) * (format.bytes_per_pixel() as u64),
         )
         .map_err(|_| anyhow!("texture size overflow"))?;
-        ensure!(data.len() == expected, "invalid typed texture byte length");
+        crate::scene::check(data.len() == expected, "invalid typed texture byte length")?;
         let tex_id = self.content.scene.textures.len();
         self.content.scene.textures.push(Texture {
             width,
@@ -10780,10 +11006,10 @@ impl WebGl2Renderer {
     /// `getImageData` readback).
     #[allow(dead_code)]
     pub fn update_texture_from_source(&mut self, index: usize, source: &JsValue) -> Result<()> {
-        ensure!(
+        crate::scene::check(
             index < self.content.scene.textures.len(),
-            "unknown texture index"
-        );
+            "unknown texture index",
+        )?;
         let sampler = self.content.scene.texture_sampler(index);
         let (_w, _h) = self.content.surfaces.update_texture_from_source_gpu(
             &self.gl,
@@ -10837,11 +11063,11 @@ impl WebGl2Renderer {
         instances: &[ParticleInstance],
         additive: bool,
     ) -> Result<()> {
-        ensure!(slot < MAX_PARTICLE_SLOTS, "particle slot out of range");
-        ensure!(
+        crate::scene::check(slot < MAX_PARTICLE_SLOTS, "particle slot out of range")?;
+        crate::scene::check(
             instances.len() <= MAX_PARTICLE_INSTANCES,
-            "too many particle instances"
-        );
+            "too many particle instances",
+        )?;
         if instances.is_empty() {
             if let Some(Some(batch)) = self.particle_batches.get_mut(slot) {
                 batch.count = 0;
@@ -10902,16 +11128,16 @@ impl WebGl2Renderer {
     pub fn set_environment(&mut self, env: EnvironmentConfig) -> Result<()> {
         env.validate()?;
         if let Some(tex_idx) = env.hdr_env_texture {
-            ensure!(
+            crate::scene::check(
                 tex_idx < self.content.scene.textures.len(),
-                "invalid hdr_env_texture index"
-            );
+                "invalid hdr_env_texture index",
+            )?;
         }
         if let Some(mat_idx) = env.override_material {
-            ensure!(
+            crate::scene::check(
                 mat_idx < self.content.scene.materials.len(),
-                "invalid override_material index"
-            );
+                "invalid override_material index",
+            )?;
         }
         let old_mask = self.content.scene.environment.active_layer_mask;
         let old_override = self.content.scene.environment.override_material;
@@ -10958,10 +11184,10 @@ impl WebGl2Renderer {
     #[allow(dead_code)]
     pub fn set_override_material(&mut self, mat_idx: Option<usize>) -> Result<()> {
         if let Some(i) = mat_idx {
-            ensure!(
+            crate::scene::check(
                 i < self.content.scene.materials.len(),
-                "invalid override_material index"
-            );
+                "invalid override_material index",
+            )?;
         }
         let old = self.content.scene.environment.override_material;
         self.content.scene.environment.override_material = mat_idx;
@@ -10999,10 +11225,10 @@ impl WebGl2Renderer {
     /// (`[x0, y0, z0, x1, y1, z1, ...]`) uploading only row 0 of `u_light_tex` with zero JSON.
     pub fn set_light_positions_f32(&mut self, positions: &Float32Array) -> Result<()> {
         let flat_len = positions.length() as usize;
-        ensure!(
+        crate::scene::check(
             flat_len.is_multiple_of(3),
-            "light positions length must be a multiple of 3"
-        );
+            "light positions length must be a multiple of 3",
+        )?;
         let count = flat_len / 3;
         let active = self
             .content
@@ -11011,10 +11237,10 @@ impl WebGl2Renderer {
             .lights
             .len()
             .min(MAX_SCENE_LIGHTS);
-        ensure!(
+        crate::scene::check(
             count <= active,
-            "light positions count exceeds active lights"
-        );
+            "light positions count exceeds active lights",
+        )?;
         if count == 0 {
             return Ok(());
         }
@@ -11023,10 +11249,10 @@ impl WebGl2Renderer {
         }
         let src = &mut self.light_pos_staging[..flat_len];
         positions.copy_to(src);
-        ensure!(
+        crate::scene::check(
             src.iter().all(|v| v.is_finite()),
-            "non-finite light position"
-        );
+            "non-finite light position",
+        )?;
         let lights = &mut self.content.scene.environment.lights;
         let mut changed = false;
         for (i, chunk) in src.chunks_exact(3).enumerate() {
@@ -11143,9 +11369,10 @@ impl WebGl2Renderer {
             }
         }
         let can_half_mip = self.has_float_rt || self.has_half_float_rt;
+        let mut scene_slot = scene;
         let built = Resident::new_validated(
             &self.gl,
-            scene,
+            &mut scene_slot,
             &deferred,
             &clone_geom_source,
             &bitmaps,
@@ -11171,7 +11398,10 @@ impl WebGl2Renderer {
             &mut replacement.meshes,
             &replacement.scene,
             &mut replacement.plan,
+            #[cfg(feature = "extras")]
             self.is_software_gl,
+            #[cfg(not(feature = "extras"))]
+            false,
             &mut self.state,
         ) {
             Ok(skins) => skins,
@@ -11180,67 +11410,17 @@ impl WebGl2Renderer {
                 return Err(err);
             }
         };
-        let mut morph_cache: Vec<SharedMorphCacheEntry> = Vec::new();
-        for (geom_idx, &clone_src) in clone_geom_source.iter().enumerate() {
-            let map = skins.new_to_old(geom_idx);
-            if (replacement.morphs[geom_idx].is_none() || map.is_some())
-                && let Some(mdata) = replacement.scene.morph_targets_for(geom_idx)
-            {
-                // O(1) fast path for cloned actors: reuse template's GPU morph texture directly
-                // without hashing multi-megabyte morph delta arrays!
-                if let Some(src_g) = clone_src
-                    && let Some(src_morph) = replacement.morphs.get(src_g).and_then(Option::as_ref)
-                    && skins.new_to_old(src_g) == map
-                {
-                    let shared = GlMorphTarget::from_shared(
-                        std::rc::Rc::clone(&src_morph.tex),
-                        usize::try_from(src_morph.vert_count).unwrap_or(0),
-                        mdata,
-                        src_morph.max_delta_radius,
-                    );
-                    if let Some(old) = replacement.morphs[geom_idx].replace(shared) {
-                        if std::rc::Rc::strong_count(&old.tex) == 1 {
-                            self.state.unbind_texture_tag(&self.gl, old.tex.1);
-                        }
-                        old.destroy(&self.gl);
-                    }
-                } else {
-                    match build_cached_morph_target(
-                        &self.gl,
-                        &replacement.scene,
-                        Some(&skins),
-                        geom_idx,
-                        self.max_texture_size,
-                        &mut morph_cache,
-                        &mut self.state,
-                    ) {
-                        Ok(reordered_morph) => {
-                            if let Some(old) = replacement.morphs[geom_idx].replace(reordered_morph)
-                            {
-                                if std::rc::Rc::strong_count(&old.tex) == 1 {
-                                    self.state.unbind_texture_tag(&self.gl, old.tex.1);
-                                }
-                                old.destroy(&self.gl);
-                            }
-                        }
-                        Err(err) => {
-                            skins.destroy(&self.gl);
-                            replacement.destroy(&self.gl);
-                            return Err(err);
-                        }
-                    }
-                }
-            }
-            if replacement.morphs[geom_idx].is_some()
-                && let Some(stream) = skins.streams.get(geom_idx).and_then(Option::as_ref)
-            {
-                let base = animated_bounds(&stream.extents, skins.palette_matrices(stream.source));
-                let inflated = inflate_bound_for_morph(base, replacement.morphs[geom_idx].as_ref());
-                replacement.plan.update_bound(geom_idx, inflated);
-                if let Some(proj) = skins.projected_geoms.get_mut(geom_idx) {
-                    *proj = false;
-                }
-            }
+        if let Err(err) = rebuild_deferred_morphs(
+            &self.gl,
+            &mut replacement,
+            &mut skins,
+            &clone_geom_source,
+            self.max_texture_size,
+            &mut self.state,
+        ) {
+            skins.destroy(&self.gl);
+            replacement.destroy(&self.gl);
+            return Err(err);
         }
         replacement.actors = actors;
         replacement.skins = skins;
@@ -11275,7 +11455,8 @@ impl WebGl2Renderer {
             .place(&mut c.scene, root)?;
         let placement = c.actors[id].placement();
         for sidecar in &c.skins.sidecars {
-            if sidecar.actor == id
+            if sidecar.active
+                && sidecar.actor == id
                 && sidecar.follow_actor
                 && let Some(inst) = c.scene.instances.get_mut(sidecar.instance_idx)
             {
@@ -11284,7 +11465,7 @@ impl WebGl2Renderer {
         }
         Self::sync_bone_attachments(c, Some(id));
         c.plan.refresh_bounds_fast(&c.scene);
-        c.models_vbo_synced_world = false;
+        c.invalidate_models_vbo();
         c.previous = None;
         Ok(())
     }
@@ -11404,7 +11585,7 @@ impl WebGl2Renderer {
         c.plan.sync_single_models_to_scene(&mut c.scene);
         let bounds = c.scene.geometries.iter().map(Geometry::bounds).collect();
         c.plan = Plan::new(&c.scene, bounds);
-        c.models_vbo_synced_world = false;
+        c.invalidate_models_vbo();
         for (actor_id, actor) in c.actors.iter().enumerate() {
             c.skins
                 .refresh_bounds_for_actor(actor, actor_id, &c.morphs, &mut c.plan);
@@ -11424,7 +11605,7 @@ impl WebGl2Renderer {
 
     pub fn set_material(&mut self, index: usize, material: Material) -> Result<()> {
         let c = &mut self.content;
-        ensure!(index < c.scene.materials.len(), "material out of range");
+        crate::scene::check(index < c.scene.materials.len(), "material out of range")?;
         material.validate(c.scene.textures.len())?;
         let old = &c.scene.materials[index];
         let plan_changed = material.is_blended() != old.is_blended()
@@ -11439,6 +11620,7 @@ impl WebGl2Renderer {
         c.surfaces
             .update_material(&self.gl, &c.scene, index, &material, &mut self.state)?;
         c.scene.materials[index] = material;
+        c.expression_material_rest.remove(&index);
         c.previous = None;
         if plan_changed {
             self.rebuild_plan_preserving_bounds()?;
@@ -11449,10 +11631,10 @@ impl WebGl2Renderer {
     #[inline(never)]
     pub fn set_transforms(&mut self, matrices: &[f32]) -> Result<()> {
         let c = &mut self.content;
-        ensure!(
+        crate::scene::check(
             matrices.len() == c.scene.instances.len() * 16,
-            "invalid matrix count"
-        );
+            "invalid matrix count",
+        )?;
         let raw_mats: &[[f32; 16]] = bytemuck::cast_slice(matrices);
         if c.plan.single_opaque_info().is_some() {
             let changed = c.plan.update_single_models_validated(raw_mats)?;
@@ -11463,7 +11645,7 @@ impl WebGl2Renderer {
             if changed {
                 c.previous = None;
                 c.skins.independent = true;
-                c.models_vbo_synced_world = false;
+                c.invalidate_models_vbo();
             }
             return Ok(());
         }
@@ -11484,7 +11666,7 @@ impl WebGl2Renderer {
         let mut all_front = start == 0;
         for raw in &raw_mats[start..] {
             let (valid, front) = fast_affine_raw(raw);
-            ensure!(valid, "invalid matrix stream");
+            crate::scene::check(valid, "invalid matrix stream")?;
             all_front &= front;
         }
         #[cfg(feature = "extras")]
@@ -11557,7 +11739,7 @@ impl WebGl2Renderer {
         if changed {
             c.previous = None;
             c.skins.independent = true;
-            c.models_vbo_synced_world = false;
+            c.invalidate_models_vbo();
         }
         Ok(())
     }
@@ -11577,11 +11759,12 @@ impl WebGl2Renderer {
         if changed {
             c.previous = None;
             c.skins.independent = true;
-            c.models_vbo_synced_world = false;
+            c.invalidate_models_vbo();
         }
         Ok(())
     }
 
+    #[cfg(feature = "extras")]
     fn upload_geometry_after_cpu_edit(&mut self, geom: usize) -> Result<()> {
         let c = &mut self.content;
         let geometry = &c.scene.geometries[geom];
@@ -11630,6 +11813,7 @@ impl WebGl2Renderer {
             mesh.index_type =
                 upload_index_data(&self.gl, &ibo, &geometry.indices, geometry.vertices.len());
             mesh.solid_ibo = Some(ibo);
+            #[cfg(feature = "extras")]
             if let Some(wire) = mesh.wire_ibo.take() {
                 self.gl.delete_buffer(Some(&wire));
             }
@@ -11662,13 +11846,13 @@ impl WebGl2Renderer {
     /// Rejects non-finite weights or geometries without GPU morph targets.
     #[allow(dead_code)]
     pub fn set_geometry_morph_weights(&mut self, geom_idx: usize, weights: &[f32]) -> Result<()> {
-        ensure!(
+        crate::scene::check(
             self.content
                 .morphs
                 .get(geom_idx)
                 .is_some_and(Option::is_some),
-            "geometry has no GPU morph targets"
-        );
+            "geometry has no GPU morph targets",
+        )?;
         self.content.scene.set_morph_weights(geom_idx, weights)?;
         let morph = self.content.morphs[geom_idx]
             .as_mut()
@@ -11736,11 +11920,11 @@ impl WebGl2Renderer {
     /// When GPU morph targets are resident, skips redundant CPU vertex baking completely.
     #[inline(never)]
     pub fn set_actor_morph_weights(&mut self, actor_id: usize, weights: &[f32]) -> Result<()> {
-        ensure!(
+        crate::scene::check(
             weights.iter().all(|w| w.is_finite()),
-            "non-finite morph weights"
-        );
-        ensure!(actor_id < self.content.actors.len(), "unknown actor");
+            "non-finite morph weights",
+        )?;
+        crate::scene::check(actor_id < self.content.actors.len(), "unknown actor")?;
         let geom_range = self.content.actors[actor_id].geometry.clone();
         let morph_range = self.content.actors[actor_id].morphs.clone();
         let sidecar_geoms = self.content.actors[actor_id].sidecar_morph_geoms.clone();
@@ -11795,7 +11979,7 @@ impl WebGl2Renderer {
             any_gpu = true;
         }
         if !any_gpu && !updated_cpu {
-            ensure!(weights.is_empty(), "actor has no morph targets");
+            crate::scene::check(weights.is_empty(), "actor has no morph targets")?;
         }
         Ok(())
     }
@@ -11827,16 +12011,18 @@ impl WebGl2Renderer {
         let mut vertices: &[Vertex] =
             bytemuck::try_cast_slice(values).map_err(|_| anyhow!("invalid vertex layout"))?;
         let total: usize = c.scene.geometries.iter().map(|g| g.vertices.len()).sum();
-        ensure!(
+        crate::scene::check(
             vertices.len() == total && values.iter().all(|x| x.is_finite()),
-            "invalid vertex stream"
-        );
+            "invalid vertex stream",
+        )?;
         self.state.unbind_vao(&self.gl);
         c.skins.destroy(&self.gl);
         c.skins = GlSkins::default();
         for (geom_idx, (geometry, mesh)) in
             c.scene.geometries.iter_mut().zip(&mut c.meshes).enumerate()
         {
+            #[cfg(not(feature = "extras"))]
+            let _ = geom_idx;
             let (slice, rest) = vertices.split_at(geometry.vertices.len());
             vertices = rest;
             geometry.vertices.copy_from_slice(slice);
@@ -11867,7 +12053,7 @@ impl WebGl2Renderer {
                     GL::STATIC_DRAW,
                 )?));
             }
-            if mesh.reordered || mesh.solid_ibo.is_none() {
+            if mesh.is_reordered() || mesh.solid_ibo.is_none() {
                 mesh.drop_vaos(&self.gl);
                 let ibo = match mesh.solid_ibo.take() {
                     Some(existing) if std::rc::Rc::strong_count(&existing) == 1 => existing,
@@ -11880,24 +12066,28 @@ impl WebGl2Renderer {
                 mesh.index_type =
                     upload_index_data(&self.gl, &ibo, &geometry.indices, geometry.vertices.len());
                 mesh.solid_ibo = Some(ibo);
+                #[cfg(feature = "extras")]
                 if let Some(wire) = mesh.wire_ibo.take() {
                     self.gl.delete_buffer(Some(&wire));
                 }
-                if mesh.reordered
-                    && let Some(attrs) = c.scene.geometry_custom_attrs.get(geom_idx)
+                #[cfg(feature = "extras")]
                 {
-                    for (slot, attr) in attrs.iter().take(MAX_CUSTOM_VERTEX_ATTRS).enumerate() {
-                        if let Some(buf) = &mesh.custom_attr_vbos[slot] {
-                            self.gl.bind_buffer(GL::ARRAY_BUFFER, Some(buf));
-                            self.gl.buffer_sub_data_with_i32_and_u8_array(
-                                GL::ARRAY_BUFFER,
-                                0,
-                                bytemuck::cast_slice(&attr.data),
-                            );
+                    if mesh.reordered
+                        && let Some(attrs) = c.scene.geometry_custom_attrs.get(geom_idx)
+                    {
+                        for (slot, attr) in attrs.iter().take(MAX_CUSTOM_VERTEX_ATTRS).enumerate() {
+                            if let Some(buf) = &mesh.custom_attr_vbos[slot] {
+                                self.gl.bind_buffer(GL::ARRAY_BUFFER, Some(buf));
+                                self.gl.buffer_sub_data_with_i32_and_u8_array(
+                                    GL::ARRAY_BUFFER,
+                                    0,
+                                    bytemuck::cast_slice(&attr.data),
+                                );
+                            }
                         }
                     }
+                    mesh.reordered = false;
                 }
-                mesh.reordered = false;
             }
         }
         c.plan.sync_single_models_to_scene(&mut c.scene);
@@ -11906,7 +12096,7 @@ impl WebGl2Renderer {
         if !c.mega_batches.is_empty() {
             c.rebuild_mega_batches(&self.gl, self.max_texture_size, &mut self.state)?;
         }
-        c.models_vbo_synced_world = false;
+        c.invalidate_models_vbo();
         c.previous = None;
         self.state.invalidate_scene_bindings();
         Ok(())
@@ -11938,6 +12128,7 @@ impl WebGl2Renderer {
     /// # Errors
     /// Rejects out-of-range geometry indices, invalid float layout, out-of-bounds vertex ranges,
     /// non-finite values, or GPU buffer allocation failures.
+    #[cfg(feature = "extras")]
     #[allow(dead_code, clippy::too_many_lines)]
     #[inline(never)]
     fn unreorder_mesh_for_streaming(
@@ -11986,6 +12177,7 @@ impl WebGl2Renderer {
         };
         mesh.index_type = upload_index_data(gl, &ibo, &geometry.indices, geometry.vertices.len());
         mesh.solid_ibo = Some(ibo);
+        #[cfg(feature = "extras")]
         if let Some(wire) = mesh.wire_ibo.take() {
             gl.delete_buffer(Some(&wire));
         }
@@ -12030,6 +12222,7 @@ impl WebGl2Renderer {
         let mesh = &mut c.meshes[geom_idx];
         mesh.white = white;
         mesh.has_normals = has_normals;
+        #[cfg(feature = "extras")]
         if !mesh.white
             && let Some(slot) = c.skins.projected_geoms.get_mut(geom_idx)
         {
@@ -12037,7 +12230,8 @@ impl WebGl2Renderer {
         }
         if mesh.vbo.is_some() {
             self.state.flush();
-            if mesh.reordered {
+            #[cfg(feature = "extras")]
+            let did_unreorder = if mesh.reordered {
                 Self::unreorder_mesh_for_streaming(
                     &self.gl,
                     &mut self.state,
@@ -12045,7 +12239,13 @@ impl WebGl2Renderer {
                     mesh,
                     geom_idx,
                 )?;
+                true
             } else {
+                false
+            };
+            #[cfg(not(feature = "extras"))]
+            let did_unreorder = false;
+            if !did_unreorder {
                 if let Some(pn_vbo) = mesh.dyn_pn_vbo.take() {
                     self.state.unbind_vao(&self.gl);
                     self.state.flush();
@@ -12132,7 +12332,8 @@ impl WebGl2Renderer {
         let mesh = &mut c.meshes[geom_idx];
         mesh.has_normals = has_normals;
         if mesh.vbo.is_some() {
-            if mesh.reordered {
+            #[cfg(feature = "extras")]
+            let did_unreorder = if mesh.reordered {
                 Self::unreorder_mesh_for_streaming(
                     &self.gl,
                     &mut self.state,
@@ -12140,7 +12341,13 @@ impl WebGl2Renderer {
                     mesh,
                     geom_idx,
                 )?;
-            } else if vert_n > 0 {
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "extras"))]
+            let did_unreorder = false;
+            if !did_unreorder && vert_n > 0 {
                 // Use a dedicated 24 B/vert split dynamic VBO (`[px, py, pz, nx, ny, nz]`) so
                 // 120 Hz cloth uploads half as many bytes as the full 48 B/vert static VBO.
                 let total_pn_bytes = geometry
@@ -12236,21 +12443,24 @@ impl WebGl2Renderer {
                 SceneMutation::AddGeometry { vertices, indices } => {
                     let verts_slice: &[Vertex] = bytemuck::try_cast_slice(&vertices)
                         .map_err(|_| anyhow!("invalid vertex layout"))?;
-                    ensure!(
+                    crate::scene::check(
                         !verts_slice.is_empty() && verts_slice.len() <= 2_000_000,
-                        "invalid vertex count"
-                    );
-                    ensure!(vertices.iter().all(|v| v.is_finite()), "non-finite vertex");
-                    ensure!(
+                        "invalid vertex count",
+                    )?;
+                    crate::scene::check(
+                        vertices.iter().all(|v| v.is_finite()),
+                        "non-finite vertex",
+                    )?;
+                    crate::scene::check(
                         !indices.is_empty()
                             && indices.len() <= 9_000_000
                             && indices.len().is_multiple_of(3),
-                        "invalid triangle count"
-                    );
-                    ensure!(
+                        "invalid triangle count",
+                    )?;
+                    crate::scene::check(
                         indices.iter().all(|&i| (i as usize) < verts_slice.len()),
-                        "index outside geometry"
-                    );
+                        "index outside geometry",
+                    )?;
                     let geometry = Geometry {
                         vertices: verts_slice.to_vec(),
                         indices,
@@ -12272,17 +12482,17 @@ impl WebGl2Renderer {
                     transform,
                     state,
                 } => {
-                    ensure!(
+                    crate::scene::check(
                         self.content.scene.instances.len() < 1_000_000,
-                        "too many instances"
-                    );
-                    ensure!(
+                        "too many instances",
+                    )?;
+                    crate::scene::check(
                         geometry < self.content.scene.geometries.len()
                             && material < self.content.scene.materials.len(),
-                        "invalid instance reference"
-                    );
+                        "invalid instance reference",
+                    )?;
                     let mat = Mat4::from_cols_array(&transform);
-                    ensure!(affine(mat), "singular or invalid transform");
+                    crate::scene::check(affine(mat), "singular or invalid transform")?;
                     self.clear_mega_batches();
                     let c = &mut self.content;
                     let inst_id = c.scene.instances.len();
@@ -12301,31 +12511,32 @@ impl WebGl2Renderer {
                     c.plan.add_instance(&c.scene, inst_id);
                     if c.skins.streams.get(geometry).is_some_and(Option::is_some) {
                         c.skins.independent = true;
+                        #[cfg(feature = "extras")]
                         if let Some(slot) = c.skins.projected_geoms.get_mut(geometry) {
                             *slot = false;
                         }
                     }
-                    c.models_vbo_synced_world = false;
+                    c.invalidate_models_vbo();
                     receipt.instance_ids.push(inst_id);
                 }
                 SceneMutation::RemoveInstance { index } => {
                     self.set_instance_visible(index, false)?;
                 }
                 SceneMutation::SetInstanceMaterial { index, material } => {
-                    ensure!(
+                    crate::scene::check(
                         index < self.content.scene.instances.len(),
-                        "unknown instance index"
-                    );
-                    ensure!(
+                        "unknown instance index",
+                    )?;
+                    crate::scene::check(
                         material < self.content.scene.materials.len(),
-                        "material out of range"
-                    );
+                        "material out of range",
+                    )?;
                     self.clear_mega_batches();
                     self.content.scene.instances[index].material = material;
                     self.content
                         .plan
                         .reclassify_instance(&self.content.scene, index);
-                    self.content.models_vbo_synced_world = false;
+                    self.content.invalidate_models_vbo();
                 }
                 SceneMutation::SetInstanceVisible { index, visible } => {
                     self.set_instance_visible(index, visible)?;
@@ -12343,7 +12554,7 @@ impl WebGl2Renderer {
                         .set_instance_range_visible(start, count, active_count)?;
                     self.clear_mega_batches();
                     self.content.plan.disable_fast_paths();
-                    self.content.models_vbo_synced_world = false;
+                    self.content.invalidate_models_vbo();
                 }
                 SceneMutation::SetGeometryCustomAttr {
                     geometry,
@@ -12415,6 +12626,7 @@ impl WebGl2Renderer {
                         }
                         let _ = geom;
                     }
+                    #[cfg(feature = "extras")]
                     if let Some(wire) = mesh.wire_ibo.take() {
                         self.gl.delete_buffer(Some(&wire));
                     }
@@ -12437,10 +12649,10 @@ impl WebGl2Renderer {
                     node,
                     offset,
                 } => {
-                    ensure!(
+                    crate::scene::check(
                         instance < self.content.scene.instances.len(),
-                        "unknown instance index"
-                    );
+                        "unknown instance index",
+                    )?;
                     Self::flush_actor_pose(&mut self.content, actor_id);
                     let bone_mat = self
                         .content
@@ -12449,7 +12661,7 @@ impl WebGl2Renderer {
                         .context("unknown actor")?
                         .bone_world(node)?;
                     let local_off = offset.map_or(Mat4::IDENTITY, |m| Mat4::from_cols_array(&m));
-                    ensure!(affine(local_off), "invalid bone attachment offset");
+                    crate::scene::check(affine(local_off), "invalid bone attachment offset")?;
                     self.content
                         .bone_attachments
                         .retain(|ba| ba.instance != instance);
@@ -12464,7 +12676,7 @@ impl WebGl2Renderer {
                     if affine(world) {
                         self.content.scene.instances[instance].transform = world;
                         self.content.plan.refresh_bounds_fast(&self.content.scene);
-                        self.content.models_vbo_synced_world = false;
+                        self.content.invalidate_models_vbo();
                     }
                 }
                 SceneMutation::DetachInstanceFromBone { instance } => {
@@ -12554,12 +12766,12 @@ impl WebGl2Renderer {
             let rig = actor.rig.as_ref().context("actor has no rig")?;
             let binds = if joint_nodes.is_empty() {
                 let src_skin = skin_id.unwrap_or(0);
-                ensure!(src_skin < rig.skin_count(), "actor skin_id out of range");
+                bail_if(src_skin < rig.skin_count(), "actor skin_id out of range")?;
                 let mut out = Vec::new();
                 while let Some(pair) = rig.skin_joint_bind(src_skin, out.len()) {
                     out.push(pair);
                 }
-                ensure!(!out.is_empty(), "actor skin has no joints");
+                bail_if(!out.is_empty(), "actor skin has no joints")?;
                 if !inverse_bind_matrices.is_empty() {
                     let parsed = parse_inv_bind_matrices(&inverse_bind_matrices, out.len())?;
                     for (pair, inv) in out.iter_mut().zip(parsed) {
@@ -12568,16 +12780,16 @@ impl WebGl2Renderer {
                 }
                 out
             } else {
-                ensure!(
+                bail_if(
                     (1..=Rig::GPU_MAX_JOINTS).contains(&joint_nodes.len()),
-                    "sidecar joint_nodes count out of range"
-                );
+                    "sidecar joint_nodes count out of range",
+                )?;
                 let node_count = rig.node_count();
                 for &node_idx in &joint_nodes {
-                    ensure!(
+                    bail_if(
                         node_idx < node_count && rig.committed_world(node_idx).is_some(),
-                        "sidecar joint node out of range"
-                    );
+                        "sidecar joint node out of range",
+                    )?;
                 }
                 let inv_binds = if inverse_bind_matrices.is_empty() {
                     vec![Mat4::IDENTITY; joint_nodes.len()]
@@ -12594,7 +12806,7 @@ impl WebGl2Renderer {
         let mut influences = Vec::with_capacity(verts.len());
         for (j, w) in joints.chunks_exact(4).zip(weights.chunks_exact(4)) {
             let sum = w[0] + w[1] + w[2] + w[3];
-            ensure!(sum.is_finite(), "skin weight sum overflow");
+            bail_if(sum.is_finite(), "skin weight sum overflow")?;
             influences.push(crate::motion::Influence {
                 joints: [j[0], j[1], j[2], j[3]],
                 weights: [w[0], w[1], w[2], w[3]],
@@ -12604,10 +12816,10 @@ impl WebGl2Renderer {
         let (sidecar_binds, shared_standalone, palette_len, remap) =
             if let Some((aid, full_binds)) = sidecar_binds {
                 let max_joint = full_binds.len();
-                ensure!(
+                bail_if(
                     joints.iter().all(|&j| usize::from(j) < max_joint),
-                    "joint index outside sidecar skin palette"
-                );
+                    "joint index outside sidecar skin palette",
+                )?;
                 let (compact_binds, remap) = compact_sidecar_binds(full_binds, &influences)?;
                 let len = compact_binds.len();
                 (Some((aid, compact_binds)), None, len, remap)
@@ -12622,16 +12834,16 @@ impl WebGl2Renderer {
                     (Some(existing_id), existing.palette.skin_matrices.len())
                 } else {
                     let jc = joint_count.context("standalone skin requires joint_count")?;
-                    ensure!(
+                    bail_if(
                         (1..=Rig::GPU_MAX_JOINTS).contains(&jc),
-                        "standalone skin joint_count out of range"
-                    );
+                        "standalone skin joint_count out of range",
+                    )?;
                     (None, jc)
                 };
-                ensure!(
+                bail_if(
                     joints.iter().all(|&j| usize::from(j) < jc),
-                    "joint index outside standalone skin palette"
-                );
+                    "joint index outside standalone skin palette",
+                )?;
                 let mut remap = Vec::with_capacity(jc);
                 for i in 0..jc {
                     remap.push(u8::try_from(i).expect("validated joint count fits in u8"));
@@ -12715,7 +12927,7 @@ impl WebGl2Renderer {
                 .resize(c.scene.instances.len(), InstanceState::default());
         }
         c.plan.add_instance(&c.scene, inst_id);
-        c.models_vbo_synced_world = false;
+        c.invalidate_models_vbo();
 
         let receipt_skin_id = if let Some((aid, binds)) = sidecar_binds {
             Self::flush_actor_pose(c, aid);
@@ -12798,11 +13010,11 @@ impl WebGl2Renderer {
                 .get_mut(skin_id)
                 .context("unknown standalone skin")?;
             let count = skin.palette.skin_matrices.len();
-            ensure!(matrices.len() == count * 16, "invalid skin matrix count");
-            ensure!(
+            crate::scene::check(matrices.len() == count * 16, "invalid skin matrix count")?;
+            crate::scene::check(
                 matrices.iter().all(|v| v.is_finite()),
-                "non-finite skin matrix"
-            );
+                "non-finite skin matrix",
+            )?;
             let raw_mats: &[[f32; 16]] = bytemuck::cast_slice(matrices);
             for (dst, raw) in skin.palette.skin_matrices.iter_mut().zip(raw_mats) {
                 *dst = Mat4::from_cols_array(raw);
@@ -12832,7 +13044,7 @@ impl WebGl2Renderer {
     #[allow(dead_code)]
     pub fn step_spring_bones(&mut self, actor_id: usize, dt: f32) -> Result<bool> {
         let c = &mut self.content;
-        ensure!(actor_id < c.actors.len(), "unknown actor");
+        crate::scene::check(actor_id < c.actors.len(), "unknown actor")?;
         c.plan.sync_single_models_to_scene(&mut c.scene);
         // `Actor::step_spring_bones` evaluates any deferred pose worlds before stepping springs
         // and leaves `pose_state = EagerDirty`, so GPU skin palettes, animated AABBs, sidecars,
@@ -12975,7 +13187,7 @@ impl WebGl2Renderer {
     #[allow(dead_code)]
     pub fn reset_actor_spring_bones(&mut self, actor_id: usize) -> Result<()> {
         let c = &mut self.content;
-        ensure!(actor_id < c.actors.len(), "unknown actor");
+        crate::scene::check(actor_id < c.actors.len(), "unknown actor")?;
         Self::flush_actor_pose(c, actor_id);
         if let Some(rig) = c.actors[actor_id].rig.as_mut() {
             rig.reset_spring_bones();
@@ -13179,6 +13391,14 @@ impl WebGl2Renderer {
                 "outlineColor" => {
                     if let Some(mt) = mat.mtoon.as_mut() {
                         blend_slice(&mut mt.outline_color, &rest.outline_color, &target_val, w);
+                    }
+                }
+                "textureTransform" => {
+                    if let Some(bm) = mat.base_map.as_mut() {
+                        bm.scale[0] += (target_val[0] - rest.base_uv_scale[0]) * w;
+                        bm.scale[1] += (target_val[1] - rest.base_uv_scale[1]) * w;
+                        bm.offset[0] += (target_val[2] - rest.base_uv_offset[0]) * w;
+                        bm.offset[1] += (target_val[3] - rest.base_uv_offset[1]) * w;
                     }
                 }
                 _ => {}
@@ -13452,11 +13672,13 @@ impl WebGl2Renderer {
                     .and_then(|(h, _)| target_humanoid.get(h).copied())
             })
             .collect();
-        if outfit_rig.spring_bones_config().is_some()
+        let spring_tag = if outfit_rig.spring_bones_config().is_some()
             && let Some(actor_rig) = self.content.actors[actor_id].rig.as_mut()
         {
-            actor_rig.append_sidecar_spring_bones(outfit_rig, &mut bone_map);
-        }
+            actor_rig.append_sidecar_spring_bones(outfit_rig, &mut bone_map)
+        } else {
+            None
+        };
         let fallback_hips = target_humanoid.get("hips").copied().unwrap_or(0);
         let resolve_outfit_joint = |o_node: usize, ib: Mat4| -> (usize, Mat4) {
             if let Some(mapped) = bone_map.get(o_node).copied().flatten() {
@@ -13490,6 +13712,7 @@ impl WebGl2Renderer {
         };
 
         let mut created_instances = Vec::with_capacity(outfit_scene.instances.len());
+        let mut created_geoms = Vec::with_capacity(outfit_scene.instances.len());
         for (inst_i, inst) in outfit_scene.instances.iter().enumerate() {
             let geom = &outfit_scene.geometries[inst.geometry];
             let mat_id = mat_remap[inst.material];
@@ -13537,18 +13760,33 @@ impl WebGl2Renderer {
                 created_instances.push(receipt.instance_id);
                 receipt.geometry_id
             } else {
-                let r = self.mutate_scene(vec![SceneMutation::AddGeometry {
-                    vertices: bytemuck::cast_slice(&geom.vertices).to_vec(),
+                let g = Geometry {
+                    vertices: geom.vertices.clone(),
                     indices: geom.indices.clone(),
-                }])?;
-                let gid = r.geometry_ids[0];
-                let r2 = self.mutate_scene(vec![SceneMutation::AddInstance {
+                };
+                let b = g.bounds();
+                let mesh = GlMesh::new(&self.gl, &g, None, false, &mut self.state)?;
+                self.content
+                    .plan
+                    .sync_single_models_to_scene(&mut self.content.scene);
+                self.clear_mega_batches();
+                let c = &mut self.content;
+                let gid = c.scene.geometries.len();
+                c.scene.geometries.push(g);
+                c.meshes.push(mesh);
+                c.morphs.resize_with(gid + 1, || None);
+                c.skins.ensure_geometry_len(gid + 1);
+                c.plan.push_geometry_bound(b);
+                let iid = c.scene.instances.len();
+                c.scene.instances.push(Instance {
                     geometry: gid,
                     material: mat_id,
-                    transform: (actor_placement * inst.transform).to_cols_array(),
-                    state: Some(state),
-                }])?;
-                created_instances.push(r2.instance_ids[0]);
+                    transform: actor_placement * inst.transform,
+                });
+                c.scene.set_instance_state(iid, state)?;
+                c.plan.add_instance(&c.scene, iid);
+                c.invalidate_models_vbo();
+                created_instances.push(iid);
                 gid
             };
             if let Some(morph_data) = outfit_scene
@@ -13566,8 +13804,100 @@ impl WebGl2Renderer {
                     .sidecar_morph_geoms
                     .push((new_geom_id, m_names));
             }
+            created_geoms.push(new_geom_id);
         }
+        self.content.actors[actor_id]
+            .attached_outfits
+            .push(crate::world::AttachedOutfit {
+                instance_ids: created_instances.clone(),
+                geom_ids: created_geoms,
+                spring_tag,
+            });
         Ok(created_instances)
+    }
+
+    /// Detach one or all sidecar outfits previously attached onto `actor_id`, hiding their
+    /// instances, destroying their sidecar GPU skins/morph forwarding, and cleanly removing their
+    /// appended outfit `SpringBone` chains, colliders, and trailing nodes.
+    ///
+    /// # Errors
+    /// Rejects unknown actors.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub fn detach_outfit(
+        &mut self,
+        actor_id: usize,
+        instance_ids: Option<&[usize]>,
+    ) -> Result<usize> {
+        let c = &mut self.content;
+        crate::scene::check(actor_id < c.actors.len(), "unknown actor")?;
+        let filter: Option<&[usize]> = instance_ids.filter(|s| !s.is_empty());
+        let mut detached_insts: Vec<usize> = Vec::new();
+        let mut detached_geoms: Vec<usize> = Vec::new();
+        let mut spring_tags: Vec<Option<u32>> = Vec::new();
+        let mut kept = Vec::new();
+        for outfit in std::mem::take(&mut c.actors[actor_id].attached_outfits) {
+            let matches = match filter {
+                Some(ids) => outfit.instance_ids.iter().any(|id| ids.contains(id)),
+                None => true,
+            };
+            if matches {
+                detached_insts.extend_from_slice(&outfit.instance_ids);
+                detached_geoms.extend_from_slice(&outfit.geom_ids);
+                spring_tags.push(outfit.spring_tag);
+            } else {
+                kept.push(outfit);
+            }
+        }
+        c.actors[actor_id].attached_outfits = kept;
+        if let Some(ids) = filter {
+            for &inst_id in ids {
+                if !detached_insts.contains(&inst_id) {
+                    detached_insts.push(inst_id);
+                }
+            }
+        }
+        for &inst_id in &detached_insts {
+            if inst_id < c.scene.instances.len() {
+                let mut st = c.scene.instance_state(inst_id);
+                st.visible = false;
+                let _ = c.scene.set_instance_state(inst_id, st);
+                let g = c.scene.instances[inst_id].geometry;
+                if !detached_geoms.contains(&g) {
+                    detached_geoms.push(g);
+                }
+            }
+        }
+        c.actors[actor_id]
+            .sidecar_morph_geoms
+            .retain(|(g, _)| !detached_geoms.contains(g));
+        for sidecar in &mut c.skins.sidecars {
+            if sidecar.active
+                && sidecar.actor == actor_id
+                && (detached_insts.contains(&sidecar.instance_idx)
+                    || detached_geoms.contains(&sidecar.geom_idx))
+            {
+                sidecar.destroy(&self.gl);
+                sidecar.active = false;
+                sidecar.binds.clear();
+                sidecar.packed_bytes.clear();
+                sidecar.extents.clear();
+                if let Some(slot) = c.skins.streams.get_mut(sidecar.geom_idx) {
+                    *slot = None;
+                }
+            }
+        }
+        if let Some(rig) = c.actors[actor_id].rig.as_mut() {
+            if filter.is_none() {
+                rig.detach_sidecar_spring_bones(None);
+            } else {
+                for tag in spring_tags.into_iter().flatten() {
+                    rig.detach_sidecar_spring_bones(Some(tag));
+                }
+            }
+        }
+        c.previous = None;
+        Ok(detached_insts.len())
     }
 
     #[cfg(feature = "extras")]
@@ -13586,7 +13916,7 @@ impl WebGl2Renderer {
         let eye = view.eye();
         let camera = Camera::default();
         let mut frame = Frame::new(camera, self.content.extent, [width, height], true);
-        frame.view_proj = gl_vp.to_cols_array_2d();
+        frame.set_gl_view_proj(wgpu_vp, gl_vp, eye, self.explicit_view_proj);
         frame.eye[..3].copy_from_slice(&eye.to_array());
         frame.options = [
             1.0 / (width.max(1) as f32),
@@ -13595,7 +13925,7 @@ impl WebGl2Renderer {
             (width.max(1) as f32) / (height.max(1) as f32),
         ];
 
-        self.write_frame_ubo_slice(frame);
+        self.write_frame_ubo_slice(&frame);
         self.last_gl_frame = None;
 
         let c = &mut self.content;
@@ -13666,10 +13996,10 @@ impl WebGl2Renderer {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        ensure!(
+        crate::scene::check(
             tex_id < self.content.scene.textures.len(),
-            "render_to_texture index out of range"
-        );
+            "render_to_texture index out of range",
+        )?;
         check_size(self.max_texture_size, [width, height])?;
         let sampler = self.content.scene.texture_sampler(tex_id);
 
@@ -13780,10 +14110,10 @@ impl WebGl2Renderer {
         desc.validate()?;
         check_size(self.max_texture_size, [desc.width, desc.height])?;
         let free_slot = self.render_targets.iter().position(Option::is_none);
-        ensure!(
+        crate::scene::check(
             free_slot.is_some() || self.render_targets.len() < MAX_USER_RENDER_TARGETS,
-            "maximum user render targets reached"
-        );
+            "maximum user render targets reached",
+        )?;
         let rt = GlUserRenderTarget::new(
             &self.gl,
             desc,
@@ -13872,10 +14202,10 @@ impl WebGl2Renderer {
         nodes: &[u32],
         out: &mut [f32],
     ) -> Result<usize> {
-        ensure!(
+        crate::scene::check(
             out.len() >= nodes.len() * 16,
-            "output Float32Array too small for requested bone worlds"
-        );
+            "output Float32Array too small for requested bone worlds",
+        )?;
         Self::flush_actor_pose(&mut self.content, actor_id);
         let actor = self.content.actors.get(actor_id).context("unknown actor")?;
         for (i, &node) in nodes.iter().enumerate() {
@@ -13900,10 +14230,10 @@ impl WebGl2Renderer {
             .get(geom_id)
             .context("unknown geometry index")?;
         let end = start.checked_add(count).context("draw range overflow")?;
-        ensure!(
+        crate::scene::check(
             end <= geom.indices.len(),
-            "draw range exceeds geometry index count"
-        );
+            "draw range exceeds geometry index count",
+        )?;
         #[cfg(feature = "extras")]
         if self.content.mega_batches.iter().any(|mb| {
             mb.instances
@@ -13922,10 +14252,10 @@ impl WebGl2Renderer {
     /// Toggle a single instance's visibility directly without JSON serialization.
     #[allow(dead_code)]
     pub fn set_instance_visible(&mut self, index: usize, visible: bool) -> Result<()> {
-        ensure!(
+        crate::scene::check(
             index < self.content.scene.instances.len(),
-            "unknown instance index"
-        );
+            "unknown instance index",
+        )?;
         let cur = self.content.scene.instance_state(index);
         if cur.visible == visible {
             return Ok(());
@@ -13935,7 +14265,7 @@ impl WebGl2Renderer {
         next.visible = visible;
         self.content.scene.set_instance_state(index, next)?;
         self.content.plan.disable_fast_paths();
-        self.content.models_vbo_synced_world = false;
+        self.content.invalidate_models_vbo();
         self.content.previous = None;
         Ok(())
     }
@@ -13955,7 +14285,7 @@ impl WebGl2Renderer {
             .set_instance_range_visible(start, capacity, active)?;
         self.clear_mega_batches();
         self.content.plan.disable_fast_paths();
-        self.content.models_vbo_synced_world = false;
+        self.content.invalidate_models_vbo();
         self.content.previous = None;
         Ok(())
     }
@@ -13969,15 +14299,15 @@ impl WebGl2Renderer {
         receipt: &mut RenderGraphReceipt,
         shadow_rendered: &mut bool,
     ) -> Result<()> {
-        ensure!(
+        crate::scene::check(
             graph_id < MAX_SAVED_RENDER_GRAPHS,
-            "render graph id out of range"
-        );
+            "render graph id out of range",
+        )?;
         if let Some(sec) = eff_sec {
-            ensure!(sec.is_finite(), "non-finite run_graph seconds");
+            crate::scene::check(sec.is_finite(), "non-finite run_graph seconds")?;
         }
         if let Some(v) = eff_view {
-            ensure!(v.iter().all(|x| x.is_finite()), "non-finite run_graph view");
+            crate::scene::check(v.iter().all(|x| x.is_finite()), "non-finite run_graph view")?;
         }
         let mut saved = self.saved_graphs[graph_id]
             .take()
@@ -14037,12 +14367,12 @@ impl WebGl2Renderer {
         pass_index: usize,
         view: Option<[f32; 19]>,
     ) -> Result<()> {
-        ensure!(
+        crate::scene::check(
             graph_id < MAX_SAVED_RENDER_GRAPHS,
-            "render graph id out of range"
-        );
+            "render graph id out of range",
+        )?;
         if let Some(v) = view {
-            ensure!(v.iter().all(|x| x.is_finite()), "non-finite pass view");
+            crate::scene::check(v.iter().all(|x| x.is_finite()), "non-finite pass view")?;
         }
         let saved = self.saved_graphs[graph_id]
             .as_mut()
@@ -14074,10 +14404,10 @@ impl WebGl2Renderer {
             false
         }
         let mut seen = 0usize;
-        ensure!(
+        crate::scene::check(
             patch_pass(saved, pass_index, &mut seen, view),
-            "render pass index out of range in saved graph"
-        );
+            "render pass index out of range in saved graph",
+        )?;
         Ok(())
     }
 
@@ -14146,7 +14476,7 @@ impl WebGl2Renderer {
         } else if !saved_clips.is_empty() {
             self.upload_lights_ubo();
         }
-        self.render_shadow_pass(has_spot_shadow, light_proj, gl_vp, eye, seconds)?;
+        let res = self.render_shadow_pass(has_spot_shadow, light_proj, gl_vp, eye, seconds);
         self.content.scene.environment.clip_planes = saved_clips;
         self.content.scene.environment.active_layer_mask = saved_mask;
         self.content.scene.environment.override_material = saved_override;
@@ -14154,8 +14484,16 @@ impl WebGl2Renderer {
             self.upload_lights_ubo();
         }
         self.state.cmd.front_face(restore_front);
+        res?;
         *shadow_rendered = true;
         Ok(())
+    }
+
+    /// Supply explicit view and projection matrices (column-major) for `#pragma komyo_frame`
+    /// `u_view` / `u_proj`, or pass `None` to derive orthonormal camera matrices from `u_vp` + `eye`.
+    #[allow(dead_code)]
+    pub fn set_camera_view_proj(&mut self, view_proj: Option<(Mat4, Mat4)>) {
+        self.explicit_view_proj = view_proj;
     }
 
     /// Pre-render the main-camera directional shadow map once before planar-mirror / clipped passes
@@ -14190,10 +14528,24 @@ impl WebGl2Renderer {
         let wgpu_vp = view.view_projection();
         let gl_vp = to_gl_clip_upright(wgpu_vp);
         let mut frame = Frame::new(Camera::default(), self.content.extent, self.size, true);
+        frame.eye[..3].copy_from_slice(&eye.to_array());
+        frame.set_gl_view_proj(wgpu_vp, gl_vp, eye, self.explicit_view_proj);
         let default_sun = Vec3::new(frame.sun[0], frame.sun[1], frame.sun[2]);
         let (override_light_proj, has_spot_shadow) = self.compute_light_proj(true, default_sun);
         if let Some(lp) = override_light_proj {
             frame.light_proj = lp;
+        }
+        self.write_frame_ubo_slice(&frame);
+        if self.lights_dirty {
+            self.content.surfaces.ensure_env_texture(
+                &self.gl,
+                &self.content.scene,
+                &self.retained_bitmaps,
+                &mut self.state,
+            )?;
+            self.update_light_data_texture()?;
+            self.upload_lights_ubo();
+            self.lights_dirty = false;
         }
         self.render_graph_shadow_pass_once(
             wgpu_vp,
@@ -14215,29 +14567,52 @@ impl WebGl2Renderer {
         seconds: f32,
         shadow_rendered: &mut bool,
     ) -> Result<()> {
+        fn scan_cmds(
+            cmds: &[RenderGraphCommand],
+            saved_graphs: &[Option<Vec<RenderGraphCommand>>],
+            depth: u8,
+            has_mirror: &mut bool,
+            main_view: &mut Option<[f32; 19]>,
+        ) {
+            if depth > 4 {
+                return;
+            }
+            for c in cmds {
+                match c {
+                    RenderGraphCommand::RenderPass(d) => {
+                        let is_m = d.clip_planes.as_ref().is_some_and(|p| !p.is_empty())
+                            || d.front_face == Some(FrontFace::Cw);
+                        if is_m {
+                            *has_mirror = true;
+                        } else if main_view.is_none() && d.view.is_some() {
+                            *main_view = d.view;
+                        }
+                    }
+                    RenderGraphCommand::Execute { commands } => {
+                        scan_cmds(commands, saved_graphs, depth + 1, has_mirror, main_view);
+                    }
+                    RenderGraphCommand::RunGraph { id, view, .. } => {
+                        if main_view.is_none() && view.is_some() {
+                            *main_view = *view;
+                        }
+                        if let Some(Some(sub)) = saved_graphs.get(*id) {
+                            scan_cmds(sub, saved_graphs, depth + 1, has_mirror, main_view);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         if *shadow_rendered {
             return Ok(());
         }
-        let has_mirror = cmds.iter().any(|c| {
-            matches!(c, RenderGraphCommand::RenderPass(d)
-                if d.clip_planes.as_ref().is_some_and(|p| !p.is_empty())
-                    || d.front_face == Some(FrontFace::Cw))
-        });
+        let mut has_mirror = false;
+        let mut main_view = override_view;
+        scan_cmds(cmds, &self.saved_graphs, 0, &mut has_mirror, &mut main_view);
         if !has_mirror {
             return Ok(());
         }
-        let main_view = override_view.or_else(|| {
-            cmds.iter().find_map(|c| match c {
-                RenderGraphCommand::RenderPass(d)
-                    if d.clip_planes.as_ref().is_none_or(Vec::is_empty)
-                        && d.front_face != Some(FrontFace::Cw) =>
-                {
-                    d.view
-                }
-                _ => None,
-            })
-        });
-        if let Some(v) = main_view {
+        if let Some(v) = main_view.or(self.last_main_view) {
             self.pre_render_graph_shadows(v, seconds, shadow_rendered)?;
         }
         Ok(())
@@ -14310,10 +14685,10 @@ impl WebGl2Renderer {
                 }
             }
             RenderGraphCommand::DefineGraph { id, commands } => {
-                ensure!(
+                crate::scene::check(
                     *id < MAX_SAVED_RENDER_GRAPHS,
-                    "render graph id out of range"
-                );
+                    "render graph id out of range",
+                )?;
                 self.saved_graphs[*id] = Some(std::mem::take(commands));
             }
             RenderGraphCommand::RunGraph { id, seconds, view } => {
@@ -14339,15 +14714,24 @@ impl WebGl2Renderer {
     ) -> Result<()> {
         desc.validate()?;
         if let Some(mat_idx) = desc.override_material {
-            ensure!(
+            crate::scene::check(
                 mat_idx < self.content.scene.materials.len(),
-                "render pass override_material index out of range"
-            );
+                "render pass override_material index out of range",
+            )?;
         }
-        // Only apply top-level RunGraph `override_view` to passes that did not author
-        // their own explicit camera (e.g. planar mirror reflection / minimap passes).
+        // Clipped / CW planar-mirror passes keep their authored reflected `desc.view`; normal
+        // main passes honor top-level `RunGraph { view }` overrides so camera updates propagate.
+        let is_mirror_or_clipped = desc.clip_planes.as_ref().is_some_and(|p| !p.is_empty())
+            || desc.front_face == Some(FrontFace::Cw);
         let eff_seconds = override_seconds.unwrap_or(desc.seconds);
-        let eff_view = desc.view.or(override_view);
+        let eff_view = if is_mirror_or_clipped {
+            desc.view.or(override_view)
+        } else {
+            override_view.or(desc.view)
+        };
+        if !is_mirror_or_clipped && eff_view.is_some() {
+            self.last_main_view = eff_view;
+        }
         let view = if let Some(v) = eff_view {
             let vp = Mat4::from_cols_array(&[
                 v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12],
@@ -14418,6 +14802,8 @@ impl WebGl2Renderer {
             target_fbo_id,
             target_size,
             view,
+            override_view,
+            is_mirror_or_clipped,
             shadow_rendered,
         );
         self.state.cmd.front_face(GL::CW);
@@ -14452,7 +14838,7 @@ impl WebGl2Renderer {
         res
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn execute_render_pass_inner(
         &mut self,
         desc: &RenderPassDesc,
@@ -14460,6 +14846,8 @@ impl WebGl2Renderer {
         target_fbo_id: u32,
         target_size: [u32; 2],
         view: Option<View>,
+        override_view: Option<[f32; 19]>,
+        is_mirror_or_clipped: bool,
         shadow_rendered: &mut bool,
     ) -> Result<()> {
         #[cfg(feature = "extras")]
@@ -14469,7 +14857,7 @@ impl WebGl2Renderer {
                 .sync_single_models_to_scene(&mut self.content.scene);
             motion.pose(&mut self.content.scene, eff_seconds);
             self.content.plan.refresh_bounds_fast(&self.content.scene);
-            self.content.models_vbo_synced_world = false;
+            self.content.invalidate_models_vbo();
         }
         for actor_id in 0..self.content.actors.len() {
             Self::flush_actor_pose(&mut self.content, actor_id);
@@ -14515,13 +14903,23 @@ impl WebGl2Renderer {
         let eye = Vec3::new(frame.eye[0], frame.eye[1], frame.eye[2]);
 
         let mut gl_frame = frame;
-        gl_frame.view_proj = gl_vp.to_cols_array_2d();
-        self.write_frame_ubo_slice(gl_frame);
+        gl_frame.set_gl_view_proj(
+            wgpu_vp,
+            gl_vp,
+            eye,
+            if is_mirror_or_clipped {
+                None
+            } else {
+                self.explicit_view_proj
+            },
+        );
+        self.write_frame_ubo_slice(&gl_frame);
 
         if self.lights_dirty {
             self.content.surfaces.ensure_env_texture(
                 &self.gl,
                 &self.content.scene,
+                &self.retained_bitmaps,
                 &mut self.state,
             )?;
             self.update_light_data_texture()?;
@@ -14532,9 +14930,18 @@ impl WebGl2Renderer {
         self.update_tile_grid_texture(wgpu_vp, eye)?;
 
         // Never trigger directional shadow-map rendering from a planar mirror reflection or
-        // clip-plane pass (reflected under-floor camera + CW winding would corrupt main shadows).
-        let is_mirror_or_clipped = desc.clip_planes.as_ref().is_some_and(|p| !p.is_empty())
-            || desc.front_face == Some(FrontFace::Cw);
+        // clip-plane pass using the reflected camera; if a standalone mirror pass runs on frame 0
+        // with no shadow map yet, pre-render shadows from the last/unclipped main view first.
+        if is_mirror_or_clipped
+            && !*shadow_rendered
+            && any_lit
+            && !camera.wireframe
+            && self.shadow.is_none()
+            && let Some(main_v) = self.last_main_view.or(override_view)
+        {
+            self.pre_render_graph_shadows(main_v, eff_seconds, shadow_rendered)?;
+            self.write_frame_ubo_slice(&gl_frame);
+        }
         let want_shadow_pass = !is_mirror_or_clipped
             && !*shadow_rendered
             && any_lit
@@ -14561,7 +14968,7 @@ impl WebGl2Renderer {
         }
 
         {
-            let force_normals = desc.color_write != Some(false);
+            let force_normals = cfg!(not(feature = "extras")) || desc.color_write != Some(false);
             let c = &mut self.content;
             c.plan.sync_single_models_to_scene(&mut c.scene);
             c.plan
@@ -14667,10 +15074,10 @@ impl WebGl2Renderer {
     fn execute_blit_post_pass(&mut self, desc: &BlitPostPassDesc) -> Result<()> {
         desc.validate()?;
         let slot = desc.shader_slot;
-        ensure!(
+        crate::scene::check(
             self.raw_shaders.get(slot).is_some_and(Option::is_some),
-            "blit post shader slot is empty"
-        );
+            "blit post shader slot is empty",
+        )?;
         let (target_fbo_id, target_size, target_color_tags, target_depth_tag) =
             if let Some(rt_id) = desc.target {
                 let rt = self
@@ -14774,10 +15181,10 @@ impl WebGl2Renderer {
         } else {
             override_textures
         };
-        ensure!(
+        crate::scene::check(
             textures.len() <= TEX_UNITS,
-            "blit post pass exceeds texture binding limit"
-        );
+            "blit post pass exceeds texture binding limit",
+        )?;
 
         let active = ActiveProgram::Raw(prog.tag);
         if self.state.program != Some(active) {
@@ -14825,6 +15232,7 @@ impl WebGl2Renderer {
         self.state.set_polygon_offset_params(&self.gl, None);
         self.state.set_cull_mode(&self.gl, CullMode::None, true);
         self.state.set_blend_mode(&self.gl, blend_mode);
+        self.state.set_alpha_to_coverage(&self.gl, false);
 
         let tex_env = RawTextureBindEnv {
             gl: &self.gl,
@@ -14835,6 +15243,7 @@ impl WebGl2Renderer {
             #[cfg(feature = "extras")]
             point_shadow: self.point_shadow.as_ref(),
             ibl_prefilter: self.ibl_prefilter.as_ref(),
+            retained_bitmaps: &self.retained_bitmaps,
             white_tex: &self.white_tex,
             black_tex: &self.black_tex,
             white_3d_tex: &self.white_3d_tex,
@@ -14962,10 +15371,10 @@ impl WebGl2Renderer {
             .color_attachments
             .get(attachment)
             .ok_or_else(|| anyhow!("render target attachment out of range"))?;
-        ensure!(
+        crate::scene::check(
             *filterable,
-            "cannot generate mipmaps for non-filterable render target attachment"
-        );
+            "cannot generate mipmaps for non-filterable render target attachment",
+        )?;
         let tex = tex.clone();
         let tag = *tag;
         let unit = self.state.flush_active_unit();
@@ -14996,10 +15405,10 @@ impl WebGl2Renderer {
         let pixels = width
             .checked_mul(height)
             .context("read_pixels dimensions overflow")?;
-        ensure!(
+        crate::scene::check(
             pixels > 0 && pixels <= crate::render_graph::MAX_READ_PIXELS,
-            "read_pixels count out of range"
-        );
+            "read_pixels count out of range",
+        )?;
         let (fbo, bounds, fmt) = if let Some(rt_id) = target {
             if let Some(Some(rt)) = self.render_targets.get_mut(rt_id) {
                 rt.resolve_msaa_parts(&self.gl, &mut self.state, true, false);
@@ -15017,10 +15426,10 @@ impl WebGl2Renderer {
         } else {
             (None, self.size, RenderTargetFormat::Rgba8Unorm)
         };
-        ensure!(
+        crate::scene::check(
             x.saturating_add(width) <= bounds[0] && y.saturating_add(height) <= bounds[1],
-            "read_pixels rectangle exceeds target bounds"
-        );
+            "read_pixels rectangle exceeds target bounds",
+        )?;
         self.state.flush();
         self.gl.bind_framebuffer(GL::FRAMEBUFFER, fbo.as_ref());
         if fbo.is_some() {
@@ -15118,7 +15527,7 @@ impl WebGl2Renderer {
             (Vec3::Z, Vec3::Y),
             (Vec3::NEG_Z, Vec3::Y),
         ];
-        ensure!(center.is_finite(), "reflection probe center must be finite");
+        crate::scene::check(center.is_finite(), "reflection probe center must be finite")?;
         let face_dim = resolution.clamp(32, 128);
         let dim_i = gl_i32(face_dim);
         let face_px = (face_dim as usize) * (face_dim as usize);
@@ -15424,7 +15833,7 @@ impl WebGl2Renderer {
                 .sync_single_models_to_scene(&mut self.content.scene);
             motion.pose(&mut self.content.scene, seconds);
             self.content.plan.refresh_bounds_fast(&self.content.scene);
-            self.content.models_vbo_synced_world = false;
+            self.content.invalidate_models_vbo();
             self.content.previous = None;
         }
         let mut frame = Frame::new(
@@ -15455,7 +15864,7 @@ impl WebGl2Renderer {
         self.flush_all_actor_poses();
         let changed = self.content.previous != Some(frame);
         if changed {
-            self.update_frame_state(camera, frame, wgpu_vp, gl_vp)?;
+            self.update_frame_state(camera, &frame, wgpu_vp, gl_vp)?;
         }
 
         if self.content.scene.environment.shadow_cascades >= 2
@@ -15503,7 +15912,7 @@ impl WebGl2Renderer {
         if need_shadow {
             self.render_shadow_pass(has_spot_shadow, frame.light_proj, gl_vp, eye, seconds)?;
             // Restore camera-culled main-pass batches after collecting shadow casters.
-            self.update_frame_state(camera, frame, wgpu_vp, gl_vp)?;
+            self.update_frame_state(camera, &frame, wgpu_vp, gl_vp)?;
         }
 
         #[cfg(feature = "extras")]
@@ -15568,18 +15977,18 @@ impl WebGl2Renderer {
         }
         if any_changed {
             c.plan.refresh_bounds_fast(&c.scene);
-            c.models_vbo_synced_world = false;
+            c.invalidate_models_vbo();
         }
     }
 
-    fn write_frame_ubo_slice(&mut self, gl_frame: Frame) {
-        if self.last_gl_frame == Some(gl_frame) {
+    fn write_frame_ubo_slice(&mut self, gl_frame: &Frame) {
+        if self.last_gl_frame == Some(*gl_frame) {
             return;
         }
         let slot = self.frame_ubo_cursor;
         self.frame_ubo_cursor = (self.frame_ubo_cursor + 1) % FRAME_UBO_SLOTS;
         let byte_offset = usize_u32(slot * self.frame_ubo_stride);
-        let data = bytemuck::bytes_of(&gl_frame);
+        let data = bytemuck::bytes_of(gl_frame);
         if slot == 0 {
             self.state.cmd.buffer_orphan_sub_data(
                 GL::UNIFORM_BUFFER,
@@ -15604,13 +16013,13 @@ impl WebGl2Renderer {
             byte_offset,
             usize_u32(size_of::<Frame>()),
         );
-        self.last_gl_frame = Some(gl_frame);
+        self.last_gl_frame = Some(*gl_frame);
     }
 
     fn update_frame_state(
         &mut self,
         camera: Camera,
-        frame: Frame,
+        frame: &Frame,
         wgpu_vp: Mat4,
         gl_vp: Mat4,
     ) -> Result<()> {
@@ -15619,13 +16028,13 @@ impl WebGl2Renderer {
             Self::flush_actor_pose(c, actor_id);
         }
 
-        let mut gl_frame = frame;
-        gl_frame.view_proj = gl_vp.to_cols_array_2d();
-        self.write_frame_ubo_slice(gl_frame);
+        let mut gl_frame = *frame;
+        let eye = Vec3::new(frame.eye[0], frame.eye[1], frame.eye[2]);
+        gl_frame.set_gl_view_proj(wgpu_vp, gl_vp, eye, self.explicit_view_proj);
+        self.write_frame_ubo_slice(&gl_frame);
 
         let c = &mut self.content;
 
-        let eye = Vec3::new(frame.eye[0], frame.eye[1], frame.eye[2]);
         let fog_active = c.scene.environment.fog_mode != FogMode::None;
         let clip_active = !c.scene.environment.clip_planes.is_empty();
         let has_custom = c.scene.materials.iter().any(|m| {
@@ -15634,13 +16043,18 @@ impl WebGl2Renderer {
         let has_morphs = c.has_gpu_morphs();
         let oit_active = c.scene.environment.oit_enabled;
         let force_full = fog_active || clip_active || has_custom || has_morphs || oit_active;
+        #[cfg(feature = "extras")]
         let projected_geoms: &[bool] =
             if camera.wireframe || camera.light == 3 || c.skins.independent || force_full {
                 &[]
             } else {
                 &c.skins.projected_geoms
             };
-        let force_normals = camera.light == 3 || camera.wireframe || force_full;
+        #[cfg(not(feature = "extras"))]
+        let projected_geoms: &[bool] = &[];
+        let force_normals =
+            cfg!(not(feature = "extras")) || camera.light == 3 || camera.wireframe || force_full;
+        #[cfg(feature = "extras")]
         let direct_raw =
             if c.plan
                 .can_collect_single_unlit(&c.scene, projected_geoms, force_normals)
@@ -15659,9 +16073,22 @@ impl WebGl2Renderer {
                 );
                 false
             };
+        #[cfg(not(feature = "extras"))]
+        let direct_raw = {
+            c.plan.sync_single_models_to_scene(&mut c.scene);
+            c.plan.collect_compact_mvp(
+                &c.scene,
+                wgpu_vp,
+                gl_vp,
+                eye,
+                projected_geoms,
+                force_normals,
+            );
+            false
+        };
 
         upload_instance_stream(&self.gl, c, direct_raw, &mut self.state)?;
-        c.previous = Some(frame);
+        c.previous = Some(*frame);
         Ok(())
     }
 
@@ -15845,7 +16272,7 @@ impl WebGl2Renderer {
     fn write_frame_light_vp(&mut self, light_vp: &[[f32; 4]; 4]) {
         if let Some(mut gl_frame) = self.last_gl_frame {
             gl_frame.light_proj = *light_vp;
-            self.write_frame_ubo_slice(gl_frame);
+            self.write_frame_ubo_slice(&gl_frame);
         } else {
             self.state.cmd.buffer_sub_data(
                 GL::UNIFORM_BUFFER,
@@ -16415,6 +16842,7 @@ impl WebGl2Renderer {
         let Some(splats) = self.splats.as_mut() else {
             return Ok(());
         };
+        self.state.set_alpha_to_coverage(&self.gl, false);
         let (view, proj, cam_fwd) = decompose_camera_vp(wgpu_vp, eye);
         if splats.last_sort_vp != Some(wgpu_vp) || splats.last_sort_eye != Some(eye) {
             let sorted = splats.cloud.sort_for_camera(wgpu_vp, eye, cam_fwd);
@@ -16601,6 +17029,7 @@ impl WebGl2Renderer {
                 }
             }
         }
+        self.state.set_alpha_to_coverage(&self.gl, false);
         self.render_line_batches()?;
         self.render_sprite_batches(wgpu_vp)?;
         self.render_point_batches()?;
@@ -16613,6 +17042,7 @@ impl WebGl2Renderer {
         if !self.line_batches.iter().flatten().any(|b| b.count > 0) {
             return Ok(());
         }
+        self.state.set_alpha_to_coverage(&self.gl, false);
         use_program(
             &self.gl,
             &mut self.programs,
@@ -16639,6 +17069,7 @@ impl WebGl2Renderer {
         if !self.point_batches.iter().flatten().any(|b| b.count > 0) {
             return Ok(());
         }
+        self.state.set_alpha_to_coverage(&self.gl, false);
         use_program(
             &self.gl,
             &mut self.programs,
@@ -16666,6 +17097,7 @@ impl WebGl2Renderer {
             return Ok(());
         }
         let (cam_right, cam_up) = camera_basis_from_vp(wgpu_vp);
+        self.state.set_alpha_to_coverage(&self.gl, false);
         use_program(
             &self.gl,
             &mut self.programs,
@@ -16718,6 +17150,7 @@ impl WebGl2Renderer {
             return Ok(());
         }
         let (cam_right, cam_up) = camera_basis_from_vp(wgpu_vp);
+        self.state.set_alpha_to_coverage(&self.gl, false);
         use_program(
             &self.gl,
             &mut self.programs,
@@ -16820,6 +17253,7 @@ impl WebGl2Renderer {
         self.state.set_depth_func(&self.gl, DepthFunc::LessEqual);
         self.state.set_depth_test(&self.gl, false);
         self.state.set_blend_mode(&self.gl, BlendMode::Opaque);
+        self.state.set_alpha_to_coverage(&self.gl, false);
         let inv_vp = wgpu_vp.inverse().to_cols_array();
         #[cfg(feature = "extras")]
         let used_custom_post = if let Some(post) = &self.custom_post {
@@ -16982,6 +17416,7 @@ impl WebGl2Renderer {
         }
         self.state.set_polygon_offset_params(&self.gl, None);
         self.state.set_blend_mode(&self.gl, BlendMode::Opaque);
+        self.state.set_alpha_to_coverage(&self.gl, false);
         use_program(
             &self.gl,
             &mut self.programs,
@@ -17015,6 +17450,7 @@ impl WebGl2Renderer {
             self.state.bind_texture(&self.gl, UNIT_BASE, tag, Some(tex));
         }
         if choice.has(DRAW_FULL_MAPS) {
+            let is_mtoon = self.content.scene.materials[mat_idx].mtoon.is_some();
             let (n_tex, n_tag) =
                 self.content
                     .surfaces
@@ -17024,7 +17460,7 @@ impl WebGl2Renderer {
             let (mr_tex, mr_tag) =
                 self.content
                     .surfaces
-                    .texture_for(mat_idx, 2, false, &self.white_tex);
+                    .texture_for(mat_idx, 2, is_mtoon, &self.white_tex);
             self.state
                 .bind_texture(&self.gl, UNIT_MR, mr_tag, Some(mr_tex));
             let (e_tex, e_tag) =
@@ -17036,7 +17472,7 @@ impl WebGl2Renderer {
             let (o_tex, o_tag) =
                 self.content
                     .surfaces
-                    .texture_for(mat_idx, 4, false, &self.white_tex);
+                    .texture_for(mat_idx, 4, is_mtoon, &self.white_tex);
             self.state
                 .bind_texture(&self.gl, UNIT_OCCLUSION, o_tag, Some(o_tex));
         }
@@ -17313,6 +17749,7 @@ impl WebGl2Renderer {
                     #[cfg(feature = "extras")]
                     point_shadow: self.point_shadow.as_ref(),
                     ibl_prefilter: self.ibl_prefilter.as_ref(),
+                    retained_bitmaps: &self.retained_bitmaps,
                     white_tex: &self.white_tex,
                     black_tex: &self.black_tex,
                     white_3d_tex: &self.white_3d_tex,
@@ -17346,6 +17783,13 @@ impl WebGl2Renderer {
                 }
             }
             let mut next_unit = usize_u32(raw.desc.textures.len()).min(user_unit_cap);
+            // Never place `sampler2DShadow` (`u_komyo_shadow_map`) on unit 0 where unbound
+            // `sampler2D`/`sampler3D`/`samplerCube` uniforms default in WebGL 2.
+            if next_unit == 0 && prog.u_komyo_shadow_map_id != 0 && max_units > 1 {
+                self.state
+                    .bind_texture(&self.gl, 0, self.white_tex.1, Some(&self.white_tex.0));
+                next_unit = 1;
+            }
             let assign_unit = |next: &mut u32,
                                limit: u32,
                                loc_id: u32,
@@ -17385,24 +17829,34 @@ impl WebGl2Renderer {
             // 15-16 sampler fragment shaders never starve GPU skinning or morph targets.
             let mut next_vs_unit = next_unit;
             let bone_unit = if use_skin {
-                assign_unit(
+                let u = assign_unit(
                     &mut next_vs_unit,
                     max_combined_units,
                     prog.u_bone_tex_id,
                     &mut prog.bone_tex_unit,
                     &mut self.state.cmd,
-                )
+                );
+                crate::scene::check(
+                    prog.u_bone_tex_id == 0 || u.is_some(),
+                    "combined texture unit budget exhausted for u_bone_tex",
+                )?;
+                u
             } else {
                 None
             };
             let morph_unit = if use_morph {
-                assign_unit(
+                let u = assign_unit(
                     &mut next_vs_unit,
                     max_combined_units,
                     prog.u_morph_tex_id,
                     &mut prog.morph_tex_unit,
                     &mut self.state.cmd,
-                )
+                );
+                crate::scene::check(
+                    prog.u_morph_tex_id == 0 || u.is_some(),
+                    "combined texture unit budget exhausted for u_morph_tex",
+                )?;
+                u
             } else {
                 None
             };
@@ -17437,6 +17891,7 @@ impl WebGl2Renderer {
                 #[cfg(feature = "extras")]
                 point_shadow: self.point_shadow.as_ref(),
                 ibl_prefilter: self.ibl_prefilter.as_ref(),
+                retained_bitmaps: &self.retained_bitmaps,
                 white_tex: &self.white_tex,
                 black_tex: &self.black_tex,
                 white_3d_tex: &self.white_3d_tex,
@@ -17727,23 +18182,31 @@ impl WebGl2Renderer {
         let env = &self.content.scene.environment;
         let fog_active = env.fog_mode != FogMode::None;
         let clip_active = !env.clip_planes.is_empty();
-        let hdr_env_active = env.hdr_env_texture.is_some() || self.ibl_prefilter.is_some();
-        let env_lit_legacy = env.lights.is_empty()
-            && env.ambient_intensity <= 0.0
-            && env.ibl_intensity <= 0.0
-            && !fog_active
-            && !clip_active
-            && !hdr_env_active
-            && env.shadow_softness <= 0.001
-            && env.shadow_map_size == 1024
-            && env.spot_shadow_index.is_none()
-            && env.shadow_cascades == 1
-            && env.point_shadow_index.is_none()
-            && !env.oit_enabled;
-        let use_compact_vbo =
-            !camera.wireframe && self.content.instance_stream != InstanceStream::Poses;
-        let use_mvp =
-            !camera.wireframe && self.content.instance_stream == InstanceStream::MvpModels;
+        #[cfg(feature = "extras")]
+        let env_lit_legacy = {
+            let hdr_env_active = env.hdr_env_texture.is_some() || self.ibl_prefilter.is_some();
+            env.lights.is_empty()
+                && env.ambient_intensity <= 0.0
+                && env.ibl_intensity <= 0.0
+                && !fog_active
+                && !clip_active
+                && !hdr_env_active
+                && env.shadow_softness <= 0.001
+                && env.shadow_map_size == 1024
+                && env.spot_shadow_index.is_none()
+                && env.shadow_cascades == 1
+                && env.point_shadow_index.is_none()
+                && !env.oit_enabled
+        };
+        #[cfg(not(feature = "extras"))]
+        let env_lit_legacy = false;
+        #[cfg(feature = "extras")]
+        let (use_compact_vbo, use_mvp) = (
+            !camera.wireframe && self.content.instance_stream != InstanceStream::Poses,
+            !camera.wireframe && self.content.instance_stream == InstanceStream::MvpModels,
+        );
+        #[cfg(not(feature = "extras"))]
+        let (use_compact_vbo, use_mvp) = (false, false);
         let choice = choose_draw(
             &self.content.scene.materials[mat_idx],
             &self.content.surfaces.materials[mat_idx],
@@ -18016,7 +18479,7 @@ impl WebGl2Renderer {
         let Some(attrs) = scene.geometry_custom_attrs.get(geom) else {
             return Ok(());
         };
-        let reorder = if mesh.reordered {
+        let reorder = if mesh.is_reordered() {
             skins.new_to_old(geom)
         } else {
             None
@@ -18070,6 +18533,7 @@ impl WebGl2Renderer {
                     .gpu_bindings()
                     .find(|&(local, _, _, _)| local == local_geom)
                     .expect("skin binding exists for geometry");
+                #[cfg(feature = "extras")]
                 if mesh.reordered
                     && let Some(map) = stream.new_to_old.as_deref()
                 {
@@ -18091,12 +18555,15 @@ impl WebGl2Renderer {
                         &c.scene.geometries[geom].indices,
                     )?;
                 }
+                #[cfg(not(feature = "extras"))]
+                Self::upload_mesh_vbo_ibo(&self.gl, mesh, rest, &c.scene.geometries[geom].indices)?;
             } else {
                 let geometry = &c.scene.geometries[geom];
                 Self::upload_mesh_vbo_ibo(&self.gl, mesh, &geometry.vertices, &geometry.indices)?;
             }
             Self::upload_missing_custom_attrs(&self.gl, &c.scene, &c.skins, mesh, geom)?;
         }
+        #[cfg(feature = "extras")]
         if wireframe && mesh.wire_ibo.is_none() {
             self.state.unbind_vao(&self.gl);
             self.state.flush();
@@ -18118,9 +18585,12 @@ impl WebGl2Renderer {
                 GL::STATIC_DRAW,
             )?);
         }
+        #[cfg(not(feature = "extras"))]
+        let _ = wireframe;
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn draw_non_projected_mesh(
         &mut self,
         geom: usize,
@@ -18148,6 +18618,7 @@ impl WebGl2Renderer {
 
         let custom_vbos = &mesh.custom_attr_vbos;
         let custom_divisors = &mesh.custom_attr_divisors;
+        #[cfg(feature = "extras")]
         let (cache, ibo, inst_vbo, compact_inst) = if wireframe {
             (
                 &mut mesh.wire_vaos,
@@ -18163,6 +18634,16 @@ impl WebGl2Renderer {
                 true,
             )
         } else {
+            (
+                &mut mesh.solid_pose_vaos,
+                mesh.solid_ibo.as_deref().expect("solid IBO initialized"),
+                c.poses_vbo.as_ref().expect("poses VBO initialized"),
+                false,
+            )
+        };
+        #[cfg(not(feature = "extras"))]
+        let (cache, ibo, inst_vbo, compact_inst) = {
+            let _ = (use_compact, wireframe);
             (
                 &mut mesh.solid_pose_vaos,
                 mesh.solid_ibo.as_deref().expect("solid IBO initialized"),
@@ -18247,10 +18728,17 @@ fn build_cached_vao(
         .context("failed to allocate mesh VAO")?;
     gl.bind_vertex_array(Some(&vao));
     gl.bind_buffer(GL::ELEMENT_ARRAY_BUFFER, Some(ibo));
+    #[cfg(feature = "extras")]
     if compact_inst {
         bind_compact_vertex_attribs(gl, vbo, dyn_pn_vbo);
         configure_model_attribs(gl, inst_vbo, range_start);
     } else {
+        bind_vertex_attribs(gl, vbo, dyn_pn_vbo);
+        configure_pose_attribs(gl, inst_vbo, range_start);
+    }
+    #[cfg(not(feature = "extras"))]
+    {
+        let _ = compact_inst;
         bind_vertex_attribs(gl, vbo, dyn_pn_vbo);
         configure_pose_attribs(gl, inst_vbo, range_start);
     }
@@ -18307,9 +18795,15 @@ fn bind_or_create_vao_cached(
     state.bind_vao(gl, cached.tag, &cached.vao);
     if cached.offset != range_start {
         state.flush();
+        #[cfg(feature = "extras")]
         if compact_inst {
             update_model_attrib_offsets(gl, inst_vbo, range_start);
         } else {
+            update_pose_attrib_offsets(gl, inst_vbo, range_start);
+        }
+        #[cfg(not(feature = "extras"))]
+        {
+            let _ = compact_inst;
             update_pose_attrib_offsets(gl, inst_vbo, range_start);
         }
         cached.offset = range_start;
@@ -18318,19 +18812,19 @@ fn bind_or_create_vao_cached(
 }
 
 fn parse_inv_bind_matrices(floats: &[f32], expected_count: usize) -> Result<Vec<Mat4>> {
-    ensure!(
+    crate::scene::check(
         floats.len() == expected_count * 16,
-        "inverse_bind_matrices length mismatch"
-    );
-    ensure!(
+        "inverse_bind_matrices length mismatch",
+    )?;
+    crate::scene::check(
         floats.iter().all(|v| v.is_finite()),
-        "non-finite inverse bind matrix"
-    );
+        "non-finite inverse bind matrix",
+    )?;
     let raw: &[[f32; 16]] = bytemuck::cast_slice(floats);
     let mut out = Vec::with_capacity(expected_count);
     for cols in raw {
         let m = Mat4::from_cols_array(cols);
-        ensure!(m.row(3) == glam::Vec4::W, "non-affine inverse bind matrix");
+        crate::scene::check(m.row(3) == glam::Vec4::W, "non-affine inverse bind matrix")?;
         out.push(m);
     }
     Ok(out)

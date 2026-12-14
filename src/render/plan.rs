@@ -3,7 +3,9 @@
 use crate::{Bounds, Scene};
 use anyhow::{bail, ensure};
 use bytemuck::{Pod, Zeroable};
-use glam::{EulerRot, Mat4, Vec3, Vec4};
+#[cfg(test)]
+use glam::EulerRot;
+use glam::{Mat3, Mat4, Vec3, Vec4};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use std::arch::wasm32::{
     f32x4, f32x4_abs, f32x4_add, f32x4_extract_lane, f32x4_ge, f32x4_mul, f32x4_nearest, f32x4_neg,
@@ -647,7 +649,19 @@ impl Plan {
             self.single_trs.reserve(target_len);
             for &m in &self.single_models {
                 let (s, q, t) = m.to_scale_rotation_translation();
-                let (rx, ry, rz) = q.to_euler(EulerRot::XYZ);
+                let r = Mat3::from_quat(q);
+                let sy = r.z_axis.x.clamp(-1.0, 1.0);
+                let ry = sy.asin();
+                let (rx, rz) = if sy.abs() < 0.999_999 {
+                    (
+                        (-r.z_axis.y).atan2(r.z_axis.z),
+                        (-r.y_axis.x).atan2(r.x_axis.x),
+                    )
+                } else if sy > 0.0 {
+                    (r.x_axis.y.atan2(r.y_axis.y), 0.0)
+                } else {
+                    ((-r.x_axis.y).atan2(r.y_axis.y), 0.0)
+                };
                 self.single_trs
                     .extend_from_slice(&[t.x, t.y, t.z, rx, ry, rz, s.x, s.y, s.z]);
             }
@@ -1012,45 +1026,54 @@ impl Plan {
         projected_geoms: &[bool],
         force_normals: bool,
     ) {
-        if !self.shadow_only
-            && !force_normals
-            && !scene.has_custom_instance_states()
-            && scene.environment.active_layer_mask == u32::MAX
-            && scene.environment.override_material.is_none()
-            && let Some((geom, mat_idx)) = self.single_opaque_pair
+        #[cfg(not(feature = "extras"))]
         {
-            let mat = &scene.materials[mat_idx];
-            let not_projected = !projected_geoms.get(geom).copied().unwrap_or(false);
-            if mat.unlit
-                && !mat.is_blended()
-                && !mat.has_custom_pipeline_state()
-                && not_projected
-                && mat.emissive.iter().all(|&val| val == 0.)
-                && self.is_all_white(scene)
+            let _ = gl_vp;
+            self.collect_inner(scene, wgpu_vp, eye, projected_geoms, force_normals, None);
+        }
+        #[cfg(feature = "extras")]
+        {
+            if !self.shadow_only
+                && !force_normals
+                && !scene.has_custom_instance_states()
+                && scene.environment.active_layer_mask == u32::MAX
+                && scene.environment.override_material.is_none()
+                && let Some((geom, mat_idx)) = self.single_opaque_pair
             {
-                let planes = frustum_planes(wgpu_vp);
-                if self.collect_single_unlit_mvp(scene, geom, mat_idx, gl_vp, &planes) {
-                    return;
+                let mat = &scene.materials[mat_idx];
+                let not_projected = !projected_geoms.get(geom).copied().unwrap_or(false);
+                if mat.unlit
+                    && !mat.is_blended()
+                    && !mat.has_custom_pipeline_state()
+                    && not_projected
+                    && mat.emissive.iter().all(|&val| val == 0.)
+                    && self.is_all_white(scene)
+                {
+                    let planes = frustum_planes(wgpu_vp);
+                    if self.collect_single_unlit_mvp(scene, geom, mat_idx, gl_vp, &planes) {
+                        return;
+                    }
                 }
             }
+            let mode = if !self.shadow_only
+                && !force_normals
+                && scene.environment.override_material.is_none()
+                && scene.materials.iter().all(|mat| {
+                    mat.unlit
+                        && !mat.has_custom_pipeline_state()
+                        && mat.emissive.iter().all(|&val| val == 0.)
+                })
+                && self.is_all_white(scene)
+            {
+                Some(CompactMode::Mvp(gl_vp))
+            } else {
+                None
+            };
+            self.collect_inner(scene, wgpu_vp, eye, projected_geoms, force_normals, mode);
         }
-        let mode = if !self.shadow_only
-            && !force_normals
-            && scene.environment.override_material.is_none()
-            && scene.materials.iter().all(|mat| {
-                mat.unlit
-                    && !mat.has_custom_pipeline_state()
-                    && mat.emissive.iter().all(|&val| val == 0.)
-            })
-            && self.is_all_white(scene)
-        {
-            Some(CompactMode::Mvp(gl_vp))
-        } else {
-            None
-        };
-        self.collect_inner(scene, wgpu_vp, eye, projected_geoms, force_normals, mode);
     }
 
+    #[cfg(feature = "extras")]
     fn collect_single_unlit_mvp(
         &mut self,
         scene: &Scene,
@@ -1207,13 +1230,16 @@ impl Plan {
             });
         }
         self.batches.clear();
+        #[cfg(feature = "extras")]
         self.mega_draws.clear();
         self.poses.clear();
+        #[cfg(feature = "extras")]
         self.unlit_models.clear();
         self.triangles = 0;
         self.has_lit = false;
         self.has_transmissive = false;
         self.transmissive_range = 0..0;
+        #[cfg(feature = "extras")]
         if !self.mega_groups.is_empty() {
             for (group_idx, group) in self.mega_groups.iter().enumerate() {
                 let in_view = if self.shadow_only {
@@ -1238,17 +1264,23 @@ impl Plan {
                 });
             }
         }
-        let all_unlit = scene.materials.iter().all(|mat| mat.unlit);
-        let allow_skip = !projected_geoms.is_empty() && !force_normals && all_unlit;
-        let active_compact = if all_unlit && !force_normals && self.transmissive.is_empty() {
-            compact_mode
-        } else {
-            None
+        #[cfg(feature = "extras")]
+        let (allow_skip, active_compact) = {
+            let all_unlit = scene.materials.iter().all(|mat| mat.unlit);
+            let allow_skip = !projected_geoms.is_empty() && !force_normals && all_unlit;
+            let active_compact = if all_unlit && !force_normals && self.transmissive.is_empty() {
+                compact_mode
+            } else {
+                None
+            };
+            if active_compact.is_some() && self.unlit_models.capacity() < scene.instances.len() {
+                self.unlit_models
+                    .reserve(scene.instances.len() - self.unlit_models.capacity());
+            }
+            (allow_skip, active_compact)
         };
-        if active_compact.is_some() && self.unlit_models.capacity() < scene.instances.len() {
-            self.unlit_models
-                .reserve(scene.instances.len() - self.unlit_models.capacity());
-        }
+        #[cfg(not(feature = "extras"))]
+        let _ = (projected_geoms, compact_mode);
         let mut trans_start = 0usize;
         let mut trans_end = 0usize;
         for phase in 0..3u8 {
@@ -1274,6 +1306,7 @@ impl Plan {
                     1 => self.transmissive[pos],
                     _ => self.blend[pos],
                 };
+                let mut frustum_culled = true;
                 if has_inst_states || active_layer_mask != u32::MAX || self.shadow_only {
                     let st = scene.instance_state(idx);
                     if !st.visible
@@ -1282,10 +1315,11 @@ impl Plan {
                     {
                         continue;
                     }
+                    frustum_culled = st.frustum_culled;
                 }
                 let inst = scene.instances[idx];
                 let instanced_pool = has_inst_attrs(inst.geometry);
-                let in_view = if instanced_pool {
+                let in_view = if instanced_pool || !frustum_culled {
                     true
                 } else if self.shadow_only {
                     self.shadow_frustums.is_empty()
@@ -1304,6 +1338,7 @@ impl Plan {
                 let render_order = scene.effective_render_order(idx);
                 let lit = !mat.unlit;
                 self.has_lit |= lit;
+                #[cfg(feature = "extras")]
                 let (skipped, front, base) = if let Some(mode) = active_compact {
                     let front = if mat.double_sided {
                         true
@@ -1375,6 +1410,24 @@ impl Plan {
                         self.poses.push(entry);
                     }
                     (skip, front, base)
+                };
+                #[cfg(not(feature = "extras"))]
+                let (skipped, front, base) = {
+                    let (pose, front) = if !self.shadow_only && (lit || force_normals) {
+                        Pose::from_lit_with_front(inst.transform)
+                    } else {
+                        let front = mat.double_sided
+                            || inst.transform.x_axis.truncate().dot(
+                                inst.transform
+                                    .y_axis
+                                    .truncate()
+                                    .cross(inst.transform.z_axis.truncate()),
+                            ) > 0.;
+                        (Pose::from_unlit(inst.transform), front)
+                    };
+                    let base = u32::try_from(self.poses.len()).expect("validated instance budget");
+                    self.poses.push(pose);
+                    (false, front, base)
                 };
                 self.triangles += scene.geometries[inst.geometry].indices.len() / 3;
                 let allow_batch = (phase == 0 && !mat.is_blended())

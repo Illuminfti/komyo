@@ -825,6 +825,7 @@ impl FullClip {
             output.translations[idx] = self.translation_at(node, time);
             output.rotations[idx] = self.rotation_at(node, time);
             output.scales[idx] = self.scale_at(node, time);
+            #[cfg(any(feature = "extras", test))]
             if !node.weight_range.is_empty() {
                 self.weights_at(node, time, &mut output.weights[node.weight_range.clone()]);
             }

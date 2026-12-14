@@ -6,7 +6,7 @@
     ),
     allow(dead_code)
 )]
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 #[cfg(feature = "serde-wire")]
@@ -680,7 +680,7 @@ impl Material {
 }
 
 #[inline(never)]
-fn check(ok: bool, msg: &'static str) -> Result<()> {
+pub(crate) fn check(ok: bool, msg: &'static str) -> Result<()> {
     if ok {
         Ok(())
     } else {
@@ -1002,69 +1002,67 @@ impl SceneLight {
     /// Rejects non-finite values, negative colors/intensities/ranges, zero directions,
     /// invalid spot cone angles, and invalid area light dimensions or basis vectors.
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.position
-                .iter()
-                .chain(&self.direction)
-                .chain(&self.color)
-                .chain(&self.area_right)
-                .chain(&self.area_up)
-                .all(|v| v.is_finite())
-                && [
-                    self.intensity,
-                    self.range,
-                    self.inner_cone,
-                    self.outer_cone,
-                    self.area_width,
-                    self.area_height,
-                ]
-                .into_iter()
-                .all(f32::is_finite),
-            "non-finite light parameter"
-        );
-        ensure!(
-            self.color.iter().all(|c| *c >= 0.0) && self.intensity >= 0.0,
-            "negative light color or intensity"
-        );
-        ensure!(self.range >= 0.0, "negative light range");
-        ensure!(
+        for v in [
+            &self.position,
+            &self.direction,
+            &self.color,
+            &self.area_right,
+            &self.area_up,
+        ] {
+            check_finite(v, "non-finite light parameter")?;
+        }
+        check_finite(
+            &[
+                self.intensity,
+                self.range,
+                self.inner_cone,
+                self.outer_cone,
+                self.area_width,
+                self.area_height,
+            ],
+            "non-finite light parameter",
+        )?;
+        check_nonneg(&self.color, "negative light color or intensity")?;
+        check(self.intensity >= 0.0, "negative light color or intensity")?;
+        check(self.range >= 0.0, "negative light range")?;
+        check(
             self.area_width >= 0.0 && self.area_height >= 0.0,
-            "negative area light dimensions"
-        );
+            "negative area light dimensions",
+        )?;
         if matches!(
             self.kind,
             LightKind::Directional | LightKind::Spot | LightKind::Area
         ) {
-            ensure!(
+            check(
                 Vec3::from_array(self.direction).length_squared() > 1e-12,
-                "light direction must be non-zero"
-            );
+                "light direction must be non-zero",
+            )?;
         }
         if matches!(self.kind, LightKind::Point | LightKind::Spot) {
-            ensure!(self.range > 0.0, "point/spot light range must be positive");
+            check(self.range > 0.0, "point/spot light range must be positive")?;
         }
         if self.kind == LightKind::Area {
-            ensure!(
+            check(
                 self.area_width > 0.0 && self.area_height > 0.0,
-                "area light width and height must be positive"
-            );
-            ensure!(
+                "area light width and height must be positive",
+            )?;
+            check(
                 Vec3::from_array(self.area_right).length_squared() > 1e-12
                     && Vec3::from_array(self.area_up).length_squared() > 1e-12,
-                "area light basis vectors must be non-zero"
-            );
+                "area light basis vectors must be non-zero",
+            )?;
         }
-        ensure!(
+        check(
             self.inner_cone >= 0.0
                 && self.outer_cone >= self.inner_cone
                 && self.outer_cone <= std::f32::consts::FRAC_PI_2,
-            "invalid light cone angles"
-        );
+            "invalid light cone angles",
+        )?;
         if self.kind == LightKind::Spot {
-            ensure!(
+            check(
                 self.outer_cone > 0.0,
-                "spot light outer_cone must be positive"
-            );
+                "spot light outer_cone must be positive",
+            )?;
         }
         Ok(())
     }
@@ -1125,6 +1123,11 @@ pub enum TonemapMode {
     Neutral = 2,
     #[cfg_attr(feature = "serde-wire", serde(alias = "Reinhard"))]
     Reinhard = 3,
+    #[cfg_attr(
+        feature = "serde-wire",
+        serde(alias = "None", alias = "linear", alias = "passthrough")
+    )]
+    None = 4,
 }
 
 /// Scene lighting, analytic IBL, fog, sky, bloom, shadow, and post-processing settings.
@@ -1457,38 +1460,38 @@ impl MorphTargetData {
     /// # Errors
     /// Rejects more than [`MAX_MORPH_TARGETS`] targets, length mismatches, or non-finite values.
     pub fn validate(&self, vertex_count: usize) -> Result<()> {
-        ensure!(
+        check(
             self.target_count <= MAX_MORPH_TARGETS,
-            "too many morph targets"
-        );
+            "too many morph targets",
+        )?;
         let expected = self
             .target_count
             .checked_mul(vertex_count)
             .ok_or_else(|| anyhow::anyhow!("morph target delta size overflow"))?;
-        ensure!(
+        check(
             self.position_deltas.len() == expected,
-            "morph position_deltas length mismatch"
-        );
-        ensure!(
+            "morph position_deltas length mismatch",
+        )?;
+        check(
             self.normal_deltas.is_empty() || self.normal_deltas.len() == expected,
-            "morph normal_deltas length mismatch"
-        );
-        ensure!(
+            "morph normal_deltas length mismatch",
+        )?;
+        check(
             self.weights.len() == self.target_count,
-            "morph weights length mismatch"
-        );
-        ensure!(
+            "morph weights length mismatch",
+        )?;
+        check(
             self.position_deltas
                 .iter()
                 .chain(self.normal_deltas.iter())
                 .flatten()
                 .all(|v| v.is_finite()),
-            "non-finite morph target delta"
-        );
-        ensure!(
+            "non-finite morph target delta",
+        )?;
+        check(
             self.weights.iter().all(|w| w.is_finite()),
-            "non-finite morph target weights"
-        );
+            "non-finite morph target weights",
+        )?;
         Ok(())
     }
 
@@ -2267,44 +2270,44 @@ impl MorphTargetMesh {
             .get(self.geometry)
             .ok_or_else(|| anyhow::anyhow!("invalid morph target geometry index"))?;
         let vcount = geom.vertices.len();
-        ensure!(
+        check(
             self.base_positions.len() == vcount,
-            "morph base_positions length mismatch"
-        );
-        ensure!(
+            "morph base_positions length mismatch",
+        )?;
+        check(
             self.base_normals.is_empty() || self.base_normals.len() == vcount,
-            "morph base_normals length mismatch"
-        );
-        ensure!(
+            "morph base_normals length mismatch",
+        )?;
+        check(
             self.base_positions
                 .iter()
                 .chain(&self.base_normals)
                 .flatten()
                 .all(|v| v.is_finite()),
-            "non-finite morph base data"
-        );
-        ensure!(
+            "non-finite morph base data",
+        )?;
+        check(
             self.weights.iter().all(|w| w.is_finite()),
-            "non-finite morph weights"
-        );
+            "non-finite morph weights",
+        )?;
         for target in &self.targets {
-            ensure!(
+            check(
                 target.positions.is_empty() || target.positions.len() == vcount,
-                "morph target positions length mismatch"
-            );
-            ensure!(
+                "morph target positions length mismatch",
+            )?;
+            check(
                 target.normals.is_empty() || target.normals.len() == vcount,
-                "morph target normals length mismatch"
-            );
-            ensure!(
+                "morph target normals length mismatch",
+            )?;
+            check(
                 target
                     .positions
                     .iter()
                     .chain(&target.normals)
                     .flatten()
                     .all(|v| v.is_finite()),
-                "non-finite morph target delta"
-            );
+                "non-finite morph target delta",
+            )?;
         }
         Ok(())
     }
@@ -2314,15 +2317,15 @@ impl MorphTargetMesh {
     /// # Errors
     /// Rejects non-finite weights or mismatched vertex counts.
     pub fn apply_weights(&mut self, geom: &mut Geometry, weights: &[f32]) -> Result<()> {
-        ensure!(
+        check(
             weights.iter().all(|w| w.is_finite()),
-            "non-finite morph weights"
-        );
+            "non-finite morph weights",
+        )?;
         let vcount = geom.vertices.len();
-        ensure!(
+        check(
             self.base_positions.len() == vcount,
-            "morph base_positions length mismatch"
-        );
+            "morph base_positions length mismatch",
+        )?;
         self.weights.clear();
         self.weights.resize(self.targets.len(), 0.0);
         let copy_len = weights.len().min(self.targets.len());
@@ -2387,6 +2390,7 @@ pub struct InstanceState {
     pub layer_mask: u32,
     pub render_order: Option<i32>,
     pub cast_shadow: bool,
+    pub frustum_culled: bool,
 }
 
 impl Default for InstanceState {
@@ -2396,6 +2400,7 @@ impl Default for InstanceState {
             layer_mask: u32::MAX,
             render_order: None,
             cast_shadow: true,
+            frustum_culled: true,
         }
     }
 }
@@ -2425,15 +2430,15 @@ impl CustomVertexAttr {
             let d: u32 = suffix.parse().map_err(|_| {
                 crate::mini_json::json_err("invalid custom attribute divisor: ", suffix)
             })?;
-            ensure!(d <= 65_535, "custom attribute divisor exceeds 65535");
+            check(d <= 65_535, "custom attribute divisor exceeds 65535")?;
             (base.to_string(), d)
         } else {
             (raw_name.to_string(), 0)
         };
-        ensure!(
+        check(
             !name.is_empty() && name.len() <= 64,
-            "invalid custom vertex attribute name"
-        );
+            "invalid custom vertex attribute name",
+        )?;
         Ok(Self {
             name,
             data,
@@ -2506,21 +2511,21 @@ impl Texture3D {
     /// # Errors
     /// Rejects zero or oversized dimensions or mismatched data buffer length.
     pub fn validate(&self) -> Result<()> {
-        ensure!(
+        check(
             (1..=256).contains(&self.width)
                 && (1..=256).contains(&self.height)
                 && (1..=256).contains(&self.depth),
-            "invalid 3D texture dimensions"
-        );
+            "invalid 3D texture dimensions",
+        )?;
         let expected = (self.width as usize)
             .checked_mul(self.height as usize)
             .and_then(|v| v.checked_mul(self.depth as usize))
             .and_then(|v| v.checked_mul(self.format.bytes_per_texel()))
             .ok_or_else(|| anyhow::anyhow!("3D texture byte size overflow"))?;
-        ensure!(
+        check(
             self.data.len() == expected,
-            "invalid 3D texture byte length"
-        );
+            "invalid 3D texture byte length",
+        )?;
         Ok(())
     }
 }
@@ -2669,68 +2674,68 @@ impl Scene {
 
     fn validate_extensions(&self) -> Result<()> {
         if let Some(tex_idx) = self.environment.hdr_env_texture {
-            ensure!(
+            check(
                 tex_idx < self.textures.len(),
-                "invalid hdr_env_texture index"
-            );
+                "invalid hdr_env_texture index",
+            )?;
         }
         if let Some(mat_idx) = self.environment.override_material {
-            ensure!(
+            check(
                 mat_idx < self.materials.len(),
-                "invalid override_material index"
-            );
+                "invalid override_material index",
+            )?;
         }
         for tex3d in &self.textures_3d {
             tex3d.validate()?;
         }
-        ensure!(
+        check(
             self.instance_states.len() <= self.instances.len(),
-            "instance_states exceeds instances length"
-        );
-        ensure!(
+            "instance_states exceeds instances length",
+        )?;
+        check(
             self.geometry_custom_attrs.len() <= self.geometries.len(),
-            "geometry_custom_attrs exceeds geometries length"
-        );
+            "geometry_custom_attrs exceeds geometries length",
+        )?;
         for (geom_idx, attrs) in self.geometry_custom_attrs.iter().enumerate() {
-            ensure!(
+            check(
                 attrs.len() <= crate::MAX_CUSTOM_VERTEX_ATTRS,
-                "geometry custom_attrs exceeds maximum"
-            );
+                "geometry custom_attrs exceeds maximum",
+            )?;
             let vc = self.geometries[geom_idx].vertices.len();
             for attr in attrs {
-                ensure!(
+                check(
                     !attr.name.is_empty() && attr.name.len() <= 64,
-                    "invalid custom vertex attribute name"
-                );
-                ensure!(
+                    "invalid custom vertex attribute name",
+                )?;
+                check(
                     attr.divisor <= 65_535,
-                    "custom vertex attribute divisor exceeds 65535"
-                );
+                    "custom vertex attribute divisor exceeds 65535",
+                )?;
                 if attr.divisor == 0 {
-                    ensure!(
+                    check(
                         attr.data.len() == vc,
-                        "custom vertex attribute length mismatch"
-                    );
+                        "custom vertex attribute length mismatch",
+                    )?;
                 } else {
-                    ensure!(
+                    check(
                         !attr.data.is_empty() && attr.data.len() <= 1_000_000,
-                        "custom instance attribute length out of range"
-                    );
+                        "custom instance attribute length out of range",
+                    )?;
                 }
-                ensure!(
+                check(
                     attr.data.iter().flatten().all(|v| v.is_finite()),
-                    "non-finite custom vertex attribute"
-                );
+                    "non-finite custom vertex attribute",
+                )?;
             }
         }
         #[cfg(feature = "extras")]
         for morph in &self.morph_targets {
             morph.validate(&self.geometries)?;
         }
-        ensure!(
+        check(
             self.gpu_morph_targets.len() <= self.geometries.len(),
-            "gpu_morph_targets exceeds geometries length"
-        );
+            "gpu_morph_targets exceeds geometries length",
+        )?;
         for (geom_idx, morph) in self.gpu_morph_targets.iter().enumerate() {
             if let Some(data) = morph {
                 data.validate(self.geometries[geom_idx].vertices.len())?;
@@ -2759,7 +2764,7 @@ impl Scene {
     /// # Errors
     /// Rejects an out-of-range instance index.
     pub fn set_instance_state(&mut self, index: usize, state: InstanceState) -> Result<()> {
-        ensure!(index < self.instances.len(), "unknown instance index");
+        check(index < self.instances.len(), "unknown instance index")?;
         if self.instance_states.len() <= index {
             self.instance_states
                 .resize(index + 1, InstanceState::default());
@@ -2789,35 +2794,35 @@ impl Scene {
         attr: CustomVertexAttr,
     ) -> Result<()> {
         const DEFAULT_NAMES: [&str; 4] = ["a_custom0", "a_custom1", "a_custom2", "a_custom3"];
-        ensure!(geom_idx < self.geometries.len(), "unknown geometry index");
-        ensure!(
+        check(geom_idx < self.geometries.len(), "unknown geometry index")?;
+        check(
             slot < crate::MAX_CUSTOM_VERTEX_ATTRS,
-            "custom vertex attribute slot out of range"
-        );
-        ensure!(
+            "custom vertex attribute slot out of range",
+        )?;
+        check(
             !attr.name.is_empty() && attr.name.len() <= 64,
-            "invalid custom vertex attribute name"
-        );
-        ensure!(
+            "invalid custom vertex attribute name",
+        )?;
+        check(
             attr.divisor <= 65_535,
-            "custom vertex attribute divisor exceeds 65535"
-        );
+            "custom vertex attribute divisor exceeds 65535",
+        )?;
         let vc = self.geometries[geom_idx].vertices.len();
         if attr.divisor == 0 {
-            ensure!(
+            check(
                 attr.data.len() == vc,
-                "custom vertex attribute length mismatch"
-            );
+                "custom vertex attribute length mismatch",
+            )?;
         } else {
-            ensure!(
+            check(
                 !attr.data.is_empty() && attr.data.len() <= 1_000_000,
-                "custom instance attribute length out of range"
-            );
+                "custom instance attribute length out of range",
+            )?;
         }
-        ensure!(
+        check(
             attr.data.iter().flatten().all(|v| v.is_finite()),
-            "non-finite custom vertex attribute"
-        );
+            "non-finite custom vertex attribute",
+        )?;
         if self.geometry_custom_attrs.len() <= geom_idx {
             self.geometry_custom_attrs
                 .resize_with(geom_idx + 1, Vec::new);
@@ -2865,7 +2870,7 @@ impl Scene {
     /// # Errors
     /// Rejects an out-of-range texture index.
     pub fn set_texture_sampler(&mut self, index: usize, sampler: TextureSampler) -> Result<()> {
-        ensure!(index < self.textures.len(), "unknown texture index");
+        check(index < self.textures.len(), "unknown texture index")?;
         if self.texture_samplers.len() <= index {
             self.texture_samplers
                 .resize(index + 1, TextureSampler::default());
@@ -2903,13 +2908,13 @@ impl Scene {
         height: u32,
         rgba: Vec<u8>,
     ) -> Result<()> {
-        ensure!(
+        check(
             (1..=4096).contains(&width) && (1..=4096).contains(&height),
-            "invalid texture dimensions"
-        );
+            "invalid texture dimensions",
+        )?;
         let expected = usize::try_from(u64::from(width) * u64::from(height) * 4)
             .map_err(|_| anyhow::anyhow!("texture size overflow"))?;
-        ensure!(rgba.len() == expected, "invalid RGBA texture length");
+        check(rgba.len() == expected, "invalid RGBA texture length")?;
         let slot = self
             .textures
             .get_mut(index)
@@ -2959,10 +2964,10 @@ impl Scene {
     /// # Errors
     /// Rejects non-finite weights or a geometry without attached [`MorphTargetData`].
     pub fn set_morph_weights(&mut self, geom_idx: usize, weights: &[f32]) -> Result<()> {
-        ensure!(
+        check(
             weights.iter().all(|w| w.is_finite()),
-            "non-finite morph target weights"
-        );
+            "non-finite morph target weights",
+        )?;
         let morph = self
             .gpu_morph_targets
             .get_mut(geom_idx)
@@ -2995,15 +3000,15 @@ impl Scene {
         format: TextureFormat2D,
         data: Vec<u8>,
     ) -> Result<()> {
-        ensure!(
+        check(
             (1..=4096).contains(&width) && (1..=4096).contains(&height),
-            "invalid texture dimensions"
-        );
+            "invalid texture dimensions",
+        )?;
         let expected = usize::try_from(
             u64::from(width) * u64::from(height) * (format.bytes_per_pixel() as u64),
         )
         .map_err(|_| anyhow::anyhow!("texture size overflow"))?;
-        ensure!(data.len() == expected, "invalid typed texture byte length");
+        check(data.len() == expected, "invalid typed texture byte length")?;
         let tex = self
             .textures
             .get_mut(index)
@@ -3086,14 +3091,14 @@ impl Scene {
         let end = vertex_offset
             .checked_add(slice.len())
             .ok_or_else(|| anyhow::anyhow!("vertex offset overflow"))?;
-        ensure!(
+        check(
             end <= geom.vertices.len(),
-            "vertex sub-upload exceeds geometry vertex count"
-        );
-        ensure!(
+            "vertex sub-upload exceeds geometry vertex count",
+        )?;
+        check(
             values.iter().all(|v| v.is_finite()),
-            "non-finite vertex data"
-        );
+            "non-finite vertex data",
+        )?;
         let white_bits = [1.0f32.to_bits(); 4];
         let full_replace = vertex_offset == 0 && end == geom.vertices.len();
         let mut min = Vec3::splat(f32::INFINITY);
@@ -3156,22 +3161,22 @@ impl Scene {
             .geometries
             .get_mut(geom_idx)
             .ok_or_else(|| anyhow::anyhow!("unknown geometry index"))?;
-        ensure!(
+        check(
             values.len().is_multiple_of(6),
-            "compact pos+normal stream must be a multiple of 6 floats"
-        );
-        ensure!(
+            "compact pos+normal stream must be a multiple of 6 floats",
+        )?;
+        check(
             values.iter().all(|v| v.is_finite()),
-            "non-finite pos+normal data"
-        );
+            "non-finite pos+normal data",
+        )?;
         let vert_n = values.len() / 6;
         let end = vertex_offset
             .checked_add(vert_n)
             .ok_or_else(|| anyhow::anyhow!("vertex offset overflow"))?;
-        ensure!(
+        check(
             end <= geom.vertices.len(),
-            "pos+normal sub-upload exceeds geometry vertex count"
-        );
+            "pos+normal sub-upload exceeds geometry vertex count",
+        )?;
         for (dst, chunk) in geom.vertices[vertex_offset..end]
             .iter_mut()
             .zip(values.chunks_exact(6))
@@ -3204,15 +3209,15 @@ impl Scene {
         let end = offset
             .checked_add(indices.len())
             .ok_or_else(|| anyhow::anyhow!("index offset overflow"))?;
-        ensure!(
+        check(
             end <= geom.indices.len(),
-            "index sub-upload exceeds geometry index count"
-        );
+            "index sub-upload exceeds geometry index count",
+        )?;
         let vc = geom.vertices.len();
-        ensure!(
+        check(
             indices.iter().all(|&i| (i as usize) < vc),
-            "index outside geometry vertex count"
-        );
+            "index outside geometry vertex count",
+        )?;
         geom.indices[offset..end].copy_from_slice(indices);
         Ok(())
     }
@@ -3231,10 +3236,10 @@ impl Scene {
         let end = start
             .checked_add(count)
             .ok_or_else(|| anyhow::anyhow!("instance range overflow"))?;
-        ensure!(
+        check(
             end <= self.instances.len() && active_count <= count,
-            "invalid instance visibility range"
-        );
+            "invalid instance visibility range",
+        )?;
         if self.instance_states.len() < self.instances.len() {
             self.instance_states
                 .resize(self.instances.len(), InstanceState::default());

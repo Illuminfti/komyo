@@ -31,6 +31,7 @@ const RAW_SHADER_PRAGMAS: &[&str] = &[
     "GLSL_PRAGMA_FRAME_VS",
     "GLSL_PRAGMA_FRAME_FS",
     "GLSL_PRAGMA_LIGHTS",
+    "GLSL_PRAGMA_CLIP_FS",
     "GLSL_PRAGMA_SKIN_ON",
     "GLSL_PRAGMA_SKIN_OFF",
     "GLSL_PRAGMA_CUSTOM_ATTRS_STATIC",
@@ -51,7 +52,11 @@ const DEAD_CORE_DEFS: &[&str] = &[
     "KOMYO_FS_AREA_LIGHTS",
     "KOMYO_FS_POINT_SHADOW",
     "KOMYO_POINT_SHADOW",
+    "KOMYO_FS_LEGACY_FAST",
+    "KOMYO_FS_FAST_PT",
 ];
+
+const ALWAYS_CORE_DEFS: &[&str] = &["KOMYO_FS_NORMAL_MAP", "KOMYO_FS_PHYS_EXT"];
 
 fn main() {
     println!("cargo:rerun-if-changed=src/render/webgl_shaders.rs");
@@ -77,7 +82,7 @@ fn main() {
     for &name in CORE_WEBGL_SHADERS {
         let body = extract_const_str(&webgl_src, name)
             .unwrap_or_else(|| panic!("missing shader const {name} in webgl_shaders.rs"));
-        let min = minify_glsl(&body, DEAD_CORE_DEFS);
+        let min = minify_glsl(&body, DEAD_CORE_DEFS, ALWAYS_CORE_DEFS);
         emit_const(&mut shaders_out, name, &min);
     }
     fs::write(out_dir.join("core_shaders_min.rs"), shaders_out).expect("write core_shaders_min.rs");
@@ -87,7 +92,7 @@ fn main() {
     for &name in RAW_SHADER_PRAGMAS {
         let body = extract_const_str(&raw_src, name)
             .unwrap_or_else(|| panic!("missing pragma const {name} in raw_shader.rs"));
-        let min = minify_glsl(&body, &[]);
+        let min = minify_glsl(&body, &[], &[]);
         emit_const(&mut pragmas_out, name, &min);
     }
     fs::write(out_dir.join("core_raw_pragmas_min.rs"), pragmas_out)
@@ -223,7 +228,7 @@ enum BranchMode {
 }
 
 #[allow(clippy::too_many_lines)]
-fn minify_glsl(src: &str, strip_defs: &[&str]) -> String {
+fn minify_glsl(src: &str, strip_defs: &[&str], always_defs: &[&str]) -> String {
     let mut stack: Vec<BranchMode> = Vec::new();
     let mut lines: Vec<String> = Vec::new();
 
@@ -250,6 +255,8 @@ fn minify_glsl(src: &str, strip_defs: &[&str]) -> String {
             let dead_ifdef = s
                 .strip_prefix("#ifdef ")
                 .is_some_and(|sym| strip_defs.contains(&sym.trim()))
+                || s.strip_prefix("#ifndef ")
+                    .is_some_and(|sym| always_defs.contains(&sym.trim()))
                 || (s.starts_with("#if ")
                     && strip_defs.iter().any(|d| {
                         let pat = format!("defined({d})");
@@ -257,7 +264,9 @@ fn minify_glsl(src: &str, strip_defs: &[&str]) -> String {
                     }));
             let always_true_ifndef = s
                 .strip_prefix("#ifndef ")
-                .is_some_and(|sym| strip_defs.contains(&sym.trim()));
+                .is_some_and(|sym| strip_defs.contains(&sym.trim()))
+                || s.strip_prefix("#ifdef ")
+                    .is_some_and(|sym| always_defs.contains(&sym.trim()));
             if is_skipping {
                 stack.push(BranchMode::ParentSkipped);
             } else if dead_ifdef {

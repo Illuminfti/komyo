@@ -43,6 +43,14 @@ enum PoseState {
     DeferredDirty,
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct AttachedOutfit {
+    pub(crate) instance_ids: Vec<usize>,
+    pub(crate) geom_ids: Vec<usize>,
+    pub(crate) spring_tag: Option<u32>,
+}
+
 pub(crate) struct Actor {
     root: Mat4,
     facing: Mat4,
@@ -54,6 +62,8 @@ pub(crate) struct Actor {
     pub rig: Option<Rig>,
     pub(crate) cloned_from: Option<usize>,
     pub(crate) sidecar_morph_geoms: Vec<(usize, Vec<String>)>,
+    #[allow(dead_code)]
+    pub(crate) attached_outfits: Vec<AttachedOutfit>,
     staged_rotations: Vec<f32>,
     pose_state: PoseState,
 }
@@ -99,12 +109,12 @@ impl Actor {
 
     pub fn place(&mut self, scene: &mut Scene, root: Mat4) -> Result<()> {
         let matrix = root * self.facing;
-        ensure!(
+        crate::scene::check(
             affine(matrix)
                 && (self.all_local_identity
                     || self.local.iter().all(|i| affine(matrix * i.transform))),
-            "invalid actor placement"
-        );
+            "invalid actor placement",
+        )?;
         self.root = root;
         self.write_placement(scene, matrix);
         Ok(())
@@ -146,10 +156,10 @@ impl Actor {
         if !rig.has_spring_bones() {
             return Ok(false);
         }
-        ensure!(
+        crate::scene::check(
             self.instances.end <= scene.instances.len(),
-            "rig instance count mismatch"
-        );
+            "rig instance count mismatch",
+        )?;
         if self.pose_state == PoseState::DeferredDirty {
             rig.eval_committed_worlds(&self.staged_rotations);
             self.pose_state = PoseState::EagerDirty;
@@ -185,10 +195,10 @@ impl Actor {
         scene: &mut Scene,
         weights: &[f32],
     ) -> Result<Vec<usize>> {
-        ensure!(
+        crate::scene::check(
             weights.iter().all(|w| w.is_finite()),
-            "non-finite morph weights"
-        );
+            "non-finite morph weights",
+        )?;
         #[cfg(not(feature = "extras"))]
         {
             let mut touched = Vec::new();
@@ -205,7 +215,7 @@ impl Actor {
                 }
             }
             if touched.is_empty() {
-                ensure!(weights.is_empty(), "actor has no morph targets");
+                crate::scene::check(weights.is_empty(), "actor has no morph targets")?;
             }
             Ok(touched)
         }
@@ -226,14 +236,14 @@ impl Actor {
                     }
                 }
                 if touched.is_empty() {
-                    ensure!(weights.is_empty(), "actor has no morph targets");
+                    crate::scene::check(weights.is_empty(), "actor has no morph targets")?;
                 }
                 return Ok(touched);
             }
-            ensure!(
+            crate::scene::check(
                 self.morphs.end <= scene.morph_targets.len(),
-                "morph target range mismatch"
-            );
+                "morph target range mismatch",
+            )?;
             let mut touched =
                 Vec::with_capacity(self.morphs.len() + self.sidecar_morph_geoms.len());
             for idx in self.morphs.clone() {
@@ -320,10 +330,10 @@ impl Actor {
     /// provably overflow-free. Falls back to eager atomic validation otherwise.
     pub(crate) fn stage_pose_gpu(&mut self, scene: &mut Scene, rotations: &[f32]) -> Result<()> {
         let rig = self.rig.as_ref().context("actor has no rig")?;
-        ensure!(
+        crate::scene::check(
             self.instances.end <= scene.instances.len(),
-            "rig instance count mismatch"
-        );
+            "rig instance count mismatch",
+        )?;
         let geometries = scene
             .geometries
             .get(self.geometry.clone())
@@ -393,10 +403,10 @@ impl Actor {
     ) -> Result<()> {
         let matrix = self.root * self.facing;
         let rig = self.rig.as_mut().context("actor has no rig")?;
-        ensure!(
+        crate::scene::check(
             self.instances.end <= scene.instances.len(),
-            "rig instance count mismatch"
-        );
+            "rig instance count mismatch",
+        )?;
         rig.pose_parts(
             &mut self.local,
             scene
@@ -692,12 +702,12 @@ impl World {
         let facing = Mat4::from_rotation_y(src.front_yaw);
         let base = root * facing;
         let all_local_identity = src.instances.iter().all(|i| i.transform == Mat4::IDENTITY);
-        ensure!(
+        crate::scene::check(
             end <= 1_000_000
                 && affine(base)
                 && (all_local_identity || src.instances.iter().all(|i| affine(base * i.transform))),
-            "invalid placement or instance count"
-        );
+            "invalid placement or instance count",
+        )?;
         let g = dst.geometries.len();
         let m = dst.materials.len();
         let t_before = dst.textures.len();
@@ -721,6 +731,7 @@ impl World {
             rig,
             cloned_from: None,
             sidecar_morph_geoms: Vec::new(),
+            attached_outfits: Vec::new(),
             staged_rotations: Vec::new(),
             pose_state: PoseState::Clean,
         };
@@ -813,12 +824,12 @@ impl World {
         let dst = &mut self.scene;
         let first = dst.instances.len();
         let end = first + local.len();
-        ensure!(
+        crate::scene::check(
             end <= 1_000_000
                 && affine(base)
                 && (all_local_identity || local.iter().all(|i| affine(base * i.transform))),
-            "invalid placement or instance count"
-        );
+            "invalid placement or instance count",
+        )?;
         let has_gpu_morphs = src_geom_range
             .clone()
             .any(|gi| dst.morph_targets_for(gi).is_some());
@@ -876,38 +887,46 @@ impl World {
             }
             let morph_end = dst.morph_targets.len();
 
+            #[allow(clippy::items_after_statements)]
+            #[inline(never)]
+            fn clone_mat(
+                mats: &mut Vec<crate::Material>,
+                remap: &mut Vec<(usize, usize)>,
+                old_mi: usize,
+            ) -> usize {
+                if let Some(&(_, mapped)) = remap.iter().find(|&&(o, _)| o == old_mi) {
+                    return mapped;
+                }
+                let nm = mats.len();
+                mats.push(mats[old_mi].clone());
+                remap.push((old_mi, nm));
+                nm
+            }
             let mut rig = src_rig;
-            // Clone materials referenced by VRM expression material_color_binds so cloned actors
-            // have isolated per-actor material state (e.g. Idol 0 blush never mutates Idols 1..3).
+            // Clone ALL materials owned by this actor (body, hair, face, outfit, expression binds)
+            // so per-clone material edits & expressions never bleed across clones while sharing textures.
             let mut mat_remap: Vec<(usize, usize)> = Vec::new();
+            for i in src_instances_range.clone() {
+                let old_mi = dst.instances[i].material;
+                if old_mi < dst.materials.len() {
+                    let _ = clone_mat(&mut dst.materials, &mut mat_remap, old_mi);
+                }
+            }
             if let Some(r) = &mut rig {
                 for ex in &mut r.expressions {
                     for mc in &mut ex.material_color_binds {
                         let resolved = mc.material.or_else(|| {
                             let nm = mc.material_name.as_deref()?;
-                            for i in src_instances_range.clone() {
-                                let mi = dst.instances[i].material;
-                                if dst.materials.get(mi).is_some_and(|m| m.name == nm) {
-                                    return Some(mi);
-                                }
-                            }
-                            None
+                            src_instances_range
+                                .clone()
+                                .map(|i| dst.instances[i].material)
+                                .find(|&mi| dst.materials.get(mi).is_some_and(|m| m.name == nm))
                         });
                         if let Some(old_mi) = resolved
                             && old_mi < dst.materials.len()
                         {
-                            let new_mi = if let Some(&(_, mapped)) =
-                                mat_remap.iter().find(|&&(o, _)| o == old_mi)
-                            {
-                                mapped
-                            } else {
-                                let nm = dst.materials.len();
-                                let cloned_mat = dst.materials[old_mi].clone();
-                                dst.materials.push(cloned_mat);
-                                mat_remap.push((old_mi, nm));
-                                nm
-                            };
-                            mc.material = Some(new_mi);
+                            mc.material =
+                                Some(clone_mat(&mut dst.materials, &mut mat_remap, old_mi));
                         }
                     }
                 }
@@ -916,13 +935,10 @@ impl World {
             let mut insts = Vec::with_capacity(local.len());
             for (local_i, loc) in local.iter().enumerate() {
                 let tmpl_inst = dst.instances[src_instances_range.start + local_i];
-                let mut mapped_mat = tmpl_inst.material;
-                for &(old_mi, new_mi) in &mat_remap {
-                    if old_mi == tmpl_inst.material {
-                        mapped_mat = new_mi;
-                        break;
-                    }
-                }
+                let mapped_mat = mat_remap
+                    .iter()
+                    .find_map(|&(o, n)| (o == tmpl_inst.material).then_some(n))
+                    .unwrap_or(tmpl_inst.material);
                 insts.push(Instance {
                     geometry: g + (tmpl_inst.geometry - old_g),
                     material: mapped_mat,
@@ -953,6 +969,7 @@ impl World {
             rig,
             cloned_from: Some(root_template),
             sidecar_morph_geoms: Vec::new(),
+            attached_outfits: Vec::new(),
             staged_rotations: Vec::new(),
             pose_state: PoseState::Clean,
         });
@@ -994,10 +1011,10 @@ impl World {
     pub fn set_environment(&mut self, env: EnvironmentConfig) -> Result<()> {
         env.validate()?;
         if let Some(tex_idx) = env.hdr_env_texture {
-            ensure!(
+            crate::scene::check(
                 tex_idx < self.scene.textures.len(),
-                "invalid hdr_env_texture index"
-            );
+                "invalid hdr_env_texture index",
+            )?;
         }
         self.scene.environment = env;
         Ok(())
@@ -1678,5 +1695,22 @@ mod tests {
             .unwrap();
         assert_eq!(b0, m0);
         assert_eq!(b1, m1);
+    }
+
+    #[test]
+    fn clone_actor_isolates_all_owned_materials_even_without_expressions() {
+        let (s, rig) = crate::rigged_glb(&pure_skinned_actor()).unwrap();
+        assert!(rig.expressions.is_empty());
+        let mut world = World::default();
+        let a0 = world.add_rigged(s, rig, Mat4::IDENTITY).unwrap();
+        let a1 = world
+            .clone_actor(a0, Mat4::from_translation(Vec3::X))
+            .unwrap();
+        let m0 = world.scene.instances[world.actors[a0].instances.start].material;
+        let m1 = world.scene.instances[world.actors[a1].instances.start].material;
+        assert_ne!(
+            m0, m1,
+            "clone must isolate body/hair/outfit materials even with no expression binds"
+        );
     }
 }

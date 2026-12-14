@@ -7,7 +7,7 @@
 
 use crate::SmallMap;
 use crate::{BlendMode, MAX_RAW_SHADERS, StencilState, TextureBindingSource, UniformValue};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 #[cfg(feature = "serde-wire")]
 use serde::{Deserialize, Serialize};
 
@@ -119,18 +119,18 @@ impl RenderTargetDesc {
     /// # Errors
     /// Rejects invalid dimensions, unsupported sample counts, or excessive MRT attachments.
     pub fn validate(&self) -> Result<()> {
-        ensure!(
+        crate::scene::check(
             (1..=4096).contains(&self.width) && (1..=4096).contains(&self.height),
-            "render target dimensions must be in 1..=4096"
-        );
-        ensure!(
+            "render target dimensions must be in 1..=4096",
+        )?;
+        crate::scene::check(
             matches!(self.samples, 1 | 2 | 4),
-            "render target samples must be 1, 2, or 4"
-        );
-        ensure!(
+            "render target samples must be 1, 2, or 4",
+        )?;
+        crate::scene::check(
             self.color_attachments.len() <= MAX_MRT_ATTACHMENTS,
-            "render target exceeds MRT color attachment limit"
-        );
+            "render target exceeds MRT color attachment limit",
+        )?;
         Ok(())
     }
 }
@@ -205,37 +205,37 @@ impl RenderPassDesc {
     /// or invalid light indices.
     pub fn validate(&self) -> Result<()> {
         if let Some(c) = self.clear_color {
-            ensure!(c.iter().all(|v| v.is_finite()), "non-finite clear_color");
+            crate::scene::check(c.iter().all(|v| v.is_finite()), "non-finite clear_color")?;
         }
         if let Some(d) = self.clear_depth {
-            ensure!(
+            crate::scene::check(
                 d.is_finite() && (0.0..=1.0).contains(&d),
-                "clear_depth must be finite in 0..=1"
-            );
+                "clear_depth must be finite in 0..=1",
+            )?;
         }
         if let Some(s) = self.clear_stencil {
-            ensure!((0..=255).contains(&s), "clear_stencil must be in 0..=255");
+            crate::scene::check((0..=255).contains(&s), "clear_stencil must be in 0..=255")?;
         }
         if let Some(vp) = self.viewport {
-            ensure!(vp[2] > 0 && vp[3] > 0, "viewport width/height must be > 0");
+            crate::scene::check(vp[2] > 0 && vp[3] > 0, "viewport width/height must be > 0")?;
         }
         if let Some(sc) = self.scissor {
-            ensure!(sc[2] > 0 && sc[3] > 0, "scissor width/height must be > 0");
+            crate::scene::check(sc[2] > 0 && sc[3] > 0, "scissor width/height must be > 0")?;
         }
         if let Some(v) = self.view {
-            ensure!(v.iter().all(|x| x.is_finite()), "non-finite pass view");
+            crate::scene::check(v.iter().all(|x| x.is_finite()), "non-finite pass view")?;
         }
         if let Some(planes) = &self.clip_planes {
-            ensure!(planes.len() <= 4, "pass clip_planes exceeds maximum 4");
+            crate::scene::check(planes.len() <= 4, "pass clip_planes exceeds maximum 4")?;
             for p in planes {
-                ensure!(
+                crate::scene::check(
                     p.iter().all(|x| x.is_finite()),
-                    "non-finite pass clip plane"
-                );
+                    "non-finite pass clip plane",
+                )?;
             }
         }
-        ensure!(self.seconds.is_finite(), "non-finite pass seconds");
-        ensure!(self.light <= 3, "pass light preset must be in 0..=3");
+        crate::scene::check(self.seconds.is_finite(), "non-finite pass seconds")?;
+        crate::scene::check(self.light <= 3, "pass light preset must be in 0..=3")?;
         Ok(())
     }
 }
@@ -274,24 +274,24 @@ impl BlitPostPassDesc {
     /// # Errors
     /// Rejects out-of-range shader slots, invalid rectangles, or non-finite clear/uniform values.
     pub fn validate(&self) -> Result<()> {
-        ensure!(
+        crate::scene::check(
             self.shader_slot < MAX_RAW_SHADERS,
-            "blit post shader_slot out of range"
-        );
+            "blit post shader_slot out of range",
+        )?;
         if let Some(c) = self.clear_color {
-            ensure!(c.iter().all(|v| v.is_finite()), "non-finite clear_color");
+            crate::scene::check(c.iter().all(|v| v.is_finite()), "non-finite clear_color")?;
         }
         if let Some(vp) = self.viewport {
-            ensure!(vp[2] > 0 && vp[3] > 0, "viewport width/height must be > 0");
+            crate::scene::check(vp[2] > 0 && vp[3] > 0, "viewport width/height must be > 0")?;
         }
         if let Some(sc) = self.scissor {
-            ensure!(sc[2] > 0 && sc[3] > 0, "scissor width/height must be > 0");
+            crate::scene::check(sc[2] > 0 && sc[3] > 0, "scissor width/height must be > 0")?;
         }
         for (name, val) in &self.uniforms {
-            ensure!(
+            crate::scene::check(
                 !name.is_empty() && name.len() <= 64,
-                "invalid blit uniform name"
-            );
+                "invalid blit uniform name",
+            )?;
             val.validate()?;
         }
         Ok(())

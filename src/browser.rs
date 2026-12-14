@@ -2279,6 +2279,45 @@ impl Viewer {
             None,
         )
     }
+    /// Supply explicit column-major `view` and OpenGL `proj` 4x4 matrices (`16` floats each)
+    /// for exact `u_view` / `u_proj` / `viewMatrix` / `projectionMatrix` in raw shaders.
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name=setCameraViewProj)]
+    pub fn set_camera_view_proj(
+        &mut self,
+        view: Option<js_sys::Float32Array>,
+        proj: Option<js_sys::Float32Array>,
+    ) -> Result<(), JsValue> {
+        let pair = match (view, proj) {
+            (Some(v), Some(p)) if v.length() == 16 && p.length() == 16 => {
+                let mut va = [0.0_f32; 16];
+                let mut pa = [0.0_f32; 16];
+                v.copy_to(&mut va);
+                p.copy_to(&mut pa);
+                if !va.iter().all(|x| x.is_finite()) || !pa.iter().all(|x| x.is_finite()) {
+                    return Err(error("non-finite camera view/proj matrix"));
+                }
+                Some((
+                    glam::Mat4::from_cols_array(&va),
+                    glam::Mat4::from_cols_array(&pa),
+                ))
+            }
+            (None, None) => None,
+            _ => {
+                return Err(error(
+                    "expected both 16-float view and proj matrices, or null",
+                ));
+            }
+        };
+        match &mut self.backend {
+            Backend::WebGpu { .. } => Ok(()),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => {
+                gpu.set_camera_view_proj(pair);
+                Ok(())
+            }
+        }
+    }
     /// Column-major view-projection with zero-to-one depth, followed by eye xyz.
     #[wasm_bindgen(js_name=drawCamera)]
     pub fn draw_camera(

@@ -875,13 +875,36 @@ const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 function parseGlslUniformKinds(glslVs, glslFs) {
   const kinds = new Map();
   const src = `${glslVs}\n${glslFs}`;
-  const re = /\buniform\s+(?:(?:highp|mediump|lowp)\s+)?(int|bool|float|vec2|vec3|vec4|mat4)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(\[)?/g;
+  const re = /\buniform\s+(?:(?:highp|mediump|lowp)\s+)?(int|bool|float|vec2|vec3|vec4|mat3|mat4)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(\[)?/g;
   let m;
   while ((m = re.exec(src)) !== null) {
     const [, glslType, name, bracket] = m;
     kinds.set(name, bracket ? `${glslType}_array` : glslType);
   }
   return kinds;
+}
+
+function packMat3Cols(e) {
+  for (let i = 0; i < 9; i++) {
+    if (!Number.isFinite(e[i])) return null;
+  }
+  return [
+    [e[0], e[1], e[2]],
+    [e[3], e[4], e[5]],
+    [e[6], e[7], e[8]],
+  ];
+}
+
+function packMat4Cols(e) {
+  for (let i = 0; i < 16; i++) {
+    if (!Number.isFinite(e[i])) return null;
+  }
+  return [
+    [e[0], e[1], e[2], e[3]],
+    [e[4], e[5], e[6], e[7]],
+    [e[8], e[9], e[10], e[11]],
+    [e[12], e[13], e[14], e[15]],
+  ];
 }
 
 function convertUniformValue(name, entry, glslKinds, warn) {
@@ -922,27 +945,59 @@ function convertUniformValue(name, entry, glslKinds, warn) {
     if (!arr.every(Number.isFinite)) return null;
     return { type: 'vec4', value: arr };
   }
+  if (val.isMatrix3 && val.elements && val.elements.length >= 9) {
+    const cols = packMat3Cols(val.elements);
+    return cols ? { type: 'mat3', value: cols } : null;
+  }
   if (val.isMatrix4 && val.elements && val.elements.length >= 16) {
-    const e = val.elements;
-    for (let i = 0; i < 16; i++) {
-      if (!Number.isFinite(e[i])) return null;
-    }
-    return {
-      type: 'mat4',
-      value: [
-        [e[0], e[1], e[2], e[3]],
-        [e[4], e[5], e[6], e[7]],
-        [e[8], e[9], e[10], e[11]],
-        [e[12], e[13], e[14], e[15]],
-      ],
-    };
+    const cols = packMat4Cols(val.elements);
+    return cols ? { type: 'mat4', value: cols } : null;
   }
   if (Array.isArray(val) || ArrayBuffer.isView(val)) {
     const len = val.length;
     if (!len) return null;
     if (Array.isArray(val) && typeof val[0] === 'object' && val[0] !== null) {
+      const first = val[0];
       const limit = Math.min(len, 64);
-      if (len > 64) warn(`Shader uniform "${name}" exceeded 64 vec4 entries and was truncated.`);
+      if (len > 64) warn(`Shader uniform "${name}" exceeded 64 array entries and was truncated.`);
+      if (first.isMatrix4 || declared === 'mat4_array') {
+        const out = [];
+        for (let i = 0; i < limit; i++) {
+          const el = val[i];
+          const e = el?.elements || el;
+          if (!e || e.length < 16) return null;
+          const cols = packMat4Cols(e);
+          if (!cols) return null;
+          out.push(cols);
+        }
+        return { type: 'mat4_array', value: out };
+      }
+      if (first.isVector2 || declared === 'vec2_array' || (Array.isArray(first) && first.length === 2 && !declared)) {
+        const out = [];
+        for (let i = 0; i < limit; i++) {
+          const el = val[i];
+          const v = el?.isVector2 ? [el.x, el.y] : (Array.isArray(el) && el.length >= 2 ? [el[0], el[1]] : null);
+          if (!v || !v.every(Number.isFinite)) return null;
+          out.push(v);
+        }
+        return { type: 'vec2_array', value: out };
+      }
+      if (
+        declared === 'vec3_array' ||
+        ((first.isVector3 || first.isColor || (Array.isArray(first) && first.length === 3)) && declared !== 'vec4_array')
+      ) {
+        const out = [];
+        for (let i = 0; i < limit; i++) {
+          const el = val[i];
+          let v = null;
+          if (el?.isVector3) v = [el.x, el.y, el.z];
+          else if (el?.isColor) v = [el.r, el.g, el.b];
+          else if (Array.isArray(el) && el.length >= 3) v = [el[0], el[1], el[2]];
+          if (!v || !v.every(Number.isFinite)) return null;
+          out.push(v);
+        }
+        return { type: 'vec3_array', value: out };
+      }
       const out = [];
       for (let i = 0; i < limit; i++) {
         const el = val[i];
@@ -957,6 +1012,52 @@ function convertUniformValue(name, entry, glslKinds, warn) {
       }
       return { type: 'vec4_array', value: out };
     }
+    if (declared === 'mat3' && len >= 9) {
+      const cols = packMat3Cols(val);
+      return cols ? { type: 'mat3', value: cols } : null;
+    }
+    if (declared === 'mat4' && len >= 16) {
+      const cols = packMat4Cols(val);
+      return cols ? { type: 'mat4', value: cols } : null;
+    }
+    if (declared === 'mat4_array' && len % 16 === 0) {
+      const count = Math.min(len / 16, 64);
+      const out = [];
+      for (let i = 0; i < count; i++) {
+        const o = i * 16;
+        const cols = packMat4Cols([
+          val[o], val[o + 1], val[o + 2], val[o + 3],
+          val[o + 4], val[o + 5], val[o + 6], val[o + 7],
+          val[o + 8], val[o + 9], val[o + 10], val[o + 11],
+          val[o + 12], val[o + 13], val[o + 14], val[o + 15],
+        ]);
+        if (!cols) return null;
+        out.push(cols);
+      }
+      return { type: 'mat4_array', value: out };
+    }
+    if (declared === 'vec2_array' && len % 2 === 0) {
+      const count = Math.min(len / 2, 64);
+      const out = [];
+      for (let i = 0; i < count; i++) {
+        const o = i * 2;
+        const v = [val[o], val[o + 1]];
+        if (!v.every(Number.isFinite)) return null;
+        out.push(v);
+      }
+      return { type: 'vec2_array', value: out };
+    }
+    if (declared === 'vec3_array' && len % 3 === 0) {
+      const count = Math.min(len / 3, 64);
+      const out = [];
+      for (let i = 0; i < count; i++) {
+        const o = i * 3;
+        const v = [val[o], val[o + 1], val[o + 2]];
+        if (!v.every(Number.isFinite)) return null;
+        out.push(v);
+      }
+      return { type: 'vec3_array', value: out };
+    }
     if (declared === 'vec4_array' && len % 4 === 0) {
       const vecCount = Math.min(len / 4, 64);
       const out = [];
@@ -968,16 +1069,14 @@ function convertUniformValue(name, entry, glslKinds, warn) {
       }
       return { type: 'vec4_array', value: out };
     }
-    if (Array.isArray(val)) {
-      if (len === 2 && declared === 'vec2' && Number.isFinite(val[0]) && Number.isFinite(val[1])) {
-        return { type: 'vec2', value: [val[0], val[1]] };
-      }
-      if (len === 3 && declared === 'vec3' && val.every(Number.isFinite)) {
-        return { type: 'vec3', value: [val[0], val[1], val[2]] };
-      }
-      if (len === 4 && declared === 'vec4' && val.every(Number.isFinite)) {
-        return { type: 'vec4', value: [val[0], val[1], val[2], val[3]] };
-      }
+    if (len === 2 && declared === 'vec2' && Number.isFinite(val[0]) && Number.isFinite(val[1])) {
+      return { type: 'vec2', value: [val[0], val[1]] };
+    }
+    if (len === 3 && declared === 'vec3' && Number.isFinite(val[0]) && Number.isFinite(val[1]) && Number.isFinite(val[2])) {
+      return { type: 'vec3', value: [val[0], val[1], val[2]] };
+    }
+    if (len === 4 && declared === 'vec4' && Number.isFinite(val[0]) && Number.isFinite(val[1]) && Number.isFinite(val[2]) && Number.isFinite(val[3])) {
+      return { type: 'vec4', value: [val[0], val[1], val[2], val[3]] };
     }
     const limit = Math.min(len, 256);
     if (len > 256) warn(`Shader uniform "${name}" exceeded 256 float entries and was truncated.`);
@@ -1149,10 +1248,10 @@ float perspectiveDepthToViewZ(const in float depth, const in float near, const i
 }
 `,
   morphtarget_pars_vertex: '/* komyo: morph targets via #pragma komyo_morph */',
-  skinning_pars_vertex: 'const mat4 bindMatrix = mat4(1.0);\nconst mat4 bindMatrixInverse = mat4(1.0);\nvec4 skinWeight;\nuvec4 skinIndex;\nmat4 getBoneMatrix(const in float i) { return komyo_skin_matrix(); }\nmat4 getBoneMatrix(const in int i) { return komyo_skin_matrix(); }',
-  beginnormal_vertex: 'vec3 objectNormal = vec3(normal);',
+  skinning_pars_vertex: '#ifndef KOMYO_SKIN_HELPERS\n#define KOMYO_SKIN_HELPERS\nconst mat4 bindMatrix = mat4(1.0);\nconst mat4 bindMatrixInverse = mat4(1.0);\nvec4 skinWeight;\nvec4 skinIndex;\nmat4 getBoneMatrix(const in float i) { return komyo_bone_mat(uint(max(i, 0.0))); }\nmat4 getBoneMatrix(const in int i) { return komyo_bone_mat(uint(max(i, 0))); }\nmat4 getBoneMatrix(const in uint i) { return komyo_bone_mat(i); }\n#endif',
+  beginnormal_vertex: 'vec3 objectNormal = vec3(normal);\n#ifdef USE_INSTANCING\n  objectNormal = mat3(instanceMatrix) * objectNormal;\n#endif',
   morphnormal_vertex: '/* komyo: morph normals applied with position */',
-  skinbase_vertex: 'mat4 komyoSkinMat = komyo_skin_matrix();\nmat4 boneMatX = komyoSkinMat;\nmat4 boneMatY = komyoSkinMat;\nmat4 boneMatZ = komyoSkinMat;\nmat4 boneMatW = komyoSkinMat;\nskinWeight = vec4(1.0, 0.0, 0.0, 0.0);\nskinIndex = uvec4(0u);',
+  skinbase_vertex: 'skinIndex = vec4(komyo_skin_index());\nskinWeight = komyo_skin_weight();\nmat4 boneMatX = getBoneMatrix(skinIndex.x);\nmat4 boneMatY = getBoneMatrix(skinIndex.y);\nmat4 boneMatZ = getBoneMatrix(skinIndex.z);\nmat4 boneMatW = getBoneMatrix(skinIndex.w);\nmat4 komyoSkinMat = komyo_skin_matrix();',
   skinnormal_vertex: 'objectNormal = mat3(komyoSkinMat) * objectNormal;\nvec3 transformedNormal = normalize(normalMatrix * objectNormal);',
   begin_vertex: 'vec3 transformed = vec3(position);',
   morphtarget_vertex: '{ vec3 _kmN = normal; komyo_apply_morph(transformed, _kmN); }',
@@ -1162,14 +1261,14 @@ float perspectiveDepthToViewZ(const in float depth, const in float near, const i
   project_vertex: 'vec4 mvPosition = vec4(transformed, 1.0);\n#ifdef USE_INSTANCING\n  mvPosition = instanceMatrix * mvPosition;\n#endif\nmvPosition = modelViewMatrix * mvPosition;\ngl_Position = projectionMatrix * mvPosition;',
   worldpos_vertex: 'vec4 worldPosition = vec4(transformed, 1.0);\n#ifdef USE_INSTANCING\n  worldPosition = instanceMatrix * worldPosition;\n#endif\nworldPosition = modelMatrix * worldPosition;',
   fog_pars_vertex: 'out float vFogDepth;',
-  fog_vertex: 'vFogDepth = length(cameraPosition - (modelMatrix * vec4(transformed, 1.0)).xyz);',
+  fog_vertex: 'vFogDepth = length(mvPosition.xyz);',
   fog_pars_fragment: 'in float vFogDepth;\nuniform vec3 fogColor;\nuniform float fogNear;\nuniform float fogFar;\nuniform float fogDensity;',
   fog_fragment: '#ifdef USE_FOG\n  float fogFactor = smoothstep(fogNear, max(fogFar, fogNear + 1e-4), vFogDepth);\n  gl_FragColor.rgb = mix(gl_FragColor.rgb, fogColor, fogFactor);\n#endif',
   shadowmap_pars_vertex: '/* komyo: shadowmap via CSM */',
   shadowmap_vertex: '/* komyo: shadowmap worldpos */',
   shadowmap_pars_fragment: '/* komyo: #pragma komyo_shadow */',
   shadowmask_pars_fragment: 'float getShadowMask() { return komyo_shadow_factor(vKomyoWorldPos); }',
-  envmap_common_pars_fragment: '/* komyo: #pragma komyo_ibl */\n#ifndef KOMYO_ENVMAP_INTENSITY\n#define KOMYO_ENVMAP_INTENSITY\nconst float envMapIntensity = 1.0;\n#endif',
+  envmap_common_pars_fragment: '/* komyo: #pragma komyo_ibl */\n#ifndef KOMYO_ENVMAP_INTENSITY\n#define KOMYO_ENVMAP_INTENSITY\nconst float envMapIntensity = 1.0;\n#endif\n#ifdef USE_ENVMAP\nuniform sampler2D envMap;\n#endif',
   cube_uv_reflection_fragment: 'vec4 textureCubeUV(sampler2D envMap, vec3 sampleDir, float mipInt) { return vec4(komyo_sample_ibl(sampleDir, clamp(mipInt, 0.0, 1.0)), 1.0); }',
   map_fragment: '#ifdef USE_MAP\n  vec4 sampledDiffuseColor = texture(map, vMapUv);\n  diffuseColor *= sampledDiffuseColor;\n#endif',
   color_fragment: '#ifdef USE_COLOR\n  diffuseColor *= vColor;\n#endif',
@@ -1180,8 +1279,8 @@ float perspectiveDepthToViewZ(const in float depth, const in float near, const i
   lights_fragment_end: '/* komyo: lights end */',
   clipping_planes_fragment: 'for (int _ci = 0; _ci < 4; _ci++) { if (_ci < int(u_clip_shadow.x + 0.5) && dot(vec4(vKomyoWorldPos, 1.0), u_clip_planes[_ci]) < 0.0) discard; }',
   opaque_fragment: 'gl_FragColor = vec4(outgoingLight, diffuseColor.a);',
-  tonemapping_fragment: '/* komyo: tonemapping handled in Finish / pass */',
-  colorspace_fragment: '/* komyo: colorspace handled in Finish / pass */',
+  tonemapping_fragment: '#ifdef KOMYO_APPLY_TONEMAP\n  gl_FragColor.rgb = clamp((gl_FragColor.rgb * (2.51 * gl_FragColor.rgb + 0.03)) / (gl_FragColor.rgb * (2.43 * gl_FragColor.rgb + 0.59) + 0.14), 0.0, 1.0);\n#endif',
+  colorspace_fragment: '#ifdef KOMYO_APPLY_SRGB_OUTPUT\n  gl_FragColor = sRGBTransferOETF(gl_FragColor);\n#endif',
   premultiplied_alpha_fragment: '#ifdef PREMULTIPLIED_ALPHA\n  gl_FragColor.rgb *= gl_FragColor.a;\n#endif',
   dithering_fragment: '/* komyo: dithering */',
 };
@@ -1261,12 +1360,13 @@ export function translateThreeShaderToKomyo(vsSrc, fsSrc, opts = {}) {
   const customAttrDecls = [];
   const customAttrInits = [];
   const instanceColorSlot = opts.instanceColorSlot ?? null;
+  const isInstanced = Boolean(opts.isInstanced);
 
-  // Rewrite `attribute [prec] <type> <name>;` in VS
+  // Rewrite `attribute [prec] <type> <name>;` in VS (both line-start and inline single-line)
   vs = vs.replace(
-    /^[ \t]*attribute\s+(?:(?:highp|mediump|lowp)\s+)?([A-Za-z0-9_]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/gm,
-    (_, glslType, name) => {
-      if (THREE_BUILTIN_ATTRS.has(name)) return '';
+    /(^|[;\n{])([ \t]*)attribute\s+(?:(?:highp|mediump|lowp)\s+)?([A-Za-z0-9_]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g,
+    (_, lead, _ws, glslType, name) => {
+      if (THREE_BUILTIN_ATTRS.has(name)) return lead === ';' ? ';' : lead;
       let slot = customAttrs.indexOf(name);
       if (slot < 0 && customAttrs.length < 4) {
         slot = customAttrs.length;
@@ -1275,25 +1375,25 @@ export function translateThreeShaderToKomyo(vsSrc, fsSrc, opts = {}) {
       if (slot >= 0 && slot < 4) {
         customAttrDecls.push(`${glslType} ${name};`);
         customAttrInits.push(`${name} = a_custom${slot}${swizzleForType(glslType)};`);
-        return '';
+        return lead === ';' ? ';' : lead;
       }
       customAttrDecls.push(`${glslType} ${name};`);
-      return '';
+      return lead === ';' ? ';' : lead;
     },
   );
 
-  // Strip duplicate built-in Three.js uniform declarations from RawShaderMaterials
+  // Strip duplicate built-in Three.js uniform declarations from RawShaderMaterials (multiline or inline)
   const stripBuiltinUniforms = code => code.replace(
-    /^[ \t]*uniform\s+(?:(?:highp|mediump|lowp)\s+)?(?:mat4|mat3|vec3|bool)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/gm,
-    (m, name) => (THREE_BUILTIN_UNIFORMS.has(name) ? '' : m),
+    /(^|[;\n{])([ \t]*)uniform\s+(?:(?:highp|mediump|lowp)\s+)?(?:mat4|mat3|vec3|bool)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g,
+    (m, lead, _ws, name) => (THREE_BUILTIN_UNIFORMS.has(name) ? (lead === ';' ? ';' : lead) : m),
   );
   vs = stripBuiltinUniforms(vs);
   fs = stripBuiltinUniforms(fs);
 
-  // Rewrite GLSL1 `varying` -> `out` (VS) / `in` (FS), preserving flat/smooth/noperspective qualifiers
+  // Rewrite GLSL1 `varying` -> `out` (VS) / `in` (FS), preserving qualifiers on both multiline and single-line shaders
   const rewriteVarying = (code, kw) => code
-    .replace(/(^|\n)([ \t]*)(?:(flat|smooth|noperspective)\s+)?varying\s+(?:(flat|smooth|noperspective)\s+)?/g,
-      (_, nl, ind, q1, q2) => `${nl}${ind}${q1 || q2 ? `${q1 || q2} ` : ''}${kw} `);
+    .replace(/(^|[;\n{])([ \t]*)(?:(flat|smooth|noperspective)\s+)?varying\s+(?:(flat|smooth|noperspective)\s+)?/g,
+      (_, lead, ind, q1, q2) => `${lead}${ind}${q1 || q2 ? `${q1 || q2} ` : ''}${kw} `);
   vs = rewriteVarying(vs, 'out');
   fs = rewriteVarying(fs, 'in');
 
@@ -1330,8 +1430,12 @@ export function translateThreeShaderToKomyo(vsSrc, fsSrc, opts = {}) {
   }
 
   // Strip redundant user precision lines (we emit highp float/int once right after #version 300 es)
-  vs = vs.replace(/^[ \t]*precision\s+(?:highp|mediump|lowp)\s+(?:float|int)\s*;/gm, '');
-  fs = fs.replace(/^[ \t]*precision\s+(?:highp|mediump|lowp)\s+(?:float|int)\s*;/gm, '');
+  vs = vs.replace(/(^|[;\n{])[ \t]*precision\s+(?:highp|mediump|lowp)\s+(?:float|int)\s*;/g, '$1');
+  fs = fs.replace(/(^|[;\n{])[ \t]*precision\s+(?:highp|mediump|lowp)\s+(?:float|int)\s*;/g, '$1');
+
+  // Auto-enable skinning helpers whenever the vertex shader directly reads skinIndex/skinWeight/getBoneMatrix
+  const usesSkinBuiltins = /\b(skinIndex|skinWeight|getBoneMatrix)\b/.test(vs);
+  if (usesSkinBuiltins) flags.needsSkin = true;
 
   // Build #define block from material.defines + auto flags
   const defineLines = [];
@@ -1341,21 +1445,59 @@ export function translateThreeShaderToKomyo(vsSrc, fsSrc, opts = {}) {
       defineLines.push(v === true ? `#define ${k}` : `#define ${k} ${v}`);
     }
   }
+  if (isInstanced && !defineLines.some(l => l.startsWith('#define USE_INSTANCING'))) {
+    defineLines.push('#define USE_INSTANCING');
+  }
   if (flags.needsSkin && !defineLines.some(l => l.startsWith('#define USE_SKINNING'))) {
     defineLines.push('#define USE_SKINNING');
   }
   if (flags.needsMorph && !defineLines.some(l => l.startsWith('#define USE_MORPHTARGETS'))) {
     defineLines.push('#define USE_MORPHTARGETS');
   }
+  if (opts.applyTonemap && !defineLines.some(l => l.startsWith('#define KOMYO_APPLY_TONEMAP'))) {
+    defineLines.push('#define KOMYO_APPLY_TONEMAP');
+  }
+  if (opts.applyColorspace && !defineLines.some(l => l.startsWith('#define KOMYO_APPLY_SRGB_OUTPUT'))) {
+    defineLines.push('#define KOMYO_APPLY_SRGB_OUTPUT');
+  }
   const definesBlock = defineLines.length ? `${defineLines.join('\n')}\n` : '';
 
   const needsWorldPos = flags.needsWorldPosVarying || /\bvKomyoWorldPos\b/.test(fs);
-  const isFullscreenPassVs = !flags.needsSkin && !flags.needsMorph && customAttrs.length === 0 &&
+  const uv1Slot = customAttrs.indexOf('uv1');
+  const uv2Slot = customAttrs.indexOf('uv2');
+  const usesInstMatrix = isInstanced && /\b(instanceMatrix|USE_INSTANCING)\b/.test(vs);
+  const isFullscreenPassVs = !opts.forceFullscreenQuad && !isInstanced && !flags.needsSkin && !flags.needsMorph &&
+    customAttrs.length === 0 &&
     !/\b(projectionMatrix|modelViewMatrix|modelMatrix|viewMatrix|normalMatrix)\b/.test(rawVs) &&
     /gl_Position\s*=\s*vec4\s*\(\s*position\.xy/.test(rawVs);
 
   let finalVs;
-  if (isFullscreenPassVs) {
+  if (opts.forceFullscreenQuad) {
+    const fsQuadHeader = [
+      '#version 300 es',
+      'precision highp float;',
+      'precision highp int;',
+      'precision highp sampler3D;',
+      definesBlock.trimEnd(),
+      '#pragma komyo_frame',
+      '#pragma komyo_lights',
+      'vec3 position; vec3 normal; vec2 uv; vec2 uv1; vec2 uv2; vec4 color;',
+      'mat4 modelMatrix; mat4 viewMatrix; mat4 projectionMatrix; mat4 modelViewMatrix; mat3 normalMatrix;',
+      'vec3 cameraPosition; mat4 instanceMatrix; vec3 instanceColor; bool isOrthographic;',
+      needsWorldPos ? 'out vec3 vKomyoWorldPos;' : '',
+    ].filter(Boolean).join('\n');
+    const fsQuadInit = [
+      '  vec2 _kp = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);',
+      '  position = vec3(_kp, 0.0); normal = vec3(0.0, 0.0, 1.0);',
+      '  uv = _kp * 0.5 + 0.5; uv1 = uv; uv2 = uv; color = vec4(1.0);',
+      '  modelMatrix = mat4(1.0); viewMatrix = mat4(1.0); projectionMatrix = mat4(1.0);',
+      '  modelViewMatrix = mat4(1.0); normalMatrix = mat3(1.0);',
+      '  cameraPosition = u_eye.xyz; instanceMatrix = mat4(1.0); instanceColor = vec3(1.0);',
+      '  isOrthographic = true;',
+      needsWorldPos ? '  vKomyoWorldPos = position;' : '',
+    ].filter(Boolean).join('\n');
+    finalVs = `${fsQuadHeader}\n${injectIntoGlslMain(vs, fsQuadInit)}\n`;
+  } else if (isFullscreenPassVs) {
     const outUvMatch = vs.match(/\bout\s+(?:(?:highp|mediump|lowp)\s+)?vec2\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/);
     const uvOutName = outUvMatch ? outUvMatch[1] : 'vUv';
     const extraOut = uvOutName !== 'v_uv' ? `out vec2 ${uvOutName};` : '';
@@ -1375,6 +1517,7 @@ export function translateThreeShaderToKomyo(vsSrc, fsSrc, opts = {}) {
       '}',
     ].filter(Boolean).join('\n') + '\n';
   } else {
+    const needsSkinFallbackHeader = flags.needsSkin && !vs.includes('KOMYO_SKIN_HELPERS');
     const vsHeader = [
       '#version 300 es',
       'precision highp float;',
@@ -1386,21 +1529,35 @@ export function translateThreeShaderToKomyo(vsSrc, fsSrc, opts = {}) {
       flags.needsSkin ? '#pragma komyo_skin' : '',
       flags.needsMorph ? '#pragma komyo_morph' : '',
       (customAttrs.length > 0 || instanceColorSlot !== null) ? '#pragma komyo_custom_attrs' : '',
+      usesInstMatrix ? 'uniform mat4 u_komyo_mesh_world;\nuniform mat4 u_komyo_mesh_world_inv;' : '',
+      needsSkinFallbackHeader ? THREE_SHADER_CHUNKS.skinning_pars_vertex : '',
       'vec3 position; vec3 normal; vec2 uv; vec2 uv1; vec2 uv2; vec4 color;',
       'mat4 modelMatrix; mat4 viewMatrix; mat4 projectionMatrix; mat4 modelViewMatrix; mat3 normalMatrix;',
-      'vec3 cameraPosition; mat4 instanceMatrix; vec3 instanceColor;',
-      'const bool isOrthographic = false;',
+      'vec3 cameraPosition; mat4 instanceMatrix; vec3 instanceColor; bool isOrthographic;',
       needsWorldPos ? 'out vec3 vKomyoWorldPos;' : '',
       customAttrDecls.join('\n'),
     ].filter(Boolean).join('\n');
 
+    const uv1Expr = uv1Slot >= 0 ? `a_custom${uv1Slot}.xy` : 'a_uv';
+    const uv2Expr = uv2Slot >= 0 ? `a_custom${uv2Slot}.xy` : uv1Expr;
+    const matSetup = usesInstMatrix
+      ? [
+        '  if (u_komyo_mesh_world[3].w > 0.5) { modelMatrix = u_komyo_mesh_world; instanceMatrix = u_komyo_mesh_world_inv * komyo_model_matrix(); } else { modelMatrix = mat4(1.0); instanceMatrix = komyo_model_matrix(); }',
+        '  viewMatrix = u_view; projectionMatrix = u_proj; modelViewMatrix = viewMatrix * modelMatrix;',
+        '  normalMatrix = mat3(viewMatrix) * mat3(modelMatrix);',
+      ].join('\n')
+      : [
+        '  modelMatrix = komyo_model_matrix(); instanceMatrix = mat4(1.0);',
+        '  viewMatrix = u_view; projectionMatrix = u_proj; modelViewMatrix = viewMatrix * modelMatrix;',
+        '  normalMatrix = mat3(viewMatrix) * komyo_normal_matrix();',
+      ].join('\n');
     const vsInit = [
-      '  position = a_pos; normal = a_normal; uv = a_uv; uv1 = a_uv; uv2 = a_uv; color = a_color;',
-      '  modelMatrix = komyo_model_matrix(); viewMatrix = mat4(1.0); projectionMatrix = u_vp;',
-      '  modelViewMatrix = modelMatrix; normalMatrix = komyo_normal_matrix();',
-      '  cameraPosition = u_eye.xyz; instanceMatrix = mat4(1.0);',
+      `  position = a_pos; normal = a_normal; uv = a_uv; uv1 = ${uv1Expr}; uv2 = ${uv2Expr}; color = a_color;`,
+      matSetup,
+      '  cameraPosition = u_eye.xyz; isOrthographic = (u_proj[3][3] > 0.5);',
+      flags.needsSkin ? '  skinIndex = vec4(komyo_skin_index()); skinWeight = komyo_skin_weight();' : '',
       instanceColorSlot !== null ? `  instanceColor = a_custom${instanceColorSlot}.rgb;` : '  instanceColor = vec3(1.0);',
-      needsWorldPos ? '  vKomyoWorldPos = (modelMatrix * vec4(a_pos, 1.0)).xyz;' : '',
+      needsWorldPos ? '  vKomyoWorldPos = (komyo_model_matrix() * vec4(a_pos, 1.0)).xyz;' : '',
       ...customAttrInits.map(s => `  ${s}`),
     ].filter(Boolean).join('\n');
     finalVs = `${vsHeader}\n${injectIntoGlslMain(vs, vsInit)}\n`;
@@ -1429,12 +1586,12 @@ vec4 sRGBTransferOETF(in vec4 v) {
     flags.needsShadow ? '#pragma komyo_shadow' : '',
     flags.needsIbl ? '#pragma komyo_ibl' : '',
     srgbTransferGlsl.trim(),
-    'mat4 viewMatrix; vec3 cameraPosition; const bool isOrthographic = false;',
+    'mat4 viewMatrix; vec3 cameraPosition; bool isOrthographic;',
     needsWorldPos ? 'in vec3 vKomyoWorldPos;' : '',
     fsOutDecls.trimEnd(),
   ].filter(Boolean).join('\n');
 
-  const fsInit = '  viewMatrix = mat4(1.0); cameraPosition = u_eye.xyz;';
+  const fsInit = '  viewMatrix = u_view; cameraPosition = u_eye.xyz; isOrthographic = (u_proj[3][3] > 0.5);';
 
   return {
     glsl_vs: finalVs,
@@ -1442,6 +1599,7 @@ vec4 sRGBTransferOETF(in vec4 v) {
     customAttrs,
     supportsSkinning: flags.needsSkin,
     supportsMorph: flags.needsMorph,
+    usesInstMatrix,
     translated: true,
   };
 }
@@ -1491,7 +1649,7 @@ void main() {
   #include <fog_vertex>
   #include <shadowmap_vertex>
   vNormal = normalize(normalMatrix * objectNormal);
-  vViewPosition = cameraPosition - (modelMatrix * vec4(transformed, 1.0)).xyz;
+  vViewPosition = -mvPosition.xyz;
 }
 `;
 
@@ -1546,7 +1704,10 @@ void main() {
   #include <normal_fragment_maps>
   #include <emissivemap_fragment>
   vec3 V = normalize(vViewPosition + vec3(1e-5));
-  vec3 L = normalize(dot(u_sun.xyz, u_sun.xyz) > 1e-6 ? u_sun.xyz : u_sun_dir.xyz);
+  vec3 L_world = normalize(dot(u_sun.xyz, u_sun.xyz) > 1e-6 ? u_sun.xyz : u_sun_dir.xyz);
+  vec3 L = normalize((viewMatrix * vec4(L_world, 0.0)).xyz + vec3(1e-6));
+  vec3 normalWorld = normalize(transpose(mat3(viewMatrix)) * normal + vec3(1e-6));
+  vec3 viewWorld = normalize(transpose(mat3(viewMatrix)) * V + vec3(1e-6));
   DirectionalLight directionalLights[1];
   directionalLights[0] = DirectionalLight(L, vec3(max(u_sun.w, 1.0)));
   float shadowVis = getShadowMask();
@@ -1554,7 +1715,7 @@ void main() {
   ${isMtoon ? `// -- MToon: lighting
   float nl = dot(normal, L) * 0.5 + 0.5;
   reflectedLight.directDiffuse = diffuseColor.rgb * mix(0.45, 1.0, smoothstep(0.35, 0.65, nl) * shadowVis);
-  reflectedLight.indirectDiffuse = diffuseColor.rgb * komyo_sample_sh9(normal) * 0.35;
+  reflectedLight.indirectDiffuse = diffuseColor.rgb * komyo_sample_sh9(normalWorld) * 0.35;
   vec3 col = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;
   // -- MToon: rim lighting
   float rimMix = 0.0;
@@ -1562,8 +1723,8 @@ void main() {
   col += rimMix * rim;
   vec3 outgoingLight = col + totalEmissiveRadiance;` : `float nl = max(dot(normal, L), 0.0);
   reflectedLight.directDiffuse = diffuseColor.rgb * (1.0 - metalnessFactor) * nl * shadowVis * max(u_sun.w, 1.0);
-  reflectedLight.indirectDiffuse = diffuseColor.rgb * (1.0 - metalnessFactor) * komyo_sample_sh9(normal);
-  vec3 R = reflect(-V, normal);
+  reflectedLight.indirectDiffuse = diffuseColor.rgb * (1.0 - metalnessFactor) * komyo_sample_sh9(normalWorld);
+  vec3 R = reflect(-viewWorld, normalWorld);
   reflectedLight.indirectSpecular = komyo_sample_ibl(R, roughnessFactor) * mix(vec3(0.04), diffuseColor.rgb, metalnessFactor);
   vec3 outgoingLight = reflectedLight.directDiffuse + reflectedLight.directSpecular + reflectedLight.indirectDiffuse + reflectedLight.indirectSpecular + totalEmissiveRadiance;`}
   #include <lights_fragment_end>
@@ -1682,6 +1843,7 @@ function captureOnBeforeCompile(source, meshCtx) {
   const translated = translateThreeShaderToKomyo(shaderFull.vertexShader, shaderFull.fragmentShader, {
     defines,
     customAttrs: meshCtx?.customAttrs || [],
+    isInstanced: Boolean(meshCtx?.isInstanced),
     supportsSkinning: Boolean(meshCtx?.supportsSkinning),
     supportsMorph: Boolean(meshCtx?.supportsMorph),
     needsShadow: true,
@@ -2216,10 +2378,37 @@ export function importThree(viewer, scene, options) {
   }
   const rawShaderBySource = new Map();
   const rawShaderEntries = [];
+  function invertMat4(m) {
+    const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3];
+    const a10 = m[4], a11 = m[5], a12 = m[6], a13 = m[7];
+    const a20 = m[8], a21 = m[9], a22 = m[10], a23 = m[11];
+    const a30 = m[12], a31 = m[13], a32 = m[14], a33 = m[15];
+    const b00 = a00 * a11 - a01 * a10, b01 = a00 * a12 - a02 * a10, b02 = a00 * a13 - a03 * a10;
+    const b03 = a01 * a12 - a02 * a11, b04 = a01 * a13 - a03 * a11, b05 = a02 * a13 - a03 * a12;
+    const b06 = a20 * a31 - a21 * a30, b07 = a20 * a32 - a22 * a30, b08 = a20 * a33 - a23 * a30;
+    const b09 = a21 * a32 - a22 * a31, b10 = a21 * a33 - a23 * a31, b11 = a22 * a33 - a23 * a32;
+    const det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+    if (!Number.isFinite(det) || Math.abs(det) < 1e-12) {
+      return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    }
+    const id = 1 / det;
+    return [
+      (a11 * b11 - a12 * b10 + a13 * b09) * id, (a02 * b10 - a01 * b11 - a03 * b09) * id,
+      (a31 * b05 - a32 * b04 + a33 * b03) * id, (a22 * b04 - a21 * b05 - a23 * b03) * id,
+      (a12 * b08 - a10 * b11 - a13 * b07) * id, (a00 * b11 - a02 * b08 + a03 * b07) * id,
+      (a32 * b02 - a30 * b05 - a33 * b01) * id, (a20 * b05 - a22 * b02 + a23 * b01) * id,
+      (a10 * b10 - a11 * b08 + a13 * b06) * id, (a01 * b08 - a00 * b10 - a03 * b06) * id,
+      (a30 * b04 - a31 * b02 + a33 * b00) * id, (a21 * b02 - a20 * b04 - a23 * b00) * id,
+      (a11 * b07 - a10 * b09 - a12 * b06) * id, (a00 * b09 - a01 * b07 + a02 * b06) * id,
+      (a31 * b01 - a30 * b03 - a32 * b00) * id, (a20 * b03 - a21 * b01 + a22 * b00) * id,
+    ];
+  }
   const rawShaders = canRawShader ? {
     register(source, meshCtx) {
       const instColorSlot = meshCtx?.instanceColorSlot ?? null;
-      const cacheKey = instColorSlot !== null ? `${instColorSlot}` : '';
+      const isInst = Boolean(meshCtx?.isInstanced);
+      const instMesh = isInst ? (meshCtx?.instancedMesh || null) : null;
+      const cacheKey = `${instColorSlot !== null ? instColorSlot : ''}|${isInst ? (instMesh?.id ?? 'inst') : ''}`;
       let byVariant = rawShaderBySource.get(source);
       let entry = byVariant?.get(cacheKey) || null;
       if (entry) {
@@ -2254,6 +2443,7 @@ export function importThree(viewer, scene, options) {
           defines: source.defines,
           customAttrs: meshCtx?.customAttrs || [],
           instanceColorSlot: instColorSlot,
+          isInstanced: isInst,
           supportsSkinning: Boolean(meshCtx?.supportsSkinning),
           supportsMorph: Boolean(meshCtx?.supportsMorph),
         });
@@ -2283,6 +2473,13 @@ export function importThree(viewer, scene, options) {
         isHookSynth ? hooksObj.fragment_pars : glslFs,
       );
       const uniforms = extractShaderUniforms(uniformsSrc, glslKinds, warn);
+      const usesInstMatrix = Boolean(translatedMeta?.usesInstMatrix && instMesh);
+      if (usesInstMatrix) {
+        instMesh.updateWorldMatrix(true, false);
+        const w = instMesh.matrixWorld.elements;
+        uniforms.u_komyo_mesh_world = { type: 'mat4', value: packMat4Cols(w) };
+        uniforms.u_komyo_mesh_world_inv = { type: 'mat4', value: packMat4Cols(invertMat4(w)) };
+      }
       const textures = extractShaderTextures(uniformsSrc, images, registerTexture3D, warn);
       const customAttrs = translatedMeta?.customAttrs?.length
         ? translatedMeta.customAttrs.slice(0, 4)
@@ -2310,6 +2507,7 @@ export function importThree(viewer, scene, options) {
         uniformsSrc,
         glslKinds,
         desc,
+        instancedMesh: usesInstMatrix ? instMesh : null,
         lastUniformsJson: JSON.stringify(uniforms),
       };
       if (!byVariant) {
@@ -2340,6 +2538,9 @@ export function importThree(viewer, scene, options) {
     if (Number.isFinite(mesh?.renderOrder) && Math.trunc(mesh.renderOrder) !== 0) {
       inst.render_order = clampI32(mesh.renderOrder);
     }
+    if (mesh?.frustumCulled === false) {
+      inst.frustum_culled = false;
+    }
     description.instances.push(inst);
   }
   const simpleMeshes = [], simpleOffsets = [];
@@ -2369,16 +2570,18 @@ export function importThree(viewer, scene, options) {
     }
     return true;
   }
-  function pushInstanceState(idx, visible, layerMask, renderOrder) {
+  function pushInstanceState(idx, visible, layerMask, renderOrder, frustumCulled = true) {
     if (!canInstanceState) return;
     const mask = layerMask ?? 0xffffffff;
     const order = renderOrder ?? null;
     if (viewer.setInstanceState.length === 2) {
-      viewer.setInstanceState(idx, JSON.stringify({
+      const state = {
         visible: Boolean(visible),
         layer_mask: mask,
         render_order: order,
-      }));
+      };
+      if (frustumCulled === false) state.frustum_culled = false;
+      viewer.setInstanceState(idx, JSON.stringify(state));
     } else {
       viewer.setInstanceState(idx, Boolean(visible), mask, order);
     }
@@ -2798,8 +3001,9 @@ export function importThree(viewer, scene, options) {
     for (const group of groups) {
       const m = overrideMat || (grouped ? mesh.material[group.materialIndex] : mesh.material);
       if (!m || m.visible === false) continue;
-      const start = Math.max(0, range.start, group.start);
-      const end = Math.min(total, range.start + range.count, group.start + group.count);
+      const useFullDrawRange = Boolean(canDrawRange && includeHidden && !grouped && total >= 3);
+      const start = useFullDrawRange ? 0 : Math.max(0, range.start, group.start);
+      const end = useFullDrawRange ? total : Math.min(total, range.start + range.count, group.start + group.count);
       const length = end - start - (end - start) % 3;
       if (length <= 0) continue;
       if (!Number.isSafeInteger(start) || !Number.isSafeInteger(length)) throw Error('Invalid draw range.');
@@ -2808,18 +3012,17 @@ export function importThree(viewer, scene, options) {
       if (useGpuSkin) {
         const part = primitive(mesh, start, length, colors, false, warn, m);
         const skinBufs = extractSkinBuffers(attr, part.source, mesh.skeleton.bones.length);
+        const customAttrPayloads = [];
+        if (canCustomAttr || canRawShader) {
+          extractCustomAttrs(g, part.source, -1, customAttrPayloads, warn);
+        }
         const meshCtx = {
-          customAttrs: [],
+          customAttrs: customAttrPayloads.map(a => a.name.split('@')[0]),
           supportsSkinning: true,
           supportsMorph: Boolean(useGpuMorph),
           customDepthMaterial: mesh.customDepthMaterial || null,
         };
         const matId = material(m, null, 0, meshCtx);
-        const customAttrPayloads = [];
-        if (canCustomAttr || canRawShader) {
-          extractCustomAttrs(g, part.source, -1, customAttrPayloads, warn);
-          meshCtx.customAttrs = customAttrPayloads.map(a => a.name);
-        }
         const pendingMorph = useGpuMorph ? packMorphData(mesh, part.source, attr, morphPosAttrs, -1) : null;
         gpuSkinEntries.push({
           mesh,
@@ -2830,6 +3033,7 @@ export function importThree(viewer, scene, options) {
           matId,
           layerMask: meshLayerMask,
           renderOrder: meshRenderOrder,
+          frustumCulled: mesh.frustumCulled !== false,
           initiallyVisible,
           customAttrPayloads,
           pendingMorph,
@@ -2866,8 +3070,8 @@ export function importThree(viewer, scene, options) {
             geomId: gId,
             geom: g,
             totalIndices: length,
-            lastDrawStart: range.start || 0,
-            lastDrawCount: Number.isFinite(range.count) ? range.count : length,
+            lastDrawStart: useFullDrawRange ? -1 : (range.start || 0),
+            lastDrawCount: useFullDrawRange ? -1 : (Number.isFinite(range.count) ? range.count : length),
             source: part.source,
             colors,
             posAttr: attr.position,
@@ -2916,6 +3120,8 @@ export function importThree(viewer, scene, options) {
       }
       const meshCtx = {
         customAttrs: existingCustomAttrs,
+        isInstanced: Boolean(mesh.isInstancedMesh),
+        instancedMesh: mesh.isInstancedMesh ? mesh : null,
         supportsSkinning: Boolean(mesh.isSkinnedMesh || (attr.skinIndex && attr.skinWeight)),
         supportsMorph: Boolean(morphPosAttrs && morphPosAttrs.length > 0),
         customDepthMaterial: mesh.customDepthMaterial || null,
@@ -2937,6 +3143,7 @@ export function importThree(viewer, scene, options) {
           lastVisible: initiallyVisible,
           layerMask: meshLayerMask,
           renderOrder: meshRenderOrder,
+          frustumCulled: mesh.frustumCulled !== false,
         });
       }
       if (canMutateScene && !mesh.isInstancedMesh && !grouped && !overrideMat) {
@@ -2959,7 +3166,7 @@ export function importThree(viewer, scene, options) {
     }
   }
   const hasOverlays = lineObjects.length > 0 || spriteEntries.length > 0 || pointsEntries.length > 0;
-  const hasHolderOnly = !description.instances.length && (hasOverlays || gpuSkinEntries.length > 0);
+  const hasHolderOnly = !description.instances.length && (includeHidden || hasOverlays || gpuSkinEntries.length > 0);
   if (!description.instances.length) {
     if (!hasHolderOnly) throw Error('No visible triangles in the scene.');
     const holderVerts = new Float32Array([
@@ -3084,6 +3291,30 @@ export function importThree(viewer, scene, options) {
     return changed;
   }
 
+  function sanitizeAffineMat4(arr, o) {
+    const a00 = arr[o], a01 = arr[o + 1], a02 = arr[o + 2];
+    const a10 = arr[o + 4], a11 = arr[o + 5], a12 = arr[o + 6];
+    const a20 = arr[o + 8], a21 = arr[o + 9], a22 = arr[o + 10];
+    const det = a00 * (a11 * a22 - a12 * a21) - a10 * (a01 * a22 - a02 * a21) + a20 * (a01 * a12 - a02 * a11);
+    const tx = arr[o + 12], ty = arr[o + 13], tz = arr[o + 14];
+    const ok = Number.isFinite(det) && Math.abs(det) > 1e-18 &&
+      Number.isFinite(tx) && Number.isFinite(ty) && Number.isFinite(tz) &&
+      arr[o + 3] === 0 && arr[o + 7] === 0 && arr[o + 11] === 0 && arr[o + 15] === 1;
+    if (!ok) {
+      const s = 1e-4;
+      arr[o] = s; arr[o + 1] = 0; arr[o + 2] = 0; arr[o + 3] = 0;
+      arr[o + 4] = 0; arr[o + 5] = s; arr[o + 6] = 0; arr[o + 7] = 0;
+      arr[o + 8] = 0; arr[o + 9] = 0; arr[o + 10] = s; arr[o + 11] = 0;
+      arr[o + 12] = Number.isFinite(tx) ? tx : 0;
+      arr[o + 13] = Number.isFinite(ty) ? ty : 0;
+      arr[o + 14] = Number.isFinite(tz) ? tz : 0;
+      arr[o + 15] = 1;
+    }
+  }
+  function sanitizeAllMatrices(buf) {
+    for (let o = 0; o < buf.length; o += 16) sanitizeAffineMat4(buf, o);
+  }
+
   function writeInstanced() {
     for (let k = 0; k < instancedCount; k++) {
       const mesh = instancedMeshes[k];
@@ -3145,6 +3376,14 @@ export function importThree(viewer, scene, options) {
           matrices[o + 15] = w3 * b12 + w7 * b13 + w11 * b14 + w15 * b15;
         }
       }
+      for (let i = count; i < cap; i++) {
+        const o = base + i * 16;
+        matrices[o] = 1; matrices[o + 1] = 0; matrices[o + 2] = 0; matrices[o + 3] = 0;
+        matrices[o + 4] = 0; matrices[o + 5] = 1; matrices[o + 6] = 0; matrices[o + 7] = 0;
+        matrices[o + 8] = 0; matrices[o + 9] = 0; matrices[o + 10] = 1; matrices[o + 11] = 0;
+        matrices[o + 12] = 0; matrices[o + 13] = 0; matrices[o + 14] = 0; matrices[o + 15] = 1;
+      }
+      for (let i = 0; i < count; i++) sanitizeAffineMat4(matrices, base + i * 16);
     }
   }
 
@@ -3495,7 +3734,7 @@ export function importThree(viewer, scene, options) {
       const vis = isEffectiveVisible(entry.mesh);
       if (vis !== entry.lastVisible) {
         entry.lastVisible = vis;
-        pushInstanceState(entry.instId, vis, entry.layerMask, entry.renderOrder);
+        pushInstanceState(entry.instId, vis, entry.layerMask, entry.renderOrder, entry.frustumCulled);
       }
     }
   }
@@ -3577,12 +3816,12 @@ export function importThree(viewer, scene, options) {
       e.lastVisible = vis;
       if (canInstanceRangeVisible && e.count > 1) {
         viewer.setInstanceRangeVisible(e.instStart, vis ? e.activeCount : 0, e.count);
-      } else if (canInstanceVisible && e.count === 1 && e.layerMask === null && e.renderOrder === null) {
+      } else if (canInstanceVisible && e.count === 1 && e.layerMask === null && e.renderOrder === null && e.frustumCulled !== false) {
         viewer.setInstanceVisible(e.instStart, vis);
       } else {
         const limit = vis ? e.activeCount : e.count;
         for (let i = 0; i < limit; i++) {
-          pushInstanceState(e.instStart + i, vis, e.layerMask, e.renderOrder);
+          pushInstanceState(e.instStart + i, vis, e.layerMask, e.renderOrder, e.frustumCulled);
         }
       }
     }
@@ -3610,6 +3849,11 @@ export function importThree(viewer, scene, options) {
       const entry = rawShaderEntries[k];
       const uSrc = entry.uniformsSrc || entry.source.uniforms;
       const next = extractShaderUniforms(uSrc, entry.glslKinds, warn);
+      if (entry.instancedMesh) {
+        const w = entry.instancedMesh.matrixWorld.elements;
+        next.u_komyo_mesh_world = { type: 'mat4', value: packMat4Cols(w) };
+        next.u_komyo_mesh_world_inv = { type: 'mat4', value: packMat4Cols(invertMat4(w)) };
+      }
       const json = JSON.stringify(next);
       if (json !== entry.lastUniformsJson) {
         entry.lastUniformsJson = json;
@@ -3628,6 +3872,7 @@ export function importThree(viewer, scene, options) {
       viewer.setActiveLayerMask(mask);
     }
   }
+  sanitizeAllMatrices(matrices);
   viewer.upload(JSON.stringify(description), vertices, indices, images.pack(), matrices);
   if (hasHolderOnly && canInstanceState) {
     pushInstanceState(0, false, 0, null);
@@ -3635,19 +3880,19 @@ export function importThree(viewer, scene, options) {
   if (canInstanceState) {
     for (let i = 0; i < description.instances.length; i++) {
       const inst = description.instances[i];
-      if (inst.layer_mask !== undefined || inst.render_order !== undefined) {
-        pushInstanceState(i, true, inst.layer_mask, inst.render_order);
+      if (inst.layer_mask !== undefined || inst.render_order !== undefined || inst.frustum_culled === false) {
+        pushInstanceState(i, true, inst.layer_mask, inst.render_order, inst.frustum_culled !== false);
       }
     }
     for (let k = 0; k < liveVisEntries.length; k++) {
       const e = liveVisEntries[k];
       if (!e.lastVisible) {
         for (let i = 0; i < e.count; i++) {
-          pushInstanceState(e.instStart + i, false, e.layerMask, e.renderOrder);
+          pushInstanceState(e.instStart + i, false, e.layerMask, e.renderOrder, e.frustumCulled);
         }
       } else if (e.activeCount < e.count) {
         for (let i = e.activeCount; i < e.count; i++) {
-          pushInstanceState(e.instStart + i, false, e.layerMask, e.renderOrder);
+          pushInstanceState(e.instStart + i, false, e.layerMask, e.renderOrder, e.frustumCulled);
         }
       }
     }
@@ -3667,6 +3912,7 @@ export function importThree(viewer, scene, options) {
           visible: e.initiallyVisible,
           layer_mask: e.layerMask,
           render_order: e.renderOrder,
+          frustum_culled: e.frustumCulled !== false,
         },
       };
       const receipt = JSON.parse(viewer.attachSkinnedMesh(
@@ -3744,18 +3990,18 @@ export function importThree(viewer, scene, options) {
     syncGpuMorphs(true);
   }
   if (hasOverlays) syncOverlays();
-  if (canEnv && (extractedLights.length > 0 || hasAmbient || fogConfig !== null || bgConfig !== null || hdrEnvConfig !== null)) {
-    const env = {};
-    if (extractedLights.length > 0) env.lights = extractedLights;
-    if (hasAmbient) {
-      env.ambient_sky = ambientSky;
-      env.ambient_ground = ambientGround;
-      env.ambient_intensity = 1;
-    }
-    if (fogConfig !== null) Object.assign(env, fogConfig);
-    if (bgConfig !== null) Object.assign(env, bgConfig);
-    if (hdrEnvConfig !== null) Object.assign(env, hdrEnvConfig);
-    viewer.setEnvironment(JSON.stringify(env));
+  const baseEnv = {};
+  if (extractedLights.length > 0) baseEnv.lights = extractedLights;
+  if (hasAmbient) {
+    baseEnv.ambient_sky = ambientSky;
+    baseEnv.ambient_ground = ambientGround;
+    baseEnv.ambient_intensity = 1;
+  }
+  if (fogConfig !== null) Object.assign(baseEnv, fogConfig);
+  if (bgConfig !== null) Object.assign(baseEnv, bgConfig);
+  if (hdrEnvConfig !== null) Object.assign(baseEnv, hdrEnvConfig);
+  if (canEnv && Object.keys(baseEnv).length > 0) {
+    viewer.setEnvironment(JSON.stringify(baseEnv));
   }
   syncCameraLayer(null);
   function syncGeneral(cameraOverride) {
@@ -3763,8 +4009,10 @@ export function importThree(viewer, scene, options) {
     if (gpuSkinEntries.length > 0) {
       syncMatrices.set(matrices, 0);
       syncGpuSkins();
+      sanitizeAllMatrices(syncMatrices);
       viewer.setTransforms(syncMatrices);
     } else if (description.instances.length > 0) {
+      sanitizeAllMatrices(matrices);
       viewer.setTransforms(matrices);
     }
     if (poseCount > 0) viewer.setVertices(vertices);
@@ -3830,6 +4078,8 @@ export function importThree(viewer, scene, options) {
   return {
     warnings: [...warnings],
     sync: isFlatDirect ? syncFlat : syncGeneral,
+    baseEnv,
+    hasGpuSkins: gpuSkinEntries.length > 0,
   };
 }
 
@@ -3837,10 +4087,29 @@ let lastCamera = null;
 let lastCameraCs = 0;
 const lastCameraState = new Float64Array(26);
 const lastCameraOut = new Float32Array(19);
+const camViewF32 = new Float32Array(16);
+const camProjF32 = new Float32Array(16);
+
+function pushCameraViewProj(viewer, camera) {
+  if (!viewer || typeof viewer.setCameraViewProj !== 'function') return;
+  const v = camera.matrixWorldInverse?.elements;
+  const p = camera.projectionMatrix?.elements;
+  if (!v || !p || v.length < 16 || p.length < 16) return;
+  camViewF32.set(v);
+  camProjF32.set(p);
+  if (camera.coordinateSystem === 2001) {
+    // Convert WebGPU [0, 1] NDC projection back to OpenGL [-1, 1] NDC for GLSL projectionMatrix.
+    camProjF32[2] = camProjF32[2] * 2 - camProjF32[3];
+    camProjF32[6] = camProjF32[6] * 2 - camProjF32[7];
+    camProjF32[10] = camProjF32[10] * 2 - camProjF32[11];
+    camProjF32[14] = camProjF32[14] * 2 - camProjF32[15];
+  }
+  viewer.setCameraViewProj(camViewF32, camProjF32);
+}
 
 /** Fill an existing buffer with a Three camera, including its world-space eye.
  * Three's WebGL cameras use [-1, 1] depth. WebGPU cameras already use [0, 1].
- * When a viewer exposing setActiveLayerMask is supplied, forwards camera.layers.mask. */
+ * When a viewer exposing setActiveLayerMask/setCameraViewProj is supplied, forwards them. */
 export function cameraView(camera, target = new Float32Array(19), viewer = null) {
   let outTarget = target;
   let layerViewer = viewer;
@@ -3867,6 +4136,7 @@ export function cameraView(camera, target = new Float32Array(19), viewer = null)
         a[4] === c[14] && a[5] === c[15] && a[6] === c[16] && a[7] === c[17] &&
         a[8] === c[18] && a[9] === c[19] && a[10] === c[20] && a[11] === c[21] &&
         a[12] === c[22] && a[13] === c[23] && a[14] === c[24] && a[15] === c[25]) {
+      pushCameraViewProj(layerViewer, camera);
       const out = lastCameraOut;
       target[0] = out[0]; target[1] = out[1]; target[2] = out[2]; target[3] = out[3];
       target[4] = out[4]; target[5] = out[5]; target[6] = out[6]; target[7] = out[7];
@@ -3879,6 +4149,7 @@ export function cameraView(camera, target = new Float32Array(19), viewer = null)
     lastCamera = null;
   }
   camera.updateWorldMatrix(true, false);
+  pushCameraViewProj(layerViewer, camera);
   const b = camera.matrixWorldInverse.elements;
   const w = camera.matrixWorld.elements;
   const a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3];
@@ -3950,10 +4221,110 @@ function rtFormatFromThree(rt) {
   return 'rgba8_unorm';
 }
 
+function tonemapFromThree(tm) {
+  if (tm === 0 || tm === 1) return 'none';
+  if (tm === 2) return 'reinhard';
+  if (tm === 4) return 'aces';
+  if (tm === 6) return 'agx';
+  if (tm === 7) return 'khronos_pbr_neutral';
+  return 'aces';
+}
+
+function findFullscreenQuadMesh(scene, camera) {
+  if (!scene || !camera?.isOrthographicCamera) return null;
+  let found = null;
+  let count = 0;
+  const traverse = typeof scene.traverseVisible === 'function'
+    ? cb => scene.traverseVisible(cb)
+    : cb => scene.traverse?.(cb);
+  if (!traverse) return null;
+  traverse(obj => {
+    if (obj === scene || obj.isCamera) return;
+    if (obj.isLight || obj.isSkinnedMesh || obj.isInstancedMesh || obj.isBatchedMesh ||
+        obj.isLine || obj.isSprite || obj.isPoints) {
+      count = 999;
+      return;
+    }
+    if (obj.isMesh) {
+      count++;
+      if (count === 1) found = obj;
+    }
+  });
+  if (count !== 1 || !found) return null;
+  const mat = Array.isArray(found.material) ? null : found.material;
+  if (!mat?.isShaderMaterial) return null;
+  const attrs = found.geometry?.attributes;
+  const pos = attrs?.position;
+  if (!pos || pos.count < 3 || pos.count > 6) return null;
+  for (const name of Object.keys(attrs)) {
+    if (name !== 'position' && name !== 'normal' && name !== 'uv' && name !== 'color') return null;
+  }
+  const p = found.position;
+  if (p && (Math.abs(p.x) > 1e-4 || Math.abs(p.y) > 1e-4 || Math.abs(p.z) > 1e-4)) return null;
+  return found;
+}
+
+function sceneStructureSignature(scene) {
+  let sig = '';
+  const traverse = typeof scene?.traverse === 'function'
+    ? cb => scene.traverse(cb)
+    : cb => scene?.traverseVisible?.(cb);
+  if (!traverse) return sig;
+  traverse(obj => {
+    if (obj.isMesh || obj.isLine || obj.isSprite || obj.isPoints || obj.isLight) {
+      const gid = obj.geometry?.id ?? obj.geometry?.uuid ?? '';
+      const idxVer = obj.geometry?.index?.version ?? 0;
+      const cap = obj.isInstancedMesh ? (obj.instanceMatrix?.count ?? obj.count ?? 0) : 0;
+      const oid = obj.id ?? obj.uuid ?? '';
+      sig += `${oid}:${gid}:${idxVer}:${cap};`;
+    }
+  });
+  return sig;
+}
+
+function buildStandaloneMaterialRecord(source, rawSlot) {
+  const color = source.color;
+  const intensity = source.emissiveIntensity ?? 1;
+  const cullMode = threeCullMode(source.side);
+  const blendMode = threeBlendMode(source);
+  const isBlended = blendMode !== 'opaque';
+  const rec = {
+    name: source.name || '',
+    base_color: [color?.r ?? 1, color?.g ?? 1, color?.b ?? 1, source.opacity ?? 1],
+    metallic: source.metalness ?? 0,
+    roughness: source.roughness ?? 1,
+    emissive: ['r', 'g', 'b'].map(k => (source.emissive?.[k] ?? 0) * intensity),
+    base_map: null,
+    normal_map: null,
+    mr_map: null,
+    emissive_map: null,
+    normal_scale: source.normalScale?.x ?? 1,
+    alpha_cutoff: source.alphaTest || 0,
+    blend: isBlended,
+    double_sided: source.side === 2,
+    unlit: Boolean(source.isMeshBasicMaterial || source.isShaderMaterial),
+    cull_mode: cullMode,
+    blend_mode: blendMode,
+    depth_test: typeof source.depthTest === 'boolean' ? source.depthTest : true,
+    depth_func: threeDepthFunc(source.depthFunc),
+    render_order: Number.isFinite(source.renderOrder) ? clampI32(source.renderOrder) : 0,
+  };
+  if (typeof source.depthWrite === 'boolean' && (isBlended || source.depthWrite === false)) {
+    rec.depth_write = source.depthWrite;
+  }
+  if (source.colorWrite === false) rec.color_write = false;
+  if (source.alphaToCoverage) rec.alpha_to_coverage = true;
+  if (rawSlot !== null) rec.raw_shader = rawSlot;
+  return rec;
+}
+
 /**
  * Drop-in Three.js `WebGLRenderer`-compatible facade backed by a live Komyo `Viewer`.
- * Implements `setSize`, `setPixelRatio`, `setRenderTarget`, `setClearColor`, `clear`,
- * `compile`, `compileAsync`, `render`, `readRenderTargetPixels`, `dispose`, and `info.programs`.
+ * Supports multi-scene post-FX pipelines (`blit_post_pass` with `WebGLRenderTarget` ping-pong),
+ * dynamic `scene.add`/`remove`, dynamic `scene.overrideMaterial`, `scene.background`,
+ * `toneMapping` (`NoToneMapping`..`NeutralToneMapping`), `clear`/`clearColor`/`clearDepth`,
+ * `setViewport`/`setScissor`/`setScissorTest`, `getContext`, `compile`/`compileAsync`,
+ * `readRenderTargetPixels`, `dispose`, and `info.programs`.
  */
 export class KomyoWebGLRenderer {
   constructor(viewerOrOpts, options = {}) {
@@ -3970,12 +4341,26 @@ export class KomyoWebGLRenderer {
     this._width = opts.width || this.domElement?.width || 1280;
     this._height = opts.height || this.domElement?.height || 720;
     this._clearColor = [0, 0, 0, 1];
+    this._clearColorExplicit = false;
     this._renderTarget = null;
     this._bridges = new WeakMap();
+    this._mountedScene = null;
+    this._mountedSig = '';
     this._rtIds = new WeakMap();
+    this._postQuadCache = new WeakMap();
+    this._extraTexIds = new WeakMap();
+    this._extraTex3dIds = new WeakMap();
+    this._nextAuxSlot = 1023;
+    this._lastEnvJson = '';
+    this._viewport = null;
+    this._scissor = null;
+    this._scissorTest = false;
     this._viewBuf = new Float32Array(19);
     this._seconds = 0;
     this.autoClear = true;
+    this.autoClearColor = true;
+    this.autoClearDepth = true;
+    this.autoClearStencil = true;
     this.outputColorSpace = 'srgb';
     this.toneMapping = 0;
     this.toneMappingExposure = 1;
@@ -3991,6 +4376,14 @@ export class KomyoWebGLRenderer {
       memory: { geometries: 0, textures: 0 },
       programs: [],
     };
+  }
+
+  getContext() {
+    if (this._gl) return this._gl;
+    if (this.domElement && typeof this.domElement.getContext === 'function') {
+      this._gl = this.domElement.getContext('webgl2');
+    }
+    return this._gl || null;
   }
 
   getPixelRatio() { return this._pixelRatio; }
@@ -4027,7 +4420,44 @@ export class KomyoWebGLRenderer {
     if (typeof this.viewer.resize === 'function') this.viewer.resize(pw, ph);
   }
 
+  setViewport(x, y, width, height) {
+    if (x && typeof x === 'object') {
+      this._viewport = [x.x ?? 0, x.y ?? 0, x.z ?? x.width ?? this._width, x.w ?? x.height ?? this._height];
+    } else {
+      this._viewport = [x || 0, y || 0, width || this._width, height || this._height];
+    }
+  }
+
+  getViewport(target = { x: 0, y: 0, z: 0, w: 0 }) {
+    const v = this._viewport || [0, 0, this._width, this._height];
+    target.x = v[0]; target.y = v[1]; target.z = v[2]; target.w = v[3];
+    return target;
+  }
+
+  setScissor(x, y, width, height) {
+    if (x && typeof x === 'object') {
+      this._scissor = [x.x ?? 0, x.y ?? 0, x.z ?? x.width ?? this._width, x.w ?? x.height ?? this._height];
+    } else {
+      this._scissor = [x || 0, y || 0, width || this._width, height || this._height];
+    }
+  }
+
+  getScissor(target = { x: 0, y: 0, z: 0, w: 0 }) {
+    const s = this._scissor || [0, 0, this._width, this._height];
+    target.x = s[0]; target.y = s[1]; target.z = s[2]; target.w = s[3];
+    return target;
+  }
+
+  setScissorTest(enabled) {
+    this._scissorTest = Boolean(enabled);
+  }
+
+  getScissorTest() {
+    return this._scissorTest;
+  }
+
   setClearColor(color, alpha = 1) {
+    this._clearColorExplicit = true;
     if (typeof color === 'number') {
       this._clearColor = [
         ((color >> 16) & 255) / 255,
@@ -4038,6 +4468,17 @@ export class KomyoWebGLRenderer {
     } else if (color && typeof color === 'object') {
       this._clearColor = [color.r ?? 0, color.g ?? 0, color.b ?? 0, Number.isFinite(alpha) ? alpha : 1];
     }
+  }
+
+  getClearColor(target = { r: 0, g: 0, b: 0 }) {
+    target.r = this._clearColor[0];
+    target.g = this._clearColor[1];
+    target.b = this._clearColor[2];
+    return target;
+  }
+
+  getClearAlpha() {
+    return this._clearColor[3];
   }
 
   getRenderTarget() { return this._renderTarget; }
@@ -4087,22 +4528,273 @@ export class KomyoWebGLRenderer {
     if (this._renderTarget) this._ensureTargetId(this._renderTarget);
   }
 
-  clear() {
-    // Clearing is performed automatically by the next RenderPass or drawCamera.
+  _scaledRect(rect) {
+    if (!rect) return null;
+    const pr = this._renderTarget ? 1 : this._pixelRatio;
+    return [
+      Math.max(0, Math.round(rect[0] * pr)),
+      Math.max(0, Math.round(rect[1] * pr)),
+      Math.max(1, Math.round(rect[2] * pr)),
+      Math.max(1, Math.round(rect[3] * pr)),
+    ];
+  }
+
+  clear(color = true, depth = true, stencil = true) {
+    if (typeof this.viewer.renderGraph !== 'function') return;
+    const rtId = this._renderTarget ? this._ensureTargetId(this._renderTarget) : null;
+    const pass = {
+      op: 'render_pass',
+      target: rtId,
+      clear_color: color ? this._clearColor : null,
+      clear_depth: depth ? 1.0 : null,
+      clear_stencil: stencil ? 0 : null,
+      layer_mask: 0,
+    };
+    const vp = this._scaledRect(this._viewport);
+    if (vp) pass.viewport = vp;
+    if (this._scissorTest && this._scissor) pass.scissor = this._scaledRect(this._scissor);
+    this.viewer.renderGraph(JSON.stringify(pass));
+  }
+
+  clearColor() { this.clear(true, false, false); }
+  clearDepth() { this.clear(false, true, false); }
+  clearStencil() { this.clear(false, false, true); }
+
+  _allocAuxShaderSlot() {
+    const slot = this._nextAuxSlot;
+    if (this._nextAuxSlot > 512) this._nextAuxSlot--;
+    return slot;
+  }
+
+  _uploadExtraTexture(tex) {
+    if (!tex) return null;
+    if (tex.userData?.komyoBinding) return tex.userData.komyoBinding;
+    if (tex.isData3DTexture) {
+      if (this._extraTex3dIds.has(tex)) return { kind: 'scene3_d', index: this._extraTex3dIds.get(tex) };
+      if (typeof this.viewer.uploadTexture3D !== 'function') return null;
+      const packed = packTexture3D(tex);
+      const id = packed.sampler
+        ? this.viewer.uploadTexture3D(packed.width, packed.height, packed.depth, packed.format, packed.data, JSON.stringify(packed.sampler))
+        : this.viewer.uploadTexture3D(packed.width, packed.height, packed.depth, packed.format, packed.data);
+      this._extraTex3dIds.set(tex, id);
+      return { kind: 'scene3_d', index: id };
+    }
+    if (tex.isTexture && !tex.isCubeTexture) {
+      if (this._extraTexIds.has(tex)) return { kind: 'scene2_d', index: this._extraTexIds.get(tex) };
+      if (typeof this.viewer.addTexture !== 'function') return null;
+      try {
+        const px = pixels(tex);
+        if (px.ktx2) return null;
+        const id = this.viewer.addTexture(px.width, px.height, px.rgba);
+        this._extraTexIds.set(tex, id);
+        return { kind: 'scene2_d', index: id };
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  _extractAuxTextures(uniformsObj) {
+    const out = {};
+    if (!uniformsObj || typeof uniformsObj !== 'object') return out;
+    let count = 0;
+    for (const name of Object.keys(uniformsObj)) {
+      if (!name || name.length > 64 || !IDENT_RE.test(name) || count >= 16) continue;
+      const val = uniformsObj[name]?.value;
+      if (!val || typeof val !== 'object') continue;
+      const binding = this._uploadExtraTexture(val);
+      if (binding) {
+        out[name] = typeof binding === 'string' ? { kind: binding } : binding;
+        count++;
+      }
+    }
+    return out;
   }
 
   _ensureBridge(scene, camera) {
+    const sig = sceneStructureSignature(scene);
     let bridge = this._bridges.get(scene);
-    if (!bridge) {
-      bridge = importThree(this.viewer, scene, { camera, includeHidden: true });
+    const needsReimport = !bridge || this._mountedScene !== scene || this._mountedSig !== sig;
+    if (needsReimport) {
+      // Import the scene's true materials without baking any active `scene.overrideMaterial`,
+      // so dynamic override passes can toggle cleanly on any frame without re-importing.
+      const savedOverride = scene.overrideMaterial;
+      if (savedOverride !== undefined && savedOverride !== null) scene.overrideMaterial = null;
+      try {
+        bridge = importThree(this.viewer, scene, { camera, includeHidden: true });
+      } finally {
+        if (savedOverride !== undefined && savedOverride !== null) scene.overrideMaterial = savedOverride;
+      }
+      bridge._overrideMatCache = new WeakMap();
       this._bridges.set(scene, bridge);
+      this._mountedScene = scene;
+      this._mountedSig = sig;
+      this._lastEnvJson = '';
+      // Clear cached extra 2D texture IDs since viewer.upload() replaced scene.textures.
+      this._extraTexIds = new WeakMap();
       this.info.programs = [{ name: 'komyo_scene_pipeline', bridgeWarnings: bridge.warnings }];
     }
     return bridge;
   }
 
+  _syncEnvironment(scene, bridge) {
+    if (typeof this.viewer.setEnvironment !== 'function') return;
+    const env = { ...(bridge?.baseEnv || {}) };
+    if (scene?.background?.isColor) {
+      env.sky_mode = 'solid';
+      env.sky_color = [
+        Math.max(0, scene.background.r ?? 0),
+        Math.max(0, scene.background.g ?? 0),
+        Math.max(0, scene.background.b ?? 0),
+      ];
+    } else if (this._clearColorExplicit && !env.sky_mode && !env.hdr_env_texture) {
+      env.sky_mode = 'solid';
+      env.sky_color = [this._clearColor[0], this._clearColor[1], this._clearColor[2]];
+    }
+    env.tonemap = tonemapFromThree(this.toneMapping);
+    if (Number.isFinite(this.toneMappingExposure) && this.toneMappingExposure > 0) {
+      env.exposure = this.toneMappingExposure;
+    }
+    if (this.shadowMap && this.shadowMap.enabled === false) {
+      env.shadow_auto_update = false;
+    }
+    const json = JSON.stringify(env);
+    if (json !== this._lastEnvJson) {
+      this._lastEnvJson = json;
+      this.viewer.setEnvironment(json);
+    }
+  }
+
+  _ensureOverrideMaterial(bridge, ovMat) {
+    if (!ovMat || typeof this.viewer.mutateScene !== 'function') return null;
+    const cache = bridge._overrideMatCache || (bridge._overrideMatCache = new WeakMap());
+    let entry = cache.get(ovMat);
+    if (!entry) {
+      let rawSlot = null;
+      let glslKinds = null;
+      if (ovMat.isShaderMaterial && typeof this.viewer.setRawShader === 'function') {
+        rawSlot = this._allocAuxShaderSlot();
+        const translated = translateThreeShaderToKomyo(ovMat.vertexShader, ovMat.fragmentShader, {
+          defines: ovMat.defines,
+          supportsSkinning: Boolean(bridge.hasGpuSkins),
+        });
+        glslKinds = parseGlslUniformKinds(translated.glsl_vs, translated.glsl_fs);
+        const uniforms = extractShaderUniforms(ovMat.uniforms, glslKinds, () => {});
+        const textures = this._extractAuxTextures(ovMat.uniforms);
+        this.viewer.setRawShader(rawSlot, JSON.stringify({
+          name: ovMat.name || `override_${rawSlot}`,
+          glsl_vs: translated.glsl_vs,
+          glsl_fs: translated.glsl_fs,
+          uniforms,
+          textures,
+          custom_attrs: translated.customAttrs,
+          supports_skinning: Boolean(bridge.hasGpuSkins || translated.supportsSkinning),
+          supports_morph: Boolean(translated.supportsMorph),
+        }));
+      }
+      const rec = buildStandaloneMaterialRecord(ovMat, rawSlot);
+      const receipt = JSON.parse(this.viewer.mutateScene(JSON.stringify([{ op: 'add_material', material: rec }])));
+      const matId = receipt?.material_ids?.[0] ?? null;
+      if (matId === null) return null;
+      entry = { matId, rawSlot, glslKinds, lastUniformsJson: '' };
+      cache.set(ovMat, entry);
+    }
+    if (entry.rawSlot !== null && typeof this.viewer.setRawShaderUniforms === 'function') {
+      const next = extractShaderUniforms(ovMat.uniforms, entry.glslKinds, () => {});
+      const json = JSON.stringify(next);
+      if (json !== entry.lastUniformsJson) {
+        entry.lastUniformsJson = json;
+        this.viewer.setRawShaderUniforms(entry.rawSlot, json);
+      }
+    }
+    return entry.matId;
+  }
+
+  _renderFullscreenPostPass(quadMesh, rtId) {
+    if (typeof this.viewer.setRawShader !== 'function' || typeof this.viewer.renderGraph !== 'function') {
+      return false;
+    }
+    const mat = quadMesh.material;
+    let entry = this._postQuadCache.get(mat);
+    const noopWarn = () => {};
+    if (!entry) {
+      const slot = this._allocAuxShaderSlot();
+      const translated = translateThreeShaderToKomyo(mat.vertexShader, mat.fragmentShader, {
+        defines: mat.defines,
+        forceFullscreenQuad: true,
+        applyTonemap: this.toneMapping === 4,
+        applyColorspace: false,
+      });
+      const glslKinds = parseGlslUniformKinds(translated.glsl_vs, translated.glsl_fs);
+      const uniforms = extractShaderUniforms(mat.uniforms, glslKinds, noopWarn);
+      const textures = this._extractAuxTextures(mat.uniforms);
+      this.viewer.setRawShader(slot, JSON.stringify({
+        name: mat.name || `post_quad_${slot}`,
+        glsl_vs: translated.glsl_vs,
+        glsl_fs: translated.glsl_fs,
+        uniforms,
+        textures,
+        custom_attrs: [],
+        supports_skinning: false,
+        supports_morph: false,
+      }));
+      entry = { slot, glslKinds, lastUniformsJson: JSON.stringify(uniforms) };
+      this._postQuadCache.set(mat, entry);
+    } else if (typeof this.viewer.setRawShaderUniforms === 'function') {
+      const next = extractShaderUniforms(mat.uniforms, entry.glslKinds, noopWarn);
+      const json = JSON.stringify(next);
+      if (json !== entry.lastUniformsJson) {
+        entry.lastUniformsJson = json;
+        this.viewer.setRawShaderUniforms(entry.slot, json);
+      }
+    }
+    const textures = this._extractAuxTextures(mat.uniforms);
+    const pass = {
+      op: 'blit_post_pass',
+      target: rtId,
+      shader_slot: entry.slot,
+      textures,
+      blend_mode: threeBlendMode(mat),
+      clear_color: (this.autoClear && this.autoClearColor) ? this._clearColor : null,
+    };
+    const vp = this._scaledRect(this._viewport);
+    if (vp) pass.viewport = vp;
+    if (this._scissorTest && this._scissor) pass.scissor = this._scaledRect(this._scissor);
+    this.viewer.renderGraph(JSON.stringify(pass));
+    return true;
+  }
+
   compile(scene, camera) {
-    this._ensureBridge(scene, camera);
+    const quad = findFullscreenQuadMesh(scene, camera);
+    if (quad) {
+      if (typeof this.viewer.setRawShader === 'function') {
+        const mat = quad.material;
+        if (!this._postQuadCache.has(mat)) {
+          const slot = this._allocAuxShaderSlot();
+          const translated = translateThreeShaderToKomyo(mat.vertexShader, mat.fragmentShader, {
+            defines: mat.defines,
+            forceFullscreenQuad: true,
+          });
+          const glslKinds = parseGlslUniformKinds(translated.glsl_vs, translated.glsl_fs);
+          const uniforms = extractShaderUniforms(mat.uniforms, glslKinds, () => {});
+          const textures = this._extractAuxTextures(mat.uniforms);
+          this.viewer.setRawShader(slot, JSON.stringify({
+            name: mat.name || `post_quad_${slot}`,
+            glsl_vs: translated.glsl_vs,
+            glsl_fs: translated.glsl_fs,
+            uniforms,
+            textures,
+            custom_attrs: [],
+            supports_skinning: false,
+            supports_morph: false,
+          }));
+          this._postQuadCache.set(mat, { slot, glslKinds, lastUniformsJson: JSON.stringify(uniforms) });
+        }
+      }
+    } else {
+      this._ensureBridge(scene, camera);
+    }
     if (typeof this.viewer.prewarmShaders === 'function') {
       const count = this.viewer.prewarmShaders();
       if (Number.isInteger(count) && count > this.info.programs.length) {
@@ -4123,23 +4815,55 @@ export class KomyoWebGLRenderer {
   }
 
   render(scene, camera) {
+    const rtId = this._renderTarget ? this._ensureTargetId(this._renderTarget) : null;
+    const postQuad = findFullscreenQuadMesh(scene, camera);
+    if (postQuad && this._renderFullscreenPostPass(postQuad, rtId)) {
+      this.info.render.frame++;
+      return;
+    }
+
     const bridge = this._ensureBridge(scene, camera);
     bridge.sync(camera);
+    this._syncEnvironment(scene, bridge);
     const view = cameraView(camera, this._viewBuf, this.viewer);
-    const rtId = this._renderTarget ? this._ensureTargetId(this._renderTarget) : null;
-    if (rtId !== null && typeof this.viewer.renderGraph === 'function') {
+    const ovMatId = scene.overrideMaterial ? this._ensureOverrideMaterial(bridge, scene.overrideMaterial) : null;
+    const linearToSrgbCh = c => (c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(Math.min(1, c), 1 / 2.4) - 0.055);
+    const effClearColor = scene.background?.isColor
+      ? [
+        rtId === null ? linearToSrgbCh(Math.max(0, scene.background.r ?? 0)) : Math.max(0, scene.background.r ?? 0),
+        rtId === null ? linearToSrgbCh(Math.max(0, scene.background.g ?? 0)) : Math.max(0, scene.background.g ?? 0),
+        rtId === null ? linearToSrgbCh(Math.max(0, scene.background.b ?? 0)) : Math.max(0, scene.background.b ?? 0),
+        1,
+      ]
+      : this._clearColor;
+    // Always prefer upright WebGL2 `render_pass` (matching Three.js CCW + +Y-up gl_FragCoord/NDC)
+    // when `renderGraph` is available, falling back to `drawCamera` only on minimal viewers.
+    const useRenderPass = typeof this.viewer.renderGraph === 'function';
+
+    if (useRenderPass) {
       const pass = {
         op: 'render_pass',
         target: rtId,
-        clear_color: this.autoClear ? this._clearColor : null,
-        clear_depth: this.autoClear ? 1.0 : null,
+        clear_color: (this.autoClear && this.autoClearColor) ? effClearColor : null,
+        clear_depth: (this.autoClear && this.autoClearDepth) ? 1.0 : null,
+        clear_stencil: (this.autoClear && this.autoClearStencil) ? 0 : null,
         layer_mask: camera?.layers?.mask >>> 0 || 0xffffffff,
         view: Array.from(view),
         seconds: this._seconds,
       };
+      if (ovMatId !== null) pass.override_material = ovMatId;
+      const vp = this._scaledRect(this._viewport);
+      if (vp) pass.viewport = vp;
+      if (this._scissorTest && this._scissor) pass.scissor = this._scaledRect(this._scissor);
       this.viewer.renderGraph(JSON.stringify(pass));
     } else if (typeof this.viewer.drawCamera === 'function') {
-      this.viewer.drawCamera(view, this._seconds, 0, false);
+      const canSetOv = typeof this.viewer.setOverrideMaterial === 'function';
+      if (canSetOv && ovMatId !== null) this.viewer.setOverrideMaterial(ovMatId);
+      try {
+        this.viewer.drawCamera(view, this._seconds, 0, false);
+      } finally {
+        if (canSetOv && ovMatId !== null) this.viewer.setOverrideMaterial(null);
+      }
     }
     this.info.render.frame++;
     if (typeof this.viewer.stats === 'function') {
@@ -4174,6 +4898,8 @@ export class KomyoWebGLRenderer {
 
   dispose() {
     this._renderTarget = null;
+    this._mountedScene = null;
+    this._mountedSig = '';
     this.info.programs = [];
     if (typeof this.viewer.free === 'function') this.viewer.free();
   }

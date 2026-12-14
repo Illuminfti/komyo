@@ -1064,7 +1064,7 @@ test('forwards alphaToCoverage, texture anisotropy, 3D RepeatWrapping sampler, t
   assert.deepEqual(Array.from(px), [11, 22, 33, 255]);
   renderer.setRenderTarget(null);
   renderer.render(scene, cam);
-  assert.equal(draws.length, 1);
+  assert.ok(graphCalls.some(c => c.op === 'render_pass' && c.target === null));
   assert.equal(renderer.info.render.frame, 2);
   assert.equal(renderer.info.render.calls, 7);
   renderer.dispose();
@@ -1088,4 +1088,122 @@ test('forwards alphaToCoverage, texture anisotropy, 3D RepeatWrapping sampler, t
     { supportsSkinning: true },
   );
   assert.ok(skinnedDirect.glsl_vs.includes('mat4 getBoneMatrix(const in float i)'));
+  assert.ok(skinnedDirect.glsl_vs.includes('komyo_bone_mat(uint(max(i, 0.0)))'));
+  assert.ok(skinnedDirect.glsl_vs.includes('skinIndex = vec4(komyo_skin_index());'));
+  assert.ok(skinnedDirect.glsl_vs.includes('viewMatrix = u_view; projectionMatrix = u_proj;'));
+  assert.ok(skinnedDirect.glsl_fs.includes('viewMatrix = u_view;'));
+});
+
+test('supports mat3/vec2[]/vec3[]/mat4[] uniforms, InstancedMesh instanceMatrix, inline varying, multi-scene post-FX, dynamic scene.add, and overrideMaterial', () => {
+  const rawShaders = new Map();
+  const rawUniformUpdates = [];
+  const graphCalls = [];
+  const mutations = [];
+  const viewProjCalls = [];
+  let uploadCount = 0;
+  let nextMatId = 10;
+  let nextTargetId = 0;
+  const target = {
+    upload(desc) {
+      uploadCount++;
+      this.scene = JSON.parse(desc);
+      nextMatId = this.scene.materials.length;
+    },
+    setTransforms() {},
+    setVertices() {},
+    setEnvironment() {},
+    setActiveLayerMask() {},
+    setCameraViewProj(v, p) { viewProjCalls.push({ v: Array.from(v), p: Array.from(p) }); },
+    setGeometryCustomAttr() {},
+    setGeometryCustomAttrEx() {},
+    setRawShader(slot, json) { rawShaders.set(slot, JSON.parse(json)); },
+    setRawShaderUniforms(slot, json) { rawUniformUpdates.push({ slot, uniforms: JSON.parse(json) }); },
+    mutateScene(json) {
+      const ops = JSON.parse(json);
+      mutations.push(ops);
+      const material_ids = ops.filter(o => o.op === 'add_material').map(() => nextMatId++);
+      return JSON.stringify({ material_ids });
+    },
+    renderGraph(json) {
+      const cmd = JSON.parse(json);
+      graphCalls.push(cmd);
+      if (cmd.op === 'create_target') return JSON.stringify({ created_targets: [nextTargetId++] });
+      return JSON.stringify({});
+    },
+    drawCamera() {},
+  };
+
+  // Inline single-line varying + mat3 / vec2[] / vec3[] / mat4[] + InstancedMesh instanceMatrix
+  const instMat = new T.ShaderMaterial({
+    vertexShader: 'varying vec2 vUv; varying float vX; void main(){ vUv = uv; vX = instanceMatrix[3].x; gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'uniform mat3 uGrade; uniform vec2 uFront[2]; uniform vec3 uCast[2]; uniform mat4 uPose[2]; varying vec2 vUv; varying float vX; void main(){ gl_FragColor = vec4(uGrade * uCast[0], uFront[1].x + uPose[0][0][0] + vX); }',
+    uniforms: {
+      uGrade: { value: { isMatrix3: true, elements: [1, 0, 0, 0, 1, 0, 0, 0, 1] } },
+      uFront: { value: [{ isVector2: true, x: 1, y: 2 }, { isVector2: true, x: 3, y: 4 }] },
+      uCast: { value: [new T.Vector3(1, 2, 3), new T.Vector3(4, 5, 6)] },
+      uPose: { value: [new T.Matrix4(), new T.Matrix4()] },
+    },
+  });
+  const inst = new T.InstancedMesh(new T.BoxGeometry(1, 1, 1), instMat, 2);
+  inst.setMatrixAt(0, new T.Matrix4().makeTranslation(5, 0, 0));
+  const mainScene = new T.Scene();
+  mainScene.add(inst);
+
+  const cam = new T.PerspectiveCamera(60, 1, 0.1, 100);
+  cam.position.set(0, 0, 5);
+  const renderer = new KomyoWebGLRenderer(target, { width: 320, height: 180 });
+  const rt = new T.WebGLRenderTarget(320, 180, { type: T.HalfFloatType });
+
+  // Post-FX fullscreen quad scene with inline varying + mat3 + RT texture
+  const postMat = new T.ShaderMaterial({
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: 'uniform sampler2D tDiffuse; uniform mat3 uGradeMatrix; varying vec2 vUv; void main(){ gl_FragColor = vec4(uGradeMatrix * texture2D(tDiffuse, vUv).rgb, 1.0); }',
+    uniforms: {
+      tDiffuse: { value: rt.texture },
+      uGradeMatrix: { value: { isMatrix3: true, elements: [1, 0, 0, 0, 1, 0, 0, 0, 1] } },
+    },
+  });
+  const quadGeom = new T.BufferGeometry();
+  quadGeom.setAttribute('position', new T.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
+  quadGeom.setAttribute('uv', new T.BufferAttribute(new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), 2));
+  quadGeom.setIndex([0, 1, 2, 0, 2, 3]);
+  const postScene = new T.Scene();
+  postScene.add(new T.Mesh(quadGeom, postMat));
+  const orthoCam = new T.PerspectiveCamera(60, 1, 0.1, 10);
+  orthoCam.isOrthographicCamera = true;
+
+  // Frame 1: mainScene -> RT, then postScene -> screen (must NOT wipe mainScene!)
+  renderer.setRenderTarget(rt);
+  renderer.render(mainScene, cam);
+  assert.equal(uploadCount, 1);
+  assert.ok(viewProjCalls.length >= 1);
+  const instDesc = rawShaders.get(0);
+  assert.ok(instDesc.glsl_vs.includes('#define USE_INSTANCING'));
+  assert.ok(instDesc.glsl_vs.includes('out vec2 vUv; out float vX;'));
+  assert.equal(instDesc.uniforms.uGrade.type, 'mat3');
+  assert.equal(instDesc.uniforms.uFront.type, 'vec2_array');
+  assert.equal(instDesc.uniforms.uCast.type, 'vec3_array');
+  assert.equal(instDesc.uniforms.uPose.type, 'mat4_array');
+
+  renderer.setRenderTarget(null);
+  renderer.render(postScene, orthoCam);
+  assert.equal(uploadCount, 1, 'postQuadScene must use blit_post_pass without re-uploading mainScene');
+  const blitPass = graphCalls.find(c => c.op === 'blit_post_pass');
+  assert.ok(blitPass, 'postQuadScene must dispatch blit_post_pass');
+  assert.deepEqual(blitPass.textures.tDiffuse, { kind: 'render_target_color', index: 0 });
+  assert.equal(rawShaders.get(blitPass.shader_slot).uniforms.uGradeMatrix.type, 'mat3');
+
+  // Frame 2: dynamic scene.overrideMaterial without re-upload + dynamic scene.add triggers re-import
+  const ovMat = new T.MeshBasicMaterial({ color: 0xffff00 });
+  mainScene.overrideMaterial = ovMat;
+  renderer.setRenderTarget(rt);
+  renderer.render(mainScene, cam);
+  assert.equal(uploadCount, 1, 'overrideMaterial must not re-upload mainScene');
+  const ovPass = graphCalls.filter(c => c.op === 'render_pass').pop();
+  assert.equal(typeof ovPass.override_material, 'number');
+
+  mainScene.overrideMaterial = null;
+  mainScene.add(new T.Mesh(new T.BoxGeometry(1, 1, 1), new T.MeshBasicMaterial({ color: 0x00ff00 })));
+  renderer.render(mainScene, cam);
+  assert.equal(uploadCount, 2, 'dynamic scene.add() must re-sync scene structure');
 });

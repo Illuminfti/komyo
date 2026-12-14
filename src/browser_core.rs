@@ -65,7 +65,7 @@ fn copy_vec3_js(src: &js_sys::Float32Array) -> Result<Vec<[f32; 3]>, JsValue> {
     }
     let mut flat = vec![0.0_f32; len];
     src.copy_to(&mut flat);
-    Ok(flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect())
+    Ok(bytemuck::cast_slice(&flat).to_vec())
 }
 
 #[inline(never)]
@@ -76,10 +76,7 @@ fn copy_vec4_js(src: &js_sys::Float32Array) -> Result<Vec<[f32; 4]>, JsValue> {
     }
     let mut flat = vec![0.0_f32; len];
     src.copy_to(&mut flat);
-    Ok(flat
-        .chunks_exact(4)
-        .map(|c| [c[0], c[1], c[2], c[3]])
-        .collect())
+    Ok(bytemuck::cast_slice(&flat).to_vec())
 }
 
 #[inline(never)]
@@ -1137,10 +1134,7 @@ impl Viewer {
                 "bone names count does not match quaternions length",
             ));
         }
-        let q_vec: Vec<glam::Quat> = q_raw
-            .into_iter()
-            .map(|q| glam::Quat::from_xyzw(q[0], q[1], q[2], q[3]))
-            .collect();
+        let q_slice: &[glam::Quat] = bytemuck::cast_slice(&q_raw);
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let h_delta =
             copy_opt_f32_arr::<3>(hips_delta.as_ref(), "expected 3 floats for hips_delta")?
@@ -1149,7 +1143,7 @@ impl Viewer {
             .apply_actor_normalized_pose(
                 actor_id as usize,
                 &name_refs,
-                &q_vec,
+                q_slice,
                 h_delta,
                 source_hips_height,
             )
@@ -1237,7 +1231,7 @@ impl Viewer {
             let Some(arr) = opt_arr else {
                 continue;
             };
-            let flat = arr.to_vec();
+            let flat = copy_f32(&mut self.scratch_f32, &arr);
             if !flat.len().is_multiple_of(stride) {
                 return Err(err_str("invalid spring collider stride"));
             }
@@ -1430,6 +1424,30 @@ impl Viewer {
         usize_to_u32_js(ids)
     }
 
+    /// Detach one or all sidecar outfits attached onto `actor_id`, hiding instances, releasing
+    /// sidecar GPU skins/morph forwarding, and removing appended outfit `SpringBone` chains/nodes.
+    ///
+    /// # Errors
+    /// Rejects unknown actors.
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name = detachOutfit)]
+    pub fn detach_outfit(
+        &mut self,
+        actor_id: u32,
+        instance_ids: Option<js_sys::Uint32Array>,
+    ) -> Result<u32, JsValue> {
+        let ids: Option<Vec<usize>> = instance_ids.map(|arr| {
+            let mut v = vec![0u32; arr.length() as usize];
+            arr.copy_to(&mut v);
+            v.into_iter().map(|i| i as usize).collect()
+        });
+        let removed = self
+            .gpu
+            .detach_outfit(actor_id as usize, ids.as_deref())
+            .map_err(error)?;
+        to_u32(removed)
+    }
+
     #[wasm_bindgen(js_name = setInstanceState)]
     pub fn set_instance_state(&mut self, index: u32, state_json: &str) -> Result<(), JsValue> {
         let state = parse_instance_state(state_json).map_err(error)?;
@@ -1466,45 +1484,35 @@ impl Viewer {
 
     #[wasm_bindgen(js_name = setShadowConfig)]
     pub fn set_shadow_config(&mut self, config_json: &str) -> Result<(), JsValue> {
-        let v = parse_json(config_json).map_err(error)?;
-        v.reject_unknown(
-            &[
-                "auto_update",
-                "needs_update",
-                "bounds",
-                "clear_bounds",
-                "cascades",
-            ],
-            "ShadowConfig",
-        )
-        .map_err(error)?;
-        let auto_update = v
-            .opt("auto_update")
-            .map(|x| x.req_bool("auto_update"))
-            .transpose()
-            .map_err(error)?;
-        let needs_update = v
-            .opt("needs_update")
-            .map(|x| x.req_bool("needs_update"))
-            .transpose()
-            .map_err(error)?;
-        let clear_bounds = v.get("clear_bounds").and_then(JsonVal::as_bool) == Some(true);
-        let bounds = if clear_bounds {
-            None
-        } else {
-            v.opt("bounds")
-                .map(|x| x.req_f32_arr("bounds"))
-                .transpose()
-                .map_err(error)?
-        };
-        let cascades = v
-            .opt("cascades")
-            .map(|x| x.req_u8("cascades"))
-            .transpose()
-            .map_err(error)?;
-        self.gpu
-            .set_shadow_config(auto_update, needs_update, clear_bounds, bounds, cascades)
-            .map_err(error)
+        (|| -> anyhow::Result<()> {
+            let v = parse_json(config_json)?;
+            v.reject_unknown(
+                &[
+                    "auto_update",
+                    "needs_update",
+                    "bounds",
+                    "clear_bounds",
+                    "cascades",
+                ],
+                "ShadowConfig",
+            )?;
+            let mut auto_update = None;
+            let mut needs_update = None;
+            let mut bounds = None;
+            v.set_opt_bool("auto_update", &mut auto_update)?;
+            v.set_opt_bool("needs_update", &mut needs_update)?;
+            let clear_bounds = v.get("clear_bounds").and_then(JsonVal::as_bool) == Some(true);
+            if !clear_bounds {
+                v.opt_f32_arr("bounds", &mut bounds)?;
+            }
+            let cascades = v
+                .opt("cascades")
+                .map(|x| x.req_u8("cascades"))
+                .transpose()?;
+            self.gpu
+                .set_shadow_config(auto_update, needs_update, clear_bounds, bounds, cascades)
+        })()
+        .map_err(error)
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -1578,6 +1586,39 @@ impl Viewer {
                 None,
             )
             .map_err(error)
+    }
+
+    /// Supply explicit column-major `view` and OpenGL `proj` 4x4 matrices (`16` floats each)
+    /// for exact `u_view` / `u_proj` / `viewMatrix` / `projectionMatrix` in raw shaders.
+    /// Pass `null`/`undefined` to revert to automatic derivation from the 19-float `View`.
+    ///
+    /// # Errors
+    /// Rejects malformed matrix arrays or non-finite entries.
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name = setCameraViewProj)]
+    pub fn set_camera_view_proj(
+        &mut self,
+        view: Option<js_sys::Float32Array>,
+        proj: Option<js_sys::Float32Array>,
+    ) -> Result<(), JsValue> {
+        let pair = match (view, proj) {
+            (Some(v), Some(p)) => {
+                let vm = matrix_js(&v)?;
+                let pm = matrix_js(&p)?;
+                if !vm.is_finite() || !pm.is_finite() {
+                    return Err(err_str("non-finite camera view/proj matrix"));
+                }
+                Some((vm, pm))
+            }
+            (None, None) => None,
+            _ => {
+                return Err(err_str(
+                    "expected both 16-float view and proj matrices, or null",
+                ));
+            }
+        };
+        self.gpu.set_camera_view_proj(pair);
+        Ok(())
     }
 
     #[wasm_bindgen(js_name = drawCamera)]

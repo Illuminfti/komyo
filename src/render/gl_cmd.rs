@@ -100,6 +100,10 @@ export function komyo_gl_flush(ctxId, cmds, floats, bytes) {
       case 41: g.clearDepth(floats[cmds[i++]]); break;
       case 42: g.stencilMask(0xff); g.clearStencil(cmds[i++] | 0); break;
       case 43: { const l = h[cmds[i++]], f = cmds[i++], cnt = cmds[i++]; g.uniform1fv(l, floats, f, cnt); break; }
+      case 44: { const l = h[cmds[i++]], f = cmds[i++], cnt = cmds[i++]; g.uniform2fv(l, floats, f, cnt); break; }
+      case 45: { const l = h[cmds[i++]], f = cmds[i++], cnt = cmds[i++]; g.uniform3fv(l, floats, f, cnt); break; }
+      case 46: { const l = h[cmds[i++]], f = cmds[i++], cnt = cmds[i++]; g.uniformMatrix3fv(l, false, floats, f, cnt); break; }
+      case 47: { const l = h[cmds[i++]], f = cmds[i++], cnt = cmds[i++]; g.uniformMatrix4fv(l, false, floats, f, cnt); break; }
       default: return;
     }
   }
@@ -152,6 +156,10 @@ const OP_UNIFORM_4F: u32 = 38;
 const OP_CLEAR_DEPTH: u32 = 41;
 const OP_CLEAR_STENCIL: u32 = 42;
 const OP_UNIFORM_1FV: u32 = 43;
+const OP_UNIFORM_2FV: u32 = 44;
+const OP_UNIFORM_3FV: u32 = 45;
+const OP_UNIFORM_MAT3: u32 = 46;
+const OP_UNIFORM_MAT4V: u32 = 47;
 
 /// Flat binary WebGL2 command buffer owned by `GlState`.
 pub(super) struct GlCmdBuf {
@@ -484,8 +492,7 @@ impl GlCmdBuf {
         ]);
     }
 
-    #[inline]
-    pub(super) fn uniform_1fv(&mut self, loc_id: u32, vals: &[f32]) {
+    fn push_uniform_arr(&mut self, op: u32, loc_id: u32, vals: &[f32]) {
         if loc_id == 0 || vals.is_empty() {
             return;
         }
@@ -496,24 +503,32 @@ impl GlCmdBuf {
             return;
         };
         self.floats.extend_from_slice(vals);
-        self.cmds
-            .extend_from_slice(&[OP_UNIFORM_1FV, loc_id, f_idx, cnt]);
+        self.cmds.extend_from_slice(&[op, loc_id, f_idx, cnt]);
+    }
+
+    #[inline]
+    pub(super) fn uniform_1fv(&mut self, loc_id: u32, vals: &[f32]) {
+        self.push_uniform_arr(OP_UNIFORM_1FV, loc_id, vals);
+    }
+
+    #[inline]
+    pub(super) fn uniform_2fv(&mut self, loc_id: u32, vals: &[f32]) {
+        self.push_uniform_arr(OP_UNIFORM_2FV, loc_id, vals);
+    }
+
+    #[inline]
+    pub(super) fn uniform_3fv(&mut self, loc_id: u32, vals: &[f32]) {
+        self.push_uniform_arr(OP_UNIFORM_3FV, loc_id, vals);
     }
 
     #[inline]
     pub(super) fn uniform_4fv(&mut self, loc_id: u32, vals: &[f32]) {
-        if loc_id == 0 || vals.is_empty() {
-            return;
-        }
-        let Ok(f_idx) = u32::try_from(self.floats.len()) else {
-            return;
-        };
-        let Ok(cnt) = u32::try_from(vals.len()) else {
-            return;
-        };
-        self.floats.extend_from_slice(vals);
-        self.cmds
-            .extend_from_slice(&[OP_UNIFORM_4FV, loc_id, f_idx, cnt]);
+        self.push_uniform_arr(OP_UNIFORM_4FV, loc_id, vals);
+    }
+
+    #[inline]
+    pub(super) fn uniform_mat3(&mut self, loc_id: u32, m: &[f32; 9]) {
+        self.push_uniform_arr(OP_UNIFORM_MAT3, loc_id, m);
     }
 
     #[inline]
@@ -527,6 +542,11 @@ impl GlCmdBuf {
         self.floats.extend_from_slice(m);
         self.cmds
             .extend_from_slice(&[OP_UNIFORM_MAT4, loc_id, f_idx]);
+    }
+
+    #[inline]
+    pub(super) fn uniform_mat4v(&mut self, loc_id: u32, vals: &[f32]) {
+        self.push_uniform_arr(OP_UNIFORM_MAT4V, loc_id, vals);
     }
 
     #[inline]

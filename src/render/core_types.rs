@@ -3,7 +3,7 @@
 use crate::Bounds;
 use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 
 /// Orbit angles in radians. A distance of one fits the loaded scene.
 /// Light presets are studio, sunset, moon and ink, in that order.
@@ -67,8 +67,80 @@ pub(crate) struct Frame {
     pub(crate) eye: [f32; 4],
     pub(crate) sun: [f32; 4],
     pub(crate) options: [f32; 4],
+    pub(crate) view: [[f32; 4]; 4],
+    pub(crate) proj: [[f32; 4]; 4],
 }
 impl Frame {
+    /// Derive exact orthonormal right-handed view matrix `V` (upright camera space with camera at
+    /// origin) from `(wgpu_vp, eye)` and matching projection matrix `P = gl_vp * V^-1` so
+    /// `P * V == gl_vp` for both perspective and orthographic cameras.
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn derive_view_proj(wgpu_vp: Mat4, gl_vp: Mat4, eye: Vec3) -> (Mat4, Mat4) {
+        let r0 = wgpu_vp.row(0).truncate();
+        let r1 = wgpu_vp.row(1).truncate();
+        let r2 = wgpu_vp.row(2).truncate();
+        let r3 = wgpu_vp.row(3).truncate();
+        let back = if r3.length_squared() > 1e-10 {
+            (-r3).normalize_or(Vec3::Z)
+        } else {
+            (-r2).normalize_or(Vec3::Z)
+        };
+        let mut right = (r0 - back * r0.dot(back)).normalize_or(Vec3::X);
+        if right.length_squared() < 1e-8 {
+            right = if back.y.abs() < 0.99 {
+                Vec3::Y
+            } else {
+                Vec3::X
+            }
+            .cross(back)
+            .normalize_or(Vec3::X);
+        }
+        let mut up = back.cross(right).normalize_or(Vec3::Y);
+        let r1_perp = r1 - back * r1.dot(back);
+        if r1_perp.length_squared() > 1e-10 && up.dot(r1_perp) < 0.0 {
+            up = -up;
+            right = up.cross(back).normalize_or(Vec3::X);
+        }
+        let view = Mat4::from_cols(
+            Vec4::new(right.x, up.x, back.x, 0.0),
+            Vec4::new(right.y, up.y, back.y, 0.0),
+            Vec4::new(right.z, up.z, back.z, 0.0),
+            Vec4::new(-right.dot(eye), -up.dot(eye), -back.dot(eye), 1.0),
+        );
+        let view_inv = Mat4::from_cols(
+            right.extend(0.0),
+            up.extend(0.0),
+            back.extend(0.0),
+            eye.extend(1.0),
+        );
+        let proj = gl_vp * view_inv;
+        (view, proj)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_gl_view_proj(
+        &mut self,
+        wgpu_vp: Mat4,
+        gl_vp: Mat4,
+        eye: Vec3,
+        explicit: Option<(Mat4, Mat4)>,
+    ) {
+        self.view_proj = gl_vp.to_cols_array_2d();
+        let (view, proj) = if let Some((v, _)) = explicit {
+            let v_inv = v.inverse();
+            if v_inv.is_finite() {
+                (v, gl_vp * v_inv)
+            } else {
+                Self::derive_view_proj(wgpu_vp, gl_vp, eye)
+            }
+        } else {
+            Self::derive_view_proj(wgpu_vp, gl_vp, eye)
+        };
+        self.view = view.to_cols_array_2d();
+        self.proj = proj.to_cols_array_2d();
+    }
+
     // Viewport edges are limited to 8192 and the preset is in 0..4.
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn new(camera: Camera, b: Bounds, size: [u32; 2], srgb: bool) -> Self {
@@ -86,8 +158,9 @@ impl Frame {
             fit / (0.79 * (fov * 0.5).tan() * aspect.min(1.)) * camera.distance.clamp(0.05, 25.);
         let eye = b.center + direction * distance;
         let near = (distance - radius * 1.05).max(radius * 0.001);
-        let view_proj = Mat4::perspective_rh(fov, aspect, near, distance + radius * 2.5)
-            * Mat4::look_at_rh(eye, b.center, Vec3::Y);
+        let view_mat = Mat4::look_at_rh(eye, b.center, Vec3::Y);
+        let proj_mat = Mat4::perspective_rh(fov, aspect, near, distance + radius * 2.5);
+        let view_proj = proj_mat * view_mat;
         let sun = match camera.light {
             1 => Vec3::new(-1., 0.38, 0.42),
             2 => Vec3::new(0.8, 1., 0.15),
@@ -113,6 +186,8 @@ impl Frame {
                 f32::from(srgb),
                 aspect,
             ],
+            view: view_mat.to_cols_array_2d(),
+            proj: proj_mat.to_cols_array_2d(),
         }
     }
 }
@@ -124,4 +199,44 @@ pub(crate) fn check_size(max_texture_size: u32, size: [u32; 2]) -> Result<()> {
         "viewport exceeds device or area limit"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derive_view_proj_recovers_true_view_space_and_preserves_vp_product() {
+        let eye = Vec3::new(20.0, 0.0, 3.0);
+        let target = Vec3::new(20.0, 0.0, 0.0);
+        let true_v = Mat4::look_at_rh(eye, target, Vec3::Y);
+        let true_p_wgpu = Mat4::perspective_rh(60.0_f32.to_radians(), 16.0 / 9.0, 0.1, 100.0);
+        let wgpu_vp = true_p_wgpu * true_v;
+        // Simulate OpenGL NDC + Y-flip (drawCamera)
+        let flip_gl = Mat4::from_cols(
+            glam::Vec4::new(1.0, 0.0, 0.0, 0.0),
+            glam::Vec4::new(0.0, -1.0, 0.0, 0.0),
+            glam::Vec4::new(0.0, 0.0, 2.0, 0.0),
+            glam::Vec4::new(0.0, 0.0, -1.0, 1.0),
+        );
+        let gl_vp = flip_gl * wgpu_vp;
+
+        let (v, p) = Frame::derive_view_proj(wgpu_vp, gl_vp, eye);
+        // Surface at (20, 0, 1) must be 2.0m from camera in view space, NOT 25.6m!
+        let surface_view = (v * glam::Vec4::new(20.0, 0.0, 1.0, 1.0)).truncate();
+        assert!(
+            (surface_view.length() - 2.0).abs() < 1e-3,
+            "expected view dist 2.0, got {}",
+            surface_view.length()
+        );
+        // Product P * V must match gl_vp identically.
+        let prod = p * v;
+        let max_err = prod
+            .to_cols_array()
+            .iter()
+            .zip(gl_vp.to_cols_array())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_err < 1e-3, "P*V mismatch: max_err={max_err}");
+    }
 }

@@ -545,7 +545,7 @@ fn quantize_multi_weights(pairs: &[(u16, f32); 4], active: usize) -> [u16; 4] {
 /// `remap`, and quantize weights to `u16` summing to exactly `65535` with
 /// `weights[k] == 0` iff the original weight was `0`.
 /// Returns `(packed_vertex, active_count)` where `active_count` is in `1..=4`.
-#[inline]
+#[inline(never)]
 #[must_use]
 pub(crate) fn pack_skin_vertex(
     vertex: &Vertex,

@@ -254,14 +254,14 @@ impl<'a> Reader<'a> {
         }
     }
 
-    #[inline(never)]
+    #[inline]
     fn f32_arr<const N: usize>(&mut self) -> [f32; N] {
         let mut out = [0.0_f32; N];
         self.fill_f32(&mut out);
         out
     }
 
-    #[inline(never)]
+    #[inline]
     fn opt_f32_arr<const N: usize>(&mut self) -> Option<[f32; N]> {
         (self.u8() != 0).then(|| self.f32_arr())
     }
@@ -1080,6 +1080,7 @@ pub(crate) fn decode_packed_model(bytes: &[u8]) -> Result<DecodedModel> {
             layer_mask,
             render_order,
             cast_shadow,
+            frustum_culled: true,
         };
         if st != InstanceState::default() {
             any_custom_state = true;

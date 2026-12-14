@@ -174,10 +174,10 @@ fn read_header_line<'a>(bytes: &'a [u8], cursor: &mut usize) -> Option<&'a [u8]>
 fn parse_hdr_header(bytes: &[u8]) -> Result<(HeaderSpec, usize)> {
     let mut cursor = 0usize;
     let magic = read_header_line(bytes, &mut cursor).context("missing HDR magic line")?;
-    ensure!(
+    crate::scene::check(
         magic.starts_with(b"#?RADIANCE") || magic.starts_with(b"#?RGBE"),
-        "invalid HDR magic header (expected #?RADIANCE or #?RGBE)"
-    );
+        "invalid HDR magic header (expected #?RADIANCE or #?RGBE)",
+    )?;
 
     let mut saw_format = false;
     loop {
@@ -192,15 +192,15 @@ fn parse_hdr_header(bytes: &[u8]) -> Result<(HeaderSpec, usize)> {
             let key = line[..eq_pos].trim_ascii();
             let val = line[eq_pos + 1..].trim_ascii();
             if key == b"FORMAT" {
-                ensure!(
+                crate::scene::check(
                     val == b"32-bit_rle_rgbe",
-                    "unsupported HDR format (expected 32-bit_rle_rgbe)"
-                );
+                    "unsupported HDR format (expected 32-bit_rle_rgbe)",
+                )?;
                 saw_format = true;
             }
         }
     }
-    ensure!(saw_format, "HDR header missing FORMAT=32-bit_rle_rgbe");
+    crate::scene::check(saw_format, "HDR header missing FORMAT=32-bit_rle_rgbe")?;
 
     let res_line = read_header_line(bytes, &mut cursor).context("missing HDR resolution line")?;
     let res_str = std::str::from_utf8(res_line).context("non-UTF-8 HDR resolution line")?;
@@ -255,10 +255,10 @@ fn decode_adaptive_rle_scanline(
             *cursor += 1;
             if code > 128 {
                 let run = usize::from(code - 128);
-                ensure!(
+                crate::scene::check(
                     run > 0 && col + run <= width,
-                    "HDR adaptive RLE run exceeds scanline width"
-                );
+                    "HDR adaptive RLE run exceeds scanline width",
+                )?;
                 let val = *data.get(*cursor).context("truncated HDR RLE run value")?;
                 *cursor += 1;
                 for px in &mut scanline[col..col + run] {
@@ -267,12 +267,12 @@ fn decode_adaptive_rle_scanline(
                 col += run;
             } else {
                 let count = usize::from(code);
-                ensure!(
+                crate::scene::check(
                     count > 0 && col + count <= width,
-                    "HDR adaptive RLE literal exceeds scanline width"
-                );
+                    "HDR adaptive RLE literal exceeds scanline width",
+                )?;
                 let end = *cursor + count;
-                ensure!(end <= data.len(), "truncated HDR RLE literal payload");
+                crate::scene::check(end <= data.len(), "truncated HDR RLE literal payload")?;
                 for (px, &val) in scanline[col..col + count]
                     .iter_mut()
                     .zip(&data[*cursor..end])
@@ -292,10 +292,10 @@ fn decode_legacy_scanline(data: &[u8], cursor: &mut usize, scanline: &mut [[u8; 
     let mut col = 0usize;
     let mut rshift = 0u32;
     while col < width {
-        ensure!(
+        crate::scene::check(
             *cursor + 4 <= data.len(),
-            "truncated HDR uncompressed or old-RLE scanline"
-        );
+            "truncated HDR uncompressed or old-RLE scanline",
+        )?;
         let px = [
             data[*cursor],
             data[*cursor + 1],
@@ -304,13 +304,13 @@ fn decode_legacy_scanline(data: &[u8], cursor: &mut usize, scanline: &mut [[u8; 
         ];
         *cursor += 4;
         if px[0] == 1 && px[1] == 1 && px[2] == 1 {
-            ensure!(col > 0, "HDR old-style RLE repeat at scanline start");
-            ensure!(rshift < 24, "HDR old-style RLE shift overflow");
+            crate::scene::check(col > 0, "HDR old-style RLE repeat at scanline start")?;
+            crate::scene::check(rshift < 24, "HDR old-style RLE shift overflow")?;
             let count = usize::from(px[3]) << rshift;
-            ensure!(
+            crate::scene::check(
                 col + count <= width,
-                "HDR old-style RLE run exceeds scanline width"
-            );
+                "HDR old-style RLE run exceeds scanline width",
+            )?;
             let prev = scanline[col - 1];
             scanline[col..col + count].fill(prev);
             col += count;
@@ -345,7 +345,7 @@ pub fn decode_rgbe_hdr(bytes: &[u8]) -> Result<HdrImage> {
     let mut scanline = vec![[0u8; 4]; width];
 
     for row in 0..height {
-        ensure!(cursor + 4 <= bytes.len(), "truncated HDR scanline header");
+        crate::scene::check(cursor + 4 <= bytes.len(), "truncated HDR scanline header")?;
         let head = [
             bytes[cursor],
             bytes[cursor + 1],
@@ -354,10 +354,10 @@ pub fn decode_rgbe_hdr(bytes: &[u8]) -> Result<HdrImage> {
         ];
         if (8..=32_767).contains(&width) && head[0] == 2 && head[1] == 2 && (head[2] & 0x80) == 0 {
             let coded_width = (usize::from(head[2]) << 8) | usize::from(head[3]);
-            ensure!(
+            crate::scene::check(
                 coded_width == width,
-                "HDR adaptive RLE scanline width mismatch"
-            );
+                "HDR adaptive RLE scanline width mismatch",
+            )?;
             cursor += 4;
             decode_adaptive_rle_scanline(bytes, &mut cursor, &mut scanline)?;
         } else {
@@ -488,38 +488,45 @@ fn eval_studio_radiance(dir: Vec3) -> [f32; 3] {
     let mut green = 0.13 + 0.24 * sky_t;
     let mut blue = 0.12 + 0.32 * sky_t;
 
-    if up < 0.0 {
-        let floor_t = crate::fast_powf(-up, 0.6);
-        red += 0.10 * floor_t;
-        green += 0.08 * floor_t;
-        blue += 0.06 * floor_t;
+    #[cfg(feature = "extras")]
+    {
+        if up < 0.0 {
+            let floor_t = crate::fast_powf(-up, 0.6);
+            red += 0.10 * floor_t;
+            green += 0.08 * floor_t;
+            blue += 0.06 * floor_t;
+        }
+
+        // Warm key softbox (upper front-right).
+        let key_dir = Vec3::new(0.65, 0.55, 0.52).normalize();
+        let key_dot = dir.dot(key_dir).max(0.0);
+        let key_box = ((key_dot - 0.86) / 0.12).clamp(0.0, 1.0);
+        let key_glow = key_box * key_box * (3.0 - 2.0 * key_box);
+        red += 8.5 * key_glow;
+        green += 7.1 * key_glow;
+        blue += 5.2 * key_glow;
+
+        // Cool rim fill softbox (mid-back-left).
+        let rim_dir = Vec3::new(-0.75, 0.32, -0.58).normalize();
+        let rim_dot = dir.dot(rim_dir).max(0.0);
+        let rim_box = ((rim_dot - 0.88) / 0.10).clamp(0.0, 1.0);
+        let rim_glow = rim_box * rim_box * (3.0 - 2.0 * rim_box);
+        red += 2.2 * rim_glow;
+        green += 3.5 * rim_glow;
+        blue += 5.4 * rim_glow;
+
+        // Overhead studio light strip along X near zenith.
+        let strip_zenith = ((up - 0.82) / 0.14).clamp(0.0, 1.0);
+        let strip_band = (1.0 - (dir.z.abs() / 0.30)).clamp(0.0, 1.0);
+        let strip = strip_zenith * strip_zenith * strip_band;
+        red += 6.0 * strip;
+        green += 6.2 * strip;
+        blue += 6.6 * strip;
     }
-
-    // Warm key softbox (upper front-right).
-    let key_dir = Vec3::new(0.65, 0.55, 0.52).normalize();
-    let key_dot = dir.dot(key_dir).max(0.0);
-    let key_box = ((key_dot - 0.86) / 0.12).clamp(0.0, 1.0);
-    let key_glow = key_box * key_box * (3.0 - 2.0 * key_box);
-    red += 8.5 * key_glow;
-    green += 7.1 * key_glow;
-    blue += 5.2 * key_glow;
-
-    // Cool rim fill softbox (mid-back-left).
-    let rim_dir = Vec3::new(-0.75, 0.32, -0.58).normalize();
-    let rim_dot = dir.dot(rim_dir).max(0.0);
-    let rim_box = ((rim_dot - 0.88) / 0.10).clamp(0.0, 1.0);
-    let rim_glow = rim_box * rim_box * (3.0 - 2.0 * rim_box);
-    red += 2.2 * rim_glow;
-    green += 3.5 * rim_glow;
-    blue += 5.4 * rim_glow;
-
-    // Overhead studio light strip along X near zenith.
-    let strip_zenith = ((up - 0.82) / 0.14).clamp(0.0, 1.0);
-    let strip_band = (1.0 - (dir.z.abs() / 0.30)).clamp(0.0, 1.0);
-    let strip = strip_zenith * strip_zenith * strip_band;
-    red += 6.0 * strip;
-    green += 6.2 * strip;
-    blue += 6.6 * strip;
+    #[cfg(not(feature = "extras"))]
+    {
+        let _ = (&mut red, &mut green, &mut blue);
+    }
 
     [red, green, blue]
 }
@@ -1287,7 +1294,7 @@ struct ExrChannel {
 
 fn read_exr_cstr<'a>(bytes: &'a [u8], cursor: &mut usize, limit: usize) -> Result<&'a str> {
     let end = bytes.len().min(limit);
-    ensure!(*cursor < end, "unexpected EOF reading EXR header string");
+    crate::scene::check(*cursor < end, "unexpected EOF reading EXR header string")?;
     let slice = &bytes[*cursor..end];
     let nul = slice
         .iter()
@@ -1299,7 +1306,7 @@ fn read_exr_cstr<'a>(bytes: &'a [u8], cursor: &mut usize, limit: usize) -> Resul
 }
 
 fn read_le_i32(bytes: &[u8], cursor: &mut usize) -> Result<i32> {
-    ensure!(*cursor + 4 <= bytes.len(), "truncated EXR i32 field");
+    crate::scene::check(*cursor + 4 <= bytes.len(), "truncated EXR i32 field")?;
     let val = i32::from_le_bytes([
         bytes[*cursor],
         bytes[*cursor + 1],
@@ -1311,7 +1318,7 @@ fn read_le_i32(bytes: &[u8], cursor: &mut usize) -> Result<i32> {
 }
 
 fn read_le_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64> {
-    ensure!(*cursor + 8 <= bytes.len(), "truncated EXR u64 field");
+    crate::scene::check(*cursor + 8 <= bytes.len(), "truncated EXR u64 field")?;
     let val = u64::from_le_bytes([
         bytes[*cursor],
         bytes[*cursor + 1],
@@ -1334,16 +1341,16 @@ fn parse_exr_chlist(payload: &[u8]) -> Result<Vec<ExrChannel>> {
             return Ok(channels);
         }
         let name = read_exr_cstr(payload, &mut pos, payload.len())?.to_owned();
-        ensure!(pos + 16 <= payload.len(), "truncated EXR chlist entry");
+        crate::scene::check(pos + 16 <= payload.len(), "truncated EXR chlist entry")?;
         let pixel_type = read_le_i32(payload, &mut pos)?;
         // Skip pLinear (1B) and reserved (3B).
         pos += 4;
         let x_sampling = read_le_i32(payload, &mut pos)?;
         let y_sampling = read_le_i32(payload, &mut pos)?;
-        ensure!(
+        crate::scene::check(
             x_sampling == 1 && y_sampling == 1,
-            "subsampled EXR channels are not supported"
-        );
+            "subsampled EXR channels are not supported",
+        )?;
         let byte_width = match pixel_type {
             EXR_PIXEL_UINT | EXR_PIXEL_FLOAT => 4,
             EXR_PIXEL_HALF => 2,
@@ -1367,24 +1374,24 @@ fn decode_exr_rle_scanline(packed: &[u8], raw_len: usize, scratch: &mut Vec<u8>)
         pos += 1;
         if count < 0 {
             let lit_len = usize::from(count.unsigned_abs());
-            ensure!(
+            crate::scene::check(
                 pos + lit_len <= packed.len(),
-                "truncated EXR RLE literal payload"
-            );
-            ensure!(
+                "truncated EXR RLE literal payload",
+            )?;
+            crate::scene::check(
                 scratch.len() + lit_len <= raw_len,
-                "EXR RLE literal run overflows scanline"
-            );
+                "EXR RLE literal run overflows scanline",
+            )?;
             scratch.extend_from_slice(&packed[pos..pos + lit_len]);
             pos += lit_len;
         } else {
             let run_len = usize::from(count.unsigned_abs()) + 1;
             let val = *packed.get(pos).context("truncated EXR RLE repeat value")?;
             pos += 1;
-            ensure!(
+            crate::scene::check(
                 scratch.len() + run_len <= raw_len,
-                "EXR RLE repeat run overflows scanline"
-            );
+                "EXR RLE repeat run overflows scanline",
+            )?;
             scratch.resize(scratch.len() + run_len, val);
         }
     }
@@ -1430,15 +1437,15 @@ struct ExrHeader {
 }
 
 fn parse_exr_header(bytes: &[u8]) -> Result<(ExrHeader, usize)> {
-    ensure!(bytes.len() >= 8, "truncated EXR file header");
-    ensure!(bytes[0..4] == EXR_MAGIC, "invalid OpenEXR magic bytes");
+    crate::scene::check(bytes.len() >= 8, "truncated EXR file header")?;
+    crate::scene::check(bytes[0..4] == EXR_MAGIC, "invalid OpenEXR magic bytes")?;
     let version_field = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     let version = version_field & 0xff;
     ensure!(version == 2, "unsupported OpenEXR version {version}");
-    ensure!(
+    crate::scene::check(
         (version_field & (EXR_FLAG_TILED | EXR_FLAG_NON_IMAGE | EXR_FLAG_MULTIPART)) == 0,
-        "only single-part scanline OpenEXR images are supported"
-    );
+        "only single-part scanline OpenEXR images are supported",
+    )?;
 
     let mut cursor = 8usize;
     let header_limit = bytes.len().min(MAX_HEADER_BYTES);
@@ -1447,7 +1454,7 @@ fn parse_exr_header(bytes: &[u8]) -> Result<(ExrHeader, usize)> {
     let mut data_window: Option<(i32, i32, i32, i32)> = None;
 
     loop {
-        ensure!(cursor < header_limit, "unterminated OpenEXR header");
+        crate::scene::check(cursor < header_limit, "unterminated OpenEXR header")?;
         if bytes[cursor] == 0 {
             cursor += 1;
             break;
@@ -1461,7 +1468,7 @@ fn parse_exr_header(bytes: &[u8]) -> Result<(ExrHeader, usize)> {
         let end = cursor
             .checked_add(attr_size)
             .context("EXR attribute size overflow")?;
-        ensure!(end <= bytes.len(), "truncated EXR attribute payload");
+        crate::scene::check(end <= bytes.len(), "truncated EXR attribute payload")?;
         let payload = &bytes[cursor..end];
         cursor = end;
 
@@ -1470,11 +1477,11 @@ fn parse_exr_header(bytes: &[u8]) -> Result<(ExrHeader, usize)> {
                 channels = Some(parse_exr_chlist(payload)?);
             }
             "compression" => {
-                ensure!(payload.len() == 1, "invalid EXR compression attribute");
+                crate::scene::check(payload.len() == 1, "invalid EXR compression attribute")?;
                 compression = Some(payload[0]);
             }
             "dataWindow" => {
-                ensure!(payload.len() == 16, "invalid EXR dataWindow attribute");
+                crate::scene::check(payload.len() == 16, "invalid EXR dataWindow attribute")?;
                 let mut pos = 0usize;
                 let x_min = read_le_i32(payload, &mut pos)?;
                 let y_min = read_le_i32(payload, &mut pos)?;
@@ -1487,7 +1494,7 @@ fn parse_exr_header(bytes: &[u8]) -> Result<(ExrHeader, usize)> {
     }
 
     let channels = channels.context("EXR header missing channels attribute")?;
-    ensure!(!channels.is_empty(), "EXR header has empty channel list");
+    crate::scene::check(!channels.is_empty(), "EXR header has empty channel list")?;
     let compression = compression.context("EXR header missing compression attribute")?;
     ensure!(
         matches!(compression, EXR_COMPRESSION_NONE | EXR_COMPRESSION_RLE),
@@ -1495,7 +1502,7 @@ fn parse_exr_header(bytes: &[u8]) -> Result<(ExrHeader, usize)> {
     );
     let (x_min, y_min, x_max, y_max) =
         data_window.context("EXR header missing dataWindow attribute")?;
-    ensure!(x_max >= x_min && y_max >= y_min, "inverted EXR dataWindow");
+    crate::scene::check(x_max >= x_min && y_max >= y_min, "inverted EXR dataWindow")?;
 
     let width_i64 = i64::from(x_max) - i64::from(x_min) + 1;
     let height_i64 = i64::from(y_max) - i64::from(y_min) + 1;
@@ -1571,10 +1578,10 @@ fn resolve_exr_rgb_layout(channels: &[ExrChannel], width: usize) -> Result<ExrRg
         _ => bail!("EXR image missing required R, G, B (or Y) channels"),
     };
     for (_, ptype) in [r, g, b] {
-        ensure!(
+        crate::scene::check(
             matches!(ptype, EXR_PIXEL_HALF | EXR_PIXEL_FLOAT),
-            "EXR color channels must be HALF or FLOAT"
-        );
+            "EXR color channels must be HALF or FLOAT",
+        )?;
     }
     Ok(ExrRgbLayout {
         r,
@@ -1602,10 +1609,10 @@ pub fn decode_exr_hdr(bytes: &[u8]) -> Result<HdrImage> {
     let table_bytes = height
         .checked_mul(8)
         .context("EXR offset table size overflow")?;
-    ensure!(
+    crate::scene::check(
         cursor + table_bytes <= bytes.len(),
-        "truncated EXR scanline offset table"
-    );
+        "truncated EXR scanline offset table",
+    )?;
     let mut offsets = Vec::with_capacity(height);
     for _ in 0..height {
         let off_u64 = read_le_u64(bytes, &mut cursor)?;
@@ -1621,7 +1628,7 @@ pub fn decode_exr_hdr(bytes: &[u8]) -> Result<HdrImage> {
     let mut rle_scratch = Vec::new();
 
     for offset in offsets {
-        ensure!(offset + 8 <= bytes.len(), "truncated EXR scanline header");
+        crate::scene::check(offset + 8 <= bytes.len(), "truncated EXR scanline header")?;
         let mut pos = offset;
         let y_coord = read_le_i32(bytes, &mut pos)?;
         let packed_size_i32 = read_le_i32(bytes, &mut pos)?;
@@ -1635,16 +1642,16 @@ pub fn decode_exr_hdr(bytes: &[u8]) -> Result<HdrImage> {
         let end = pos
             .checked_add(packed_size)
             .context("EXR scanline payload overflow")?;
-        ensure!(end <= bytes.len(), "truncated EXR scanline payload");
+        crate::scene::check(end <= bytes.len(), "truncated EXR scanline payload")?;
         let packed = &bytes[pos..end];
 
         let raw_line: &[u8] = if header.compression == EXR_COMPRESSION_NONE
             || packed.len() == layout.raw_line_bytes
         {
-            ensure!(
+            crate::scene::check(
                 packed.len() == layout.raw_line_bytes,
-                "uncompressed EXR scanline length mismatch"
-            );
+                "uncompressed EXR scanline length mismatch",
+            )?;
             packed
         } else {
             decode_exr_rle_scanline(packed, layout.raw_line_bytes, &mut rle_scratch)?;

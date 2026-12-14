@@ -7563,7 +7563,7 @@ mod tests {
         .expect("mount GLSL-only raw shader");
 
         let raw_wgsl = r"
-struct Frame { vp: mat4x4f, light_vp: mat4x4f, eye: vec4f, sun: vec4f, options: vec4f }
+struct Frame { vp: mat4x4f, light_vp: mat4x4f, eye: vec4f, sun: vec4f, options: vec4f, view: mat4x4f, proj: mat4x4f }
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(1) @binding(0) var<uniform> u_custom: array<vec4f, 64>;
 @group(1) @binding(1) var s2d: sampler;
@@ -8127,16 +8127,12 @@ struct VsOut {
             ],
             instance_states: vec![
                 InstanceState {
-                    visible: true,
                     layer_mask: 1,
-                    render_order: None,
-                    cast_shadow: true,
+                    ..InstanceState::default()
                 },
                 InstanceState {
-                    visible: true,
                     layer_mask: CHAR_LAYER,
-                    render_order: None,
-                    cast_shadow: true,
+                    ..InstanceState::default()
                 },
             ],
             ..Scene::default()
