@@ -1157,8 +1157,13 @@ fn eval_main_fragment(v: Out, front: bool) -> vec4f {
             let sigma = -log(max(att_col, vec3f(1e-4))) / max(att_dist, 1e-4);
             vol_tint = exp(-sigma * thickness);
         }
+        let sky_mode = u32(env.fog_sky.w + 0.5);
         var refr_bg = vec3f(0.0);
-        if has_hdr {
+        if sky_mode == 4u {
+            refr_bg = env.sky_color_exp.rgb;
+        } else if sky_mode == 0u {
+            refr_bg = vec3f(0.012, 0.014, 0.022);
+        } else if has_hdr {
             refr_bg = sample_hdr_env(refr_dir, rough * 0.65);
         } else {
             let refr_scale = select(1.0, ibl_intensity, ibl_intensity > 0.0);
@@ -1172,10 +1177,16 @@ fn eval_main_fragment(v: Out, front: bool) -> vec4f {
             let refr_ndc = refr_clip.xy / max(abs(refr_clip.w), 1e-5);
             let proj_uv = vec2f(refr_ndc.x * 0.5 + 0.5, 0.5 - refr_ndc.y * 0.5);
             let uv_delta = clamp(proj_uv - screen_uv, vec2f(-0.22), vec2f(0.22));
-            let refr_uv = clamp(screen_uv + uv_delta, vec2f(0.001), vec2f(0.999));
-            let bg_tap = sample_refraction(refr_uv, rough, v.clip.xy);
-            let bg_a = saturate(bg_tap.a);
-            refr_bg = refr_bg * (1.0 - bg_a) + max(bg_tap.rgb, vec3f(0.0));
+            let disp = clamp((ior - 1.0) * 0.11 * (1.0 - rough * 2.5), 0.0, 0.075);
+            let uv_r = clamp(screen_uv + uv_delta * (1.0 - disp), vec2f(0.001), vec2f(0.999));
+            let uv_g = clamp(screen_uv + uv_delta, vec2f(0.001), vec2f(0.999));
+            let uv_b = clamp(screen_uv + uv_delta * (1.0 + disp), vec2f(0.001), vec2f(0.999));
+            let tap_r = sample_refraction(uv_r, rough, v.clip.xy);
+            let tap_g = sample_refraction(uv_g, rough, v.clip.xy);
+            let tap_b = sample_refraction(uv_b, rough, v.clip.xy);
+            let bg_rgb = max(vec3f(tap_r.r, tap_g.g, tap_b.b), vec3f(0.0));
+            let bg_a = saturate(tap_g.a);
+            refr_bg = refr_bg * (1.0 - bg_a) + bg_rgb;
         }
         let refr_contrib = refr_bg * vol_tint * color * (vec3f(1.0) - fresnel_nv) * transmission * (1.0 - metal);
         env_layer += refr_contrib;

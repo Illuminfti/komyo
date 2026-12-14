@@ -133,6 +133,11 @@ footer { bottom: max(clamp(16px, 3.8vh, 50px), env(safe-area-inset-bottom)); fle
   margin: 0 0 14px;
   text-wrap: balance;
   text-shadow: 0 2px 12px rgba(2, 6, 16, 0.92);
+  transition: opacity 220ms ease;
+}
+body[data-state="playing"] #hint {
+  opacity: 0;
+  pointer-events: none;
 }
 button {
   background: var(--glass);
@@ -206,7 +211,7 @@ button:enabled:active, button.down {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  #count, #beats i, button { transition: none; animation: none; }
+  #count, #beats i, #hint, button { transition: none; animation: none; }
 }
 @media (max-width: 680px) {
   .brand { gap: 9px; }

@@ -55,14 +55,14 @@
       <button id="play" aria-label="Pause motion" title="Pause motion (Space)" aria-keyshortcuts="Space"><svg><use href="#i-pause"/></svg></button>
       <div class="worlds">
         <button id="worlds" aria-expanded="false" aria-controls="worlds-panel" title="Showcase worlds (1-6)">
-          <svg><use href="#i-worlds"/></svg><span id="world-name">Worlds</span><svg class="caret"><use href="#i-up"/></svg>
+          <svg><use href="#i-worlds"/></svg><span id="world-name">Worlds</span><span class="world-idx" id="world-idx">1/6</span><svg class="caret"><use href="#i-up"/></svg>
         </button>
         <div class="panel" id="worlds-panel" role="group" aria-label="Showcase worlds" hidden>
           <button data-world="armillary" aria-pressed="true"><span class="w-title">Armillary</span><span class="w-tag">Kinetic</span></button>
           <button data-world="crystal" aria-pressed="false"><span class="w-title">Crystal Sanctuary</span><span class="w-tag">Optics</span></button>
           <button data-world="softbox" aria-pressed="false"><span class="w-title">Softbox Studio</span><span class="w-tag">LTC Area</span></button>
           <button data-world="ksl" aria-pressed="false"><span class="w-title">KSL Shader Forge</span><span class="w-tag">KSL</span></button>
-          <button data-world="nebula" aria-pressed="false"><span class="w-title">Gaussian Nebula</span><span class="w-tag">3DGS</span></button>
+          <button data-world="nebula" aria-pressed="false"><span class="w-title">Velvet Monolith</span><span class="w-tag">50k 3DGS</span></button>
           <button data-world="section" aria-pressed="false"><span class="w-title">Section Cut</span><span class="w-tag">Clip</span></button>
         </div>
       </div>
@@ -133,6 +133,8 @@
       </div>
     </details>
   </footer>
+
+  <p id="orbit-hint" aria-hidden="true">Drag to orbit · 6 worlds</p>
 
   <aside id="pt-card" class="panel" aria-label="Path traced preview" hidden>
     <div class="pt-head">

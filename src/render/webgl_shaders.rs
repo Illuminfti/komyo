@@ -2534,21 +2534,40 @@ void main() {
         vec2 screen_uv = gl_FragCoord.xy * u_options.xy;
         float geom_thick = u_phys3.z > 0.001 ? u_phys3.z : 0.25;
         vec4 refr_clip = u_vp * vec4(v_world + refr * geom_thick, 1.0);
-        vec2 refr_uv = screen_uv;
+        vec2 uv_delta = vec2(0.0);
         if (abs(refr_clip.w) > 1e-4) {
             vec2 proj_uv = (refr_clip.xy / refr_clip.w) * 0.5 + 0.5;
-            vec2 delta = clamp(proj_uv - screen_uv, vec2(-0.35), vec2(0.35));
-            refr_uv = clamp(screen_uv + delta, u_options.xy * 0.5, vec2(1.0) - u_options.xy * 0.5);
+            uv_delta = clamp(proj_uv - screen_uv, vec2(-0.35), vec2(0.35));
         }
-        vec4 bg_sample = textureLod(u_refraction_map, refr_uv, rough * 4.5);
-        float t_scale = has_hdr ? 1.0 : (legacy_lit ? 1.0 : max(u_light_meta.y, 0.7));
-        vec3 env_refr = eval_ibl_env(refr, a * 0.45, env_preset) * t_scale;
-        vec3 behind_col = bg_sample.rgb + env_refr * (1.0 - bg_sample.a);
+        vec2 uv_min = u_options.xy * 0.5;
+        vec2 uv_max = vec2(1.0) - uv_min;
+        float disp = clamp((ior - 1.0) * 0.11 * (1.0 - rough * 2.5), 0.0, 0.075);
+        vec2 uv_r = clamp(screen_uv + uv_delta * (1.0 - disp), uv_min, uv_max);
+        vec2 uv_g = clamp(screen_uv + uv_delta, uv_min, uv_max);
+        vec2 uv_b = clamp(screen_uv + uv_delta * (1.0 + disp), uv_min, uv_max);
+        float lod = rough * 4.5;
+        vec4 tap_r = textureLod(u_refraction_map, uv_r, lod);
+        vec4 tap_g = textureLod(u_refraction_map, uv_g, lod);
+        vec4 tap_b = textureLod(u_refraction_map, uv_b, lod);
+        vec3 bg_rgb = vec3(tap_r.r, tap_g.g, tap_b.b);
+        float bg_a = clamp(tap_g.a, 0.0, 1.0);
+        int sky_mode = int(u_fog_params.w + 0.5);
+        vec3 env_refr;
+        if (sky_mode == 4) {
+            env_refr = u_sky_color.rgb;
+        } else if (sky_mode == 0) {
+            env_refr = vec3(0.012, 0.014, 0.022);
+        } else {
+            float t_scale = has_hdr ? 1.0 : (legacy_lit ? 1.0 : max(u_light_meta.y, 0.7));
+            env_refr = has_pmrem
+                ? sample_pmrem(refr, rough * 0.65)
+                : eval_ibl_env(refr, a * 0.45, env_preset) * t_scale;
+        }
+        vec3 behind_col = bg_rgb + env_refr * (1.0 - bg_a);
         vec3 absorption = exp(-u_phys3.z * (vec3(1.0) - u_phys4.rgb) / max(u_phys4.w, 0.05));
         float f_glass = dielectric_f0.x + (1.0 - dielectric_f0.x) * onv5;
         vec3 refr_col = behind_col * color * absorption * (1.0 - f_glass) * (1.0 - metal) * trans;
-        vec3 refl_col = eval_ibl_env(reflect(-view, n), a * 0.2, env_preset) * f_glass * trans * t_scale;
-        result += refr_col + refl_col * ao;
+        result += refr_col;
     }
 
     vec3 final_rgb = result + glow;

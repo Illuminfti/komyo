@@ -22,17 +22,18 @@ let flareTexId = null;
 const waves = [];
 
 const lightPos = new Float32Array(9);
-const lineBuf = new Float32Array(240 * 14);
+const lineBuf = new Float32Array(260 * 14);
 const glowSprites = new Float32Array(28 * 12);
-const flareSprites = new Float32Array(72 * 12);
+const flareSprites = new Float32Array(84 * 12);
 
-// Deterministic multi-depth cosmic starfield kept strictly inside safe sky band
-// (y in [-0.95, 3.30], clear of top header/#beats and bottom footer controls).
-const SKY_Y_MIN = -0.95;
-const SKY_Y_MAX = 3.30;
+// Deterministic multi-depth cosmic starfield spanning full sky + outer upper margins
+// (individually projected & strictly masked out of top-left brand, top-center beats,
+// top-right score/sound, and bottom footer safe zones).
+const SKY_Y_MIN = -1.2;
+const SKY_Y_MAX = 5.4;
 const SKY_Y_SPAN = SKY_Y_MAX - SKY_Y_MIN;
 
-const bgStars = Array.from({ length: 50 }, (_, i) => {
+const bgStars = Array.from({ length: 64 }, (_, i) => {
   const h1 = Math.sin(i * 12.9898 + 1.23) * 43758.5453;
   const h2 = Math.sin(i * 78.233 + 4.56) * 43758.5453;
   const h3 = Math.sin(i * 39.425 + 7.89) * 43758.5453;
@@ -45,7 +46,7 @@ const bgStars = Array.from({ length: 50 }, (_, i) => {
   const cyan = !warm && q < 0.30;
   const bright = q > 0.86 || q < 0.12;
   return {
-    x: (u - 0.5) * 14.0,
+    x: (u - 0.5) * 14.6,
     y: SKY_Y_MIN + v * SKY_Y_SPAN,
     z: -1.8 - w * 3.8,
     speed: 0.22 + (1 - w) * 0.52,
@@ -55,11 +56,11 @@ const bgStars = Array.from({ length: 50 }, (_, i) => {
     r: warm ? 1.75 : cyan ? 0.65 : 1.12,
     g: warm ? 1.35 : cyan ? 1.28 : 1.26,
     b: warm ? 0.74 : cyan ? 1.88 : 1.80,
-    a: bright ? 0.72 : 0.45,
+    a: bright ? 0.70 : 0.44,
   };
 });
 
-const bgStreaks = Array.from({ length: 26 }, (_, i) => {
+const bgStreaks = Array.from({ length: 30 }, (_, i) => {
   const h1 = Math.sin(i * 23.14 + 9.1) * 43758.5453;
   const h2 = Math.sin(i * 51.73 + 2.7) * 43758.5453;
   const h3 = Math.sin(i * 19.37 + 6.4) * 43758.5453;
@@ -68,15 +69,15 @@ const bgStreaks = Array.from({ length: 26 }, (_, i) => {
   const w = h3 - Math.floor(h3);
   const warm = w > 0.66;
   return {
-    x: (u - 0.5) * 12.0,
+    x: (u - 0.5) * 12.6,
     y: SKY_Y_MIN + v * SKY_Y_SPAN,
     z: -1.6 - w * 3.0,
     speed: 0.52 + (1 - w) * 1.05,
-    len: 0.14 + (1 - w) * 0.22,
-    r: warm ? 1.42 : 0.56,
-    g: warm ? 1.02 : 0.98,
-    b: warm ? 0.48 : 1.72,
-    a: 0.20 + (1 - w) * 0.24,
+    len: 0.14 + (1 - w) * 0.20,
+    r: warm ? 1.38 : 0.54,
+    g: warm ? 0.98 : 0.95,
+    b: warm ? 0.46 : 1.68,
+    a: 0.18 + (1 - w) * 0.22,
   };
 });
 
@@ -133,15 +134,16 @@ function buildCelestialHdr(width = 128, height = 64) {
       const dx = sinT * Math.cos(phi);
       const dz = sinT * Math.sin(phi);
 
-      // Smooth nocturnal velvet cosmos gradient centered softly behind the lanes (-Z).
+      // Smooth nocturnal velvet cosmos gradient centered softly behind the lanes (-Z)
+      // aligned to the 13.5-degree elevated 3D perspective camera.
       const front = Math.max(0, -dz);
-      const centerGlow = Math.exp(-((dx * dx) * 3.2 + (dy + 0.06) * (dy + 0.06) * 4.5)) * front;
+      const centerGlow = Math.exp(-((dx * dx) * 3.2 + (dy + 0.17) * (dy + 0.17) * 4.5)) * front;
       // Organic sweeping diagonal Milky Way nebula ribbon across the viewing frustum.
-      const bandCoord = dy * 0.82 - dx * 0.56 + 0.04;
+      const bandCoord = (dy + 0.11) * 0.82 - dx * 0.56 + 0.04;
       const wisp = 0.5 + 0.5 * Math.sin(dx * 5.8 + dy * 4.2 + 0.6) * Math.cos(dx * 3.1 - dy * 6.4);
       const mw = Math.exp(-bandCoord * bandCoord * 16.0) * (0.45 + 0.55 * wisp) * Math.pow(front, 0.7);
-      const violetCloud = Math.exp(-((dx - 0.22) * (dx - 0.22) * 7.5 + (dy - 0.06) * (dy - 0.06) * 9.0)) * front;
-      const warmDust = Math.exp(-((dx + 0.16) * (dx + 0.16) * 9.0 + (dy + 0.08) * (dy + 0.08) * 11.0)) * front;
+      const violetCloud = Math.exp(-((dx - 0.22) * (dx - 0.22) * 7.5 + (dy + 0.05) * (dy + 0.05) * 9.0)) * front;
+      const warmDust = Math.exp(-((dx + 0.16) * (dx + 0.16) * 9.0 + (dy + 0.19) * (dy + 0.19) * 11.0)) * front;
       const upperGrad = Math.max(0, dy * 0.5 + 0.5);
 
       let r = 0.0011 + upperGrad * 0.0020 + centerGlow * 0.0050 + mw * 0.0085 + violetCloud * 0.0115 + warmDust * 0.0080;
@@ -420,23 +422,27 @@ function updateEffects(dtMs) {
   };
 
   // 1. Split catch-horizon reticle line cleanly around the bird's active wingspan
-  // so the hero origami silhouette detaches razor-sharply at the focal point.
+  // plus subtle Z-depth perspective anchor ticks at each catch node (selling 13.5-deg 3D depth).
   const bL = birdX - 0.62;
   const bR = birdX + 0.62;
   if (bL > -2.36) {
-    seg(-2.36, 0.0, -0.20, 0.08, 0.26, 0.52, 0.14, bL, 0.0, -0.20, 0.22, 0.68, 1.15, 0.62);
+    seg(-2.36, 0.0, -0.22, 0.08, 0.26, 0.52, 0.14, bL, 0.0, -0.22, 0.22, 0.68, 1.15, 0.60);
   }
   if (bR < 2.36) {
-    seg(bR, 0.0, -0.20, 0.22, 0.68, 1.15, 0.62, 2.36, 0.0, -0.20, 0.08, 0.26, 0.52, 0.14);
+    seg(bR, 0.0, -0.22, 0.22, 0.68, 1.15, 0.60, 2.36, 0.0, -0.22, 0.08, 0.26, 0.52, 0.14);
+  }
+  for (let lane = -2; lane <= 2; lane++) {
+    if (Math.abs(lane - birdX) < 0.52) continue;
+    seg(lane, 0.0, -0.32, 0.12, 0.38, 0.74, 0.36, lane, 0.0, 0.16, 0.22, 0.64, 1.12, 0.12);
   }
 
   const cr = 0.36 + catchGlow * 1.4;
   const cg = 1.05 + catchGlow * 0.85;
   const cb = 1.68 - catchGlow * 0.45;
-  seg(bL, 0.0, -0.15, cr, cg, cb, 0.82, bL + 0.10, 0.10, -0.15, cr, cg, cb, 0.40);
-  seg(bL, 0.0, -0.15, cr, cg, cb, 0.82, bL + 0.10, -0.10, -0.15, cr, cg, cb, 0.40);
-  seg(bR, 0.0, -0.15, cr, cg, cb, 0.82, bR - 0.10, 0.10, -0.15, cr, cg, cb, 0.40);
-  seg(bR, 0.0, -0.15, cr, cg, cb, 0.82, bR - 0.10, -0.10, -0.15, cr, cg, cb, 0.40);
+  seg(bL, 0.0, -0.15, cr, cg, cb, 0.80, bL + 0.10, 0.10, -0.15, cr, cg, cb, 0.38);
+  seg(bL, 0.0, -0.15, cr, cg, cb, 0.80, bL + 0.10, -0.10, -0.15, cr, cg, cb, 0.38);
+  seg(bR, 0.0, -0.15, cr, cg, cb, 0.80, bR - 0.10, 0.10, -0.15, cr, cg, cb, 0.38);
+  seg(bR, 0.0, -0.15, cr, cg, cb, 0.80, bR - 0.10, -0.10, -0.15, cr, cg, cb, 0.38);
 
   // Subtle rhythm beat tick notches on the 5 lane rails.
   for (let lane = -2; lane <= 2; lane++) {
@@ -446,56 +452,114 @@ function updateEffects(dtMs) {
     const tb = active ? 1.24 : 0.68;
     const ta = active ? 0.50 : 0.24;
     for (let row = 1; row <= 4; row++) {
-      seg(lane - 0.075, row, -0.27, tr, tg, tb, ta, lane + 0.075, row, -0.27, tr, tg, tb, ta);
+      seg(lane - 0.075, row, -0.29, tr, tg, tb, ta, lane + 0.075, row, -0.29, tr, tg, tb, ta);
     }
   }
 
   // 2. Active-lane cyan guide beam ahead of the bird (starting cleanly above the golden crown).
   for (const off of [-0.036, 0.036]) {
     seg(
-      birdX + off, 0.46, -0.24, 0.24 + catchGlow * 0.9, 0.86 + catchGlow * 0.45, 1.42, 0.56,
-      birdX + off, 4.44, -0.24, 0.10, 0.32, 0.74, 0.05
+      birdX + off, 0.46, -0.26, 0.22 + catchGlow * 0.9, 0.82 + catchGlow * 0.45, 1.38, 0.54,
+      birdX + off, 4.42, -0.26, 0.10, 0.32, 0.74, 0.05
     );
   }
 
-  // 3. Compact, rapidly tapering golden comet tails behind each falling star
-  // (capped cleanly below the next star and below the y = 4.58 spawn finials).
+  // 3. Crisp short directional velocity slivers (height <= 0.35, strictly below y = 4.58 finials)
+  // telegraphing downward speed while keeping stacked stars and 8-point facets razor-sharp.
   for (let i = 0; i < 4; i++) {
     const idx = beat + i;
     if (idx >= STARS.length) break;
     const sx = STARS[idx];
     const sy = i + 1 - phase;
     const prox = 1 - Math.max(0, Math.min(1, sy * 0.25));
-    const tailLen = 0.34 + prox * 0.14;
-    const topY = Math.min(sy + tailLen, 4.38);
-    const flankTopY = Math.min(sy + tailLen * 0.68, 4.32);
-    if (topY > sy + 0.18) {
-      seg(sx, sy + 0.22, -0.10, 2.05, 1.38, 0.34, 0.82, sx, topY, -0.12, 0.95, 0.32, 0.04, 0.0);
+    const sliverLen = 0.24 + prox * 0.11;
+    const topY = Math.min(sy + 0.18 + sliverLen, 4.36);
+    const flankTopY = Math.min(sy + 0.14 + sliverLen * 0.68, 4.30);
+    if (topY > sy + 0.22) {
+      seg(sx, sy + 0.20, -0.10, 2.15, 1.48, 0.38, 0.84, sx, topY, -0.12, 0.95, 0.34, 0.04, 0.0);
     }
-    if (flankTopY > sy + 0.14) {
-      seg(sx - 0.038, sy + 0.15, -0.11, 1.32, 0.72, 0.14, 0.48, sx - 0.010, flankTopY, -0.12, 0.65, 0.22, 0.03, 0.0);
-      seg(sx + 0.038, sy + 0.15, -0.11, 1.32, 0.72, 0.14, 0.48, sx + 0.010, flankTopY, -0.12, 0.65, 0.22, 0.03, 0.0);
+    if (flankTopY > sy + 0.18) {
+      seg(sx - 0.032, sy + 0.15, -0.11, 1.35, 0.75, 0.14, 0.44, sx - 0.012, flankTopY, -0.12, 0.65, 0.22, 0.03, 0.0);
+      seg(sx + 0.032, sy + 0.15, -0.11, 1.35, 0.75, 0.14, 0.44, sx + 0.012, flankTopY, -0.12, 0.65, 0.22, 0.03, 0.0);
     }
   }
 
-  // 4. Deep parallax 3D drifting starlight streaks masked cleanly below top HUD & dimmed inside lanes.
+  // 4. Deep parallax 3D drifting starlight streaks with screen-space HUD safe-zone masking.
   const driftScale = state === 'playing' ? 1.45 : 0.45;
+  const aspect = Math.max(0.3, canvas.width / Math.max(1, canvas.height));
+  const margin = Math.min(1.48, Math.max(1.06, 1 + 180 / Math.max(1, canvas.clientHeight)));
+  const fit = Math.max(1, margin * Math.min(1, aspect));
+  const camPitch = reduced.matches ? 0.235 : game.pitch();
+  const camYaw = reduced.matches ? 0.0 : game.yaw();
+  const camDist = (reduced.matches ? 0.88 : game.distance()) * fit;
+  const eyeDist = (2.82 / (0.79 * Math.tan(0.33) * Math.min(1, aspect))) * camDist;
+  const cY = 1.82;
+  const eyeX = Math.sin(camYaw) * Math.cos(camPitch) * eyeDist;
+  const eyeY = cY + Math.sin(camPitch) * eyeDist;
+  const eyeZ = -0.14 + Math.cos(camYaw) * Math.cos(camPitch) * eyeDist;
+  const fwdX = -Math.sin(camYaw) * Math.cos(camPitch);
+  const fwdY = -Math.sin(camPitch);
+  const fwdZ = -Math.cos(camYaw) * Math.cos(camPitch);
+  const rgtX = Math.cos(camYaw);
+  const rgtZ = -Math.sin(camYaw);
+  const upX = -Math.sin(camYaw) * Math.sin(camPitch);
+  const upY = Math.cos(camPitch);
+  const upZ = -Math.cos(camYaw) * Math.sin(camPitch);
+  const invTanHalf = 1 / Math.tan(0.33);
+  const narrow = canvas.clientWidth <= 680;
+
+  const hudSafeFade = (wx, wy, wz) => {
+    const rx = wx - eyeX;
+    const ry = wy - eyeY;
+    const rz = wz - eyeZ;
+    const depth = rx * fwdX + ry * fwdY + rz * fwdZ;
+    if (depth <= 0.5) return 0;
+    const cx = rx * rgtX + rz * rgtZ;
+    const cy = rx * upX + ry * upY + rz * upZ;
+    const u = 0.5 + ((cx / depth) * invTanHalf / aspect) * 0.5;
+    const v = 0.5 - ((cy / depth) * invTanHalf) * 0.5;
+    if (u < -0.05 || u > 1.05 || v < -0.05 || v > 1.05) return 0;
+    // Mask bottom footer/buttons band completely.
+    if (v > 0.78) return 0;
+    let fade = Math.min(1, (0.78 - v) / 0.06);
+    if (narrow) {
+      // Mobile: keep entire top header + #beats band spotless.
+      if (v < 0.21) return 0;
+      fade *= Math.min(1, (v - 0.21) / 0.05);
+    } else {
+      // Desktop: strictly mask top-left Hoshi/KOMYO, top-center #beats, and top-right 00/12 + sound
+      // while allowing restrained distant stars in the clean upper-left / upper-right outer sky!
+      if (u < 0.25 && v < 0.21) return 0;
+      if (u > 0.75 && v < 0.21) return 0;
+      if (u > 0.29 && u < 0.71 && v < 0.17) return 0;
+      if (v < 0.05) return 0;
+      fade *= Math.min(1, (v - 0.05) / 0.04);
+      if (u < 0.29 && v < 0.25) fade *= Math.min(1, Math.max((u - 0.25) / 0.04, (v - 0.21) / 0.04));
+      if (u > 0.71 && v < 0.25) fade *= Math.min(1, Math.max((0.75 - u) / 0.04, (v - 0.21) / 0.04));
+      if (u > 0.25 && u < 0.75 && v < 0.21) {
+        fade *= Math.min(1, Math.max((0.29 - u) / 0.04, (u - 0.71) / 0.04, (v - 0.17) / 0.04));
+      }
+    }
+    return Math.max(0, Math.min(1, fade));
+  };
+
   const corridorFade = x => {
     const ax = Math.abs(x);
-    if (ax < 2.35) return 0.48;
+    if (ax < 2.35) return 0.44;
     if (ax > 3.15) return 1.0;
-    return 0.48 + ((ax - 2.35) / 0.8) * 0.52;
+    return 0.44 + ((ax - 2.35) / 0.8) * 0.56;
   };
   const bandFade = y => {
-    const top = Math.min(1, Math.max(0, (SKY_Y_MAX - y) / 0.55));
-    const bot = Math.min(1, Math.max(0, (y - SKY_Y_MIN) / 0.45));
+    const top = Math.min(1, Math.max(0, (SKY_Y_MAX - y) / 0.6));
+    const bot = Math.min(1, Math.max(0, (y - SKY_Y_MIN) / 0.5));
     return top * bot;
   };
   for (const s of bgStreaks) {
     let y = s.y - skyTime * s.speed * driftScale;
     y = ((y - SKY_Y_MIN) % SKY_Y_SPAN + SKY_Y_SPAN) % SKY_Y_SPAN + SKY_Y_MIN;
     const tipY = Math.min(y + s.len, SKY_Y_MAX);
-    const alpha = s.a * corridorFade(s.x) * bandFade(y);
+    const safe = Math.min(hudSafeFade(s.x, y, s.z), hudSafeFade(s.x, tipY, s.z));
+    const alpha = s.a * corridorFade(s.x) * bandFade(y) * safe;
     if (alpha > 0.01 && tipY > y + 0.02) {
       seg(
         s.x, y, s.z, s.r, s.g, s.b, alpha,
@@ -504,39 +568,40 @@ function updateEffects(dtMs) {
     }
   }
 
-  // 5. Expanding golden-cyan shockwave diamond rings and radial flash rays on star catch.
+  // 5. Tightened expanding golden-cyan shockwave diamond rings and radial flash rays on catch
+  // (never reaching the bottom control bar even at peak expansion).
   for (const w of waves) {
     const u = Math.min(1, w.age / 0.45);
     const ease = 1 - Math.pow(1 - u, 3);
-    const outerR = 0.22 + ease * 1.32;
-    const innerR = 0.14 + ease * 0.86;
+    const outerR = 0.20 + ease * 1.04;
+    const innerR = 0.12 + ease * 0.70;
     const fade = Math.pow(1 - u, 1.35);
     const steps = 8;
     for (let k = 0; k < steps; k++) {
       const a0 = (k / steps) * Math.PI * 2 + u * 0.55;
       const a1 = ((k + 1) / steps) * Math.PI * 2 + u * 0.55;
       seg(
-        w.x + Math.cos(a0) * outerR, 0.05 + Math.sin(a0) * outerR, 0.08, 3.0, 1.95, 0.45, fade,
-        w.x + Math.cos(a1) * outerR, 0.05 + Math.sin(a1) * outerR, 0.08, 3.0, 1.95, 0.45, fade
+        w.x + Math.cos(a0) * outerR, 0.05 + Math.sin(a0) * outerR, 0.08, 2.9, 1.88, 0.44, fade,
+        w.x + Math.cos(a1) * outerR, 0.05 + Math.sin(a1) * outerR, 0.08, 2.9, 1.88, 0.44, fade
       );
     }
     for (let k = 0; k < 4; k++) {
       const a0 = (k / 4) * Math.PI * 2 - u * 0.8;
       const a1 = ((k + 1) / 4) * Math.PI * 2 - u * 0.8;
       seg(
-        w.x + Math.cos(a0) * innerR, 0.05 + Math.sin(a0) * innerR, 0.09, 0.40, 1.75, 2.35, fade * 0.88,
-        w.x + Math.cos(a1) * innerR, 0.05 + Math.sin(a1) * innerR, 0.09, 0.40, 1.75, 2.35, fade * 0.88
+        w.x + Math.cos(a0) * innerR, 0.05 + Math.sin(a0) * innerR, 0.09, 0.38, 1.65, 2.25, fade * 0.88,
+        w.x + Math.cos(a1) * innerR, 0.05 + Math.sin(a1) * innerR, 0.09, 0.38, 1.65, 2.25, fade * 0.88
       );
     }
     if (u < 0.55) {
       const rayFade = 1 - u / 0.55;
       for (let k = 0; k < 8; k++) {
         const ang = (k / 8) * Math.PI * 2;
-        const r0 = 0.18 + ease * 0.25;
-        const r1 = r0 + 0.34 + ease * 0.54;
+        const r0 = 0.16 + ease * 0.22;
+        const r1 = r0 + 0.26 + ease * 0.40;
         seg(
-          w.x + Math.cos(ang) * r0, 0.05 + Math.sin(ang) * r0, 0.1, 3.1, 2.2, 0.82, rayFade * 0.82,
-          w.x + Math.cos(ang) * r1, 0.05 + Math.sin(ang) * r1, 0.1, 1.7, 0.88, 0.16, 0.0
+          w.x + Math.cos(ang) * r0, 0.05 + Math.sin(ang) * r0, 0.1, 3.0, 2.1, 0.78, rayFade * 0.80,
+          w.x + Math.cos(ang) * r1, 0.05 + Math.sin(ang) * r1, 0.1, 1.6, 0.84, 0.15, 0.0
         );
       }
     }
@@ -574,22 +639,22 @@ function updateEffects(dtMs) {
     );
   }
 
-  // Subtle sapphire aura behind the origami bird (keeps pearl-and-cyan folds razor-crisp).
+  // Restrained deep-sapphire halo behind the origami bird (preserves razor-carved waist cutouts).
   pushGlow(
-    birdX, 0.0, -0.18,
-    0.66 + catchGlow * 0.36,
-    0.12 + catchGlow * 1.05,
-    0.62 + catchGlow * 0.55,
-    1.15,
-    0.18 + catchGlow * 0.22
+    birdX, 0.0, -0.22,
+    0.58 + catchGlow * 0.36,
+    0.06 + catchGlow * 1.15,
+    0.36 + catchGlow * 0.65,
+    0.76 + catchGlow * 0.45,
+    0.10 + catchGlow * 0.24
   );
 
-  // Twinkling cosmic background starfield masked below top HUD & attenuated inside 5-lane corridor.
+  // Twinkling cosmic background starfield with strict HUD safe-zone masking & corridor attenuation.
   for (const s of bgStars) {
     let y = s.y - skyTime * s.speed * driftScale;
     y = ((y - SKY_Y_MIN) % SKY_Y_SPAN + SKY_Y_SPAN) % SKY_Y_SPAN + SKY_Y_MIN;
     const tw = 0.55 + 0.45 * Math.sin(skyTime * s.rate + s.phase);
-    const alpha = s.a * (0.65 + 0.35 * tw) * corridorFade(s.x) * bandFade(y);
+    const alpha = s.a * (0.65 + 0.35 * tw) * corridorFade(s.x) * bandFade(y) * hudSafeFade(s.x, y, s.z);
     if (alpha > 0.015) {
       pushFlare(s.x, y, s.z, s.size * (0.86 + 0.22 * tw), s.r, s.g, s.b, alpha);
     }
@@ -634,7 +699,7 @@ function draw() {
   // Leave the playfield clear of the controls in shallow landscape windows.
   const margin = Math.min(1.48, Math.max(1.06, 1 + 180 / canvas.clientHeight));
   const fit = Math.max(1, margin * Math.min(1, canvas.width / canvas.height));
-  if (reduced.matches) viewer.draw(0, 0.12, 0.94 * fit, 0, 2, false);
+  if (reduced.matches) viewer.draw(0, 0.235, 0.88 * fit, 0, 2, false);
   else viewer.draw(game.yaw(), game.pitch(), game.distance() * fit, 0, 2, false);
 }
 
@@ -753,7 +818,7 @@ document.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('resize', () => {
   if (!game || state === 'error') return;
-  try { resize(); draw(); } catch (err) { fail(err); }
+  try { resize(); updateEffects(0); draw(); } catch (err) { fail(err); }
 });
 
 try {

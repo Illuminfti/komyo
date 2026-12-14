@@ -109,9 +109,9 @@ impl Hoshi {
         self.sparks.advance(elapsed);
         let response = self.feedback.advance(elapsed);
         self.camera = Camera {
-            pitch: 0.12 + response.pitch_yaw.x,
-            yaw: response.pitch_yaw.y,
-            distance: 0.94 + response.fov_delta,
+            pitch: 0.235 + response.pitch_yaw.x,
+            yaw: self.x * 0.022 + response.pitch_yaw.y,
+            distance: 0.88 + response.fov_delta,
             light: 2,
             ..Camera::default()
         };
@@ -152,7 +152,7 @@ impl Hoshi {
             ..JointPose::default()
         };
         let root = JointPose {
-            translation: Vec3::new(self.x, 0.02 * (phase * TAU).sin(), 0.0),
+            translation: Vec3::new(self.x, 0.02 * (phase * TAU).sin(), 0.04),
             rotation: Quat::from_rotation_z(bank) * Quat::from_rotation_y(-0.22 * bank),
             ..JointPose::default()
         };
@@ -225,16 +225,16 @@ fn push_bird_instances(
             transform,
         });
     };
-    let halo_scale = 0.46 + 0.035 * (0.5 + 0.5 * beat_pulse);
+    let halo_scale = 0.54 + 0.03 * (0.5 + 0.5 * beat_pulse);
     let beat_f = f32::from(u8::try_from(beat).unwrap_or(u8::MAX));
     let halo_spin = (beat_f + phase) * 0.9;
     push(
         GEOM_RING,
         MAT_BEACON,
-        Mat4::from_translation(Vec3::new(bird_x, -0.10, -0.16))
-            * Mat4::from_rotation_x(1.18)
+        Mat4::from_translation(Vec3::new(bird_x, -0.19, -0.16))
+            * Mat4::from_rotation_x(1.32)
             * Mat4::from_rotation_z(halo_spin)
-            * Mat4::from_scale(Vec3::new(halo_scale, halo_scale, 0.14)),
+            * Mat4::from_scale(Vec3::new(halo_scale, halo_scale, 0.12)),
     );
     push(
         GEOM_OCTA,
@@ -402,9 +402,9 @@ fn origami_wing_mesh(side: f32) -> Geometry {
 fn octa_ring_mesh() -> Geometry {
     let mut mesh = Geometry::default();
     let outer_r = 1.0_f32;
-    let inner_r = 0.87_f32;
-    let mid_r = 0.935_f32;
-    let half_z = 0.09_f32;
+    let inner_r = 0.945_f32;
+    let mid_r = 0.9725_f32;
+    let half_z = 0.042_f32;
     let mut outer = [Vec3::ZERO; 8];
     let mut inner = [Vec3::ZERO; 8];
     let mut front = [Vec3::ZERO; 8];
@@ -484,12 +484,12 @@ fn stage_materials() -> Vec<Material> {
             emissive: [0.10, 0.34, 0.64],
             ..Material::default()
         },
-        // MAT_BEACON: subtle horizontal catch halo ring beneath the bird
+        // MAT_BEACON: razor-thin, dark-centered orbital rim beneath the bird belly
         Material {
-            base_color: [0.18, 0.74, 0.96, 1.0],
-            metallic: 0.48,
-            roughness: 0.16,
-            emissive: [0.10, 0.46, 0.82],
+            base_color: [0.08, 0.48, 0.84, 1.0],
+            metallic: 0.62,
+            roughness: 0.18,
+            emissive: [0.04, 0.24, 0.48],
             ..Material::default()
         },
         // MAT_BODY: crisp pearl-silver metallic origami bird fuselage
@@ -553,20 +553,21 @@ fn stage() -> Scene {
         ..Scene::default()
     };
 
-    // 5 vertical celestial lane rails (slots 0..5)
+    // 5 vertical celestial lane rails extending softly below y = 0 so the catch plane
+    // sits cleanly higher above the bottom control bar (slots 0..5).
     for lane in -2_i16..=2 {
         scene.instances.push(Instance {
             geometry: GEOM_OCTA,
             material: MAT_GUIDE,
-            transform: Mat4::from_translation(Vec3::new(f32::from(lane), 2.04, -0.3))
-                * Mat4::from_scale(Vec3::new(0.017, 2.52, 0.017)),
+            transform: Mat4::from_translation(Vec3::new(f32::from(lane), 1.78, -0.32))
+                * Mat4::from_scale(Vec3::new(0.017, 2.78, 0.017)),
         });
     }
     // Horizontal catch-horizon crystal bar at y = 0 (slot 5)
     scene.instances.push(Instance {
         geometry: GEOM_OCTA,
         material: MAT_HORIZON,
-        transform: Mat4::from_translation(Vec3::new(0.0, 0.0, -0.29))
+        transform: Mat4::from_translation(Vec3::new(0.0, 0.0, -0.30))
             * Mat4::from_scale(Vec3::new(2.26, 0.014, 0.014)),
     });
     // 5 glowing catch-horizon diamond nodes at y = 0 (slots 6..11)
@@ -574,7 +575,7 @@ fn stage() -> Scene {
         scene.instances.push(Instance {
             geometry: GEOM_OCTA,
             material: MAT_NODE,
-            transform: Mat4::from_translation(Vec3::new(f32::from(lane), 0.0, -0.24))
+            transform: Mat4::from_translation(Vec3::new(f32::from(lane), 0.0, -0.25))
                 * Mat4::from_scale(Vec3::new(0.088, 0.088, 0.055)),
         });
     }
@@ -583,7 +584,7 @@ fn stage() -> Scene {
         scene.instances.push(Instance {
             geometry: GEOM_OCTA,
             material: MAT_NODE,
-            transform: Mat4::from_translation(Vec3::new(f32::from(lane), 4.58, -0.3))
+            transform: Mat4::from_translation(Vec3::new(f32::from(lane), 4.58, -0.32))
                 * Mat4::from_scale(Vec3::new(0.068, 0.118, 0.055)),
         });
     }

@@ -39,7 +39,7 @@ footer {
   grid-template-columns: 1fr auto 1fr;
   gap: 16px;
 }
-.clean header, .clean footer, .clean #pt-card, [inert] { opacity: 0; visibility: hidden; }
+.clean header, .clean footer, .clean #pt-card, .clean #orbit-hint, [inert] { opacity: 0; visibility: hidden; }
 h1, h2 { font-family: var(--serif); font-weight: 400; margin: 0; text-shadow: 0 2px 10px rgba(0, 0, 0, 0.72); }
 h1 { display: flex; align-items: center; gap: 13px; font-size: 34px; line-height: 1; letter-spacing: .01em; }
 .seal { color: var(--vermilion); width: 24px; height: 42px; filter: drop-shadow(0 2px 8px rgba(0, 0, 0, 0.5)); }
@@ -126,6 +126,14 @@ nav { gap: 10px; }
 #worlds { padding: 0 11px; }
 #lighting { padding: 0 11px; min-width: 102px; }
 #world-name, #light-name { text-align: left; white-space: nowrap; }
+.world-idx {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--gold);
+  opacity: .78;
+  letter-spacing: .04em;
+  white-space: nowrap;
+}
 #light-name { min-width: 42px; }
 [open] .caret, [aria-expanded="true"] .caret { transform: rotate(180deg); }
 .panel { position: absolute; bottom: calc(100% + 14px); }
@@ -153,9 +161,9 @@ nav { gap: 10px; }
 }
 #worlds-panel [data-world="armillary"]::before { background: linear-gradient(135deg, #f05336, #d7b684); }
 #worlds-panel [data-world="crystal"]::before { background: linear-gradient(135deg, #d7f6ff, #4da3ff); }
-#worlds-panel [data-world="softbox"]::before { background: linear-gradient(135deg, #f04832 0%, #24e28c 50%, #3a7eff 100%); }
-#worlds-panel [data-world="ksl"]::before { background: linear-gradient(135deg, #18d9ff, #ff621f); }
-#worlds-panel [data-world="nebula"]::before { background: linear-gradient(135deg, #ffd46a, #326cff); }
+#worlds-panel [data-world="softbox"]::before { background: linear-gradient(135deg, #f07a2e 0%, #f5efe4 52%, #3a7eff 100%); }
+#worlds-panel [data-world="ksl"]::before { background: linear-gradient(135deg, #1b2236 20%, #f09c32 65%, #3888ff 100%); }
+#worlds-panel [data-world="nebula"]::before { background: linear-gradient(135deg, #e03616, #f5b942); }
 #worlds-panel [data-world="section"]::before { background: linear-gradient(135deg, #d99f42 50%, #d42c1a 50%); }
 .w-title { flex: 1 1 auto; text-align: left; }
 .w-tag {
@@ -306,6 +314,25 @@ dl + dl, .studio-controls, .studio-controls + dl, #warnings {
   background: #07080c;
 }
 
+#orbit-hint {
+  position: fixed;
+  left: 50%;
+  bottom: calc(max(var(--edge), env(safe-area-inset-bottom)) + 60px);
+  transform: translateX(-50%);
+  margin: 0;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  color: rgba(245, 240, 231, 0.44);
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.7);
+  pointer-events: none;
+  white-space: nowrap;
+  transition: opacity .35s ease;
+}
+#orbit-hint.faded { opacity: 0; }
+[data-state="loading"] #orbit-hint, [data-state="error"] #orbit-hint { opacity: 0; }
+
 #startup, #drop, #notice, noscript { position: fixed; left: 50%; transform: translateX(-50%); }
 #startup, noscript { top: 46%; text-align: center; width: min(440px, 86vw); color: var(--muted); line-height: 1.6; }
 #startup { overflow-wrap: anywhere; }
@@ -361,6 +388,7 @@ dl + dl, .studio-controls, .studio-controls + dl, #warnings {
   .summary-metrics { display: block; font-size: 11px; }
   summary { display: grid; }
   #info .panel { max-height: calc(100dvh - 240px); }
+  #orbit-hint { display: none; }
   h2 { font-size: 22px; }
 }
 @media (max-width: 600px), (max-height: 480px) {
@@ -374,13 +402,14 @@ dl + dl, .studio-controls, .studio-controls + dl, #warnings {
 }
 @media (max-width: 520px) {
   .tools { padding: 2px; gap: 0; }
-  .tools > button { min-width: 36px; }
-  .tools svg { width: 17px; height: 17px; }
+  .tools > button { min-width: 34px; }
+  .tools svg { width: 16px; height: 16px; }
   .tools::before, .tools::after, .tool-sep { margin-inline: 2px; }
-  #worlds { padding: 0 6px; gap: 3px; min-width: 0; font-size: 11.5px; }
-  #lighting { padding: 0 6px; gap: 3px; min-width: 0; font-size: 11.5px; }
+  #worlds { padding: 0 5px; gap: 3px; min-width: 0; font-size: 11.5px; }
+  #lighting { padding: 0 5px; gap: 3px; min-width: 0; font-size: 11.5px; }
+  .world-idx { font-size: 10px; }
   #light-name { min-width: 0; }
-  #worlds svg.caret, #lighting svg.caret { width: 12px; height: 12px; }
+  #worlds svg.caret, #lighting svg.caret { width: 11px; height: 11px; }
   #worlds-panel { left: 0; transform: none; width: min(244px, calc(100vw - 28px)); }
   #presets { right: 0; left: auto; transform: none; }
   summary { padding: 4px 6px; }
