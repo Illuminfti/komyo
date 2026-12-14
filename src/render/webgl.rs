@@ -1300,6 +1300,36 @@ fn use_program(
     Ok(())
 }
 
+fn create_rgba16f_nearest_texture(
+    gl: &GL,
+    width: i32,
+    height: i32,
+    state: &mut GlState,
+) -> Result<(WebGlTexture, u64)> {
+    let tex = gl
+        .create_texture()
+        .context("failed to allocate RGBA16F texture")?;
+    let unit = state.active_unit as usize;
+    state.tex_tags[unit] = u64::MAX;
+    gl.bind_texture(GL::TEXTURE_2D, Some(&tex));
+    gl.tex_storage_2d(GL::TEXTURE_2D, 1, GL::RGBA16F, width.max(1), height.max(1));
+    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MIN_FILTER, gl_i32(GL::NEAREST));
+    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MAG_FILTER, gl_i32(GL::NEAREST));
+    gl.tex_parameteri(
+        GL::TEXTURE_2D,
+        GL::TEXTURE_WRAP_S,
+        gl_i32(GL::CLAMP_TO_EDGE),
+    );
+    gl.tex_parameteri(
+        GL::TEXTURE_2D,
+        GL::TEXTURE_WRAP_T,
+        gl_i32(GL::CLAMP_TO_EDGE),
+    );
+    gl.bind_texture(GL::TEXTURE_2D, None);
+    state.tex_tags[unit] = 0;
+    Ok((tex, state.alloc_tag()))
+}
+
 fn create_rgba32f_texture(
     gl: &GL,
     width: i32,
@@ -3881,8 +3911,7 @@ impl GlMegaBatch {
 }
 
 struct GlMorphTarget {
-    tex: WebGlTexture,
-    tex_tag: u64,
+    tex: std::rc::Rc<(WebGlTexture, u64)>,
     vert_count: i32,
     target_count: usize,
     has_normals: i32,
@@ -3892,7 +3921,116 @@ struct GlMorphTarget {
     max_delta_radius: f32,
 }
 
+fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn morph_content_hash(
+    vert_count: usize,
+    data: &MorphTargetData,
+    new_to_old: Option<&[usize]>,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = fnv1a_bytes(h, &(vert_count as u64).to_le_bytes());
+    h = fnv1a_bytes(h, &(data.target_count as u64).to_le_bytes());
+    h = fnv1a_bytes(h, &(data.position_deltas.len() as u64).to_le_bytes());
+    h = fnv1a_bytes(h, &(data.normal_deltas.len() as u64).to_le_bytes());
+    h = fnv1a_bytes(h, bytemuck::cast_slice(&data.position_deltas));
+    h = fnv1a_bytes(h, bytemuck::cast_slice(&data.normal_deltas));
+    if let Some(map) = new_to_old {
+        h = fnv1a_bytes(h, &(map.len() as u64).to_le_bytes());
+        for &idx in map {
+            h = fnv1a_bytes(h, &(idx as u64).to_le_bytes());
+        }
+    }
+    h
+}
+
+struct SharedMorphCacheEntry {
+    hash: u64,
+    src_geom_idx: usize,
+    eff_vert_count: usize,
+    max_delta_radius: f32,
+    tex: std::rc::Rc<(WebGlTexture, u64)>,
+}
+
+fn build_cached_morph_target(
+    gl: &GL,
+    scene: &Scene,
+    skins: Option<&GlSkins>,
+    geom_idx: usize,
+    max_texture_size: u32,
+    cache: &mut Vec<SharedMorphCacheEntry>,
+    state: &mut GlState,
+) -> Result<GlMorphTarget> {
+    let mdata = scene
+        .morph_targets_for(geom_idx)
+        .context("morph target data missing")?;
+    let vert_count = scene.geometries[geom_idx].vertices.len();
+    let map = skins.and_then(|s| s.new_to_old(geom_idx));
+    let hash = morph_content_hash(vert_count, mdata, map);
+    let cached = cache.iter().find(|entry| {
+        entry.hash == hash
+            && scene.geometries[entry.src_geom_idx].vertices.len() == vert_count
+            && skins.and_then(|s| s.new_to_old(entry.src_geom_idx)) == map
+            && scene
+                .morph_targets_for(entry.src_geom_idx)
+                .is_some_and(|prev| {
+                    prev.target_count == mdata.target_count
+                        && prev.position_deltas == mdata.position_deltas
+                        && prev.normal_deltas == mdata.normal_deltas
+                })
+    });
+    if let Some(entry) = cached {
+        return Ok(GlMorphTarget::from_shared(
+            std::rc::Rc::clone(&entry.tex),
+            entry.eff_vert_count,
+            mdata,
+            entry.max_delta_radius,
+        ));
+    }
+    let eff_vert_count = map
+        .filter(|m| !m.is_empty())
+        .map_or(vert_count, <[usize]>::len);
+    GlMorphTarget::new(gl, vert_count, mdata, map, max_texture_size, state).inspect(|gpu_morph| {
+        cache.push(SharedMorphCacheEntry {
+            hash,
+            src_geom_idx: geom_idx,
+            eff_vert_count,
+            max_delta_radius: gpu_morph.max_delta_radius,
+            tex: std::rc::Rc::clone(&gpu_morph.tex),
+        });
+    })
+}
+
 impl GlMorphTarget {
+    fn from_shared(
+        tex: std::rc::Rc<(WebGlTexture, u64)>,
+        eff_vert_count: usize,
+        data: &MorphTargetData,
+        max_delta_radius: f32,
+    ) -> Self {
+        let has_normals = !data.normal_deltas.is_empty();
+        let mut weights = vec![0.0_f32; data.target_count];
+        let copy_n = data.weights.len().min(data.target_count);
+        weights[..copy_n].copy_from_slice(&data.weights[..copy_n]);
+        let (active_pairs, active_count) = pack_sparse_morph_weights(&weights, data.target_count);
+        Self {
+            tex,
+            vert_count: usize_i32(eff_vert_count),
+            target_count: data.target_count,
+            has_normals: i32::from(has_normals),
+            weights,
+            active_pairs,
+            active_count: gl_i32(active_count),
+            max_delta_radius,
+        }
+    }
+
     fn new(
         gl: &GL,
         vert_count: usize,
@@ -3922,7 +4060,7 @@ impl GlMorphTarget {
             rows <= max_texture_size as usize,
             "morph target data exceeds GPU max texture height"
         );
-        let mut packed = vec![0.0_f32; MORPH_TEX_WIDTH * rows * 4];
+        let mut packed = vec![0u16; MORPH_TEX_WIDTH * rows * 4];
         let mut max_delta_radius = 0.0_f32;
         for t in 0..src_data.target_count {
             for v in 0..eff_vert_count {
@@ -3930,21 +4068,21 @@ impl GlMorphTarget {
                 let dp = src_data.position_deltas[src];
                 max_delta_radius = max_delta_radius.max(Vec3::from_array(dp).length());
                 let dst = src * stride * 4;
-                packed[dst] = dp[0];
-                packed[dst + 1] = dp[1];
-                packed[dst + 2] = dp[2];
+                packed[dst] = crate::hdr::f32_to_f16(dp[0]);
+                packed[dst + 1] = crate::hdr::f32_to_f16(dp[1]);
+                packed[dst + 2] = crate::hdr::f32_to_f16(dp[2]);
                 if has_normals {
                     let dn = src_data.normal_deltas[src];
                     let ndst = dst + 4;
-                    packed[ndst] = dn[0];
-                    packed[ndst + 1] = dn[1];
-                    packed[ndst + 2] = dn[2];
+                    packed[ndst] = crate::hdr::f32_to_f16(dn[0]);
+                    packed[ndst + 1] = crate::hdr::f32_to_f16(dn[1]);
+                    packed[ndst + 2] = crate::hdr::f32_to_f16(dn[2]);
                 }
             }
         }
         let (tex, tex_tag) =
-            create_rgba32f_texture(gl, usize_i32(MORPH_TEX_WIDTH), usize_i32(rows), state)?;
-        let arr = Float32Array::from(packed.as_slice());
+            create_rgba16f_nearest_texture(gl, usize_i32(MORPH_TEX_WIDTH), usize_i32(rows), state)?;
+        let arr = js_sys::Uint16Array::from(packed.as_slice());
         let unit = state.active_unit as usize;
         state.tex_tags[unit] = u64::MAX;
         gl.bind_texture(GL::TEXTURE_2D, Some(&tex));
@@ -3957,7 +4095,7 @@ impl GlMorphTarget {
                 usize_i32(MORPH_TEX_WIDTH),
                 usize_i32(rows),
                 GL::RGBA,
-                GL::FLOAT,
+                GL::HALF_FLOAT,
                 Some(arr.as_ref()),
             );
         gl.bind_texture(GL::TEXTURE_2D, None);
@@ -3966,22 +4104,12 @@ impl GlMorphTarget {
             gl.delete_texture(Some(&tex));
             return Err(anyhow!("morph target texture upload failed: {err:?}"));
         }
-        let mut weights = vec![0.0_f32; src_data.target_count];
-        let copy_n = src_data.weights.len().min(src_data.target_count);
-        weights[..copy_n].copy_from_slice(&src_data.weights[..copy_n]);
-        let (active_pairs, active_count) =
-            pack_sparse_morph_weights(&weights, src_data.target_count);
-        Ok(Self {
-            tex,
-            tex_tag,
-            vert_count: usize_i32(eff_vert_count),
-            target_count: src_data.target_count,
-            has_normals: i32::from(has_normals),
-            weights,
-            active_pairs,
-            active_count: gl_i32(active_count),
+        Ok(Self::from_shared(
+            std::rc::Rc::new((tex, tex_tag)),
+            eff_vert_count,
+            src_data,
             max_delta_radius,
-        })
+        ))
     }
 
     fn set_weights(&mut self, weights: &[f32]) {
@@ -3998,8 +4126,10 @@ impl GlMorphTarget {
         if self.has_normals > 0 { 2 } else { 1 }
     }
 
-    fn destroy(&self, gl: &GL) {
-        gl.delete_texture(Some(&self.tex));
+    fn destroy(self, gl: &GL) {
+        if std::rc::Rc::strong_count(&self.tex) == 1 {
+            gl.delete_texture(Some(&self.tex.0));
+        }
     }
 }
 
@@ -5357,14 +5487,19 @@ impl Resident {
 
         let mut morphs = Vec::with_capacity(scene.geometries.len());
         morphs.resize_with(scene.geometries.len(), || None);
+        let mut morph_cache: Vec<SharedMorphCacheEntry> = Vec::new();
         for (geom_idx, geometry) in scene.geometries.iter().enumerate() {
-            if let Some(mdata) = scene.morph_targets_for(geom_idx) {
-                match GlMorphTarget::new(
+            if deferred_geoms.get(geom_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            if scene.morph_targets_for(geom_idx).is_some() {
+                match build_cached_morph_target(
                     gl,
-                    geometry.vertices.len(),
-                    mdata,
+                    &scene,
                     None,
+                    geom_idx,
                     max_texture_size,
+                    &mut morph_cache,
                     state,
                 ) {
                     Ok(gpu_morph) => {
@@ -5376,7 +5511,7 @@ impl Resident {
                         morphs[geom_idx] = Some(gpu_morph);
                     }
                     Err(err) => {
-                        for m in morphs.iter().flatten() {
+                        for m in morphs.drain(..).flatten() {
                             m.destroy(gl);
                         }
                         return Err(err);
@@ -5393,6 +5528,7 @@ impl Resident {
                 .is_some_and(|attrs| !attrs.is_empty());
             *flag = deferred_geoms.get(idx).copied().unwrap_or(false)
                 || morphs[idx].is_some()
+                || scene.morph_targets_for(idx).is_some()
                 || has_custom_attrs;
         }
         let max_mega_rows = (max_texture_size as usize).min(4096);
@@ -5414,7 +5550,7 @@ impl Resident {
                     for built in &mega_batches {
                         built.destroy(gl);
                     }
-                    for m in morphs.iter().flatten() {
+                    for m in morphs.drain(..).flatten() {
                         m.destroy(gl);
                     }
                     return Err(err);
@@ -5435,7 +5571,7 @@ impl Resident {
                     for built in &mega_batches {
                         built.destroy(gl);
                     }
-                    for m in morphs.iter().flatten() {
+                    for m in morphs.drain(..).flatten() {
                         m.destroy(gl);
                     }
                     return Err(err);
@@ -5456,7 +5592,7 @@ impl Resident {
                     for built in &mega_batches {
                         built.destroy(gl);
                     }
-                    for m in morphs.iter().flatten() {
+                    for m in morphs.drain(..).flatten() {
                         m.destroy(gl);
                     }
                     return Err(err);
@@ -5475,7 +5611,7 @@ impl Resident {
                 for built in &mega_batches {
                     built.destroy(gl);
                 }
-                for m in morphs.iter().flatten() {
+                for m in morphs.drain(..).flatten() {
                     m.destroy(gl);
                 }
                 return Err(err);
@@ -5549,7 +5685,7 @@ impl Resident {
         self.morphs.iter().any(Option::is_some)
     }
 
-    fn destroy(&self, gl: &GL) {
+    fn destroy(&mut self, gl: &GL) {
         self.skins.destroy(gl);
         self.surfaces.destroy(gl);
         for (tex, _) in &self.textures_3d {
@@ -5558,7 +5694,7 @@ impl Resident {
         for batch in &self.mega_batches {
             batch.destroy(gl);
         }
-        for morph in self.morphs.iter().flatten() {
+        for morph in self.morphs.drain(..).flatten() {
             morph.destroy(gl);
         }
         for mesh in &self.meshes {
@@ -6445,7 +6581,7 @@ impl WebGl2Renderer {
         gl.bind_buffer_base(GL::UNIFORM_BUFFER, UBO_FRAME, Some(&frame_ubo));
 
         let need_pro = scene.environment.needs_finish_pro();
-        let want_hdr = has_float_rt && need_pro;
+        let want_hdr = (has_float_rt || has_half_float_rt) && need_pro;
 
         let empty_vao = gl
             .create_vertex_array()
@@ -6728,15 +6864,16 @@ impl WebGl2Renderer {
     }
 
     fn targets_hdr(&self) -> bool {
+        let can_half = self.has_float_rt || self.has_half_float_rt;
         self.targets
             .as_ref()
-            .map_or(self.has_float_rt && self.needs_finish_pro(), |t| t.hdr)
+            .map_or(can_half && self.needs_finish_pro(), |t| t.hdr)
     }
 
     fn ensure_targets(&mut self) -> Result<&mut GlTargets> {
         if self.targets.is_none() {
             let need_pro = self.needs_finish_pro();
-            let want_hdr = self.has_float_rt && need_pro;
+            let want_hdr = (self.has_float_rt || self.has_half_float_rt) && need_pro;
             let mut built = GlTargets::new(
                 &self.gl,
                 self.size,
@@ -7091,7 +7228,8 @@ impl WebGl2Renderer {
             {
                 warmed = warmed.saturating_add(1);
             }
-            if !raw.desc.glsl_vs.contains("a_pos")
+            if !raw.desc.uses_hook_synthesis()
+                && !raw.desc.glsl_vs.contains("a_pos")
                 && !raw.is_fullscreen_vertex_id()
                 && raw.ensure_blit_program_async(
                     &self.gl,
@@ -7136,27 +7274,73 @@ impl WebGl2Renderer {
             .any(|m| m.unlit && m.raw_shader.is_none() && m.custom_shader.is_none());
         let has_skin = self.content.skins.streams.iter().any(Option::is_some);
         let has_morph = self.content.has_gpu_morphs();
+        let has_cutout = self
+            .content
+            .scene
+            .materials
+            .iter()
+            .any(|m| m.alpha_cutoff > 0.0 && m.custom_depth_shader.is_none());
         let mut needed: Vec<ProgramKind> = Vec::new();
         if has_lit {
             needed.push(ProgramKind::Lit);
+            needed.push(ProgramKind::LitSimple);
+            needed.push(ProgramKind::LitSimpleTex);
             needed.push(ProgramKind::ShadowOpaque);
+            if has_cutout {
+                needed.push(ProgramKind::ShadowAlpha);
+            }
             if has_skin {
                 needed.push(ProgramKind::SkinLit);
+                needed.push(ProgramKind::SkinLitSimple);
+                needed.push(ProgramKind::SkinLitSimpleTex);
                 needed.push(ProgramKind::SkinShadowOpaque);
+                if has_cutout {
+                    needed.push(ProgramKind::SkinShadowAlpha);
+                }
             }
             if has_morph {
                 needed.push(ProgramKind::MorphLit);
                 needed.push(ProgramKind::MorphShadowOpaque);
+                if has_cutout {
+                    needed.push(ProgramKind::MorphShadowAlpha);
+                }
             }
             if has_skin && has_morph {
                 needed.push(ProgramKind::SkinMorphLit);
                 needed.push(ProgramKind::SkinMorphShadowOpaque);
+                if has_cutout {
+                    needed.push(ProgramKind::SkinMorphShadowAlpha);
+                }
             }
         }
         if has_unlit {
             needed.push(ProgramKind::Color);
+            needed.push(ProgramKind::Opaque);
+            needed.push(ProgramKind::OpaqueIdRaw);
+            needed.push(ProgramKind::OpaqueSolid);
+            needed.push(ProgramKind::Cutout);
+            needed.push(ProgramKind::OpaqueMvp);
+            needed.push(ProgramKind::OpaqueIdRawMvp);
+            needed.push(ProgramKind::OpaqueSolidMvp);
+            needed.push(ProgramKind::CutoutMvp);
             if has_skin {
                 needed.push(ProgramKind::SkinColor);
+                needed.push(ProgramKind::SkinOpaque);
+                needed.push(ProgramKind::SkinCutout);
+                needed.push(ProgramKind::SkinOpaqueMvp);
+                needed.push(ProgramKind::SkinCutoutMvp);
+                needed.push(ProgramKind::ProjectSkin1Opaque);
+                needed.push(ProgramKind::ProjectSkin1Solid);
+                needed.push(ProgramKind::ProjectSkin1Cutout);
+                needed.push(ProgramKind::ProjectSkin4Opaque);
+                needed.push(ProgramKind::ProjectSkin4Solid);
+                needed.push(ProgramKind::ProjectSkin4Cutout);
+                needed.push(ProgramKind::ProjectSkin1IdRaw);
+                needed.push(ProgramKind::ProjectSkin1IdOpaque);
+                needed.push(ProgramKind::ProjectSkin1IdCutout);
+                needed.push(ProgramKind::ProjectSkin4IdRaw);
+                needed.push(ProgramKind::ProjectSkin4IdOpaque);
+                needed.push(ProgramKind::ProjectSkin4IdCutout);
             }
             if has_morph {
                 needed.push(ProgramKind::MorphColor);
@@ -7777,7 +7961,9 @@ impl WebGl2Renderer {
         };
         let inflated = inflate_bound_for_morph(base_b, Some(&gpu_morph));
         if let Some(old) = self.content.morphs[geom_idx].replace(gpu_morph) {
-            self.state.unbind_texture_tag(&self.gl, old.tex_tag);
+            if std::rc::Rc::strong_count(&old.tex) == 1 {
+                self.state.unbind_texture_tag(&self.gl, old.tex.1);
+            }
             old.destroy(&self.gl);
         }
         self.content.plan.update_bound(geom_idx, inflated);
@@ -7804,7 +7990,7 @@ impl WebGl2Renderer {
             old.destroy(&self.gl);
         }
         let need_pro = self.needs_finish_pro();
-        let want_hdr = self.has_float_rt && need_pro;
+        let want_hdr = (self.has_float_rt || self.has_half_float_rt) && need_pro;
         if let Some(existing) = &self.targets
             && (existing.hdr != want_hdr || existing.linear_resolve != need_pro)
         {
@@ -8290,7 +8476,7 @@ impl WebGl2Renderer {
             self.compressed_caps,
             &mut self.state,
         )?;
-        let old = std::mem::replace(&mut self.content, replacement);
+        let mut old = std::mem::replace(&mut self.content, replacement);
         old.destroy(&self.gl);
         if self
             .ibl_prefilter
@@ -8349,22 +8535,26 @@ impl WebGl2Renderer {
                 return Err(err);
             }
         };
+        let mut morph_cache: Vec<SharedMorphCacheEntry> = Vec::new();
         for geom_idx in 0..replacement.scene.geometries.len() {
-            if let Some(map) = skins.new_to_old(geom_idx)
-                && let Some(mdata) = replacement.scene.morph_targets_for(geom_idx)
+            let map = skins.new_to_old(geom_idx);
+            if (replacement.morphs[geom_idx].is_none() || map.is_some())
+                && replacement.scene.morph_targets_for(geom_idx).is_some()
             {
-                let vert_count = replacement.scene.geometries[geom_idx].vertices.len();
-                match GlMorphTarget::new(
+                match build_cached_morph_target(
                     &self.gl,
-                    vert_count,
-                    mdata,
-                    Some(map),
+                    &replacement.scene,
+                    Some(&skins),
+                    geom_idx,
                     self.max_texture_size,
+                    &mut morph_cache,
                     &mut self.state,
                 ) {
                     Ok(reordered_morph) => {
                         if let Some(old) = replacement.morphs[geom_idx].replace(reordered_morph) {
-                            self.state.unbind_texture_tag(&self.gl, old.tex_tag);
+                            if std::rc::Rc::strong_count(&old.tex) == 1 {
+                                self.state.unbind_texture_tag(&self.gl, old.tex.1);
+                            }
                             old.destroy(&self.gl);
                         }
                     }
@@ -8388,7 +8578,7 @@ impl WebGl2Renderer {
         }
         replacement.actors = actors;
         replacement.skins = skins;
-        let old = std::mem::replace(&mut self.content, replacement);
+        let mut old = std::mem::replace(&mut self.content, replacement);
         old.destroy(&self.gl);
         if self
             .ibl_prefilter
@@ -8484,7 +8674,7 @@ impl WebGl2Renderer {
             }
             if self.targets.is_some() {
                 let need_pro = self.needs_finish_pro();
-                let want_hdr = self.has_float_rt && need_pro;
+                let want_hdr = (self.has_float_rt || self.has_half_float_rt) && need_pro;
                 let mut replacement = GlTargets::new(
                     &self.gl,
                     size,
@@ -10806,65 +10996,66 @@ impl WebGl2Renderer {
         }
         let byte_len = (pixels as usize) * 4;
         let mut out = vec![0u8; byte_len];
-        let read_res = match fmt {
+        let can_read_half = self.has_float_rt || self.has_half_float_rt;
+        let read_as_float = match fmt {
             RenderTargetFormat::Rgba16Float
-            | RenderTargetFormat::Rg32Float
             | RenderTargetFormat::R16Float
-            | RenderTargetFormat::Rg16Float => {
-                let mut fbuf = vec![0.0_f32; byte_len];
-                let view = Float32Array::new_with_length(usize_u32(byte_len));
-                let r = self.gl.read_pixels_with_array_buffer_view_and_dst_offset(
-                    gl_i32(x),
-                    gl_i32(y),
-                    gl_i32(width),
-                    gl_i32(height),
-                    GL::RGBA,
-                    GL::FLOAT,
-                    view.as_ref(),
-                    0,
-                );
-                if r.is_ok() {
-                    view.copy_to(&mut fbuf);
-                    for (dst, &v) in out.iter_mut().zip(&fbuf) {
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                        let b = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                        *dst = b;
-                    }
+            | RenderTargetFormat::Rg16Float => can_read_half,
+            RenderTargetFormat::Rg32Float => self.has_float_rt,
+            _ => false,
+        };
+        let read_res = if read_as_float {
+            let mut fbuf = vec![0.0_f32; byte_len];
+            let view = Float32Array::new_with_length(usize_u32(byte_len));
+            let r = self.gl.read_pixels_with_array_buffer_view_and_dst_offset(
+                gl_i32(x),
+                gl_i32(y),
+                gl_i32(width),
+                gl_i32(height),
+                GL::RGBA,
+                GL::FLOAT,
+                view.as_ref(),
+                0,
+            );
+            if r.is_ok() {
+                view.copy_to(&mut fbuf);
+                for (dst, &v) in out.iter_mut().zip(&fbuf) {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let b = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    *dst = b;
                 }
-                r
             }
-            RenderTargetFormat::Rgba32Uint => {
-                let mut ubuf = vec![0u32; byte_len];
-                let view = Uint32Array::new_with_length(usize_u32(byte_len));
-                let r = self.gl.read_pixels_with_array_buffer_view_and_dst_offset(
-                    gl_i32(x),
-                    gl_i32(y),
-                    gl_i32(width),
-                    gl_i32(height),
-                    GL::RGBA_INTEGER,
-                    GL::UNSIGNED_INT,
-                    view.as_ref(),
-                    0,
-                );
-                if r.is_ok() {
-                    view.copy_to(&mut ubuf);
-                    for (dst, &v) in out.iter_mut().zip(&ubuf) {
-                        *dst = u8::try_from(v.min(255)).unwrap_or(255);
-                    }
+            r
+        } else if matches!(fmt, RenderTargetFormat::Rgba32Uint) {
+            let mut ubuf = vec![0u32; byte_len];
+            let view = Uint32Array::new_with_length(usize_u32(byte_len));
+            let r = self.gl.read_pixels_with_array_buffer_view_and_dst_offset(
+                gl_i32(x),
+                gl_i32(y),
+                gl_i32(width),
+                gl_i32(height),
+                GL::RGBA_INTEGER,
+                GL::UNSIGNED_INT,
+                view.as_ref(),
+                0,
+            );
+            if r.is_ok() {
+                view.copy_to(&mut ubuf);
+                for (dst, &v) in out.iter_mut().zip(&ubuf) {
+                    *dst = u8::try_from(v.min(255)).unwrap_or(255);
                 }
-                r
             }
-            RenderTargetFormat::Rgba8Unorm | RenderTargetFormat::R8Unorm => {
-                self.gl.read_pixels_with_opt_u8_array(
-                    gl_i32(x),
-                    gl_i32(y),
-                    gl_i32(width),
-                    gl_i32(height),
-                    GL::RGBA,
-                    GL::UNSIGNED_BYTE,
-                    Some(&mut out),
-                )
-            }
+            r
+        } else {
+            self.gl.read_pixels_with_opt_u8_array(
+                gl_i32(x),
+                gl_i32(y),
+                gl_i32(width),
+                gl_i32(height),
+                GL::RGBA,
+                GL::UNSIGNED_BYTE,
+                Some(&mut out),
+            )
         };
         if fbo.is_some() {
             self.gl.read_buffer(GL::COLOR_ATTACHMENT0);
@@ -10914,7 +11105,7 @@ impl WebGl2Renderer {
         let unit = self.state.active_unit as usize;
         self.state.tex_tags[unit] = u64::MAX;
         self.gl.bind_texture(GL::TEXTURE_2D, Some(&probe_tex));
-        let mut use_float = self.has_float_rt;
+        let mut use_float = self.has_float_rt || self.has_half_float_rt;
         let internal = if use_float { GL::RGBA16F } else { GL::RGBA8 };
         self.gl
             .tex_storage_2d(GL::TEXTURE_2D, 1, internal, dim_i, dim_i);
@@ -11418,7 +11609,7 @@ impl WebGl2Renderer {
     fn bind_morph_uniforms(&mut self, geom: usize, kind: ProgramKind) {
         if let Some(morph) = self.content.morphs.get(geom).and_then(Option::as_ref) {
             self.state
-                .bind_texture(&self.gl, UNIT_MORPH, morph.tex_tag, Some(&morph.tex));
+                .bind_texture(&self.gl, UNIT_MORPH, morph.tex.1, Some(&morph.tex.0));
             if let Some(prog) = self.programs[kind as usize].as_ref() {
                 if let Some(loc) = prog.morph_pairs.as_ref() {
                     self.gl.uniform4fv_with_f32_array(
@@ -12119,8 +12310,9 @@ impl WebGl2Renderer {
         self.draw_mega_batches(camera, None)?;
 
         let batch_count = self.content.plan.batches.len();
-        let base_oit_allowed =
-            !camera.wireframe && self.content.scene.environment.oit_enabled && self.has_float_rt;
+        let base_oit_allowed = !camera.wireframe
+            && self.content.scene.environment.oit_enabled
+            && (self.has_float_rt || self.has_half_float_rt);
         if self.content.plan.has_transmissive && !camera.wireframe {
             let trans_start = self.content.plan.transmissive_range.start;
             let trans_end = self.content.plan.transmissive_range.end;
@@ -12859,6 +13051,11 @@ impl WebGl2Renderer {
                 self.state
                     .bind_material_ubo(&self.gl, mat.ubo_tag, &mat.ubo);
             }
+            let reserve_shadow = u32::from(
+                prog.u_komyo_shadow_map.is_some()
+                    && usize_u32(raw.desc.textures.len()) >= max_units,
+            );
+            let user_unit_cap = max_units.saturating_sub(reserve_shadow);
             if !raw.desc.textures.is_empty() {
                 if prog.tex_slots.len() != raw.desc.textures.len() {
                     prog.refresh_tex_slots(&self.gl, &raw.desc);
@@ -12883,7 +13080,7 @@ impl WebGl2Renderer {
                     .enumerate()
                 {
                     let unit = usize_u32(unit_idx);
-                    if unit >= max_units {
+                    if unit >= user_unit_cap {
                         break;
                     }
                     bind_raw_texture_source(
@@ -12903,7 +13100,7 @@ impl WebGl2Renderer {
                     }
                 }
             }
-            let mut next_unit = usize_u32(raw.desc.textures.len()).min(max_units);
+            let mut next_unit = usize_u32(raw.desc.textures.len()).min(user_unit_cap);
             let assign_unit = |next: &mut u32,
                                loc: Option<&WebGlUniformLocation>,
                                cached: &mut i32,
@@ -12922,6 +13119,13 @@ impl WebGl2Renderer {
                 }
                 Some(u)
             };
+            // Assign sampler2DShadow first so it never shares a unit with a sampler2D on 16-unit mobile GPUs.
+            let shadow_unit = assign_unit(
+                &mut next_unit,
+                prog.u_komyo_shadow_map.as_ref(),
+                &mut prog.shadow_tex_unit,
+                &self.gl,
+            );
             let bone_unit = if use_skin {
                 assign_unit(
                     &mut next_unit,
@@ -12942,12 +13146,6 @@ impl WebGl2Renderer {
             } else {
                 None
             };
-            let shadow_unit = assign_unit(
-                &mut next_unit,
-                prog.u_komyo_shadow_map.as_ref(),
-                &mut prog.shadow_tex_unit,
-                &self.gl,
-            );
             let env_unit = assign_unit(
                 &mut next_unit,
                 prog.u_komyo_env_map.as_ref(),
@@ -13019,7 +13217,7 @@ impl WebGl2Renderer {
             && let Some(morph) = self.content.morphs.get(geom).and_then(Option::as_ref)
         {
             self.state
-                .bind_texture(&self.gl, u, morph.tex_tag, Some(&morph.tex));
+                .bind_texture(&self.gl, u, morph.tex.1, Some(&morph.tex.0));
             if let Some(loc) = u_morph_pairs_loc.as_ref() {
                 self.gl.uniform4fv_with_f32_array(
                     Some(loc),

@@ -1116,6 +1116,12 @@ impl Plan {
                     .then(a.cmp(b))
             });
         }
+        let has_inst_attrs = |geom: usize| -> bool {
+            scene
+                .geometry_custom_attrs
+                .get(geom)
+                .is_some_and(|attrs| attrs.iter().any(|a| a.divisor > 0))
+        };
         if self.blend.len() > 1 {
             let distance = |idx: usize| {
                 let inst = &scene.instances[idx];
@@ -1124,11 +1130,24 @@ impl Plan {
                     .distance_squared(eye)
             };
             self.blend.sort_unstable_by(|a, b| {
-                scene
-                    .effective_render_order(*a)
-                    .cmp(&scene.effective_render_order(*b))
-                    .then_with(|| distance(*b).total_cmp(&distance(*a)))
-                    .then(a.cmp(b))
+                let ia = &scene.instances[*a];
+                let ib = &scene.instances[*b];
+                let oa = scene.effective_render_order(*a);
+                let ob = scene.effective_render_order(*b);
+                oa.cmp(&ob).then_with(|| {
+                    let a_inst = has_inst_attrs(ia.geometry);
+                    let b_inst = has_inst_attrs(ib.geometry);
+                    if a_inst && b_inst {
+                        ia.geometry
+                            .cmp(&ib.geometry)
+                            .then_with(|| ia.material.cmp(&ib.material))
+                            .then_with(|| a.cmp(b))
+                    } else if a_inst != b_inst {
+                        a_inst.cmp(&b_inst)
+                    } else {
+                        distance(*b).total_cmp(&distance(*a)).then(a.cmp(b))
+                    }
+                })
             });
         }
         self.batches.clear();
@@ -1200,7 +1219,9 @@ impl Plan {
                     }
                 }
                 let inst = scene.instances[idx];
-                if !visible(self.bounds[inst.geometry], inst.transform, &planes) {
+                let instanced_pool = has_inst_attrs(inst.geometry);
+                if !instanced_pool && !visible(self.bounds[inst.geometry], inst.transform, &planes)
+                {
                     continue;
                 }
                 let mat_idx = override_mat.unwrap_or(inst.material);
@@ -1281,12 +1302,15 @@ impl Plan {
                     (skip, front, base)
                 };
                 self.triangles += scene.geometries[inst.geometry].indices.len() / 3;
+                let allow_batch = (phase == 0 && !mat.is_blended())
+                    || (phase == 2
+                        && (instanced_pool
+                            || mat.effective_blend_mode() == crate::BlendMode::Additive));
                 if self.batches.len() > phase_start
                     && let Some(last) = self.batches.last_mut()
                     && last.geometry == inst.geometry
                     && last.material == mat_idx
-                    && phase == 0
-                    && !mat.is_blended()
+                    && allow_batch
                     && last_skipped == skipped
                     && last_render_order == render_order
                 {

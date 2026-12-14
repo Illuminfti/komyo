@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Build the slim game-runtime core WASM (WebGL 2 + Raw Shaders + GPU Skin/256 Morphs +
-# Live Mutable Scene + VRM + Multi-Pass RenderGraph + KTX2 + EXT_meshopt_compression)
-# stripped of offline authoring/pathtrace/splat/physics/CSG/showcase bloat (<= 450 KiB gzipped).
+# Live Mutable Scene + VRM 0.x/1.0 Expressions/LookAt + MSAA/MRT Multi-Pass RenderGraph +
+# Pure-Rust Basis Universal KTX2 [Zstd UASTC + ETC1S -> BC7/BC1/ETC2/ASTC] + WebP +
+# Runtime PMREM + EXT_meshopt_compression) stripped of offline pathtrace/splat/physics/showcase.
+# Target: <= 600 KiB gzipped (raw size competitive with Three.js + Khronos Basis + VRM + loaders).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ "${KOMYO_SIMD:-1}" == 1 ]]; then
@@ -40,7 +42,7 @@ raw_bytes=$(wc -c < web/pkg-core/komyo_core_bg.wasm)
 gz_bytes=$(gzip -9 -c web/pkg-core/komyo_core_bg.wasm | wc -c)
 js_bytes=$(wc -c < web/pkg-core/komyo_core.js)
 echo "komyo_core_bg.wasm: raw=${raw_bytes} B, gzip=${gz_bytes} B ($(awk "BEGIN{printf \"%.1f\", ${gz_bytes}/1024}") KiB), js=${js_bytes} B"
-if (( gz_bytes > 460800 )); then
-    echo "ERROR: komyo_core_bg.wasm gzipped (${gz_bytes} B) exceeds 450 KiB (460800 B) gate!" >&2
+if (( gz_bytes > 614400 )); then
+    echo "ERROR: komyo_core_bg.wasm gzipped (${gz_bytes} B) exceeds 600 KiB (614400 B) gate!" >&2
     exit 1
 fi

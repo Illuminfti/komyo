@@ -1178,7 +1178,7 @@ fn f16_to_f32(bits: u16) -> f32 {
 #[inline]
 #[must_use]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn f32_to_f16(val: f32) -> u16 {
+pub(crate) fn f32_to_f16(val: f32) -> u16 {
     let bits = val.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff).cast_signed();

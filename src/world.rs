@@ -316,6 +316,60 @@ impl Actor {
         Ok(())
     }
 }
+fn append_dedup_textures(dst: &mut Scene, src: &mut Scene) -> Vec<usize> {
+    let mut tex_remap: Vec<usize> = Vec::with_capacity(src.textures.len());
+    let src_samplers = std::mem::take(&mut src.texture_samplers);
+    let mut src_compressed = std::mem::take(&mut src.compressed_textures);
+    let src_textures = std::mem::take(&mut src.textures);
+    for (local_i, tex) in src_textures.into_iter().enumerate() {
+        let samp = src_samplers.get(local_i).copied().unwrap_or_default();
+        let comp = src_compressed.get_mut(local_i).and_then(Option::take);
+        let dedup_eligible =
+            u64::from(tex.width).saturating_mul(u64::from(tex.height)) >= 64 || comp.is_some();
+        let existing = if dedup_eligible {
+            dst.textures.iter().enumerate().position(|(dst_i, dt)| {
+                if dt.width != tex.width || dt.height != tex.height {
+                    return false;
+                }
+                if dst.texture_sampler(dst_i) != samp {
+                    return false;
+                }
+                match (dst.compressed_texture_for(dst_i), comp.as_ref()) {
+                    (Some(dc), Some(sc)) => {
+                        dc.width == sc.width
+                            && dc.height == sc.height
+                            && dc.format == sc.format
+                            && dc.srgb == sc.srgb
+                            && dc.has_alpha == sc.has_alpha
+                            && dc.levels == sc.levels
+                    }
+                    (None, None) => dt.rgba == tex.rgba,
+                    _ => false,
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(dst_idx) = existing {
+            tex_remap.push(dst_idx);
+        } else {
+            let dst_idx = dst.textures.len();
+            dst.textures.push(tex);
+            if samp != TextureSampler::default() || !dst.texture_samplers.is_empty() {
+                dst.texture_samplers
+                    .resize(dst_idx, TextureSampler::default());
+                dst.texture_samplers.push(samp);
+            }
+            if comp.is_some() || !dst.compressed_textures.is_empty() {
+                dst.compressed_textures.resize(dst_idx, None);
+                dst.compressed_textures.push(comp);
+            }
+            tex_remap.push(dst_idx);
+        }
+    }
+    tex_remap
+}
+
 impl World {
     /// Append a GLB at a world transform. A live rig costs extra CPU memory.
     /// A legacy VRM character is turned toward +Z before applying its root.
@@ -438,7 +492,9 @@ impl World {
         );
         let g = dst.geometries.len();
         let m = dst.materials.len();
-        let t = dst.textures.len();
+        let t_before = dst.textures.len();
+        let tex_remap = append_dedup_textures(dst, &mut src);
+        let remap_tex = |idx: usize| tex_remap.get(idx).copied().unwrap_or(idx + t_before);
         let morph_first = dst.morph_targets.len();
         let morph_end = morph_first + src.morph_targets.len();
         let mut rig = rig;
@@ -468,7 +524,7 @@ impl World {
             .into_iter()
             .flatten()
             {
-                map.texture += t;
+                map.texture = remap_tex(map.texture);
             }
         }
         for mut morph in src.morph_targets {
@@ -485,7 +541,7 @@ impl World {
         }
         if dst.environment.is_legacy_default() && !src.environment.is_legacy_default() {
             if let Some(hdr_idx) = &mut src.environment.hdr_env_texture {
-                *hdr_idx += t;
+                *hdr_idx = remap_tex(*hdr_idx);
             }
             dst.environment = src.environment;
         }
@@ -501,15 +557,6 @@ impl World {
         }
         dst.geometries.extend(src.geometries);
         dst.materials.extend(src.materials);
-        if !src.texture_samplers.is_empty() {
-            dst.texture_samplers.resize(t, TextureSampler::default());
-            dst.texture_samplers.extend(src.texture_samplers);
-        }
-        if !src.compressed_textures.is_empty() {
-            dst.compressed_textures.resize(t, None);
-            dst.compressed_textures.extend(src.compressed_textures);
-        }
-        dst.textures.extend(src.textures);
         #[cfg(target_arch = "wasm32")]
         self.bitmaps.resize_with(dst.textures.len(), || None);
         dst.warnings.extend(src.warnings);

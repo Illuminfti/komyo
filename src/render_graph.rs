@@ -295,6 +295,34 @@ pub enum RenderGraphCommand {
     },
 }
 
+enum StencilField {
+    Bool(bool),
+    State(StencilState),
+}
+
+impl<'de> Deserialize<'de> for StencilField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Vis;
+        impl<'de> serde::de::Visitor<'de> for Vis {
+            type Value = StencilField;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bool or StencilState object")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(StencilField::Bool(v))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                StencilState::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(StencilField::State)
+            }
+        }
+        deserializer.deserialize_any(Vis)
+    }
+}
+
 impl<'de> Deserialize<'de> for RenderGraphCommand {
     #[allow(clippy::too_many_lines)]
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -306,7 +334,7 @@ impl<'de> Deserialize<'de> for RenderGraphCommand {
             format: Option<RenderTargetFormat>,
             depth: Option<bool>,
             samples: Option<u32>,
-            stencil: Option<serde_json::Value>,
+            stencil: Option<StencilField>,
             mipmaps: Option<bool>,
             #[serde(default)]
             color_attachments: Vec<RenderTargetFormat>,
@@ -338,21 +366,22 @@ impl<'de> Deserialize<'de> for RenderGraphCommand {
         }
         let w = Wire::deserialize(deserializer)?;
         let parse_stencil_state =
-            |val: Option<serde_json::Value>| -> Result<Option<StencilState>, D::Error> {
+            |val: Option<StencilField>| -> Result<Option<StencilState>, D::Error> {
                 match val {
-                    None | Some(serde_json::Value::Null) => Ok(None),
-                    Some(v) => serde_json::from_value(v)
-                        .map(Some)
-                        .map_err(serde::de::Error::custom),
+                    None => Ok(None),
+                    Some(StencilField::State(st)) => Ok(Some(st)),
+                    Some(StencilField::Bool(_)) => Err(serde::de::Error::custom(
+                        "pass stencil must be a StencilState object",
+                    )),
                 }
             };
         match w.op.as_str() {
             "create_target" => {
                 let def = RenderTargetDesc::default();
                 let stencil_flag = match w.stencil {
-                    Some(serde_json::Value::Bool(b)) => b,
-                    None | Some(serde_json::Value::Null) => def.stencil,
-                    _ => {
+                    Some(StencilField::Bool(b)) => b,
+                    None => def.stencil,
+                    Some(StencilField::State(_)) => {
                         return Err(serde::de::Error::custom(
                             "create_target stencil must be bool",
                         ));
