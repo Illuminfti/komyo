@@ -1,6 +1,7 @@
 //! Reusable hierarchy, skin bindings and staging buffers. No source GLB or
 //! texture bytes are retained by a rig.
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
@@ -16,6 +17,7 @@ const NO_PARENT: u32 = u32::MAX;
 const NO_MATRIX: u32 = u32::MAX;
 const OVERFLOW_SAFE_BOUND: f64 = 1e30;
 
+#[derive(Clone)]
 pub(super) struct Palette {
     binds: Vec<(usize, Mat4)>,
     pub matrices: Vec<Mat4>,
@@ -90,14 +92,15 @@ impl Palette {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Binding {
     geometry: usize,
     skin: usize,
     palette_slot: usize,
     flat: bool,
     weighted: bool,
-    rest: Vec<Vertex>,
-    influences: Vec<Influence>,
+    rest: Arc<Vec<Vertex>>,
+    influences: Arc<Vec<Influence>>,
     scratch: Vec<Vertex>,
 }
 
@@ -109,8 +112,8 @@ impl Binding {
             palette_slot: usize::MAX,
             flat,
             weighted: true,
-            rest: Vec::with_capacity(len),
-            influences: Vec::with_capacity(len),
+            rest: Arc::new(Vec::with_capacity(len)),
+            influences: Arc::new(Vec::with_capacity(len)),
             scratch: Vec::new(),
         }
     }
@@ -119,8 +122,8 @@ impl Binding {
         // Import validates finite attributes, joint indices and nonnegative
         // weights via skin_vertex. Zero weights have special CPU semantics.
         self.weighted &= influence.weights.iter().any(|&weight| weight > 0.0);
-        self.rest.push(rest);
-        self.influences.push(influence);
+        Arc::make_mut(&mut self.rest).push(rest);
+        Arc::make_mut(&mut self.influences).push(influence);
     }
 
     fn stage(&mut self, palette: &[Mat4]) -> Result<()> {
@@ -152,7 +155,7 @@ struct CachedNode {
     scale: Vec3,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct NodeCache {
     nodes: Vec<CachedNode>,
     matrices: Vec<Mat4>,
@@ -329,7 +332,7 @@ pub(crate) enum Skinning {
 /// A reusable rotation rig for the original scene layout returned by [`rigged_glb`].
 /// Skinning uses world-space bind transforms and up to four influences per vertex.
 /// Node indices, including unused nodes, are in the file's order.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Rig {
     pub(super) humanoid: std::collections::BTreeMap<String, usize>,
     pub(super) nodes: Vec<Node>,
@@ -433,7 +436,7 @@ impl Rig {
             .collect();
         for binding in &self.bindings {
             let used = &mut active_per_slot[binding.palette_slot];
-            for inf in &binding.influences {
+            for inf in binding.influences.iter() {
                 for (joint, weight) in inf.joints.into_iter().zip(inf.weights) {
                     if weight > 0.0 {
                         let idx = usize::from(joint);

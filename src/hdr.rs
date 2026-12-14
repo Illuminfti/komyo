@@ -590,13 +590,55 @@ impl HdrImage {
         (self.to_rgbm_texture(), Self::rgbm_sampler())
     }
 
-    /// Reconstruct a linear-light [`HdrImage`] from a scene texture (uncompressed `RGBA8`/`RGBM`
-    /// or lazy `KTX2`), suitable for runtime `PMREM` + `SH9` prefiltering.
+    /// Reconstruct a linear-light [`HdrImage`] from a scene texture (linear `RGBA32F` / `RGBA16F`,
+    /// `RGBA8`/`RGBM`, or lazy `KTX2`), suitable for runtime `PMREM` + `SH9` prefiltering.
     #[must_use]
     pub fn from_scene_texture(scene: &crate::Scene, tex_idx: usize) -> Self {
         let Some(tex) = scene.textures.get(tex_idx) else {
             return generate_studio_hdr(64, 32);
         };
+        let fmt = scene.texture_format(tex_idx);
+        if fmt == crate::TextureFormat2D::Rgba32f {
+            let count = (tex.width as usize).saturating_mul(tex.height as usize);
+            if tex.width > 0 && tex.height > 0 && tex.rgba.len() >= count.saturating_mul(16) {
+                let mut rgb = Vec::with_capacity(count);
+                for px in tex.rgba[..count * 16].chunks_exact(16) {
+                    let r = f32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                    let g = f32::from_le_bytes([px[4], px[5], px[6], px[7]]);
+                    let b = f32::from_le_bytes([px[8], px[9], px[10], px[11]]);
+                    rgb.push([
+                        sanitize_non_neg(r),
+                        sanitize_non_neg(g),
+                        sanitize_non_neg(b),
+                    ]);
+                }
+                return Self {
+                    width: tex.width,
+                    height: tex.height,
+                    rgb,
+                };
+            }
+        } else if fmt == crate::TextureFormat2D::Rgba16f {
+            let count = (tex.width as usize).saturating_mul(tex.height as usize);
+            if tex.width > 0 && tex.height > 0 && tex.rgba.len() >= count.saturating_mul(8) {
+                let mut rgb = Vec::with_capacity(count);
+                for px in tex.rgba[..count * 8].chunks_exact(8) {
+                    let r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
+                    let g = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
+                    let b = f16_to_f32(u16::from_le_bytes([px[4], px[5]]));
+                    rgb.push([
+                        sanitize_non_neg(r),
+                        sanitize_non_neg(g),
+                        sanitize_non_neg(b),
+                    ]);
+                }
+                return Self {
+                    width: tex.width,
+                    height: tex.height,
+                    rgb,
+                };
+            }
+        }
         let decoded_ktx;
         let (width, height, rgba): (u32, u32, &[u8]) =
             if let Some(comp) = scene.compressed_texture_for(tex_idx) {

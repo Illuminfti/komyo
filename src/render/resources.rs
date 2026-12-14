@@ -1973,10 +1973,10 @@ impl MorphGpu {
         let has_normals = !src.normal_deltas.is_empty();
         let mut packed: Vec<[f32; 4]> =
             Vec::with_capacity(src.position_deltas.len() + src.normal_deltas.len() + 1);
-        for &dp in &src.position_deltas {
+        for &dp in src.position_deltas.iter() {
             packed.push([dp[0], dp[1], dp[2], 0.0]);
         }
-        for &dn in &src.normal_deltas {
+        for &dn in src.normal_deltas.iter() {
             packed.push([dn[0], dn[1], dn[2], 0.0]);
         }
         if packed.is_empty() {

@@ -715,7 +715,6 @@ impl SpringBoneSolver {
             1
         };
         let sub_dt = clamped_dt / f32::from(substeps);
-        let sub_dt_sq = sub_dt * sub_dt;
         let drag_exp = sub_dt * 60.0;
 
         let mut any_updated = false;
@@ -794,12 +793,14 @@ impl SpringBoneSolver {
 
                     let inertia = (curr_world - prev_world) * keep_vel;
                     let stiffness = state.joint.stiffness.max(0.0);
-                    let stiffness_force = rest_world_dir * (stiffness * sub_dt_sq);
+                    // Per official VRM 0.x & VRMC_springBone 1.0 spec (@pixiv/three-vrm):
+                    // stiffness and gravity impulses scale linearly with `dt` (not `dt^2`).
+                    let stiffness_force = rest_world_dir * (stiffness * sub_dt);
                     let gravity_dir = Vec3::from_array(state.joint.gravity_dir)
                         .try_normalize()
                         .unwrap_or(Vec3::NEG_Y);
                     let gravity_power = state.joint.gravity_power.max(0.0);
-                    let gravity_force = gravity_dir * (gravity_power * sub_dt_sq);
+                    let gravity_force = gravity_dir * (gravity_power * sub_dt);
 
                     let mut next_tail = curr_world + inertia + stiffness_force + gravity_force;
                     if !next_tail.is_finite() {

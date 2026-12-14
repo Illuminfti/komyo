@@ -46,6 +46,7 @@ pub(crate) struct Actor {
     pub geometry: Range<usize>,
     pub morphs: Range<usize>,
     pub rig: Option<Rig>,
+    pub(crate) cloned_from: Option<usize>,
     staged_rotations: Vec<f32>,
     pose_state: PoseState,
 }
@@ -379,9 +380,9 @@ impl World {
     pub fn add_glb(&mut self, bytes: &[u8], root: Mat4, animated: bool) -> Result<usize> {
         if animated {
             let (scene, rig) = rigged_glb(bytes)?;
-            self.append(scene, Some(rig), root)
+            self.append_inner(scene, Some(rig), root, true)
         } else {
-            self.add(from_glb(bytes)?, root)
+            self.append_inner(from_glb(bytes)?, None, root, true)
         }
     }
 
@@ -399,9 +400,36 @@ impl World {
     ) -> Result<usize> {
         if animated {
             let (scene, rig) = rigged_glb_with_images(bytes, predecoded)?;
-            self.append(scene, Some(rig), root)
+            self.append_inner(scene, Some(rig), root, true)
         } else {
-            self.add(from_glb_with_images(bytes, predecoded)?, root)
+            self.append_inner(from_glb_with_images(bytes, predecoded)?, None, root, true)
+        }
+    }
+
+    /// Append a GLB using Worker-pretranscoded hardware-block KTX2 textures indexed by glTF image
+    /// slot (`None` slots fall back to built-in decoding cleanly). Eliminates main-thread Zstd,
+    /// `BasisLZ`, UASTC, and ETC1S transcoding during cold boot and live outfit swaps.
+    ///
+    /// # Errors
+    /// Invalid assets, transforms, and scene budget violations are rejected.
+    pub fn add_glb_with_pretranscoded(
+        &mut self,
+        bytes: &[u8],
+        root: Mat4,
+        animated: bool,
+        pretranscoded: Vec<Option<crate::CompressedTexture>>,
+    ) -> Result<usize> {
+        if animated {
+            let (scene, rig) =
+                crate::glb::rigged_glb_with_pretranscoded_ktx2(bytes, pretranscoded)?;
+            self.append_inner(scene, Some(rig), root, true)
+        } else {
+            self.append_inner(
+                crate::glb::from_glb_with_pretranscoded_ktx2(bytes, pretranscoded)?,
+                None,
+                root,
+                true,
+            )
         }
     }
 
@@ -476,8 +504,20 @@ impl World {
         self.append(scene, Some(rig), root)
     }
 
-    fn append(&mut self, mut src: Scene, rig: Option<Rig>, root: Mat4) -> Result<usize> {
-        src.validate()?;
+    fn append(&mut self, src: Scene, rig: Option<Rig>, root: Mat4) -> Result<usize> {
+        self.append_inner(src, rig, root, false)
+    }
+
+    fn append_inner(
+        &mut self,
+        mut src: Scene,
+        rig: Option<Rig>,
+        root: Mat4,
+        prevalidated: bool,
+    ) -> Result<usize> {
+        if !prevalidated {
+            src.validate()?;
+        }
         let dst = &mut self.scene;
         let first = dst.instances.len();
         let end = first + src.instances.len();
@@ -510,6 +550,7 @@ impl World {
             geometry: g..g + src.geometries.len(),
             morphs: morph_first..morph_end,
             rig,
+            cloned_from: None,
             staged_rotations: Vec::new(),
             pose_state: PoseState::Clean,
         };
@@ -562,6 +603,144 @@ impl World {
         dst.warnings.extend(src.warnings);
         let id = self.actors.len();
         self.actors.push(actor);
+        Ok(id)
+    }
+
+    /// Clone an existing actor at `root` without re-parsing GLB bytes, re-decompressing
+    /// `EXT_meshopt_compression` buffers, or re-decoding textures.
+    ///
+    /// Static actors share geometries, materials, and textures directly (auto-instanced into a
+    /// single GPU draw). Rigged and morphed actors get independent skeletons, `SpringBone`
+    /// physics, bone sockets, and facial morph weights while sharing GPU vertex/index/morph/texture
+    /// buffers with `template_id` (`SkeletonUtils.clone` parity).
+    ///
+    /// # Errors
+    /// Rejects unknown `template_id`, singular `root` transforms, or excessive instance counts.
+    #[allow(clippy::too_many_lines)]
+    pub fn clone_actor(&mut self, template_id: usize, root: Mat4) -> Result<usize> {
+        let src = self
+            .actors
+            .get(template_id)
+            .context("unknown template actor")?;
+        let facing = src.facing;
+        let base = root * facing;
+        let all_local_identity = src.all_local_identity;
+        let local = src.local.clone();
+        let src_instances_range = src.instances.clone();
+        let src_geom_range = src.geometry.clone();
+        let src_morph_range = src.morphs.clone();
+        let src_rig = src.rig.clone();
+        let root_template = src.cloned_from.unwrap_or(template_id);
+
+        let dst = &mut self.scene;
+        let first = dst.instances.len();
+        let end = first + local.len();
+        ensure!(
+            end <= 1_000_000
+                && affine(base)
+                && (all_local_identity || local.iter().all(|i| affine(base * i.transform))),
+            "invalid placement or instance count"
+        );
+        let has_gpu_morphs = src_geom_range
+            .clone()
+            .any(|gi| dst.morph_targets_for(gi).is_some());
+        let is_static = src_rig.is_none() && src_morph_range.is_empty() && !has_gpu_morphs;
+
+        let (geom_range, morph_range, rig, new_instances) = if is_static {
+            let mut insts = Vec::with_capacity(local.len());
+            for (local_i, loc) in local.iter().enumerate() {
+                let tmpl_inst = dst.instances[src_instances_range.start + local_i];
+                insts.push(Instance {
+                    geometry: tmpl_inst.geometry,
+                    material: tmpl_inst.material,
+                    transform: base * loc.transform,
+                });
+            }
+            (src_geom_range, 0..0, None, insts)
+        } else {
+            let g = dst.geometries.len();
+            let old_g = src_geom_range.start;
+            let geom_count = src_geom_range.len();
+            let cloned_geoms: Vec<_> = dst.geometries[src_geom_range.clone()].to_vec();
+            dst.geometries.extend(cloned_geoms);
+
+            if has_gpu_morphs {
+                dst.gpu_morph_targets.resize(g, None);
+                let cloned_gpu_morphs: Vec<_> = src_geom_range
+                    .clone()
+                    .map(|gi| dst.gpu_morph_targets.get(gi).cloned().flatten())
+                    .collect();
+                dst.gpu_morph_targets.extend(cloned_gpu_morphs);
+            }
+            if !dst.geometry_custom_attrs.is_empty()
+                && src_geom_range.clone().any(|gi| {
+                    dst.geometry_custom_attrs
+                        .get(gi)
+                        .is_some_and(|v| !v.is_empty())
+                })
+            {
+                dst.geometry_custom_attrs.resize_with(g, Vec::new);
+                let cloned_attrs: Vec<_> = src_geom_range
+                    .clone()
+                    .map(|gi| {
+                        dst.geometry_custom_attrs
+                            .get(gi)
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                dst.geometry_custom_attrs.extend(cloned_attrs);
+            }
+            let morph_first = dst.morph_targets.len();
+            let cloned_morphs: Vec<_> = dst.morph_targets[src_morph_range]
+                .iter()
+                .cloned()
+                .map(|mut mt| {
+                    mt.geometry = g + (mt.geometry - old_g);
+                    mt
+                })
+                .collect();
+            dst.morph_targets.extend(cloned_morphs);
+            let morph_end = dst.morph_targets.len();
+
+            let mut rig = src_rig;
+            if let Some(r) = &mut rig {
+                r.rebase_geometries(g - old_g);
+            }
+            let mut insts = Vec::with_capacity(local.len());
+            for (local_i, loc) in local.iter().enumerate() {
+                let tmpl_inst = dst.instances[src_instances_range.start + local_i];
+                insts.push(Instance {
+                    geometry: g + (tmpl_inst.geometry - old_g),
+                    material: tmpl_inst.material,
+                    transform: base * loc.transform,
+                });
+            }
+            (g..g + geom_count, morph_first..morph_end, rig, insts)
+        };
+
+        dst.instances.extend(new_instances);
+        if !dst.instance_states.is_empty() {
+            dst.instance_states.resize(first, InstanceState::default());
+            let cloned_states: Vec<_> = src_instances_range
+                .map(|idx| dst.instance_state(idx))
+                .collect();
+            dst.instance_states.extend(cloned_states);
+        }
+        let id = self.actors.len();
+        self.actors.push(Actor {
+            root,
+            facing,
+            local,
+            all_local_identity,
+            instances: first..end,
+            geometry: geom_range,
+            morphs: morph_range,
+            rig,
+            cloned_from: Some(root_template),
+            staged_rotations: Vec::new(),
+            pose_state: PoseState::Clean,
+        });
         Ok(id)
     }
 
@@ -1130,8 +1309,8 @@ mod tests {
                 0,
                 MorphTargetData {
                     target_count: 1,
-                    position_deltas: vec![[0.0, 2.0, 0.0]; 3],
-                    normal_deltas: Vec::new(),
+                    position_deltas: std::sync::Arc::new(vec![[0.0, 2.0, 0.0]; 3]),
+                    normal_deltas: std::sync::Arc::new(Vec::new()),
                     weights: vec![0.0],
                 },
             )
@@ -1154,8 +1333,8 @@ mod tests {
                 0,
                 MorphTargetData {
                     target_count: 1,
-                    position_deltas: vec![[1.0, 0.0, 0.0]; 3],
-                    normal_deltas: Vec::new(),
+                    position_deltas: std::sync::Arc::new(vec![[1.0, 0.0, 0.0]; 3]),
+                    normal_deltas: std::sync::Arc::new(Vec::new()),
                     weights: vec![0.0],
                 },
             )

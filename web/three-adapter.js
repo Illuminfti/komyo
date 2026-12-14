@@ -77,42 +77,185 @@ function packCompressedTextureToKtx2(texture) {
   return { width, height, ktx2: out };
 }
 
+function halfToFloat(h) {
+  const s = (h & 0x8000) >> 15;
+  const e = (h & 0x7c00) >> 10;
+  const f = h & 0x03ff;
+  if (e === 0) return (s ? -1 : 1) * (f / 1024) * 6.103515625e-5;
+  if (e === 31) return f ? NaN : (s ? -Infinity : Infinity);
+  return (s ? -1 : 1) * (1 + f / 1024) * Math.pow(2, e - 15);
+}
+
+function encodeRgbmPixel(r, g, b, out, off) {
+  const cr = Math.max(0, Number.isFinite(r) ? r : 0) / 16.0;
+  const cg = Math.max(0, Number.isFinite(g) ? g : 0) / 16.0;
+  const cb = Math.max(0, Number.isFinite(b) ? b : 0) / 16.0;
+  let m = Math.max(cr, cg, cb, 1e-6);
+  m = Math.min(1.0, Math.ceil(m * 255.0) / 255.0);
+  out[off] = Math.min(255, Math.round(Math.min(1.0, cr / m) * 255.0));
+  out[off + 1] = Math.min(255, Math.round(Math.min(1.0, cg / m) * 255.0));
+  out[off + 2] = Math.min(255, Math.round(Math.min(1.0, cb / m) * 255.0));
+  out[off + 3] = Math.max(1, Math.min(255, Math.round(m * 255.0)));
+}
+
+function readImagePixels(image, flipY) {
+  const width = image?.videoWidth || image?.naturalWidth || image?.width;
+  const height = image?.videoHeight || image?.naturalHeight || image?.height;
+  if (![width, height].every(n => Number.isInteger(n) && n > 0 && n <= 4096)) {
+    throw Error('Texture unavailable or larger than 4096 pixels per side.');
+  }
+  const pixelCount = width * height;
+  const data = image.data;
+  if (data) {
+    let rgba;
+    let isHdrRgbm = false;
+    if (data instanceof Float32Array || data instanceof Uint16Array) {
+      const isHalf = data instanceof Uint16Array;
+      const ch = Math.round(data.length / pixelCount);
+      if (ch < 1 || ch > 4 || data.length !== pixelCount * ch) {
+        throw Error('Unsupported float/half-float DataTexture channel layout.');
+      }
+      const read = i => (isHalf ? halfToFloat(data[i]) : data[i]);
+      let maxVal = 0;
+      for (let i = 0; i < data.length; i++) {
+        const v = read(i);
+        if (Number.isFinite(v) && v > maxVal) maxVal = v;
+      }
+      rgba = new Uint8Array(pixelCount * 4);
+      if (maxVal > 1.01 && ch >= 3) {
+        isHdrRgbm = true;
+        for (let p = 0; p < pixelCount; p++) {
+          const s = p * ch;
+          encodeRgbmPixel(read(s), read(s + 1), read(s + 2), rgba, p * 4);
+        }
+      } else {
+        for (let p = 0; p < pixelCount; p++) {
+          const s = p * ch, d = p * 4;
+          const r = read(s);
+          const g = ch >= 2 ? read(s + 1) : r;
+          const b = ch >= 3 ? read(s + 2) : r;
+          const a = ch === 4 ? read(s + 3) : 1.0;
+          rgba[d] = Math.max(0, Math.min(255, Math.round((Number.isFinite(r) ? r : 0) * 255)));
+          rgba[d + 1] = Math.max(0, Math.min(255, Math.round((Number.isFinite(g) ? g : 0) * 255)));
+          rgba[d + 2] = Math.max(0, Math.min(255, Math.round((Number.isFinite(b) ? b : 0) * 255)));
+          rgba[d + 3] = Math.max(0, Math.min(255, Math.round((Number.isFinite(a) ? a : 1) * 255)));
+        }
+      }
+    } else if (data instanceof Uint8Array || data instanceof Uint8ClampedArray) {
+      const ch = Math.round(data.length / pixelCount);
+      if (ch < 1 || ch > 4 || data.length !== pixelCount * ch) {
+        throw Error('Unsupported uncompressed DataTexture channel layout.');
+      }
+      if (ch === 4) {
+        rgba = new Uint8Array(data.length);
+        rgba.set(data);
+      } else {
+        rgba = new Uint8Array(pixelCount * 4);
+        for (let p = 0; p < pixelCount; p++) {
+          const s = p * ch, d = p * 4;
+          const r = data[s];
+          rgba[d] = r;
+          rgba[d + 1] = ch >= 2 ? data[s + 1] : r;
+          rgba[d + 2] = ch >= 3 ? data[s + 2] : r;
+          rgba[d + 3] = 255;
+        }
+      }
+    } else {
+      throw Error('Unsupported DataTexture typed array.');
+    }
+    if (flipY) {
+      const stride = 4 * width;
+      const flipped = new Uint8Array(rgba.length);
+      for (let y = 0; y < height; y++) {
+        flipped.set(rgba.subarray(y * stride, (y + 1) * stride), (height - y - 1) * stride);
+      }
+      return { width, height, rgba: flipped, isHdrRgbm };
+    }
+    return { width, height, rgba, isHdrRgbm };
+  }
+  const canvas = typeof OffscreenCanvas === 'function'
+    ? new OffscreenCanvas(width, height)
+    : document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d');
+  context.drawImage(image, 0, 0, width, height);
+  const src = context.getImageData(0, 0, width, height).data;
+  const rgba = new Uint8Array(src.length);
+  if (flipY && !(typeof ImageBitmap === 'function' && image instanceof ImageBitmap)) {
+    const stride = 4 * width;
+    for (let y = 0; y < height; y++) {
+      rgba.set(src.subarray(y * stride, (y + 1) * stride), (height - y - 1) * stride);
+    }
+  } else rgba.set(src);
+  return { width, height, rgba, isHdrRgbm: false };
+}
+
 function pixels(texture) {
   if (texture.isCompressedTexture) {
     const packed = packCompressedTextureToKtx2(texture);
     if (packed) return packed;
     throw Error('Unsupported compressed texture format; provide KTX2 or BC1/BC3/BC7/ETC2/ASTC mipmaps.');
   }
-  const image = texture.image;
-  const width = image?.naturalWidth || image?.width;
-  const height = image?.naturalHeight || image?.height;
-  if (![width, height].every(n => Number.isInteger(n) && n > 0 && n <= 4096)) {
-    throw Error('Texture unavailable or larger than 4096 pixels per side.');
-  }
-  let data = image.data;
-  if (data) {
-    if (!(data instanceof Uint8Array || data instanceof Uint8ClampedArray) ||
-        data.length !== width * height * 4) {
-      throw Error('Only uncompressed RGBA8 data textures are supported.');
+  return readImagePixels(texture.image, Boolean(texture.flipY));
+}
+
+function cubeTextureToEquirect(cubeTex, outW = 256, outH = 128) {
+  const faces = Array.isArray(cubeTex?.images) && cubeTex.images.length === 6
+    ? cubeTex.images
+    : (Array.isArray(cubeTex?.image) && cubeTex.image.length === 6 ? cubeTex.image : null);
+  if (!faces) throw Error('CubeTexture requires 6 valid face images.');
+  const decoded = faces.map(f => readImagePixels(f, false));
+  const isHdr = decoded.some(f => f.isHdrRgbm);
+  const rgba = new Uint8Array(outW * outH * 4);
+  for (let py = 0; py < outH; py++) {
+    const theta = ((py + 0.5) / outH) * Math.PI;
+    const sinT = Math.sin(theta), cosT = Math.cos(theta);
+    for (let px = 0; px < outW; px++) {
+      const phi = ((px + 0.5) / outW - 0.5) * Math.PI * 2;
+      const dx = sinT * Math.cos(phi);
+      const dy = cosT;
+      const dz = sinT * Math.sin(phi);
+      const ax = Math.abs(dx), ay = Math.abs(dy), az = Math.abs(dz);
+      let faceIdx, sc, tc, ma;
+      if (ax >= ay && ax >= az) {
+        ma = ax;
+        if (dx > 0) { faceIdx = 0; sc = -dz; tc = -dy; }
+        else { faceIdx = 1; sc = dz; tc = -dy; }
+      } else if (ay >= ax && ay >= az) {
+        ma = ay;
+        if (dy > 0) { faceIdx = 2; sc = dx; tc = dz; }
+        else { faceIdx = 3; sc = dx; tc = -dz; }
+      } else {
+        ma = az;
+        if (dz > 0) { faceIdx = 4; sc = dx; tc = -dy; }
+        else { faceIdx = 5; sc = -dx; tc = -dy; }
+      }
+      const f = decoded[faceIdx];
+      const u = Math.max(0, Math.min(1, 0.5 * (sc / ma + 1)));
+      const v = Math.max(0, Math.min(1, 0.5 * (tc / ma + 1)));
+      const sx = Math.min(f.width - 1, Math.floor(u * f.width));
+      const sy = Math.min(f.height - 1, Math.floor(v * f.height));
+      const si = (sy * f.width + sx) * 4;
+      const di = (py * outW + px) * 4;
+      rgba[di] = f.rgba[si];
+      rgba[di + 1] = f.rgba[si + 1];
+      rgba[di + 2] = f.rgba[si + 2];
+      rgba[di + 3] = f.rgba[si + 3];
     }
-  } else {
-    const canvas = typeof OffscreenCanvas === 'function'
-      ? new OffscreenCanvas(width, height)
-      : document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const context = canvas.getContext('2d');
-    context.drawImage(image, 0, 0, width, height);
-    data = context.getImageData(0, 0, width, height).data;
   }
-  const rgba = new Uint8Array(data.length);
-  if (texture.flipY && !(typeof ImageBitmap === 'function' && image instanceof ImageBitmap)) {
-    const stride = 4 * width;
-    for (let y = 0; y < height; y++) {
-      rgba.set(data.subarray(y * stride, (y + 1) * stride), (height - y - 1) * stride);
-    }
-  } else rgba.set(data);
-  return { width, height, rgba };
+  return { width: outW, height: outH, rgba, isHdrRgbm: isHdr };
+}
+
+function isLiveDomTexture(tex) {
+  if (!tex || tex.isCompressedTexture) return false;
+  if (tex.isVideoTexture || tex.isCanvasTexture) return true;
+  const img = tex.image;
+  if (!img || img.data) return false;
+  if (typeof HTMLCanvasElement === 'function' && img instanceof HTMLCanvasElement) return true;
+  if (typeof OffscreenCanvas === 'function' && img instanceof OffscreenCanvas) return true;
+  if (typeof HTMLVideoElement === 'function' && img instanceof HTMLVideoElement) return true;
+  return img.tagName === 'CANVAS' || img.tagName === 'VIDEO';
 }
 
 function threeWrap(mode) {
@@ -153,8 +296,8 @@ function uvTransform(tex, texture, warn) {
   return { texture, offset, scale: [sx, sy], rotation: -angle };
 }
 
-function maps(description, warn) {
-  const textures = new Map(), packedMr = new Map(), packedAlpha = new Map(), equirects = new Map();
+function maps(description, warn, liveTextures) {
+  const textures = new Map(), packedMr = new Map(), packedAlpha = new Map(), equirects = new Map(), bumpNormals = new Map();
   const chunks = [];
   let size = 0;
 
@@ -177,10 +320,8 @@ function maps(description, warn) {
     if (!variants.has(channel)) {
       let image;
       try {
-      image = pixels(tex);
-      if (image.ktx2) throw Error('Equirectangular HDR environments require uncompressed image data.');
-    }
-      catch (error) {
+        image = pixels(tex);
+      } catch (error) {
         warn('Skipped texture. ' + error.message);
         variants.set(channel, null);
         return null;
@@ -197,7 +338,12 @@ function maps(description, warn) {
         if (channel !== 'rgba') {
           for (let i = channel === 'roughness' ? 2 : 1; i < rgba.length; i += 4) rgba[i] = 255;
         }
-        const texture = pushImage(textureEntry(width, height, tex), rgba);
+        const entry = textureEntry(width, height, tex);
+        if (image.isHdrRgbm) entry.is_hdr_rgbm = true;
+        const texture = pushImage(entry, rgba);
+        if (channel === 'rgba' && liveTextures && isLiveDomTexture(tex)) {
+          liveTextures.push({ tex, texId: texture, lastVersion: tex.version ?? 0 });
+        }
         variants.set(channel, uvTransform(tex, texture, warn));
       }
     }
@@ -285,12 +431,58 @@ function maps(description, warn) {
     return ref;
   }
 
+  function packBumpToNormal(bumpTex, bumpScale = 1) {
+    if (!bumpTex) return null;
+    const scale = Number.isFinite(bumpScale) ? bumpScale : 1;
+    if (!bumpNormals.has(bumpTex)) bumpNormals.set(bumpTex, new Map());
+    const sub = bumpNormals.get(bumpTex);
+    const key = Math.round(scale * 1000);
+    if (sub.has(key)) return sub.get(key);
+    let img;
+    try {
+      img = pixels(bumpTex);
+      if (img.ktx2) throw Error('Compressed bumpMap synthesis requires uncompressed height data.');
+    } catch (error) {
+      warn('Skipped texture. ' + error.message);
+      sub.set(key, null);
+      return null;
+    }
+    const { width: w, height: h, rgba: src } = img;
+    const out = new Uint8Array(w * h * 4);
+    const sampleH = (x, y) => {
+      const cx = ((x % w) + w) % w;
+      const cy = ((y % h) + h) % h;
+      const o = (cy * w + cx) * 4;
+      return (0.299 * src[o] + 0.587 * src[o + 1] + 0.114 * src[o + 2]) / 255.0;
+    };
+    const k = scale * 2.0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const tl = sampleH(x - 1, y - 1), tc = sampleH(x, y - 1), tr = sampleH(x + 1, y - 1);
+        const ml = sampleH(x - 1, y),                             mr = sampleH(x + 1, y);
+        const bl = sampleH(x - 1, y + 1), bc = sampleH(x, y + 1), br = sampleH(x + 1, y + 1);
+        const dx = ((tr + 2 * mr + br) - (tl + 2 * ml + bl)) * k;
+        const dy = ((bl + 2 * bc + br) - (tl + 2 * tc + tr)) * k;
+        const inv = 1.0 / Math.hypot(-dx, -dy, 1.0);
+        const o = (y * w + x) * 4;
+        out[o] = Math.round(((-dx * inv) * 0.5 + 0.5) * 255);
+        out[o + 1] = Math.round(((-dy * inv) * 0.5 + 0.5) * 255);
+        out[o + 2] = Math.round((inv * 0.5 + 0.5) * 255);
+        out[o + 3] = 255;
+      }
+    }
+    const texture = pushImage(textureEntry(w, h, bumpTex), out);
+    const ref = uvTransform(bumpTex, texture, warn);
+    sub.set(key, ref);
+    return ref;
+  }
+
   function equirectTexture(tex) {
     if (!tex) return null;
     if (equirects.has(tex)) return equirects.get(tex);
     let image;
     try {
-      image = pixels(tex);
+      image = tex.isCubeTexture ? cubeTextureToEquirect(tex) : pixels(tex);
       if (image.ktx2) throw Error('Equirectangular HDR environments require uncompressed image data.');
     }
     catch (error) {
@@ -298,10 +490,9 @@ function maps(description, warn) {
       equirects.set(tex, null);
       return null;
     }
-    const texture = pushImage(
-      { width: image.width, height: image.height, wrap_u: 'repeat', wrap_v: 'clamp_to_edge', filter: 'linear' },
-      image.rgba,
-    );
+    const entry = { width: image.width, height: image.height, wrap_u: 'repeat', wrap_v: 'clamp_to_edge', filter: 'linear' };
+    if (image.isHdrRgbm) entry.is_hdr_rgbm = true;
+    const texture = pushImage(entry, image.rgba);
     equirects.set(tex, texture);
     return texture;
   }
@@ -310,6 +501,7 @@ function maps(description, warn) {
     reference,
     packRoughMetal,
     packBaseAlpha,
+    packBumpToNormal,
     equirectTexture,
     pack() {
       const result = new Uint8Array(size);
@@ -893,11 +1085,9 @@ function materials(description, images, warn, canPhysical, rawShaders) {
     const occTex = source.aoMap || source.occlusionMap || null;
     if (!canPhysical) {
       if (source.clearcoat || source.transmission || source.sheen || source.iridescence || source.anisotropy ||
-          occTex || source.envMap || source.displacementMap || source.alphaMap || source.bumpMap) {
-        warn('Extra physical layers, environment, occlusion, displacement, alpha and bump maps are ignored.');
+          occTex || source.envMap) {
+        warn('Extra physical layers, environment and occlusion maps are ignored.');
       }
-    } else if (source.displacementMap || source.bumpMap) {
-      warn('Displacement and bump maps are ignored.');
     }
     if (source.normalScale && source.normalScale.x !== source.normalScale.y) {
       warn('The X normal scale is applied to both axes.');
@@ -905,7 +1095,9 @@ function materials(description, images, warn, canPhysical, rawShaders) {
     const baseMap = source.alphaMap
       ? images.packBaseAlpha(source.map, source.alphaMap)
       : images.reference(source.map);
-    const normalMap = images.reference(source.normalMap);
+    const normalMap = source.normalMap
+      ? images.reference(source.normalMap)
+      : (source.bumpMap ? images.packBumpToNormal(source.bumpMap, source.bumpScale ?? 1) : null);
     const rough = source.roughnessMap, metal = source.metalnessMap;
     let mrMap = null;
     if (rough && metal && rough !== metal) {
@@ -1024,7 +1216,36 @@ function materials(description, images, warn, canPhysical, rawShaders) {
   };
 }
 
-function primitive(mesh, start, count, colors, animated, warn) {
+function applyDisplacementMap(vertices, sourceLen, dispMat, warn) {
+  if (!dispMat?.displacementMap) return;
+  const scale = Number.isFinite(dispMat.displacementScale) ? dispMat.displacementScale : 1;
+  const bias = Number.isFinite(dispMat.displacementBias) ? dispMat.displacementBias : 0;
+  if (scale === 0 && bias === 0) return;
+  let img;
+  try {
+    img = pixels(dispMat.displacementMap);
+    if (img.ktx2) return;
+  } catch (error) {
+    warn('Skipped displacementMap. ' + error.message);
+    return;
+  }
+  const { width: w, height: h, rgba } = img;
+  for (let i = 0; i < sourceLen; i++) {
+    const o = i * STRIDE;
+    const nx = vertices[o + 3], ny = vertices[o + 4], nz = vertices[o + 5];
+    const u = ((vertices[o + 6] % 1) + 1) % 1;
+    const v = ((vertices[o + 7] % 1) + 1) % 1;
+    const x = Math.min(w - 1, Math.floor(u * w));
+    const y = Math.min(h - 1, Math.floor(v * h));
+    const sample = rgba[(y * w + x) * 4] / 255.0;
+    const d = sample * scale + bias;
+    vertices[o] += nx * d;
+    vertices[o + 1] += ny * d;
+    vertices[o + 2] += nz * d;
+  }
+}
+
+function primitive(mesh, start, count, colors, animated, warn, dispMat = null) {
   const { attributes, index } = mesh.geometry;
   const { position, uv, normal } = attributes;
   if (animated || !normal) warn('Missing or animated normals use flat surface normals.');
@@ -1055,6 +1276,9 @@ function primitive(mesh, start, count, colors, animated, warn) {
     vertices[o + 9] = colors?.getY(j) ?? 1;
     vertices[o + 10] = colors?.getZ(j) ?? 1;
     vertices[o + 11] = colors?.itemSize === 4 ? colors.getW(j) : 1;
+  }
+  if (!animated && dispMat?.displacementMap) {
+    applyDisplacementMap(vertices, source.length, dispMat, warn);
   }
   return { vertices, indices, source };
 }
@@ -1283,8 +1507,18 @@ export function importThree(viewer, scene, options) {
   const warnings = new Set(), warn = message => warnings.add(message);
   const canEnv = typeof viewer.setEnvironment === 'function';
   const canPhysical = typeof viewer.setMaterialPhysical === 'function';
-  const canLines = typeof viewer.setLineBatch === 'function';
-  const canSprites = typeof viewer.setSpriteBatch === 'function';
+  const setLineFn = typeof viewer.setLineBatch === 'function'
+    ? (s, v) => viewer.setLineBatch(s, v)
+    : (typeof viewer.setLines === 'function' ? (s, v) => viewer.setLines(s, v) : null);
+  const setSpriteFn = typeof viewer.setSpriteBatch === 'function'
+    ? (s, v, t) => viewer.setSpriteBatch(s, v, t)
+    : (typeof viewer.setSprites === 'function' ? (s, v, t) => viewer.setSprites(s, v, t) : null);
+  const setPointsFn = typeof viewer.setPoints === 'function'
+    ? (s, v) => viewer.setPoints(s, v)
+    : null;
+  const canLines = Boolean(setLineFn);
+  const canSprites = Boolean(setSpriteFn);
+  const canPoints = Boolean(setPointsFn || setSpriteFn);
   const canGpuMorph = typeof viewer.setMorphTargets === 'function' && typeof viewer.setMorphWeights === 'function';
   const canRawShader = typeof viewer.setRawShader === 'function';
   const canRawShaderUniforms = typeof viewer.setRawShaderUniforms === 'function';
@@ -1293,12 +1527,16 @@ export function importThree(viewer, scene, options) {
   const canLayerMask = typeof viewer.setActiveLayerMask === 'function';
   const canInstanceState = typeof viewer.setInstanceState === 'function';
   const canUpdateGeomVerts = typeof viewer.updateGeometryVertices === 'function';
+  const canDrawRange = typeof viewer.setGeometryDrawRange === 'function';
+  const canUpdateTexSource = typeof viewer.updateTextureFromSource === 'function';
+  const canUpdateTex = typeof viewer.updateTexture === 'function';
   const canMutateScene = typeof viewer.mutateScene === 'function';
   const canGpuSkin = typeof viewer.attachSkinnedMesh === 'function' && typeof viewer.setSkinMatrices === 'function';
   const includeHidden = Boolean(options && !options.isCamera && options.includeHidden);
   let activeCamera = options?.isCamera ? options : (options?.camera?.isCamera ? options.camera : null);
   const description = { geometries: [], materials: [], textures: [], instances: [] };
-  const images = maps(description, warn);
+  const liveTextureEntries = [];
+  const images = maps(description, warn, liveTextureEntries);
   const textures3dMap = new Map();
   const textures3dEntries = [];
   function registerTexture3D(tex3d) {
@@ -1599,24 +1837,21 @@ export function importThree(viewer, scene, options) {
           sky_mode: 'solid',
           sky_color: [Math.max(0, bg.r ?? 0), Math.max(0, bg.g ?? 0), Math.max(0, bg.b ?? 0)],
         };
-      } else if (bg.isCubeTexture) {
-        warn('CubeTexture background is not supported; use an equirectangular texture or Color.');
-      } else if (bg.isTexture) {
+      } else if (bg.isCubeTexture || bg.isTexture) {
         const texId = images.equirectTexture(bg);
         if (texId !== null) {
           hdrEnvConfig = {
             hdr_env_texture: texId,
             hdr_env_intensity: clamp(scene.backgroundIntensity ?? 1, 0, 10),
             hdr_env_rotation: Number.isFinite(scene.backgroundRotation?.y) ? scene.backgroundRotation.y : 0,
+            pmrem_bake: Boolean(bg.isCubeTexture),
           };
         }
       }
     }
     if (scene.environment && !hdrEnvConfig) {
       const envTex = scene.environment;
-      if (envTex.isCubeTexture) {
-        warn('CubeTexture environment is not supported; use an equirectangular texture.');
-      } else if (envTex.isTexture) {
+      if (envTex.isCubeTexture || envTex.isTexture) {
         const texId = images.equirectTexture(envTex);
         if (texId !== null) {
           hdrEnvConfig = {
@@ -1824,7 +2059,7 @@ export function importThree(viewer, scene, options) {
       return;
     }
     if (mesh.isPoints) {
-      if (canSprites) {
+      if (canPoints) {
         const texRef = mesh.material?.map ? images.reference(mesh.material.map) : null;
         pointsEntries.push({ obj: mesh, texRef, scratch: null });
       } else {
@@ -1876,9 +2111,9 @@ export function importThree(viewer, scene, options) {
       if (length <= 0) continue;
       if (!Number.isSafeInteger(start) || !Number.isSafeInteger(length)) throw Error('Invalid draw range.');
       const colors = m.vertexColors ? attr.color : null;
-      const key = [start, length, !!colors].join('/');
+      const key = [start, length, !!colors, m.displacementMap ? m.displacementMap.id || 1 : 0].join('/');
       if (useGpuSkin) {
-        const part = primitive(mesh, start, length, colors, false, warn);
+        const part = primitive(mesh, start, length, colors, false, warn, m);
         const skinBufs = extractSkinBuffers(attr, part.source, mesh.skeleton.bones.length);
         const meshCtx = {
           customAttrs: [],
@@ -1914,7 +2149,7 @@ export function importThree(viewer, scene, options) {
         continue;
       }
       if (!variants.has(key)) {
-        const part = primitive(mesh, start, length, colors, animated, warn);
+        const part = primitive(mesh, start, length, colors, animated, warn, m);
         if (animated) {
           poseMeshes.push(mesh);
           poseSources.push(part.source);
@@ -1933,9 +2168,13 @@ export function importThree(viewer, scene, options) {
         }
         if (useGpuMorph) {
           gpuMorphEntries.push(packMorphData(mesh, part.source, attr, morphPosAttrs, gId));
-        } else if (canUpdateGeomVerts && !animated) {
+        } else if ((canUpdateGeomVerts || canDrawRange) && !animated) {
           dynamicGeomEntries.push({
             geomId: gId,
+            geom: g,
+            totalIndices: length,
+            lastDrawStart: range.start || 0,
+            lastDrawCount: Number.isFinite(range.count) ? range.count : length,
             source: part.source,
             colors,
             posAttr: attr.position,
@@ -2402,67 +2641,98 @@ export function importThree(viewer, scene, options) {
   }
   function syncOverlays() {
     if (!hasOverlays) return;
-    if (canLines && lineObjects.length > 0) {
+    if (setLineFn && lineObjects.length > 0) {
       for (let i = 0; i < lineObjects.length; i++) {
         const entry = lineObjects[i];
         entry.obj.updateWorldMatrix(true, false);
         const packed = packLineObject(entry.obj, entry.scratch);
         entry.scratch = packed;
-        viewer.setLineBatch(i, packed || new Float32Array(0));
+        setLineFn(i, packed || new Float32Array(0));
       }
     }
-    if (canSprites && (spriteEntries.length > 0 || pointsEntries.length > 0)) {
+    if (setSpriteFn && spriteEntries.length > 0) {
       let spriteSlot = 0;
-      if (spriteEntries.length > 0) {
-        const byTex = new Map();
-        for (let i = 0; i < spriteEntries.length; i++) {
-          const entry = spriteEntries[i];
-          entry.obj.updateWorldMatrix(true, false);
-          const key = entry.texRef ? entry.texRef.texture : -1;
-          let list = byTex.get(key);
-          if (!list) {
-            list = [];
-            byTex.set(key, list);
-          }
-          list.push(entry);
+      const byTex = new Map();
+      for (let i = 0; i < spriteEntries.length; i++) {
+        const entry = spriteEntries[i];
+        entry.obj.updateWorldMatrix(true, false);
+        const key = entry.texRef ? entry.texRef.texture : -1;
+        let list = byTex.get(key);
+        if (!list) {
+          list = [];
+          byTex.set(key, list);
         }
-        for (const [texKey, list] of byTex) {
-          const buf = new Float32Array(list.length * 12);
-          for (let i = 0; i < list.length; i++) {
-            const { obj, texRef } = list[i];
-            const e = obj.matrixWorld.elements;
-            const sx = Math.hypot(e[0], e[1], e[2]);
-            const sy = Math.hypot(e[4], e[5], e[6]);
-            const size = Math.max(1e-4, sx, sy);
-            const mat = obj.material;
-            const o = i * 12;
-            buf[o] = e[12];
-            buf[o + 1] = e[13];
-            buf[o + 2] = e[14];
-            buf[o + 3] = size;
-            buf[o + 4] = mat?.color?.r ?? 1;
-            buf[o + 5] = mat?.color?.g ?? 1;
-            buf[o + 6] = mat?.color?.b ?? 1;
-            buf[o + 7] = mat?.opacity ?? 1;
-            const u0 = texRef?.offset?.[0] ?? 0;
-            const v0 = texRef?.offset?.[1] ?? 0;
-            const su = texRef?.scale?.[0] ?? 1;
-            const sv = texRef?.scale?.[1] ?? 1;
-            buf[o + 8] = u0;
-            buf[o + 9] = v0;
-            buf[o + 10] = u0 + su;
-            buf[o + 11] = v0 + sv;
-          }
-          viewer.setSpriteBatch(spriteSlot++, buf, texKey >= 0 ? texKey : undefined);
+        list.push(entry);
+      }
+      for (const [texKey, list] of byTex) {
+        const buf = new Float32Array(list.length * 12);
+        for (let i = 0; i < list.length; i++) {
+          const { obj, texRef } = list[i];
+          const e = obj.matrixWorld.elements;
+          const sx = Math.hypot(e[0], e[1], e[2]);
+          const sy = Math.hypot(e[4], e[5], e[6]);
+          const size = Math.max(1e-4, sx, sy);
+          const mat = obj.material;
+          const o = i * 12;
+          buf[o] = e[12];
+          buf[o + 1] = e[13];
+          buf[o + 2] = e[14];
+          buf[o + 3] = size;
+          buf[o + 4] = mat?.color?.r ?? 1;
+          buf[o + 5] = mat?.color?.g ?? 1;
+          buf[o + 6] = mat?.color?.b ?? 1;
+          buf[o + 7] = mat?.opacity ?? 1;
+          const u0 = texRef?.offset?.[0] ?? 0;
+          const v0 = texRef?.offset?.[1] ?? 0;
+          const su = texRef?.scale?.[0] ?? 1;
+          const sv = texRef?.scale?.[1] ?? 1;
+          buf[o + 8] = u0;
+          buf[o + 9] = v0;
+          buf[o + 10] = u0 + su;
+          buf[o + 11] = v0 + sv;
+        }
+        setSpriteFn(spriteSlot++, buf, texKey >= 0 ? texKey : undefined);
+      }
+      if (pointsEntries.length > 0 && !setPointsFn) {
+        for (let i = 0; i < pointsEntries.length; i++) {
+          const entry = pointsEntries[i];
+          entry.obj.updateWorldMatrix(true, false);
+          const packed = packPointsObject(entry.obj, entry.scratch);
+          entry.scratch = packed;
+          const texId = entry.texRef ? entry.texRef.texture : undefined;
+          setSpriteFn(spriteSlot++, packed || new Float32Array(0), texId);
         }
       }
+    } else if (setSpriteFn && pointsEntries.length > 0 && !setPointsFn) {
       for (let i = 0; i < pointsEntries.length; i++) {
         const entry = pointsEntries[i];
         entry.obj.updateWorldMatrix(true, false);
         const packed = packPointsObject(entry.obj, entry.scratch);
         entry.scratch = packed;
         const texId = entry.texRef ? entry.texRef.texture : undefined;
-        viewer.setSpriteBatch(spriteSlot++, packed || new Float32Array(0), texId);
+        setSpriteFn(i, packed || new Float32Array(0), texId);
+      }
+    }
+    if (setPointsFn && pointsEntries.length > 0) {
+      for (let i = 0; i < pointsEntries.length; i++) {
+        const entry = pointsEntries[i];
+        entry.obj.updateWorldMatrix(true, false);
+        const packed = packPointsObject(entry.obj, entry.scratch);
+        entry.scratch = packed;
+        // Native setPoints takes 8 floats/point: [x, y, z, sizePx, r, g, b, a].
+        if (!packed || packed.length === 0) {
+          setPointsFn(i, new Float32Array(0));
+        } else {
+          const cnt = packed.length / 12;
+          const p8 = new Float32Array(cnt * 8);
+          for (let k = 0; k < cnt; k++) {
+            const s = k * 12, d = k * 8;
+            p8[d] = packed[s]; p8[d + 1] = packed[s + 1]; p8[d + 2] = packed[s + 2];
+            p8[d + 3] = Math.max(1, packed[s + 3] * 16);
+            p8[d + 4] = packed[s + 4]; p8[d + 5] = packed[s + 5]; p8[d + 6] = packed[s + 6]; p8[d + 7] = packed[s + 7];
+          }
+          setPointsFn(i, p8);
+        }
       }
     }
   }
@@ -2509,9 +2779,20 @@ export function importThree(viewer, scene, options) {
     }
   }
   function syncDynamicGeometries() {
-    if (!canUpdateGeomVerts || dynamicGeomEntries.length === 0) return;
+    if ((!canUpdateGeomVerts && !canDrawRange) || dynamicGeomEntries.length === 0) return;
     for (let k = 0; k < dynamicGeomEntries.length; k++) {
       const e = dynamicGeomEntries[k];
+      if (canDrawRange && e.geom?.drawRange) {
+        const ds = Math.max(0, Math.trunc(e.geom.drawRange.start || 0));
+        const rawC = e.geom.drawRange.count;
+        const dc = Number.isFinite(rawC) ? Math.max(0, Math.min(e.totalIndices, Math.trunc(rawC))) : e.totalIndices;
+        if (ds !== e.lastDrawStart || dc !== e.lastDrawCount) {
+          e.lastDrawStart = ds;
+          e.lastDrawCount = dc;
+          viewer.setGeometryDrawRange(e.geomId, ds, dc);
+        }
+      }
+      if (!canUpdateGeomVerts) continue;
       const pv = e.posAttr.version ?? 0;
       const nv = e.normAttr ? (e.normAttr.version ?? 0) : 0;
       if (pv === e.lastPosVer && nv === e.lastNormVer) continue;
@@ -2542,6 +2823,28 @@ export function importThree(viewer, scene, options) {
         buf[o + 11] = col?.itemSize === 4 ? col.getW(j) : 1;
       }
       viewer.updateGeometryVertices(e.geomId, buf, 0);
+    }
+  }
+  function syncLiveTextures() {
+    if ((!canUpdateTexSource && !canUpdateTex) || liveTextureEntries.length === 0) return;
+    for (let k = 0; k < liveTextureEntries.length; k++) {
+      const e = liveTextureEntries[k];
+      const img = e.tex.image;
+      if (!img) continue;
+      const isVid = Boolean(e.tex.isVideoTexture || img.tagName === 'VIDEO');
+      const ver = e.tex.version ?? 0;
+      if (isVid) {
+        if ((img.readyState ?? 0) < 2) continue;
+      } else if (ver === e.lastVersion) {
+        continue;
+      }
+      e.lastVersion = ver;
+      if (canUpdateTexSource) {
+        viewer.updateTextureFromSource(e.texId, img);
+      } else if (canUpdateTex) {
+        const px = readImagePixels(img, Boolean(e.tex.flipY));
+        viewer.updateTexture(e.texId, px.width, px.height, px.rgba);
+      }
     }
   }
   function syncLiveVisibility() {
@@ -2733,6 +3036,7 @@ export function importThree(viewer, scene, options) {
     if (poseCount > 0) viewer.setVertices(vertices);
     if (gpuMorphEntries.length > 0) syncGpuMorphs(false);
     if (dynamicGeomEntries.length > 0) syncDynamicGeometries();
+    if (liveTextureEntries.length > 0) syncLiveTextures();
     if (liveVisEntries.length > 0) syncLiveVisibility();
     if (liveMatEntries.length > 0) syncLiveMaterials();
     if (rawShaderEntries.length > 0) syncRawShaderUniforms();
@@ -2742,6 +3046,7 @@ export function importThree(viewer, scene, options) {
   function syncFlat(cameraOverride) {
     if (cameraOverride) syncCameraLayer(cameraOverride);
     if (dynamicGeomEntries.length > 0) syncDynamicGeometries();
+    if (liveTextureEntries.length > 0) syncLiveTextures();
     if (liveVisEntries.length > 0) syncLiveVisibility();
     if (liveMatEntries.length > 0) syncLiveMaterials();
     if (scene.parent === null && !hadParent && scene.matrixAutoUpdate &&

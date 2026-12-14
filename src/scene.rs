@@ -79,6 +79,57 @@ pub struct SpriteInstance {
     pub uv_rect: [f32; 4],
 }
 
+/// Single colored point-cloud vertex for native GPU `GL_POINTS` rendering (32 bytes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct PointVertex {
+    /// World position `(x, y, z)` and point pixel size `w`.
+    pub pos_size: [f32; 4],
+    /// Linear RGBA color.
+    pub color: [f32; 4],
+}
+
+/// Texel encoding format for 2D scene [`Texture`] entries (`DataTexture` support).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextureFormat2D {
+    #[default]
+    Rgba8,
+    Rgba32f,
+    Rgba16f,
+    R8,
+    Rg8,
+}
+
+impl TextureFormat2D {
+    /// Byte stride per texel.
+    #[must_use]
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::R8 => 1,
+            Self::Rg8 => 2,
+            Self::Rgba8 => 4,
+            Self::Rgba16f => 8,
+            Self::Rgba32f => 16,
+        }
+    }
+
+    /// Parse a wire format string (`"rgba8"`, `"rgba32f"`, `"rgba16f"`, `"r8"`, `"rg8"`).
+    ///
+    /// # Errors
+    /// Rejects unknown format names.
+    pub fn parse_wire(name: &str) -> Result<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "rgba8" | "rgba8_unorm" | "rgba" => Ok(Self::Rgba8),
+            "rgba32f" | "rgba32_float" | "float" => Ok(Self::Rgba32f),
+            "rgba16f" | "rgba16_float" | "half_float" => Ok(Self::Rgba16f),
+            "r8" | "r8_unorm" | "red" => Ok(Self::R8),
+            "rg8" | "rg8_unorm" | "rg" => Ok(Self::Rg8),
+            other => anyhow::bail!("unsupported 2D data texture format '{other}'"),
+        }
+    }
+}
+
 impl Default for SpriteInstance {
     fn default() -> Self {
         Self {
@@ -1328,8 +1379,8 @@ impl EnvironmentConfig {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MorphTargetData {
     pub target_count: usize,
-    pub position_deltas: Vec<[f32; 3]>,
-    pub normal_deltas: Vec<[f32; 3]>,
+    pub position_deltas: std::sync::Arc<Vec<[f32; 3]>>,
+    pub normal_deltas: std::sync::Arc<Vec<[f32; 3]>>,
     pub weights: Vec<f32>,
 }
 
@@ -1362,7 +1413,7 @@ impl MorphTargetData {
         ensure!(
             self.position_deltas
                 .iter()
-                .chain(&self.normal_deltas)
+                .chain(self.normal_deltas.iter())
                 .flatten()
                 .all(|v| v.is_finite()),
             "non-finite morph target delta"
@@ -1466,8 +1517,8 @@ impl MorphTargetData {
         };
         Self {
             target_count: tc,
-            position_deltas,
-            normal_deltas,
+            position_deltas: std::sync::Arc::new(position_deltas),
+            normal_deltas: std::sync::Arc::new(normal_deltas),
             weights: self.weights.clone(),
         }
     }
@@ -2390,6 +2441,8 @@ pub struct Scene {
     pub textures_3d: Vec<Texture3D>,
     /// Optional GPU-compressed texture payloads parallel to [`Self::textures`] (KTX2/BC/ETC2/ASTC).
     pub compressed_textures: Vec<Option<crate::ktx2::CompressedTexture>>,
+    /// Optional 2D texel format table parallel to [`Self::textures`] (defaults to [`TextureFormat2D::Rgba8`]).
+    pub texture_formats: Vec<TextureFormat2D>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2466,7 +2519,12 @@ impl Scene {
             self.compressed_textures.len() <= self.textures.len(),
             "compressed_textures exceeds textures length"
         );
+        ensure!(
+            self.texture_formats.len() <= self.textures.len(),
+            "texture_formats exceeds textures length"
+        );
         for (tex_idx, t) in self.textures.iter().enumerate() {
+            let fmt = self.texture_format(tex_idx);
             if let Some(ct) = self
                 .compressed_textures
                 .get(tex_idx)
@@ -2480,11 +2538,15 @@ impl Scene {
                     "invalid compressed texture companion metadata"
                 );
             } else {
+                let expected = usize::try_from(
+                    u64::from(t.width) * u64::from(t.height) * (fmt.bytes_per_pixel() as u64),
+                )
+                .unwrap_or(usize::MAX);
                 ensure!(
                     (1..=4096).contains(&t.width)
                         && (1..=4096).contains(&t.height)
-                        && t.rgba.len() == (4 * t.width * t.height) as usize,
-                    "invalid RGBA texture"
+                        && t.rgba.len() == expected,
+                    "invalid 2D texture buffer length"
                 );
             }
         }
@@ -2803,6 +2865,56 @@ impl Scene {
         morph.weights.fill(0.0);
         let copy_len = weights.len().min(morph.target_count);
         morph.weights[..copy_len].copy_from_slice(&weights[..copy_len]);
+        Ok(())
+    }
+
+    /// Return the 2D texel format for `tex_idx` (defaults to [`TextureFormat2D::Rgba8`]).
+    #[must_use]
+    pub fn texture_format(&self, tex_idx: usize) -> TextureFormat2D {
+        self.texture_formats
+            .get(tex_idx)
+            .copied()
+            .unwrap_or(TextureFormat2D::Rgba8)
+    }
+
+    /// Update an existing 2D scene texture with explicit [`TextureFormat2D`] bytes.
+    ///
+    /// # Errors
+    /// Rejects unknown texture indices, dimensions outside `1..=4096`, or mismatched byte lengths.
+    pub fn update_typed_texture(
+        &mut self,
+        index: usize,
+        width: u32,
+        height: u32,
+        format: TextureFormat2D,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        ensure!(
+            (1..=4096).contains(&width) && (1..=4096).contains(&height),
+            "invalid texture dimensions"
+        );
+        let expected = usize::try_from(
+            u64::from(width) * u64::from(height) * (format.bytes_per_pixel() as u64),
+        )
+        .map_err(|_| anyhow::anyhow!("texture size overflow"))?;
+        ensure!(data.len() == expected, "invalid typed texture byte length");
+        let tex = self
+            .textures
+            .get_mut(index)
+            .ok_or_else(|| anyhow::anyhow!("unknown texture index {index}"))?;
+        tex.width = width;
+        tex.height = height;
+        tex.rgba = data;
+        if format != TextureFormat2D::Rgba8 || !self.texture_formats.is_empty() {
+            if self.texture_formats.len() <= index {
+                self.texture_formats
+                    .resize(index + 1, TextureFormat2D::Rgba8);
+            }
+            self.texture_formats[index] = format;
+        }
+        if let Some(slot) = self.compressed_textures.get_mut(index) {
+            *slot = None;
+        }
         Ok(())
     }
 
@@ -3877,22 +3989,22 @@ mod tests {
 
         let data = MorphTargetData {
             target_count: 2,
-            position_deltas: vec![
+            position_deltas: std::sync::Arc::new(vec![
                 [0.0, 2.0, 0.0],
                 [0.0, 2.0, 0.0],
                 [0.0, 2.0, 0.0],
                 [1.0, 0.0, 0.0],
                 [1.0, 0.0, 0.0],
                 [1.0, 0.0, 0.0],
-            ],
-            normal_deltas: vec![
+            ]),
+            normal_deltas: std::sync::Arc::new(vec![
                 [0.0, 0.0, 0.0],
                 [0.0, 0.0, 0.0],
                 [0.0, 0.0, 0.0],
                 [1.0, 0.0, 0.0],
                 [1.0, 0.0, 0.0],
                 [1.0, 0.0, 0.0],
-            ],
+            ]),
             weights: vec![0.0, 0.0],
         };
         scene.set_morph_targets(0, data).unwrap();
@@ -3915,8 +4027,8 @@ mod tests {
                     0,
                     MorphTargetData {
                         target_count: 1,
-                        position_deltas: vec![[0.0; 3]; 2],
-                        normal_deltas: Vec::new(),
+                        position_deltas: std::sync::Arc::new(vec![[0.0; 3]; 2]),
+                        normal_deltas: std::sync::Arc::new(Vec::new()),
                         weights: vec![0.0],
                     }
                 )
@@ -3928,8 +4040,11 @@ mod tests {
                     0,
                     MorphTargetData {
                         target_count: MAX_MORPH_TARGETS + 1,
-                        position_deltas: vec![[0.0; 3]; (MAX_MORPH_TARGETS + 1) * 3],
-                        normal_deltas: Vec::new(),
+                        position_deltas: std::sync::Arc::new(vec![
+                            [0.0; 3];
+                            (MAX_MORPH_TARGETS + 1) * 3
+                        ]),
+                        normal_deltas: std::sync::Arc::new(Vec::new()),
                         weights: vec![0.0; MAX_MORPH_TARGETS + 1],
                     }
                 )

@@ -881,6 +881,188 @@ pub fn transcode_etc1s_to_etc2(bytes: &[u8], width: u32, height: u32, has_alpha:
     out
 }
 
+#[inline]
+fn rgb8_to_rgb565(c: [i32; 3]) -> u16 {
+    let r = ((c[0] * 31 + 127) / 255) as u16;
+    let g = ((c[1] * 63 + 127) / 255) as u16;
+    let b = ((c[2] * 31 + 127) / 255) as u16;
+    (r << 11) | (g << 5) | b
+}
+
+#[inline]
+fn rgb565_to_rgb8(v: u16) -> [i32; 3] {
+    let r = i32::from((v >> 11) & 31);
+    let g = i32::from((v >> 5) & 63);
+    let b = i32::from(v & 31);
+    [
+        (r << 3) | (r >> 2),
+        (g << 2) | (g >> 4),
+        (b << 3) | (b >> 2),
+    ]
+}
+
+/// Fast direct ETC1S -> BC1 block transcoder for standard single-color ETC1S blocks.
+/// Returns `None` for non-ETC1S dual-subblock ETC1 blocks so callers can fall back to pixel encoding.
+#[inline]
+fn try_transcode_etc1s_block_to_bc1(blk: [u8; 8]) -> Option<[u8; 8]> {
+    const IDX_MAP: [usize; 4] = [2, 3, 1, 0];
+    let hi = u32::from_be_bytes([blk[0], blk[1], blk[2], blk[3]]);
+    // Standard ETC1S block: flip=0, diff=1, dr=dg=db=0, t0=t1.
+    if (hi & 3) != 2 || ((hi >> 24) & 7) != 0 || ((hi >> 16) & 7) != 0 || ((hi >> 8) & 7) != 0 {
+        return None;
+    }
+    let tbl = ((hi >> 5) & 7) as usize;
+    if ((hi >> 2) & 7) as usize != tbl {
+        return None;
+    }
+    let lo = u32::from_be_bytes([blk[4], blk[5], blk[6], blk[7]]);
+    let r5 = ((hi >> 27) & 31) as i32;
+    let g5 = ((hi >> 19) & 31) as i32;
+    let b5 = ((hi >> 11) & 31) as i32;
+    let br = (r5 << 3) | (r5 >> 2);
+    let bg = (g5 << 3) | (g5 >> 2);
+    let bb = (b5 << 3) | (b5 >> 2);
+    let mods = ETC1_MOD[tbl];
+
+    let ep = [
+        [
+            (br + mods[0]).clamp(0, 255),
+            (bg + mods[0]).clamp(0, 255),
+            (bb + mods[0]).clamp(0, 255),
+        ],
+        [
+            (br + mods[1]).clamp(0, 255),
+            (bg + mods[1]).clamp(0, 255),
+            (bb + mods[1]).clamp(0, 255),
+        ],
+        [
+            (br + mods[2]).clamp(0, 255),
+            (bg + mods[2]).clamp(0, 255),
+            (bb + mods[2]).clamp(0, 255),
+        ],
+        [
+            (br + mods[3]).clamp(0, 255),
+            (bg + mods[3]).clamp(0, 255),
+            (bb + mods[3]).clamp(0, 255),
+        ],
+    ];
+    let mut c0 = rgb8_to_rgb565(ep[3]);
+    let mut c1 = rgb8_to_rgb565(ep[0]);
+    if c0 == c1 {
+        let c0b = c0.to_le_bytes();
+        return Some([c0b[0], c0b[1], c0b[0], c0b[1], 0, 0, 0, 0]);
+    }
+    if c0 < c1 {
+        core::mem::swap(&mut c0, &mut c1);
+    }
+    let p0 = rgb565_to_rgb8(c0);
+    let p1 = rgb565_to_rgb8(c1);
+    let pal = [
+        p0,
+        p1,
+        [
+            (2 * p0[0] + p1[0] + 1) / 3,
+            (2 * p0[1] + p1[1] + 1) / 3,
+            (2 * p0[2] + p1[2] + 1) / 3,
+        ],
+        [
+            (p0[0] + 2 * p1[0] + 1) / 3,
+            (p0[1] + 2 * p1[1] + 1) / 3,
+            (p0[2] + 2 * p1[2] + 1) / 3,
+        ],
+    ];
+    let mut map = [0_u32; 4];
+    for (etc_code, slot) in map.iter_mut().enumerate() {
+        let src = ep[IDX_MAP[etc_code]];
+        let mut best_k = 0_u32;
+        let mut best_d = i32::MAX;
+        for (k, pv) in pal.iter().enumerate() {
+            let dr = src[0] - pv[0];
+            let dg = src[1] - pv[1];
+            let db = src[2] - pv[2];
+            let d = dr * dr + dg * dg + db * db;
+            if d < best_d {
+                best_d = d;
+                best_k = k as u32;
+            }
+        }
+        *slot = best_k;
+    }
+    // Transpose column-major ETC1S bit order (x*4+y) into row-major BC1 bit order (y*4+x).
+    let mut idx_bits = 0_u32;
+    for y in 0..4_u32 {
+        for x in 0..4_u32 {
+            let etc_idx = x * 4 + y;
+            let code = (((lo >> (16 + etc_idx)) & 1) << 1) | ((lo >> etc_idx) & 1);
+            idx_bits |= map[code as usize] << ((y * 4 + x) * 2);
+        }
+    }
+    let c0b = c0.to_le_bytes();
+    let c1b = c1.to_le_bytes();
+    let ib = idx_bits.to_le_bytes();
+    Some([c0b[0], c0b[1], c1b[0], c1b[1], ib[0], ib[1], ib[2], ib[3]])
+}
+
+/// Fast direct ETC1S alpha-slice -> BC4 alpha block transcoder.
+#[inline]
+fn try_transcode_etc1s_block_to_bc4_alpha(blk: [u8; 8]) -> Option<[u8; 8]> {
+    const IDX_MAP: [usize; 4] = [2, 3, 1, 0];
+    let hi = u32::from_be_bytes([blk[0], blk[1], blk[2], blk[3]]);
+    if (hi & 3) != 2 || ((hi >> 16) & 7) != 0 {
+        return None;
+    }
+    let tbl = ((hi >> 5) & 7) as usize;
+    if ((hi >> 2) & 7) as usize != tbl {
+        return None;
+    }
+    let g5 = ((hi >> 19) & 31) as i32;
+    let bg = (g5 << 3) | (g5 >> 2);
+    let mods = ETC1_MOD[tbl];
+    let ea = [
+        (bg + mods[0]).clamp(0, 255),
+        (bg + mods[1]).clamp(0, 255),
+        (bg + mods[2]).clamp(0, 255),
+        (bg + mods[3]).clamp(0, 255),
+    ];
+    if ea[0] == ea[3] {
+        let a = ea[0] as u8;
+        return Some([a, a, 0, 0, 0, 0, 0, 0]);
+    }
+    let a0 = ea[3];
+    let a1 = ea[0];
+    let mut pal = [0_i32; 8];
+    pal[0] = a0;
+    pal[1] = a1;
+    for k in 1..=6_i32 {
+        pal[k as usize + 1] = ((7 - k) * a0 + k * a1 + 3) / 7;
+    }
+    let mut amap = [0_u64; 4];
+    for (etc_code, slot) in amap.iter_mut().enumerate() {
+        let src = ea[IDX_MAP[etc_code]];
+        let mut best_k = 0_u64;
+        let mut best_d = i32::MAX;
+        for (k, &pv) in pal.iter().enumerate() {
+            let d = (src - pv).abs();
+            if d < best_d {
+                best_d = d;
+                best_k = k as u64;
+            }
+        }
+        *slot = best_k;
+    }
+    let lo = u32::from_be_bytes([blk[4], blk[5], blk[6], blk[7]]);
+    let mut bits = 0_u64;
+    for y in 0..4_u32 {
+        for x in 0..4_u32 {
+            let etc_idx = x * 4 + y;
+            let code = (((lo >> (16 + etc_idx)) & 1) << 1) | ((lo >> etc_idx) & 1);
+            bits |= amap[code as usize] << ((y * 4 + x) * 3);
+        }
+    }
+    let bb = bits.to_le_bytes();
+    Some([a0 as u8, a1 as u8, bb[0], bb[1], bb[2], bb[3], bb[4], bb[5]])
+}
+
 /// Transcode ETC1S mip level to hardware `BC1` (8 B/block, opaque) or `BC3` (16 B/block, alpha).
 #[must_use]
 pub fn transcode_etc1s_to_bc1_or_bc3(
@@ -905,25 +1087,34 @@ pub fn transcode_etc1s_to_bc1_or_bc3(
             break;
         }
         let rgb_blk: [u8; 8] = bytes[src_off..src_off + 8].try_into().unwrap_or([0; 8]);
-        let rgb = decode_etc1_block_rgb(rgb_blk);
-        for k in 0..16 {
-            rgba[k] = [rgb[k][0], rgb[k][1], rgb[k][2], 255];
-        }
-        let bc1 = encode_bc1_block(&rgba);
+        let bc1 = if let Some(fast) = try_transcode_etc1s_block_to_bc1(rgb_blk) {
+            fast
+        } else {
+            let rgb = decode_etc1_block_rgb(rgb_blk);
+            for k in 0..16 {
+                rgba[k] = [rgb[k][0], rgb[k][1], rgb[k][2], 255];
+            }
+            encode_bc1_block(&rgba)
+        };
         let dst_off = i * dst_stride;
         if dst_bc3 {
-            if src_has_alpha {
+            let bc4 = if src_has_alpha {
                 let a_blk: [u8; 8] = bytes[src_off + 8..src_off + 16]
                     .try_into()
                     .unwrap_or([0; 8]);
-                let a_rgb = decode_etc1_block_rgb(a_blk);
-                for k in 0..16 {
-                    alphas[k] = a_rgb[k][1];
+                if let Some(fast_a) = try_transcode_etc1s_block_to_bc4_alpha(a_blk) {
+                    fast_a
+                } else {
+                    let a_rgb = decode_etc1_block_rgb(a_blk);
+                    for k in 0..16 {
+                        alphas[k] = a_rgb[k][1];
+                    }
+                    encode_bc4_alpha_block(&alphas)
                 }
             } else {
-                alphas.fill(255);
-            }
-            out[dst_off..dst_off + 8].copy_from_slice(&encode_bc4_alpha_block(&alphas));
+                [255, 255, 0, 0, 0, 0, 0, 0]
+            };
+            out[dst_off..dst_off + 8].copy_from_slice(&bc4);
             out[dst_off + 8..dst_off + 16].copy_from_slice(&bc1);
         } else {
             out[dst_off..dst_off + 8].copy_from_slice(&bc1);

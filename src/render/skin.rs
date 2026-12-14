@@ -412,23 +412,40 @@ impl Skins {
                 for (geometry, skin, rest, influences) in rig.gpu_bindings() {
                     let index = actor.geometry.start + geometry;
                     let (palette_idx, remap) = skin_map.lookup(skin);
-                    let mut opt_indices = optimize_skinned_vertex_cache(
-                        &scene.geometries[index].indices,
-                        influences,
-                        rest.len(),
-                    );
-                    let new_to_old = optimize_vertex_fetch(&mut opt_indices, rest.len());
-                    let reordered_rest: Vec<Vertex> =
-                        new_to_old.iter().map(|&old| rest[old]).collect();
-                    meshes[index].replace_reordered(d, q, &reordered_rest, &opt_indices);
-
+                    let is_blended = scene.instances.iter().any(|inst| {
+                        inst.geometry == index && scene.materials[inst.material].is_blended()
+                    });
                     let base_vert =
                         u32::try_from(packed_vertices.len()).expect("validated skin vertex budget");
-                    for &old in &new_to_old {
-                        let (pv, _) = pack_skin_vertex(&rest[old], &influences[old], remap);
-                        packed_vertices.push(pv);
-                    }
-                    packed_indices.extend(opt_indices.iter().map(|&i| i + base_vert));
+                    let new_to_old = if is_blended {
+                        for (v, inf) in rest.iter().zip(influences.iter()) {
+                            let (pv, _) = pack_skin_vertex(v, inf, remap);
+                            packed_vertices.push(pv);
+                        }
+                        packed_indices.extend(
+                            scene.geometries[index]
+                                .indices
+                                .iter()
+                                .map(|&i| i + base_vert),
+                        );
+                        None
+                    } else {
+                        let mut opt_indices = optimize_skinned_vertex_cache(
+                            &scene.geometries[index].indices,
+                            influences,
+                            rest.len(),
+                        );
+                        let map = optimize_vertex_fetch(&mut opt_indices, rest.len());
+                        let reordered_rest: Vec<Vertex> =
+                            map.iter().map(|&old| rest[old]).collect();
+                        meshes[index].replace_reordered(d, q, &reordered_rest, &opt_indices);
+                        for &old in &map {
+                            let (pv, _) = pack_skin_vertex(&rest[old], &influences[old], remap);
+                            packed_vertices.push(pv);
+                        }
+                        packed_indices.extend(opt_indices.iter().map(|&i| i + base_vert));
+                        Some(map)
+                    };
 
                     let palette = &palettes[palette_idx];
                     this.streams[index] = Some(Stream {
@@ -440,7 +457,7 @@ impl Skins {
                         start,
                         offset,
                         group: palette.group.clone(),
-                        new_to_old: Some(new_to_old),
+                        new_to_old,
                         override_packed: None,
                         extents: joint_bounds(rest, influences, remap, palette.entries.len()),
                         morph_pad: Vec3::ZERO,

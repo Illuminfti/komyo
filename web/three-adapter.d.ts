@@ -109,13 +109,18 @@ export interface UploadTarget {
   setEnvironment?(json: string): void;
   setMaterialPhysical?(index: number, json: string): void;
   setLineBatch?(slot: number, vertices: Float32Array): void;
+  setLines?(slot: number, vertices: Float32Array): void;
   clearLineBatches?(): void;
   setSpriteBatch?(slot: number, sprites: Float32Array, textureId?: number): void;
+  setSprites?(slot: number, sprites: Float32Array, textureId?: number): void;
+  setPoints?(slot: number, points: Float32Array): void;
   clearSpriteBatches?(): void;
   loadHdrEnvironment?(bytes: Uint8Array, intensity?: number, rotation?: number): number;
   setStudioHdr?(intensity?: number, rotation?: number): number;
   addTexture?(width: number, height: number, rgba: Uint8Array, samplerJson?: string): number;
   updateTexture?(texId: number, width: number, height: number, rgba: Uint8Array): void;
+  updateTextureFromSource?(texId: number, source: HTMLCanvasElement | OffscreenCanvas | ImageBitmap | HTMLImageElement | HTMLVideoElement): void;
+  setGeometryDrawRange?(geomIndex: number, start: number, count: number): void;
   setClipPlanes?(planes: Float32Array): void;
   setMorphTargets?(geomIndex: number, targetCount: number, posDeltas: Float32Array, normalDeltas?: Float32Array): void;
   setMorphWeights?(id: number, weights: Float32Array): void;

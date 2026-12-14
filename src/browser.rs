@@ -907,8 +907,8 @@ impl Viewer {
         };
         let data = MorphTargetData {
             target_count: tc,
-            position_deltas: pos_vec,
-            normal_deltas: norm_vec,
+            position_deltas: std::sync::Arc::new(pos_vec),
+            normal_deltas: std::sync::Arc::new(norm_vec),
             weights: vec![0.0; tc],
         };
         match &mut self.backend {

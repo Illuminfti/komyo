@@ -10,9 +10,10 @@ pub use glb::{
     DracoPrimitiveInfo, Rig, SpringBoneSolver, SpringChain, SpringCollider, SpringColliderShape,
     SpringJoint, VrmExpression, VrmExpressionBind, VrmFirstPersonAnnotation, VrmFirstPersonMode,
     VrmLookAtConfig, VrmLookAtRangeMap, VrmSpringBoneConfig, decode_index_buffer,
-    decode_index_sequence, decode_vertex_buffer, extract_glb_image_slices, from_glb,
-    from_glb_with_images, from_glb_with_pose, from_glb_with_texture_limit,
-    inspect_draco_primitives, rigged_glb, rigged_glb_with_images,
+    decode_index_sequence, decode_vertex_buffer, extract_glb_image_slices, extract_glb_ktx2_slices,
+    from_glb, from_glb_with_images, from_glb_with_pose, from_glb_with_pretranscoded_ktx2,
+    from_glb_with_texture_limit, inspect_draco_primitives, rigged_glb, rigged_glb_with_images,
+    rigged_glb_with_pretranscoded_ktx2,
 };
 #[cfg(feature = "extras")]
 mod showcase;
@@ -53,7 +54,8 @@ pub use render_graph::{
 pub mod ktx2;
 pub use ktx2::{
     CompressedMipLevel, CompressedTexture, CompressedTextureFormat, Ktx2Decoded,
-    Ktx2Supercompression, decode_ktx2, decode_ktx2_lazy, encode_ktx2,
+    Ktx2Supercompression, decode_ktx2, decode_ktx2_lazy, encode_ktx2, transcode_ktx2_packed,
+    unpack_pretranscoded_ktx2,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "extras"))]
 pub mod mcp;

@@ -773,7 +773,7 @@ fn morph_pad(morph: Option<&MorphTargetData>) -> Vec3 {
         return Vec3::ZERO;
     }
     let mut pad = Vec3::ZERO;
-    for dp in &data.position_deltas {
+    for dp in data.position_deltas.iter() {
         pad = pad.max(Vec3::from_array(*dp).abs());
     }
     pad * 2.0
@@ -7257,8 +7257,8 @@ mod tests {
             16,
             MorphTargetData {
                 target_count: 1,
-                position_deltas: vec![[0.0, 0.3, 0.0]; vcount],
-                normal_deltas: Vec::new(),
+                position_deltas: std::sync::Arc::new(vec![[0.0, 0.3, 0.0]; vcount]),
+                normal_deltas: std::sync::Arc::new(Vec::new()),
                 weights: vec![0.5],
             },
         )
@@ -7819,8 +7819,8 @@ struct VsOut {
             0,
             MorphTargetData {
                 target_count,
-                position_deltas: pos_deltas,
-                normal_deltas: norm_deltas,
+                position_deltas: std::sync::Arc::new(pos_deltas),
+                normal_deltas: std::sync::Arc::new(norm_deltas),
                 weights: vec![0.0; target_count],
             },
         )
@@ -8043,8 +8043,8 @@ struct VsOut {
             standalone.geometry_id,
             MorphTargetData {
                 target_count,
-                position_deltas: s_pos_deltas,
-                normal_deltas: Vec::new(),
+                position_deltas: std::sync::Arc::new(s_pos_deltas),
+                normal_deltas: std::sync::Arc::new(Vec::new()),
                 weights: morph_weights,
             },
         )

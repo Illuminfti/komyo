@@ -169,7 +169,7 @@ test('bakes skinned vertices from refreshed bone transforms', () => {
 test('reports unsupported features and rejects invalid geometry before upload', () => {
   const target = new Capture();
   const m = new T.MeshPhysicalMaterial({
-    map: new T.DataTexture(new Float32Array(4), 1, 1), transmission: 1,
+    map: new T.DataTexture(new Int32Array(4), 1, 1), transmission: 1,
   });
   m.onBeforeCompile = () => { throw Error('Should never run source shaders'); };
   const scene = new T.Scene().add(new T.Mesh(triangle(), m), new T.Points(), new T.AmbientLight());
@@ -712,4 +712,105 @@ test('live sync mutates visibility, InstancedMesh.count, dynamic cloth vertices,
   assert.ok(mutations.some(op => op.op === 'set_instance_range_visible' && op.active_count === 3));
   assert.ok(mutations.some(op => op.op === 'add_material'));
   assert.ok(mutations.some(op => op.op === 'set_instance_material' && op.index === 0));
+});
+
+test('supports CubeTexture env/bg, HDR Float/HalfFloat/Red DataTextures, bumpMap, displacementMap, KTX2, live CanvasTexture, drawRange, and pkg-core overlays', () => {
+  const envCalls = [];
+  const texSourceUpdates = [];
+  const drawRangeUpdates = [];
+  const lineCalls = [];
+  const pointCalls = [];
+  const spriteCalls = [];
+  const target = {
+    upload(json, vertices, indices, rgba, matrices) {
+      this.scene = JSON.parse(json);
+      this.vertices = vertices.slice();
+      this.rgba = rgba.slice();
+      this.matrices = matrices.slice();
+    },
+    setTransforms(matrices) { this.matrices = matrices.slice(); },
+    setVertices() {},
+    setEnvironment(json) { envCalls.push(JSON.parse(json)); },
+    setMaterialPhysical() {},
+    setLines(slot, buf) { lineCalls.push({ slot, len: buf.length }); },
+    setPoints(slot, buf) { pointCalls.push({ slot, len: buf.length }); },
+    setSprites(slot, buf, tex) { spriteCalls.push({ slot, len: buf.length, tex }); },
+    updateTextureFromSource(id, src) { texSourceUpdates.push({ id, src }); },
+    setGeometryDrawRange(id, start, count) { drawRangeUpdates.push({ id, start, count }); },
+  };
+
+  const scene = new T.Scene();
+  // 1) CubeTexture environment -> 256x128 equirectangular + PMREM bake, zero CubeTexture warnings
+  const makeFace = (r, g, b) => ({ width: 2, height: 2, data: new Uint8Array([r,g,b,255, r,g,b,255, r,g,b,255, r,g,b,255]) });
+  const cubeTex = new T.CubeTexture([
+    makeFace(255, 0, 0), makeFace(0, 255, 0),
+    makeFace(0, 0, 255), makeFace(255, 255, 0),
+    makeFace(255, 0, 255), makeFace(0, 255, 255),
+  ]);
+  scene.environment = cubeTex;
+
+  // 2) HDR Float32Array DataTexture (peak > 1.0 -> RGBM), 1-ch RedFormat bumpMap, displacementMap
+  const hdrData = new Float32Array([4.0, 2.0, 1.0, 1.0, 0.5, 0.5, 0.5, 1.0, 1.0, 3.0, 2.0, 1.0, 0.2, 0.2, 0.2, 1.0]);
+  const hdrTex = new T.DataTexture(hdrData, 2, 2, T.RGBAFormat, T.FloatType);
+  const bumpData = new Uint8Array([0, 255, 128, 64]);
+  const bumpTex = new T.DataTexture(bumpData, 2, 2, T.RedFormat, T.UnsignedByteType);
+  const dispData = new Uint8Array([255, 255, 255, 255]);
+  const dispTex = new T.DataTexture(dispData, 2, 2, T.RedFormat, T.UnsignedByteType);
+  const g1 = new T.PlaneGeometry(1, 1);
+  const m1 = new T.MeshStandardMaterial({
+    map: hdrTex,
+    bumpMap: bumpTex,
+    bumpScale: 1.5,
+    displacementMap: dispTex,
+    displacementScale: 0.5,
+    displacementBias: 0.0,
+  });
+  const mesh1 = new T.Mesh(g1, m1);
+  scene.add(mesh1);
+
+  // 3) KTX2 CompressedTexture (must NOT be rejected by reference()!)
+  const fakeKtx2 = new Uint8Array(96);
+  fakeKtx2.set([0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A], 0);
+  const ktxTex = new T.CompressedTexture([{ data: new Uint8Array(8), width: 4, height: 4 }], 4, 4, T.RGBA_S3TC_DXT1_Format);
+  ktxTex.userData.ktx2Bytes = fakeKtx2;
+  scene.add(new T.Mesh(new T.PlaneGeometry(1, 1), new T.MeshBasicMaterial({ map: ktxTex })));
+
+  // 4) Live CanvasTexture mock (triggers zero-copy updateTextureFromSource on version bump)
+  const canvasImg = { tagName: 'CANVAS', width: 2, height: 2, data: new Uint8Array(16).fill(200) };
+  const liveTex = new T.Texture(canvasImg);
+  liveTex.isCanvasTexture = true;
+  scene.add(new T.Mesh(new T.PlaneGeometry(1, 1), new T.MeshBasicMaterial({ map: liveTex })));
+
+  // 5) pkg-core Line, Points, Sprite overlays
+  const line = new T.LineSegments(new T.BufferGeometry().setFromPoints([new T.Vector3(0,0,0), new T.Vector3(1,1,1)]), new T.LineBasicMaterial({ color: 0xff00ff }));
+  const pts = new T.Points(new T.BufferGeometry().setFromPoints([new T.Vector3(0,1,0)]), new T.PointsMaterial({ size: 0.5, color: 0x00ffff }));
+  const spr = new T.Sprite(new T.SpriteMaterial({ color: 0xffff00 }));
+  scene.add(line, pts, spr);
+
+  const bridge = importThree(target, scene);
+  assert.ok(!bridge.warnings.some(w => /CubeTexture|bump|displacement|CompressedTexture|Equirectangular/i.test(w)),
+    `unexpected warnings: ${bridge.warnings.join('; ')}`);
+  assert.equal(envCalls.length, 1);
+  assert.equal(envCalls[0].pmrem_bake, true);
+  assert.equal(typeof envCalls[0].hdr_env_texture, 'number');
+  // HDR Float32 texture encoded with is_hdr_rgbm = true
+  assert.ok(target.scene.textures.some(t => t.is_hdr_rgbm === true));
+  // bumpMap synthesized into normal_map
+  assert.ok(target.scene.materials[0].normal_map !== null);
+  // displacementMap displaced PlaneGeometry +Z normal by +0.5
+  assert.ok(Math.abs(target.vertices[2] - 0.5) < 1e-4, `expected z=0.5, got ${target.vertices[2]}`);
+  // KTX2 compressed bytes preserved
+  assert.ok(target.scene.textures.some(t => t.ktx2_bytes === 96));
+  // pkg-core Lines, Points, Sprites all wired
+  assert.ok(lineCalls.length === 1 && lineCalls[0].len === 14);
+  assert.ok(pointCalls.length === 1 && pointCalls[0].len === 8);
+  assert.ok(spriteCalls.length === 1 && spriteCalls[0].len === 12);
+
+  // Live sync: CanvasTexture version bump + geometry.drawRange mutation
+  liveTex.needsUpdate = true;
+  g1.setDrawRange(0, 3);
+  bridge.sync();
+  assert.equal(texSourceUpdates.length, 1);
+  assert.equal(drawRangeUpdates.length, 1);
+  assert.deepEqual(drawRangeUpdates[0], { id: 0, start: 0, count: 3 });
 });

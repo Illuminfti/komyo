@@ -11,10 +11,10 @@ mod meshopt_decode;
 mod rig;
 mod vrm;
 
-pub use material::extract_glb_image_slices;
 #[cfg(target_arch = "wasm32")]
 #[cfg(all(target_arch = "wasm32", feature = "full"))]
 pub(crate) use material::peek_image_dimensions;
+pub use material::{extract_glb_image_slices, extract_glb_ktx2_slices};
 pub use meshopt_decode::{decode_index_buffer, decode_index_sequence, decode_vertex_buffer};
 pub(crate) use rig::Skinning;
 use rig::{Binding, Palette};
@@ -154,7 +154,7 @@ struct Roots {
     nodes: Vec<usize>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 struct Node {
     name: String,
@@ -449,6 +449,7 @@ struct Importer<'a> {
     images: HashMap<(usize, TextureSampler), usize>,
     decoded_images: HashMap<usize, usize>,
     predecoded: Vec<Option<Texture>>,
+    pretranscoded_ktx2: Vec<Option<crate::CompressedTexture>>,
     predecoded_sources: Vec<Option<usize>>,
     png_scratch: material::PngScratch,
     edge: u32,
@@ -463,6 +464,8 @@ struct Importer<'a> {
 
 thread_local! {
     static PREDECODED_SLOT: RefCell<Vec<Option<Texture>>> = const { RefCell::new(Vec::new()) };
+    static PRETRANSCODED_KTX2_SLOT: RefCell<Vec<Option<crate::CompressedTexture>>> =
+        const { RefCell::new(Vec::new()) };
     static PREDECODED_SOURCES: RefCell<Vec<Option<usize>>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -471,8 +474,38 @@ struct PredecodedGuard;
 impl Drop for PredecodedGuard {
     fn drop(&mut self) {
         PREDECODED_SLOT.with(|slot| slot.borrow_mut().clear());
+        PRETRANSCODED_KTX2_SLOT.with(|slot| slot.borrow_mut().clear());
         PREDECODED_SOURCES.with(|slot| slot.borrow_mut().clear());
     }
+}
+
+/// Load a self-contained binary `glTF` using externally pretranscoded KTX2 textures indexed by
+/// `glTF` image slot (`None` slots fall back to built-in decoding).
+///
+/// # Errors
+/// Returns an error on malformed input, invalid pre-transcoded textures, unsupported required
+/// features, or budget exhaustion.
+pub fn from_glb_with_pretranscoded_ktx2(
+    bytes: &[u8],
+    pretranscoded: Vec<Option<crate::CompressedTexture>>,
+) -> Result<Scene> {
+    PRETRANSCODED_KTX2_SLOT.with(|slot| *slot.borrow_mut() = pretranscoded);
+    let _guard = PredecodedGuard;
+    from_glb(bytes)
+}
+
+/// Decode a rigged GLB using externally pretranscoded KTX2 textures indexed by `glTF` image slot
+/// (`None` slots fall back to built-in decoding).
+///
+/// # Errors
+/// Returns an error if import, rig validation, or budget checks fail.
+pub fn rigged_glb_with_pretranscoded_ktx2(
+    bytes: &[u8],
+    pretranscoded: Vec<Option<crate::CompressedTexture>>,
+) -> Result<(Scene, Rig)> {
+    PRETRANSCODED_KTX2_SLOT.with(|slot| *slot.borrow_mut() = pretranscoded);
+    let _guard = PredecodedGuard;
+    rigged_glb(bytes)
 }
 
 /// Load a self-contained binary `glTF` using externally decoded RGBA images
@@ -621,6 +654,7 @@ fn import_with_images(
                 .push(format!("Ignored optional extension {name}"));
         }
     }
+    let pretranscoded_ktx2 = PRETRANSCODED_KTX2_SLOT.with(RefCell::take);
     let mut importer = Importer {
         doc: &doc,
         data: Data::new(bin, &doc.buffers, &doc.buffer_views, &doc.accessors)?,
@@ -637,6 +671,7 @@ fn import_with_images(
         images: HashMap::new(),
         decoded_images: HashMap::new(),
         predecoded,
+        pretranscoded_ktx2,
         predecoded_sources: Vec::new(),
         #[allow(clippy::default_constructed_unit_structs)]
         png_scratch: material::PngScratch::default(),
@@ -1285,8 +1320,8 @@ fn build_gpu_morph_data(morph_mesh: &MorphTargetMesh, vertex_count: usize) -> Mo
     }
     MorphTargetData {
         target_count,
-        position_deltas,
-        normal_deltas,
+        position_deltas: std::sync::Arc::new(position_deltas),
+        normal_deltas: std::sync::Arc::new(normal_deltas),
         weights: morph_mesh.weights.clone(),
     }
 }

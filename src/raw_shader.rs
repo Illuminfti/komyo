@@ -586,6 +586,12 @@ float komyo_shadow_factor(vec3 p) {
         }
     }
     return 1.0;
+}
+float komyo_shadow_factor_biased(vec3 p, vec3 n) {
+    vec3 l = normalize(u_sun_dir.xyz);
+    float ndl = clamp(dot(n, l), 0.0, 1.0);
+    vec3 pb = p + n * (0.014 * (1.0 - ndl) + 0.003);
+    return komyo_shadow_factor(pb);
 }";
 
 /// Engine SH9 diffuse irradiance + PMREM/equirect specular IBL helper injected for
@@ -888,7 +894,7 @@ impl RawShaderDesc {
                  float nv = max(dot(N, V), 1e-4);\n\
                  vec3 L = normalize(dot(u_sun.xyz, u_sun.xyz) > 1e-6 ? u_sun.xyz : u_sun_dir.xyz);\n\
                  float sun_rad = max(u_sun.w, 1.0);\n\
-                 float shadow = komyo_shadow_factor(v_world_pos);\n\
+                 float shadow = komyo_shadow_factor_biased(v_world_pos, N);\n\
              {lighting_body}\n\
                  {f_light}\n\
                  vec4 out_color = vec4(lit, alpha);\n\

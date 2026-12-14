@@ -664,6 +664,188 @@ pub fn encode_ktx2(width: u32, height: u32, vk_format: u32, levels: &[&[u8]]) ->
     out
 }
 
+/// Binary magic header for stateless Worker-pretranscoded KTX2 buffers (`KTXP`).
+pub const KTXP_MAGIC: [u8; 4] = *b"KTXP";
+
+const fn format_to_ktxp_id(fmt: CompressedTextureFormat) -> Option<u8> {
+    match fmt {
+        CompressedTextureFormat::Rgba8Unorm => Some(0),
+        CompressedTextureFormat::Rgba16Float => Some(1),
+        CompressedTextureFormat::Bc1Rgba => Some(2),
+        CompressedTextureFormat::Bc3Rgba => Some(3),
+        CompressedTextureFormat::Bc7Rgba => Some(4),
+        CompressedTextureFormat::Etc2Rgb8 => Some(5),
+        CompressedTextureFormat::Etc2Rgba8 => Some(6),
+        CompressedTextureFormat::Astc4x4Rgba => Some(7),
+        CompressedTextureFormat::BasisUastc
+        | CompressedTextureFormat::BasisEtc1s
+        | CompressedTextureFormat::BasisEtc1sRgba => None,
+    }
+}
+
+const fn ktxp_id_to_format(id: u8) -> Option<CompressedTextureFormat> {
+    match id {
+        0 => Some(CompressedTextureFormat::Rgba8Unorm),
+        1 => Some(CompressedTextureFormat::Rgba16Float),
+        2 => Some(CompressedTextureFormat::Bc1Rgba),
+        3 => Some(CompressedTextureFormat::Bc3Rgba),
+        4 => Some(CompressedTextureFormat::Bc7Rgba),
+        5 => Some(CompressedTextureFormat::Etc2Rgb8),
+        6 => Some(CompressedTextureFormat::Etc2Rgba8),
+        7 => Some(CompressedTextureFormat::Astc4x4Rgba),
+        _ => None,
+    }
+}
+
+/// Stateless, Web-Worker-safe KTX2 + Basis Universal (`Zstd UASTC` / `BasisLZ ETC1S`) transcoder.
+///
+/// Parses `bytes`, transcodes Basis Universal payloads off the main thread to `target`
+/// (`"auto"`, `"bc7"`, `"etc2"`, `"s3tc"`, `"bc1"`, `"bc3"`, `"rgba8"`, or `"caps:<bitmask>"`
+/// where `bit0=bptc`, `bit1=s3tc`, `bit2=s3tc_srgb`, `bit3=etc`), and serializes a zero-copy
+/// transferable `KTXP` buffer ready for `Viewer::uploadPretranscodedKtx2`.
+///
+/// # Errors
+/// Rejects malformed KTX2 containers or unknown target format strings.
+pub fn transcode_ktx2_packed(bytes: &[u8], target: &str) -> Result<Vec<u8>> {
+    let ct = decode_ktx2_lazy(bytes)?.texture;
+    let t = target.trim().to_ascii_lowercase();
+    let final_ct = if ct.format.is_basis_universal() {
+        let chosen = if let Some(rest) = t.strip_prefix("caps:") {
+            let mask: u32 = rest
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid caps bitmask '{rest}'"))?;
+            ct.choose_basis_target(
+                ct.srgb,
+                (mask & 1) != 0,
+                (mask & 2) != 0,
+                (mask & 4) != 0,
+                (mask & 8) != 0,
+            )
+        } else {
+            match t.as_str() {
+                "auto" | "bc7" => ct.choose_basis_target(ct.srgb, true, true, true, false),
+                "bc7_strict" => Some(CompressedTextureFormat::Bc7Rgba),
+                "s3tc" => ct.choose_basis_target(ct.srgb, false, true, true, false),
+                "bc1" => Some(CompressedTextureFormat::Bc1Rgba),
+                "bc3" => Some(CompressedTextureFormat::Bc3Rgba),
+                "etc2" => Some(if ct.has_alpha {
+                    CompressedTextureFormat::Etc2Rgba8
+                } else {
+                    CompressedTextureFormat::Etc2Rgb8
+                }),
+                "rgba8" | "rgba" => None,
+                other => bail!("unsupported transcode_ktx2 target '{other}'"),
+            }
+        };
+        if let Some(gpu_fmt) = chosen
+            && let Some(transcoded) = ct.transcode_basis(gpu_fmt)
+        {
+            transcoded
+        } else {
+            let rgba = ct.decode_level0_rgba8();
+            CompressedTexture {
+                width: ct.width,
+                height: ct.height,
+                format: CompressedTextureFormat::Rgba8Unorm,
+                srgb: ct.srgb,
+                has_alpha: ct.has_alpha,
+                levels: vec![CompressedMipLevel {
+                    width: ct.width,
+                    height: ct.height,
+                    bytes: rgba,
+                }],
+            }
+        }
+    } else {
+        ct
+    };
+    let fmt_id = format_to_ktxp_id(final_ct.format)
+        .ok_or_else(|| anyhow::anyhow!("pretranscoded texture still in Basis intermediate form"))?;
+    let level_count =
+        u16::try_from(final_ct.levels.len()).map_err(|_| anyhow::anyhow!("too many mip levels"))?;
+    let total_payload: usize = final_ct.levels.iter().map(|l| 12 + l.bytes.len()).sum();
+    let mut out = Vec::with_capacity(16 + total_payload);
+    out.extend_from_slice(&KTXP_MAGIC);
+    out.extend_from_slice(&final_ct.width.to_le_bytes());
+    out.extend_from_slice(&final_ct.height.to_le_bytes());
+    out.push(fmt_id);
+    out.push(u8::from(final_ct.srgb) | (u8::from(final_ct.has_alpha) << 1));
+    out.extend_from_slice(&level_count.to_le_bytes());
+    for lvl in &final_ct.levels {
+        let len = u32::try_from(lvl.bytes.len())
+            .map_err(|_| anyhow::anyhow!("mip level exceeds u32 length"))?;
+        out.extend_from_slice(&lvl.width.to_le_bytes());
+        out.extend_from_slice(&lvl.height.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&lvl.bytes);
+    }
+    Ok(out)
+}
+
+/// Unpack a Worker-pretranscoded `KTXP` buffer produced by [`transcode_ktx2_packed`].
+///
+/// # Errors
+/// Rejects invalid magic headers, unknown format IDs, truncated buffers, or invalid mip dimensions.
+pub fn unpack_pretranscoded_ktx2(packed: &[u8]) -> Result<CompressedTexture> {
+    ensure!(
+        packed.len() >= 16 && packed[..4] == KTXP_MAGIC,
+        "invalid KTXP pretranscoded header"
+    );
+    let width = u32::from_le_bytes([packed[4], packed[5], packed[6], packed[7]]);
+    let height = u32::from_le_bytes([packed[8], packed[9], packed[10], packed[11]]);
+    let format = ktxp_id_to_format(packed[12])
+        .ok_or_else(|| anyhow::anyhow!("unknown KTXP format id {}", packed[12]))?;
+    let flags = packed[13];
+    let srgb = (flags & 1) != 0;
+    let has_alpha = (flags & 2) != 0;
+    let level_count = usize::from(u16::from_le_bytes([packed[14], packed[15]]));
+    ensure!(
+        (1..=16).contains(&level_count),
+        "invalid KTXP level count {level_count}"
+    );
+    let mut pos = 16usize;
+    let mut levels = Vec::with_capacity(level_count);
+    for _ in 0..level_count {
+        ensure!(pos + 12 <= packed.len(), "truncated KTXP mip header");
+        let w = u32::from_le_bytes([
+            packed[pos],
+            packed[pos + 1],
+            packed[pos + 2],
+            packed[pos + 3],
+        ]);
+        let h = u32::from_le_bytes([
+            packed[pos + 4],
+            packed[pos + 5],
+            packed[pos + 6],
+            packed[pos + 7],
+        ]);
+        let len = u32::from_le_bytes([
+            packed[pos + 8],
+            packed[pos + 9],
+            packed[pos + 10],
+            packed[pos + 11],
+        ]) as usize;
+        pos += 12;
+        ensure!(pos + len <= packed.len(), "truncated KTXP mip payload");
+        levels.push(CompressedMipLevel {
+            width: w,
+            height: h,
+            bytes: packed[pos..pos + len].to_vec(),
+        });
+        pos += len;
+    }
+    let ct = CompressedTexture {
+        width,
+        height,
+        format,
+        srgb,
+        has_alpha,
+        levels,
+    };
+    ct.validate()?;
+    Ok(ct)
+}
+
 // ---------------------------------------------------------------------------
 // Minimal RFC 1950/1951 Zlib / Deflate Inflater (zero external crates)
 // ---------------------------------------------------------------------------

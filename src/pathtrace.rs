@@ -3865,8 +3865,8 @@ mod tests {
                 0,
                 MorphTargetData {
                     target_count: 1,
-                    position_deltas: vec![[2.4, 0.0, 0.0]; vcount],
-                    normal_deltas: Vec::new(),
+                    position_deltas: std::sync::Arc::new(vec![[2.4, 0.0, 0.0]; vcount]),
+                    normal_deltas: std::sync::Arc::new(Vec::new()),
                     weights: vec![0.0],
                 },
             )
@@ -3977,8 +3977,8 @@ mod tests {
                 0,
                 MorphTargetData {
                     target_count: 1,
-                    position_deltas: vec![[0.0; 3]; 4],
-                    normal_deltas: vec![[1.2, 0.0, 0.0]; 4],
+                    position_deltas: std::sync::Arc::new(vec![[0.0; 3]; 4]),
+                    normal_deltas: std::sync::Arc::new(vec![[1.2, 0.0, 0.0]; 4]),
                     weights: vec![0.0],
                 },
             )

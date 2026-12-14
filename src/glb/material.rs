@@ -631,6 +631,21 @@ impl Importer<'_> {
             .context("encoded image budget exceeded")?;
 
         if mime_type == "image/ktx2" || data.starts_with(&crate::ktx2::KTX2_MAGIC) {
+            if let Some(pre_ct) = self
+                .pretranscoded_ktx2
+                .get_mut(index)
+                .and_then(Option::take)
+            {
+                let held: usize = pre_ct.levels.iter().map(|l| l.bytes.len()).sum();
+                self.held_bytes = self
+                    .held_bytes
+                    .checked_sub(held)
+                    .context("texture memory budget exceeded")?;
+                return Ok(DecodedImage::Compressed {
+                    texture: pre_ct,
+                    fallback_rgba: Vec::new(),
+                });
+            }
             return decode_ktx2_image(data, &mut self.pixel_budget, &mut self.held_bytes);
         }
 
@@ -2860,13 +2875,7 @@ fn collect_used_images(doc: &SliceDoc, used_materials: &[bool]) -> Vec<bool> {
     used
 }
 
-/// Extract `(glb_byte_offset, byte_len, mime_type)` slices for embedded images
-/// referenced by materials on reachable nodes in the active glTF scene.
-/// Unreferenced images (such as VRM thumbnails) map to `None`.
-///
-/// # Errors
-/// Returns an error if GLB framing, JSON, buffer layout, or collection limits are invalid.
-pub fn extract_glb_image_slices(bytes: &[u8]) -> Result<Vec<Option<(usize, usize, String)>>> {
+fn parse_glb_slice_doc(bytes: &[u8]) -> Result<(SliceDoc, usize, usize, Vec<bool>)> {
     let (json, bin) = super::data::split(bytes)?;
     let bin_offset = 28usize
         .checked_add(json.len())
@@ -2910,12 +2919,47 @@ pub fn extract_glb_image_slices(bytes: &[u8]) -> Result<Vec<Option<(usize, usize
         buffer.byte_length <= bin.len() && bin.len() - buffer.byte_length < 4,
         "truncated binary buffer"
     );
+    let buf_len = buffer.byte_length;
     if doc.images.is_empty() {
-        return Ok(Vec::new());
+        return Ok((doc, bin_offset, buf_len, Vec::new()));
     }
     let roots = doc.scenes.get(doc.scene).context("invalid scene index")?;
     let used_materials = collect_used_materials(&doc, &roots.nodes);
     let used_images = collect_used_images(&doc, &used_materials);
+    Ok((doc, bin_offset, buf_len, used_images))
+}
+
+fn glb_image_byte_range(
+    bytes_len: usize,
+    bin_offset: usize,
+    buf_len: usize,
+    doc: &SliceDoc,
+    img: &SliceImage,
+) -> Option<(usize, usize)> {
+    let bv = doc.buffer_views.get(img.buffer_view?)?;
+    if bv.buffer != 0 || bv.byte_stride.is_some() || bv.byte_length > (64 << 20) {
+        return None;
+    }
+    let bin_end = bv.byte_offset.checked_add(bv.byte_length)?;
+    if bin_end > buf_len {
+        return None;
+    }
+    let glb_offset = bin_offset.checked_add(bv.byte_offset)?;
+    let glb_end = glb_offset.checked_add(bv.byte_length)?;
+    (glb_end <= bytes_len).then_some((glb_offset, bv.byte_length))
+}
+
+/// Extract `(glb_byte_offset, byte_len, mime_type)` slices for embedded images
+/// referenced by materials on reachable nodes in the active glTF scene.
+/// Unreferenced images (such as VRM thumbnails) map to `None`.
+///
+/// # Errors
+/// Returns an error if GLB framing, JSON, buffer layout, or collection limits are invalid.
+pub fn extract_glb_image_slices(bytes: &[u8]) -> Result<Vec<Option<(usize, usize, String)>>> {
+    let (doc, bin_offset, buf_len, used_images) = parse_glb_slice_doc(bytes)?;
+    if doc.images.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut out = vec![None; doc.images.len()];
     for (idx, img) in doc.images.iter().enumerate() {
         if !used_images[idx] {
@@ -2927,31 +2971,42 @@ pub fn extract_glb_image_slices(bytes: &[u8]) -> Result<Vec<Option<(usize, usize
         if !matches!(mime, "image/png" | "image/jpeg" | "image/webp") {
             continue;
         }
-        let Some(bv_idx) = img.buffer_view else {
-            continue;
-        };
-        let Some(bv) = doc.buffer_views.get(bv_idx) else {
-            continue;
-        };
-        if bv.buffer != 0 || bv.byte_stride.is_some() || bv.byte_length > (64 << 20) {
-            continue;
-        }
-        let Some(bin_end) = bv.byte_offset.checked_add(bv.byte_length) else {
-            continue;
-        };
-        if bin_end > buffer.byte_length {
-            continue;
-        }
-        let Some(glb_offset) = bin_offset.checked_add(bv.byte_offset) else {
-            continue;
-        };
-        if glb_offset
-            .checked_add(bv.byte_length)
-            .is_none_or(|end| end > bytes.len())
+        if let Some((glb_offset, byte_len)) =
+            glb_image_byte_range(bytes.len(), bin_offset, buf_len, &doc, img)
         {
+            out[idx] = Some((glb_offset, byte_len, mime.to_owned()));
+        }
+    }
+    Ok(out)
+}
+
+/// Extract `(glb_byte_offset, byte_len)` slices for embedded `image/ktx2` textures referenced by
+/// materials on reachable nodes in the active glTF scene (for parallel Web Worker transcoding via
+/// `transcodeKtx2` + `World::add_glb_with_pretranscoded`). Unreferenced and non-KTX2 images map
+/// to `None`.
+///
+/// # Errors
+/// Returns an error if GLB framing, JSON, buffer layout, or collection limits are invalid.
+pub fn extract_glb_ktx2_slices(bytes: &[u8]) -> Result<Vec<Option<(usize, usize)>>> {
+    let (doc, bin_offset, buf_len, used_images) = parse_glb_slice_doc(bytes)?;
+    if doc.images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = vec![None; doc.images.len()];
+    for (idx, img) in doc.images.iter().enumerate() {
+        if !used_images[idx] {
             continue;
         }
-        out[idx] = Some((glb_offset, bv.byte_length, mime.to_owned()));
+        let Some((glb_offset, byte_len)) =
+            glb_image_byte_range(bytes.len(), bin_offset, buf_len, &doc, img)
+        else {
+            continue;
+        };
+        let is_ktx2 = img.mime_type.as_deref() == Some("image/ktx2")
+            || bytes[glb_offset..glb_offset + byte_len].starts_with(&crate::ktx2::KTX2_MAGIC);
+        if is_ktx2 {
+            out[idx] = Some((glb_offset, byte_len));
+        }
     }
     Ok(out)
 }

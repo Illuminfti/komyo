@@ -323,6 +323,42 @@ impl<'de> Deserialize<'de> for StencilField {
     }
 }
 
+#[derive(Default)]
+enum WireClear<T> {
+    #[default]
+    Omitted,
+    Null,
+    Value(T),
+}
+
+impl<T> WireClear<T> {
+    fn resolve(self, default_val: Option<T>) -> Option<T> {
+        match self {
+            Self::Omitted => default_val,
+            Self::Null => None,
+            Self::Value(v) => Some(v),
+        }
+    }
+
+    fn into_option(self) -> Option<T> {
+        match self {
+            Self::Omitted | Self::Null => None,
+            Self::Value(v) => Some(v),
+        }
+    }
+}
+
+fn deserialize_wire_clear<'de, T, D>(deserializer: D) -> Result<WireClear<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Option::<T>::deserialize(deserializer)? {
+        Some(v) => WireClear::Value(v),
+        None => WireClear::Null,
+    })
+}
+
 impl<'de> Deserialize<'de> for RenderGraphCommand {
     #[allow(clippy::too_many_lines)]
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -343,8 +379,10 @@ impl<'de> Deserialize<'de> for RenderGraphCommand {
             attachment: Option<usize>,
             x: Option<u32>,
             y: Option<u32>,
-            clear_color: Option<[f32; 4]>,
-            clear_depth: Option<f32>,
+            #[serde(default, deserialize_with = "deserialize_wire_clear")]
+            clear_color: WireClear<[f32; 4]>,
+            #[serde(default, deserialize_with = "deserialize_wire_clear")]
+            clear_depth: WireClear<f32>,
             clear_stencil: Option<i32>,
             color_write: Option<bool>,
             viewport: Option<[u32; 4]>,
@@ -405,8 +443,8 @@ impl<'de> Deserialize<'de> for RenderGraphCommand {
                 let def = RenderPassDesc::default();
                 Ok(Self::RenderPass(Box::new(RenderPassDesc {
                     target: w.target,
-                    clear_color: w.clear_color.or(def.clear_color),
-                    clear_depth: w.clear_depth.or(def.clear_depth),
+                    clear_color: w.clear_color.resolve(def.clear_color),
+                    clear_depth: w.clear_depth.resolve(def.clear_depth),
                     clear_stencil: w.clear_stencil,
                     color_write: w.color_write,
                     stencil: parse_stencil_state(w.stencil)?,
@@ -423,7 +461,7 @@ impl<'de> Deserialize<'de> for RenderGraphCommand {
             "blit_post_pass" => Ok(Self::BlitPostPass(Box::new(BlitPostPassDesc {
                 target: w.target,
                 shader_slot: w.shader_slot.unwrap_or(0),
-                clear_color: w.clear_color,
+                clear_color: w.clear_color.into_option(),
                 blend_mode: w.blend_mode.unwrap_or_default(),
                 color_write: w.color_write,
                 stencil: parse_stencil_state(w.stencil)?,
@@ -576,5 +614,29 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn render_pass_explicit_null_clears_preserve_buffers() {
+        let preserve: RenderGraphCommand = serde_json::from_str(
+            r#"{"op":"render_pass","target":1,"clear_color":null,"clear_depth":null}"#,
+        )
+        .unwrap();
+        match preserve {
+            RenderGraphCommand::RenderPass(p) => {
+                assert_eq!(p.clear_color, None);
+                assert_eq!(p.clear_depth, None);
+            }
+            other => panic!("expected RenderPass, got {other:?}"),
+        }
+        let defaults: RenderGraphCommand =
+            serde_json::from_str(r#"{"op":"render_pass","target":1}"#).unwrap();
+        match defaults {
+            RenderGraphCommand::RenderPass(p) => {
+                assert_eq!(p.clear_color, Some([0.0, 0.0, 0.0, 0.0]));
+                assert_eq!(p.clear_depth, Some(1.0));
+            }
+            other => panic!("expected RenderPass, got {other:?}"),
+        }
     }
 }

@@ -931,6 +931,7 @@ pub fn decode_uastc_rgba8(bytes: &[u8], width: usize, height: usize, srgb: bool)
 // ---------------------------------------------------------------------------
 
 /// Compute optimal shared subset p-bit and 6-bit RGB endpoints for BC7 Mode 1.
+#[inline]
 fn opt_bc7_subset_pbit(lo: [u8; 3], hi: [u8; 3]) -> ([u8; 3], [u8; 3], u8) {
     let mut best_err = u32::MAX;
     let mut best_lo = [0_u8; 3];
@@ -940,20 +941,17 @@ fn opt_bc7_subset_pbit(lo: [u8; 3], hi: [u8; 3]) -> ([u8; 3], [u8; 3], u8) {
         let mut qlo = [0_u8; 3];
         let mut qhi = [0_u8; 3];
         let mut err = 0_u32;
+        let bias = 255 * (1 - p);
+        let hi_lim = 126 + p;
         for c in 0..3 {
-            let xl = f32::from(lo[c]) / 255.0;
-            let xh = f32::from(hi[c]) / 255.0;
-            let p_f = p as f32;
-            #[allow(clippy::cast_sign_loss)]
-            let ml = (((xl * 127.0 - p_f) * 0.5 + 0.5).floor() as i32 * 2 + p as i32)
-                .clamp(p as i32, 126 + p as i32) as u32;
-            #[allow(clippy::cast_sign_loss)]
-            let mh = (((xh * 127.0 - p_f) * 0.5 + 0.5).floor() as i32 * 2 + p as i32)
-                .clamp(p as i32, 126 + p as i32) as u32;
+            let vl = u32::from(lo[c]);
+            let vh = u32::from(hi[c]);
+            let ml = (((vl * 127 + bias) / 510) * 2 + p).min(hi_lim);
+            let mh = (((vh * 127 + bias) / 510) * 2 + p).min(hi_lim);
             let sl = (ml << 1) | (ml >> 6);
             let sh = (mh << 1) | (mh >> 6);
-            let dl = sl.abs_diff(u32::from(lo[c]));
-            let dh = sh.abs_diff(u32::from(hi[c]));
+            let dl = sl.abs_diff(vl);
+            let dh = sh.abs_diff(vh);
             err += dl * dl + dh * dh;
             qlo[c] = (ml >> 1) as u8;
             qhi[c] = (mh >> 1) as u8;
@@ -970,40 +968,59 @@ fn opt_bc7_subset_pbit(lo: [u8; 3], hi: [u8; 3]) -> ([u8; 3], [u8; 3], u8) {
 
 /// Compute independent optimal endpoint p-bits for BC7 Modes 3 (`comps=3, bits=7`),
 /// 6 (`comps=4, bits=7`), and 7 (`comps=4, bits=5`).
+#[inline]
 fn opt_bc7_endpoint_pbits(
     lo: [u8; 4],
     hi: [u8; 4],
     comps: usize,
     comp_bits: u32,
 ) -> ([u8; 4], [u8; 4], [u8; 2]) {
+    if comp_bits == 7 {
+        // Fast exact integer path for 7-bit + 1 p-bit = 8-bit full precision (BC7 Modes 3 & 6):
+        // each channel has error 0 when its LSB equals p, else error 1 (exact match to float path).
+        let mut odd0 = 0_u32;
+        let mut odd1 = 0_u32;
+        for c in 0..comps {
+            odd0 += u32::from(lo[c] & 1);
+            odd1 += u32::from(hi[c] & 1);
+        }
+        let p0 = u8::from(odd0 * 2 > comps as u32);
+        let p1 = u8::from(odd1 * 2 > comps as u32);
+        let mut qlo = [0_u8; 4];
+        let mut qhi = [0_u8; 4];
+        let add0 = 1 - p0;
+        let add1 = 1 - p1;
+        for c in 0..comps {
+            qlo[c] = lo[c].saturating_add(add0).min(254 + p0) >> 1;
+            qhi[c] = hi[c].saturating_add(add1).min(254 + p1) >> 1;
+        }
+        return (qlo, qhi, [p0, p1]);
+    }
     let total_bits = comp_bits + 1;
-    let iscalep = (1_i32 << total_bits) - 1;
-    let scalep = iscalep as f32;
+    let iscalep = (1_u32 << total_bits) - 1;
+    let shift = 8 - total_bits;
     let mut best_err0 = u32::MAX;
     let mut best_err1 = u32::MAX;
     let mut best_lo = [0_u8; 4];
     let mut best_hi = [0_u8; 4];
     let mut best_p = [0_u8; 2];
 
-    for p in 0..=1_i32 {
+    for p in 0..=1_u32 {
         let mut qlo = [0_u8; 4];
         let mut qhi = [0_u8; 4];
         let mut err0 = 0_u32;
         let mut err1 = 0_u32;
-        let p_f = p as f32;
+        let bias = 255 * (1 - p);
+        let hi_lim = iscalep - 1 + p;
         for c in 0..comps {
-            let xl = f32::from(lo[c]) / 255.0;
-            let xh = f32::from(hi[c]) / 255.0;
-            #[allow(clippy::cast_sign_loss)]
-            let ml = (((xl * scalep - p_f) * 0.5 + 0.5).floor() as i32 * 2 + p)
-                .clamp(p, iscalep - 1 + p) as u32;
-            #[allow(clippy::cast_sign_loss)]
-            let mh = (((xh * scalep - p_f) * 0.5 + 0.5).floor() as i32 * 2 + p)
-                .clamp(p, iscalep - 1 + p) as u32;
-            let sl = ((ml << (8 - total_bits)) | (ml << (8 - total_bits) >> total_bits)) & 0xFF;
-            let sh = ((mh << (8 - total_bits)) | (mh << (8 - total_bits) >> total_bits)) & 0xFF;
-            let dl = sl.abs_diff(u32::from(lo[c]));
-            let dh = sh.abs_diff(u32::from(hi[c]));
+            let vl = u32::from(lo[c]);
+            let vh = u32::from(hi[c]);
+            let ml = (((vl * iscalep + bias) / 510) * 2 + p).min(hi_lim);
+            let mh = (((vh * iscalep + bias) / 510) * 2 + p).min(hi_lim);
+            let sl = ((ml << shift) | ((ml << shift) >> total_bits)) & 0xFF;
+            let sh = ((mh << shift) | ((mh << shift) >> total_bits)) & 0xFF;
+            let dl = sl.abs_diff(vl);
+            let dh = sh.abs_diff(vh);
             err0 += dl * dl;
             err1 += dh * dh;
             qlo[c] = (ml >> 1) as u8;

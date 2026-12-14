@@ -12,8 +12,8 @@ use crate::{
     CustomVertexAttr, EnvironmentConfig, Geometry, Instance, InstanceState,
     MAX_CUSTOM_VERTEX_ATTRS, MAX_MORPH_TARGETS, MAX_RAW_SHADERS, Material, MorphTargetData,
     RawShaderDesc, RenderGraphCommand, SamplerFilter, SamplerWrap, Scene, SceneMutation,
-    SidecarSkinSpec, Texture, Texture3D, Texture3DFormat, TextureSampler, UniformValue, Vertex,
-    VrmExpression, VrmLookAtConfig, World, from_glb, from_streams,
+    SidecarSkinSpec, Texture, Texture3D, Texture3DFormat, TextureFormat2D, TextureSampler,
+    UniformValue, Vertex, VrmExpression, VrmLookAtConfig, World, from_glb, from_streams,
     render::{Camera, View, webgl::WebGl2Renderer},
 };
 use serde::{Deserialize, Serialize, de::DeserializeSeed};
@@ -219,6 +219,7 @@ fn placeholder_scene() -> Scene {
         geometry_custom_attrs: Vec::new(),
         textures_3d: Vec::new(),
         compressed_textures: Vec::new(),
+        texture_formats: Vec::new(),
         front_yaw: 0.0,
         warnings: Vec::new(),
     }
@@ -452,8 +453,8 @@ impl Viewer {
         };
         let data = MorphTargetData {
             target_count: tc,
-            position_deltas: pos_vec,
-            normal_deltas: norm_vec,
+            position_deltas: std::sync::Arc::new(pos_vec),
+            normal_deltas: std::sync::Arc::new(norm_vec),
             weights: vec![0.0; tc],
         };
         self.gpu
@@ -905,6 +906,167 @@ impl Viewer {
         };
         serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string())
     }
+
+    /// Append a typed 2D `DataTexture` (`"rgba8"`, `"rgba32f"`, `"rgba16f"`, `"r8"`, `"rg8"`)
+    /// and upload it immediately to GPU memory (supports linear HDR `PMREM` baking and per-frame
+    /// `RGBA32F` VFX data streams).
+    ///
+    /// # Errors
+    /// Rejects invalid format strings, sampler JSON, dimensions outside `1..=4096`, or byte-length mismatches.
+    #[allow(clippy::needless_pass_by_value)]
+    #[wasm_bindgen(js_name = addDataTexture)]
+    pub fn add_data_texture(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: &str,
+        data: &[u8],
+        sampler_json: Option<String>,
+    ) -> Result<usize, JsValue> {
+        let fmt = TextureFormat2D::parse_wire(format).map_err(error)?;
+        let sampler = match sampler_json {
+            Some(ref json) if !json.trim().is_empty() => {
+                serde_json::from_str::<TextureSampler>(json).map_err(error)?
+            }
+            _ => TextureSampler::default(),
+        };
+        self.gpu
+            .add_typed_texture(width, height, fmt, data.to_vec(), sampler)
+            .map_err(error)
+    }
+
+    /// Update an existing 2D `DataTexture` in place with typed bytes (`"rgba8"`, `"rgba32f"`,
+    /// `"rgba16f"`, `"r8"`, `"rg8"`) via fast GPU `texSubImage2D`.
+    ///
+    /// # Errors
+    /// Rejects unknown texture indices, invalid format strings, or mismatched byte lengths.
+    #[wasm_bindgen(js_name = updateDataTexture)]
+    pub fn update_data_texture(
+        &mut self,
+        index: usize,
+        width: u32,
+        height: u32,
+        format: &str,
+        data: &[u8],
+    ) -> Result<(), JsValue> {
+        let fmt = TextureFormat2D::parse_wire(format).map_err(error)?;
+        self.gpu
+            .update_typed_texture(index, width, height, fmt, data.to_vec())
+            .map_err(error)
+    }
+
+    /// Zero-copy GPU texture update directly from `HTMLCanvasElement`, `OffscreenCanvas`,
+    /// `ImageBitmap`, or `HTMLImageElement` (zero CPU `getImageData` readback).
+    ///
+    /// # Errors
+    /// Rejects unknown texture indices, unsupported DOM source types, or WebGL upload failures.
+    #[wasm_bindgen(js_name = updateTextureFromSource)]
+    pub fn update_texture_from_source(
+        &mut self,
+        index: usize,
+        source: &JsValue,
+    ) -> Result<(), JsValue> {
+        self.gpu
+            .update_texture_from_source(index, source)
+            .map_err(error)
+    }
+
+    /// Return the optimal Worker KTX2 transcode target string matching this GPU's hardware
+    /// compressed-texture extensions (pass to `transcodeKtx2` inside a Web Worker).
+    #[must_use]
+    #[wasm_bindgen(js_name = supportedKtx2Target)]
+    pub fn supported_ktx2_target(&self) -> String {
+        self.gpu.supported_ktx2_target()
+    }
+
+    /// Upload a Worker-pretranscoded `KTXP` texture buffer (from `transcodeKtx2`) directly to
+    /// VRAM with zero main-thread Zstd/Basis transcode cost.
+    ///
+    /// # Errors
+    /// Rejects malformed `KTXP` buffers or GPU upload failures.
+    #[wasm_bindgen(js_name = uploadPretranscodedKtx2)]
+    pub fn upload_pretranscoded_ktx2(&mut self, packed: &[u8]) -> Result<usize, JsValue> {
+        self.gpu.upload_pretranscoded_ktx2(packed).map_err(error)
+    }
+
+    /// Upload a native GPU `GL_LINES` batch (`7` floats/vertex: `[x, y, z, r, g, b, a]`).
+    ///
+    /// # Errors
+    /// Rejects out-of-range slots, invalid vertex float counts, or GPU allocation failures.
+    #[wasm_bindgen(js_name = setLines)]
+    pub fn set_lines(
+        &mut self,
+        slot: usize,
+        vertices: &js_sys::Float32Array,
+    ) -> Result<(), JsValue> {
+        self.gpu.set_line_batch_f32(slot, vertices).map_err(error)
+    }
+
+    /// Upload a native GPU camera-facing billboard sprite batch (`12` floats/sprite:
+    /// `[x, y, z, size, r, g, b, a, u0, v0, u1, v1]`).
+    ///
+    /// # Errors
+    /// Rejects out-of-range slots, invalid sprite float counts, or unknown texture indices.
+    #[wasm_bindgen(js_name = setSprites)]
+    pub fn set_sprites(
+        &mut self,
+        slot: usize,
+        sprites: &js_sys::Float32Array,
+        texture: Option<usize>,
+    ) -> Result<(), JsValue> {
+        self.gpu
+            .set_sprite_batch_f32(slot, sprites, texture)
+            .map_err(error)
+    }
+
+    /// Upload a native GPU `GL_POINTS` batch (`8` floats/point: `[x, y, z, size, r, g, b, a]`).
+    ///
+    /// # Errors
+    /// Rejects out-of-range slots, invalid point float counts, or GPU allocation failures.
+    #[wasm_bindgen(js_name = setPoints)]
+    pub fn set_points(
+        &mut self,
+        slot: usize,
+        points: &js_sys::Float32Array,
+    ) -> Result<(), JsValue> {
+        self.gpu.set_point_batch_f32(slot, points).map_err(error)
+    }
+
+    /// Clear all GPU line, sprite, and point overlay batches.
+    #[wasm_bindgen(js_name = clearOverlays)]
+    pub fn clear_overlays(&mut self) {
+        self.gpu.clear_line_batches();
+        self.gpu.clear_sprite_batches();
+        self.gpu.clear_point_batches();
+    }
+}
+
+/// Stateless, Web-Worker-safe KTX2 + Basis Universal (`Zstd UASTC` / `BasisLZ ETC1S`) transcoder.
+///
+/// Call inside a Web Worker (no WebGL context required) with `target_format` from
+/// `viewer.supportedKtx2Target()` (or `"auto"`, `"bc7"`, `"etc2"`, `"s3tc"`, `"rgba8"`), then
+/// transfer the returned `Uint8Array.buffer` to the main thread and pass to
+/// `viewer.uploadPretranscodedKtx2(packed)`.
+///
+/// # Errors
+/// Rejects malformed KTX2 containers or unsupported target format strings.
+#[wasm_bindgen(js_name = transcodeKtx2)]
+pub fn transcode_ktx2(bytes: &[u8], target_format: &str) -> Result<js_sys::Uint8Array, JsValue> {
+    let packed = crate::transcode_ktx2_packed(bytes, target_format).map_err(error)?;
+    Ok(js_sys::Uint8Array::from(packed.as_slice()))
+}
+
+/// Extract `[byteOffset, byteLength]` slices (JSON array indexed by glTF image index, with `null`
+/// for unused or non-KTX2 images) for all material-referenced KTX2 textures inside a GLB so a Web
+/// Worker pool can transcode them in parallel via `transcodeKtx2` before calling
+/// `world.addGlbWithPretranscoded`.
+///
+/// # Errors
+/// Rejects malformed GLB headers or invalid glTF JSON.
+#[wasm_bindgen(js_name = extractGlbKtx2)]
+pub fn extract_glb_ktx2(bytes: &[u8]) -> Result<String, JsValue> {
+    let slices = crate::extract_glb_ktx2_slices(bytes).map_err(error)?;
+    serde_json::to_string(&slices).map_err(error)
 }
 
 #[wasm_bindgen]
@@ -927,6 +1089,49 @@ impl World {
         animated: bool,
     ) -> Result<usize, JsValue> {
         self.add_glb(bytes, matrix(root)?, animated).map_err(error)
+    }
+
+    /// Append a GLB asset using Worker-pretranscoded `KTXP` buffers (JS `Array` of `Uint8Array` or
+    /// `null` indexed by glTF image slot from `extractGlbKtx2` + `transcodeKtx2`), eliminating
+    /// synchronous main-thread Basis/Zstd transcoding during boot and live outfit swaps.
+    ///
+    /// # Errors
+    /// Rejects invalid GLB data, malformed `KTXP` entries, or singular root matrices.
+    #[wasm_bindgen(js_name = addGlbWithPretranscoded)]
+    pub fn add_model_pretranscoded(
+        &mut self,
+        bytes: &[u8],
+        root: &[f32],
+        animated: bool,
+        pretranscoded: &js_sys::Array,
+    ) -> Result<usize, JsValue> {
+        let len = pretranscoded.length();
+        let mut unpacked = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            let entry = pretranscoded.get(i);
+            if entry.is_null() || entry.is_undefined() {
+                unpacked.push(None);
+                continue;
+            }
+            let arr = entry
+                .dyn_into::<js_sys::Uint8Array>()
+                .map_err(|_| error("expected Uint8Array or null in pretranscoded KTX2 array"))?;
+            let ct = crate::unpack_pretranscoded_ktx2(&arr.to_vec()).map_err(error)?;
+            unpacked.push(Some(ct));
+        }
+        self.add_glb_with_pretranscoded(bytes, matrix(root)?, animated, unpacked)
+            .map_err(error)
+    }
+
+    /// Clone an existing actor at `root` without re-parsing GLB bytes or re-decoding textures.
+    /// Shares GPU vertex/index/morph/texture buffers with `template_id` while giving rigged and
+    /// morphed clones independent skeletons, `SpringBone` physics, bone sockets, and morph weights.
+    ///
+    /// # Errors
+    /// Rejects unknown `template_id` or singular `root` transforms.
+    #[wasm_bindgen(js_name = cloneActor)]
+    pub fn clone_model(&mut self, template_id: usize, root: &[f32]) -> Result<usize, JsValue> {
+        self.clone_actor(template_id, matrix(root)?).map_err(error)
     }
 
     /// Append a GLB asset with browser-decoded `ImageBitmap` textures.
