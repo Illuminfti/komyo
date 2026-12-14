@@ -970,6 +970,44 @@ impl Viewer {
         }
     }
 
+    /// Free GPU and CPU storage for a geometry (`kind == 0`) or 2D texture (`kind == 1`) while
+    /// preserving slot indices across rapid VRM/outfit hot-swapping.
+    #[wasm_bindgen(js_name = releaseResource)]
+    pub fn release_resource(&mut self, kind: u32, id: u32) {
+        self.gpu.release_resource(kind, id as usize);
+    }
+
+    /// Zero-copy binary RGBA8 (`is_float == false`) or RGBA32F (`is_float == true`) readback from
+    /// a user render target (`target_id >= 0`) or FBO 0 (`target_id < 0`). Returns `0` on direct
+    /// read, `1` if the target is float/half and needs a `Float32Array`, or `2` if RGBA8 (`Uint8Array`).
+    ///
+    /// # Errors
+    /// Rejects invalid targets or out-of-bounds rectangles.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = readTargetPixels)]
+    pub fn read_target_pixels(
+        &mut self,
+        target_id: i32,
+        attachment: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        is_float: bool,
+        dst: &js_sys::Object,
+    ) -> Result<u32, JsValue> {
+        let target = usize::try_from(target_id).ok();
+        self.gpu
+            .read_target_pixels_direct(
+                target,
+                attachment as usize,
+                [x, y, width, height],
+                is_float,
+                dst,
+            )
+            .map_err(error)
+    }
+
     #[wasm_bindgen(js_name = prewarmShaders)]
     pub fn prewarm_shaders(&mut self) -> Result<u32, JsValue> {
         self.gpu.prewarm_shaders().map_err(error)

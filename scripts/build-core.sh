@@ -33,6 +33,7 @@ opt_and_link() {
         if [[ "$wasm_opt_ver" =~ ^[0-9]+$ ]] && (( wasm_opt_ver >= 117 )); then
             local wasm_opt_flags=(
                 "$opt_level"
+                --gufa-optimizing
                 --converge
                 --merge-similar-functions
                 --reorder-functions-by-name

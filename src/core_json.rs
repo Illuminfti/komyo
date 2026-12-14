@@ -355,7 +355,9 @@ pub(crate) fn patch_material_val(m: &mut Material, v: &JsonVal, deny_unknown: bo
             "specular_intensity" => Some(&mut m.specular_intensity),
             "thickness" => Some(&mut m.thickness),
             "attenuation_distance" => Some(&mut m.attenuation_distance),
+            #[cfg(feature = "extras")]
             "stylized_param" => Some(&mut m.stylized_param),
+            #[cfg(feature = "extras")]
             "time_phase" => Some(&mut m.time_phase),
             _ => None,
         } {
@@ -396,6 +398,7 @@ pub(crate) fn patch_material_val(m: &mut Material, v: &JsonVal, deny_unknown: bo
             continue;
         }
         if let Some(dst) = match ks {
+            #[cfg(feature = "extras")]
             "custom_shader" => Some(&mut m.custom_shader),
             "raw_shader" => Some(&mut m.raw_shader),
             "custom_depth_shader" => Some(&mut m.custom_depth_shader),
@@ -407,7 +410,9 @@ pub(crate) fn patch_material_val(m: &mut Material, v: &JsonVal, deny_unknown: bo
         match ks {
             "name" => val.req_str(ks)?.clone_into(&mut m.name),
             "base_color" => m.base_color = val.req_f32_arr(ks)?,
+            #[cfg(feature = "extras")]
             "stylized_mode" => m.stylized_mode = val.req_u8(ks)?,
+            #[cfg(feature = "extras")]
             "custom_params" => m.custom_params = val.req_f32_arr(ks)?,
             "cull_mode" => m.cull_mode = parse_cull_mode(val)?,
             "blend_mode" => m.blend_mode = parse_blend_mode(val)?,
@@ -429,8 +434,12 @@ pub(crate) fn patch_material_val(m: &mut Material, v: &JsonVal, deny_unknown: bo
                     .then(|| parse_mtoon_params(val))
                     .transpose()?;
             }
+            #[cfg(feature = "extras")]
             other if deny_unknown => return Err(json_err("unknown Material field: ", other)),
-            _ => {}
+            _ => {
+                #[cfg(not(feature = "extras"))]
+                let _ = deny_unknown;
+            }
         }
     }
     Ok(())
@@ -531,23 +540,37 @@ pub(crate) fn parse_environment(json: &str) -> Result<EnvironmentConfig> {
             "fog_far" => Some(&mut env.fog_far),
             "fog_density" => Some(&mut env.fog_density),
             "fog_height_falloff" => Some(&mut env.fog_height_falloff),
-            "bloom_intensity" => Some(&mut env.bloom_intensity),
-            "bloom_threshold" => Some(&mut env.bloom_threshold),
-            "bloom_radius" => Some(&mut env.bloom_radius),
             "exposure" => Some(&mut env.exposure),
-            "vignette" => Some(&mut env.vignette),
-            "chromatic_aberration" => Some(&mut env.chromatic_aberration),
-            "ssao_intensity" => Some(&mut env.ssao_intensity),
-            "ssao_radius" => Some(&mut env.ssao_radius),
-            "dof_focus" => Some(&mut env.dof_focus),
-            "dof_aperture" => Some(&mut env.dof_aperture),
-            "dof_max_blur" => Some(&mut env.dof_max_blur),
             "shadow_softness" => Some(&mut env.shadow_softness),
-            "saturation" => Some(&mut env.saturation),
-            "contrast" => Some(&mut env.contrast),
-            "temperature" => Some(&mut env.temperature),
             "hdr_env_intensity" => Some(&mut env.hdr_env_intensity),
             "hdr_env_rotation" => Some(&mut env.hdr_env_rotation),
+            #[cfg(feature = "extras")]
+            "bloom_intensity" => Some(&mut env.bloom_intensity),
+            #[cfg(feature = "extras")]
+            "bloom_threshold" => Some(&mut env.bloom_threshold),
+            #[cfg(feature = "extras")]
+            "bloom_radius" => Some(&mut env.bloom_radius),
+            #[cfg(feature = "extras")]
+            "vignette" => Some(&mut env.vignette),
+            #[cfg(feature = "extras")]
+            "chromatic_aberration" => Some(&mut env.chromatic_aberration),
+            #[cfg(feature = "extras")]
+            "ssao_intensity" => Some(&mut env.ssao_intensity),
+            #[cfg(feature = "extras")]
+            "ssao_radius" => Some(&mut env.ssao_radius),
+            #[cfg(feature = "extras")]
+            "dof_focus" => Some(&mut env.dof_focus),
+            #[cfg(feature = "extras")]
+            "dof_aperture" => Some(&mut env.dof_aperture),
+            #[cfg(feature = "extras")]
+            "dof_max_blur" => Some(&mut env.dof_max_blur),
+            #[cfg(feature = "extras")]
+            "saturation" => Some(&mut env.saturation),
+            #[cfg(feature = "extras")]
+            "contrast" => Some(&mut env.contrast),
+            #[cfg(feature = "extras")]
+            "temperature" => Some(&mut env.temperature),
+            #[cfg(feature = "extras")]
             "ssr_intensity" => Some(&mut env.ssr_intensity),
             _ => None,
         } {
@@ -566,7 +589,9 @@ pub(crate) fn parse_environment(json: &str) -> Result<EnvironmentConfig> {
             continue;
         }
         if let Some(dst) = match ks {
+            #[cfg(feature = "extras")]
             "fxaa" => Some(&mut env.fxaa),
+            #[cfg(feature = "extras")]
             "oit_enabled" => Some(&mut env.oit_enabled),
             "shadow_auto_update" => Some(&mut env.shadow_auto_update),
             "shadow_needs_update" => Some(&mut env.shadow_needs_update),
@@ -579,6 +604,7 @@ pub(crate) fn parse_environment(json: &str) -> Result<EnvironmentConfig> {
         if let Some(dst) = match ks {
             "ibl_preset" => Some(&mut env.ibl_preset),
             "shadow_cascades" => Some(&mut env.shadow_cascades),
+            #[cfg(feature = "extras")]
             "bloom_mip_levels" => Some(&mut env.bloom_mip_levels),
             _ => None,
         } {
@@ -587,6 +613,7 @@ pub(crate) fn parse_environment(json: &str) -> Result<EnvironmentConfig> {
         }
         if let Some(dst) = match ks {
             "shadow_map_size" => Some(&mut env.shadow_map_size),
+            #[cfg(feature = "extras")]
             "ssr_max_steps" => Some(&mut env.ssr_max_steps),
             "active_layer_mask" => Some(&mut env.active_layer_mask),
             _ => None,
@@ -632,7 +659,9 @@ pub(crate) fn parse_environment(json: &str) -> Result<EnvironmentConfig> {
                 env.tonemap = match val.req_str(ks)? {
                     "aces" | "Aces" | "ACES" => TonemapMode::Aces,
                     "agx" | "AgX" | "ag_x" | "AGX" => TonemapMode::AgX,
-                    "neutral" | "Neutral" | "pbr_neutral" => TonemapMode::Neutral,
+                    "neutral" | "Neutral" | "pbr_neutral" | "khronos_pbr_neutral" => {
+                        TonemapMode::Neutral
+                    }
                     "reinhard" | "Reinhard" => TonemapMode::Reinhard,
                     "none" | "None" | "linear" | "passthrough" => TonemapMode::None,
                     other => return Err(json_err("unknown TonemapMode: ", other)),
@@ -648,11 +677,15 @@ pub(crate) fn parse_environment(json: &str) -> Result<EnvironmentConfig> {
             "spot_shadow_index" => {
                 env.spot_shadow_index = (!val.is_null()).then(|| val.req_u8(ks)).transpose()?;
             }
+            #[cfg(feature = "extras")]
             "point_shadow_index" => env.point_shadow_index = opt_u32_v(val, ks)?,
             "shadow_bounds" => {
                 env.shadow_bounds = (!val.is_null()).then(|| val.req_f32_arr(ks)).transpose()?;
             }
+            #[cfg(feature = "extras")]
             other => return Err(json_err("unknown EnvironmentConfig field: ", other)),
+            #[cfg(not(feature = "extras"))]
+            _ => {}
         }
     }
     Ok(env)

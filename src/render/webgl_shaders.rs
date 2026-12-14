@@ -112,10 +112,13 @@ fn inject_after_version(src: &str, prefix: &str) -> String {
     }
 }
 
+#[cfg(feature = "extras")]
 pub(super) const FS_SPEC_STYLIZED: u8 = 1 << 2;
 pub(super) const FS_SPEC_MTOON: u8 = 1 << 3;
+#[cfg(feature = "extras")]
 pub(super) const FS_SPEC_AREA_LIGHTS: u8 = 1 << 4;
 pub(super) const FS_SPEC_TILE_LIGHTS: u8 = 1 << 5;
+#[cfg(feature = "extras")]
 pub(super) const FS_SPEC_POINT_SHADOW: u8 = 1 << 6;
 pub(super) const VS_SPEC_SKIN_COFACTOR: u8 = 1 << 7;
 pub(super) const FS_SPEC_ALL: u8 = 0x7F;
@@ -125,9 +128,17 @@ pub(super) fn fs_spec_defines(mask: u8) -> String {
     // Keep normal-map & physical extensions always enabled on PBR FS_MAIN (wavefront-coherent
     // uniform branches) to avoid 4x shader-compile & PSO-switch explosion per material.
     #[cfg(feature = "extras")]
-    s.push_str("#define KOMYO_FS_NORMAL_MAP 1\n#define KOMYO_FS_PHYS_EXT 1\n#define KOMYO_FS_LEGACY_FAST 1\n#define KOMYO_FS_FAST_PT 1\n");
-    if (mask & FS_SPEC_STYLIZED) != 0 {
-        s.push_str("#define KOMYO_FS_STYLIZED 1\n");
+    {
+        s.push_str("#define KOMYO_FS_NORMAL_MAP 1\n#define KOMYO_FS_PHYS_EXT 1\n#define KOMYO_FS_LEGACY_FAST 1\n#define KOMYO_FS_FAST_PT 1\n");
+        if (mask & FS_SPEC_STYLIZED) != 0 {
+            s.push_str("#define KOMYO_FS_STYLIZED 1\n");
+        }
+        if (mask & FS_SPEC_AREA_LIGHTS) != 0 {
+            s.push_str("#define KOMYO_FS_AREA_LIGHTS 1\n");
+        }
+        if (mask & FS_SPEC_POINT_SHADOW) != 0 {
+            s.push_str("#define KOMYO_FS_POINT_SHADOW 1\n");
+        }
     }
     if (mask & FS_SPEC_MTOON) != 0 {
         s.push_str("#define KOMYO_FS_MTOON 1\n");
@@ -135,14 +146,8 @@ pub(super) fn fs_spec_defines(mask: u8) -> String {
             s.push_str("#define KOMYO_FS_MTOON_ONLY 1\n");
         }
     }
-    if (mask & FS_SPEC_AREA_LIGHTS) != 0 {
-        s.push_str("#define KOMYO_FS_AREA_LIGHTS 1\n");
-    }
     if (mask & FS_SPEC_TILE_LIGHTS) != 0 {
         s.push_str("#define KOMYO_FS_TILE_LIGHTS 1\n");
-    }
-    if (mask & FS_SPEC_POINT_SHADOW) != 0 {
-        s.push_str("#define KOMYO_FS_POINT_SHADOW 1\n");
     }
     s
 }
@@ -3344,6 +3349,9 @@ void main() {
         vec4 tap_g = textureLod(u_refraction_map, uv_g, lod);
         vec4 tap_b = textureLod(u_refraction_map, uv_b, lod);
         vec3 bg_rgb = vec3(tap_r.r, tap_g.g, tap_b.b);
+        if (u_options.z > 0.5) {
+            bg_rgb = pow(max(bg_rgb, vec3(0.0)), vec3(2.2));
+        }
         float bg_a = clamp(tap_g.a, 0.0, 1.0);
         int sky_mode = int(u_fog_params.w + 0.5);
         vec3 env_refr;

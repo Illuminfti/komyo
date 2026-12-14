@@ -10,7 +10,7 @@ use crate::SmallMap;
 use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3};
-use js_sys::{Array, Float32Array, Object, Reflect, Uint16Array, Uint32Array};
+use js_sys::{Array, Float32Array, Object, Reflect, Uint8Array, Uint16Array, Uint32Array};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
     HtmlCanvasElement, WebGl2RenderingContext as GL, WebGlBuffer, WebGlFramebuffer, WebGlProgram,
@@ -27,11 +27,14 @@ use super::meshopt::{optimize_skinned_vertex_cache_partitioned, optimize_vertex_
 use super::plan::MegaBatchGroup;
 use super::plan::{Plan, Pose, fast_affine_raw};
 use super::webgl_shaders::{
-    FS_SPEC_ALL, FS_SPEC_AREA_LIGHTS, FS_SPEC_MTOON, FS_SPEC_POINT_SHADOW, FS_SPEC_STYLIZED,
-    FS_SPEC_TILE_LIGHTS, ProgramKind, VS_BLIT_POST, VS_SPEC_SKIN_COFACTOR,
+    FS_SPEC_ALL, FS_SPEC_MTOON, FS_SPEC_TILE_LIGHTS, ProgramKind, VS_BLIT_POST,
+    VS_SPEC_SKIN_COFACTOR,
 };
 #[cfg(feature = "extras")]
-use super::webgl_shaders::{build_ksl_material_sources, build_ksl_post_source};
+use super::webgl_shaders::{
+    FS_SPEC_AREA_LIGHTS, FS_SPEC_POINT_SHADOW, FS_SPEC_STYLIZED, build_ksl_material_sources,
+    build_ksl_post_source,
+};
 use super::{Camera, Frame, View, check_size};
 use crate::hdr::{HdrImage, PMREM_MIPS, generate_studio_hdr};
 #[cfg(feature = "extras")]
@@ -724,6 +727,7 @@ impl LightsUniform {
                 (i < count && env.lights[i].kind == LightKind::Spot).then_some(f32::from(idx))
             })
             .unwrap_or(-1.0);
+        #[cfg(feature = "extras")]
         let (point_shadow_pos, point_range) = env
             .point_shadow_index
             .and_then(|idx| {
@@ -740,8 +744,13 @@ impl LightsUniform {
                 ))
             })
             .unwrap_or(([0.0, 0.0, 0.0, -1.0], 10.0));
+        #[cfg(not(feature = "extras"))]
+        let (point_shadow_pos, point_range) = ([0.0, 0.0, 0.0, -1.0], 10.0);
         let inv_shadow_size = 1.0 / (env.shadow_map_size.max(1) as f32);
+        #[cfg(feature = "extras")]
         let inv_point_dim = 1.0 / (opts.point_shadow_dim.max(1) as f32);
+        #[cfg(not(feature = "extras"))]
+        let inv_point_dim = 0.0;
         let shadow_mode = if env.shadow_cascades >= 2 {
             f32::from(env.shadow_cascades)
         } else if spot_shadow_idx >= 0.0 {
@@ -787,30 +796,42 @@ impl LightsUniform {
                 env.exposure,
             ],
             sun_dir: [sun[0], sun[1], sun[2], f32::from(env.tonemap as u8)],
+            #[cfg(feature = "extras")]
             post_params: [
                 env.bloom_intensity,
                 env.bloom_threshold,
                 env.bloom_radius,
                 env.vignette,
             ],
+            #[cfg(not(feature = "extras"))]
+            post_params: [0.0; 4],
+            #[cfg(feature = "extras")]
             post_extra: [
                 env.chromatic_aberration,
                 f32::from(opts.hdr_rt),
                 env.shadow_softness,
                 f32::from(env.fxaa),
             ],
+            #[cfg(not(feature = "extras"))]
+            post_extra: [0.0, 0.0, env.shadow_softness, 0.0],
+            #[cfg(feature = "extras")]
             ssao_dof: [
                 env.ssao_intensity,
                 env.ssao_radius,
                 env.dof_focus,
                 env.dof_aperture,
             ],
+            #[cfg(not(feature = "extras"))]
+            ssao_dof: [0.0; 4],
+            #[cfg(feature = "extras")]
             grade_dof: [
                 env.dof_max_blur,
                 env.saturation,
                 env.contrast,
                 env.temperature,
             ],
+            #[cfg(not(feature = "extras"))]
+            grade_dof: [0.0; 4],
             hdr_env_params: [
                 hdr_mode,
                 env.hdr_env_intensity,
@@ -841,13 +862,19 @@ impl LightsUniform {
 struct GlProgram {
     handle: WebGlProgram,
     id: u32,
+    #[cfg(feature = "extras")]
     inv_vp_id: u32,
+    #[cfg(feature = "extras")]
     texel_id: u32,
     cam_right_id: u32,
     cam_up_id: u32,
+    #[cfg(feature = "extras")]
     time_id: u32,
+    #[cfg(feature = "extras")]
     hemi_sign_id: u32,
+    #[cfg(feature = "extras")]
     splat_view_id: u32,
+    #[cfg(feature = "extras")]
     splat_proj_id: u32,
     morph_pairs_id: u32,
     morph_info_id: u32,
@@ -857,7 +884,9 @@ struct GlProgram {
 enum ActiveProgram {
     Builtin(ProgramKind),
     BuiltinSpec(ProgramKind, u8),
+    #[cfg(feature = "extras")]
     Custom(u64),
+    #[cfg(feature = "extras")]
     CustomPost(u64),
     Raw(u64),
 }
@@ -1370,15 +1399,18 @@ fn finalize_linked_program(
         ("u_emissive_map", gl_i32(UNIT_EMISSIVE)),
         ("u_shadow_map", gl_i32(UNIT_SHADOW)),
         ("u_bone_tex", gl_i32(UNIT_BONES)),
+        #[cfg(feature = "extras")]
         ("u_mega_mat_tex", gl_i32(UNIT_BONES)),
         ("u_occlusion_map", gl_i32(UNIT_OCCLUSION)),
         ("u_scene", gl_i32(UNIT_SCENE)),
+        #[cfg(feature = "extras")]
         ("u_bloom", gl_i32(UNIT_BLOOM)),
         ("u_depth", gl_i32(UNIT_DEPTH)),
         ("u_env_map", gl_i32(UNIT_ENV)),
         ("u_refraction_map", gl_i32(UNIT_REFRACTION)),
         ("u_light_tex", gl_i32(UNIT_LIGHT_TEX)),
         ("u_tile_grid", gl_i32(UNIT_TILE_GRID)),
+        #[cfg(feature = "extras")]
         ("u_point_shadow_map", gl_i32(UNIT_POINT_SHADOW)),
         ("u_morph_tex", gl_i32(UNIT_MORPH)),
     ] {
@@ -1388,14 +1420,20 @@ fn finalize_linked_program(
     }
 
     let id = state.reg_obj(program.as_ref());
+    #[cfg(feature = "extras")]
     let inv_vp_id = state.reg_opt_loc(gl.get_uniform_location(&program, "u_inv_vp").as_ref());
+    #[cfg(feature = "extras")]
     let texel_id = state.reg_opt_loc(gl.get_uniform_location(&program, "u_texel").as_ref());
     let cam_right_id = state.reg_opt_loc(gl.get_uniform_location(&program, "u_cam_right").as_ref());
     let cam_up_id = state.reg_opt_loc(gl.get_uniform_location(&program, "u_cam_up").as_ref());
+    #[cfg(feature = "extras")]
     let time_id = state.reg_opt_loc(gl.get_uniform_location(&program, "u_time").as_ref());
+    #[cfg(feature = "extras")]
     let hemi_sign_id = state.reg_opt_loc(gl.get_uniform_location(&program, "u_hemi_sign").as_ref());
+    #[cfg(feature = "extras")]
     let splat_view_id =
         state.reg_opt_loc(gl.get_uniform_location(&program, "u_splat_view").as_ref());
+    #[cfg(feature = "extras")]
     let splat_proj_id =
         state.reg_opt_loc(gl.get_uniform_location(&program, "u_splat_proj").as_ref());
     let morph_pairs_loc = gl
@@ -1408,13 +1446,19 @@ fn finalize_linked_program(
     GlProgram {
         handle: program,
         id,
+        #[cfg(feature = "extras")]
         inv_vp_id,
+        #[cfg(feature = "extras")]
         texel_id,
         cam_right_id,
         cam_up_id,
+        #[cfg(feature = "extras")]
         time_id,
+        #[cfg(feature = "extras")]
         hemi_sign_id,
+        #[cfg(feature = "extras")]
         splat_view_id,
+        #[cfg(feature = "extras")]
         splat_proj_id,
         morph_pairs_id,
         morph_info_id,
@@ -1602,18 +1646,21 @@ fn compute_spec_mask(
     has_non_uniform_scale: bool,
 ) -> u8 {
     let mut mask = 0u8;
+    #[cfg(feature = "extras")]
     if mat.stylized_mode != crate::STYLIZED_PBR {
         mask |= FS_SPEC_STYLIZED;
     }
     if mat.mtoon.is_some() && mat.custom_shader.is_none() {
         mask |= FS_SPEC_MTOON;
     }
+    #[cfg(feature = "extras")]
     if env.lights.iter().any(|l| l.kind == LightKind::Area) {
         mask |= FS_SPEC_AREA_LIGHTS;
     }
     if env.lights.len() > 8 {
         mask |= FS_SPEC_TILE_LIGHTS;
     }
+    #[cfg(feature = "extras")]
     if env.point_shadow_index.is_some() {
         mask |= FS_SPEC_POINT_SHADOW;
     }
@@ -2167,6 +2214,27 @@ impl GlMesh {
         }
     }
 
+    fn release_gpu(&mut self, gl: &GL) {
+        self.destroy(gl);
+        self.solid_pose_vaos.clear();
+        #[cfg(feature = "extras")]
+        {
+            self.solid_model_vaos.clear();
+            self.wire_vaos.clear();
+            self.wire_ibo = None;
+        }
+        self.vbo = None;
+        self.dyn_pn_vbo = None;
+        self.dyn_pn_vbo_id = 0;
+        self.shared_from = None;
+        self.solid_ibo = None;
+        self.custom_attr_vbos = [None, None, None, None];
+        self.custom_attr_caps = [0; MAX_CUSTOM_VERTEX_ATTRS];
+        self.count = 0;
+        self.draw_count = 0;
+    }
+
+    #[inline(never)]
     fn destroy(&self, gl: &GL) {
         for cached in &self.solid_pose_vaos {
             cached.destroy(gl);
@@ -4248,6 +4316,7 @@ struct GlTargets {
     resolve_fbo: WebGlFramebuffer,
     resolve_tex: (WebGlTexture, u64),
     resolve_depth: Option<GlDepthResolve>,
+    #[cfg(feature = "extras")]
     resolve_color_depth_fbo: Option<WebGlFramebuffer>,
     hdr: bool,
     linear_resolve: bool,
@@ -4263,6 +4332,7 @@ impl GlTargets {
         state: &mut GlState,
     ) -> Result<Self> {
         state.flush();
+        #[cfg(feature = "extras")]
         if want_hdr {
             if let Ok(hdr_targets) =
                 Self::build(gl, size, samples, GL::RGBA16F, true, linear_resolve, state)
@@ -4276,6 +4346,8 @@ impl GlTargets {
                 return Ok(hdr_1x);
             }
         }
+        #[cfg(not(feature = "extras"))]
+        let _ = want_hdr;
         Self::build(gl, size, samples, GL::RGBA8, false, linear_resolve, state)
     }
 
@@ -4399,6 +4471,7 @@ impl GlTargets {
             resolve_fbo,
             resolve_tex: (resolve_tex, state.alloc_tag()),
             resolve_depth: None,
+            #[cfg(feature = "extras")]
             resolve_color_depth_fbo: None,
             hdr,
             linear_resolve,
@@ -4412,6 +4485,7 @@ impl GlTargets {
         Ok(())
     }
 
+    #[cfg(feature = "extras")]
     fn ensure_splat_fbo(&mut self, gl: &GL) -> Result<&WebGlFramebuffer> {
         if self.resolve_color_depth_fbo.is_none() {
             let depth = self
@@ -4452,6 +4526,7 @@ impl GlTargets {
     }
 
     fn destroy(&self, gl: &GL) {
+        #[cfg(feature = "extras")]
         if let Some(fbo) = &self.resolve_color_depth_fbo {
             gl.delete_framebuffer(Some(fbo));
         }
@@ -6168,11 +6243,10 @@ struct GlUserRenderTarget {
     /// Deferred MSAA resolve flags (skipping depth-only passes that are overwritten by color passes).
     msaa_color_dirty: bool,
     msaa_depth_dirty: bool,
+    mipmaps_dirty: bool,
     size: [u32; 2],
-    #[allow(dead_code)]
     samples: i32,
     has_stencil: bool,
-    #[allow(dead_code)]
     mipmaps: bool,
 }
 
@@ -6461,6 +6535,7 @@ impl GlUserRenderTarget {
             all_att_bufs,
             msaa_color_dirty: false,
             msaa_depth_dirty: false,
+            mipmaps_dirty: false,
             size: [desc.width, desc.height],
             samples,
             has_stencil: desc.stencil,
@@ -8226,6 +8301,7 @@ pub(crate) struct WebGl2Renderer {
     csm_splits: [f32; 3],
     targets: Option<GlTargets>,
     refraction: Option<GlRefractionTarget>,
+    refraction_alt: Option<GlRefractionTarget>,
     #[cfg(feature = "extras")]
     bloom: Option<GlBloomTargets>,
     particle_quad: Option<GlParticleQuad>,
@@ -8547,7 +8623,10 @@ impl WebGl2Renderer {
         let frame_ubo_stride = size_of::<Frame>().div_ceil(ubo_align) * ubo_align;
         let csm_vp = [Mat4::IDENTITY.to_cols_array_2d(); 3];
         let csm_splits = [0.0; 3];
+        #[cfg(feature = "extras")]
         let need_pro = scene.environment.needs_finish_pro();
+        #[cfg(not(feature = "extras"))]
+        let need_pro = false;
         let want_hdr = (has_float_rt || has_half_float_rt) && need_pro;
         let (frame_ubo, frame_ubo_id, lights_ubo, lights_ubo_id, initial_lights) =
             init_frame_and_lights_ubos(
@@ -8704,6 +8783,7 @@ impl WebGl2Renderer {
             csm_splits,
             targets: None,
             refraction: None,
+            refraction_alt: None,
             #[cfg(feature = "extras")]
             bloom: None,
             particle_quad: None,
@@ -8783,9 +8863,11 @@ impl WebGl2Renderer {
     }
 
     fn needs_depth_resolve(&self) -> bool {
-        self.content.scene.environment.needs_depth_resolve()
-            || self.has_custom_post()
-            || self.any_raw_shader_uses(TextureBindingSource::SceneDepth)
+        #[cfg(feature = "extras")]
+        if self.content.scene.environment.needs_depth_resolve() || self.has_custom_post() {
+            return true;
+        }
+        self.any_raw_shader_uses(TextureBindingSource::SceneDepth)
     }
 
     fn any_raw_shader_uses(&self, target: TextureBindingSource) -> bool {
@@ -9256,7 +9338,10 @@ impl WebGl2Renderer {
 
         // Phase 1: perform all fallible GL allocations into locals without wiping retained CPU
         // scene/shader/RT/overlay state if any call fails mid-restore.
+        #[cfg(feature = "extras")]
         let need_pro = self.content.scene.environment.needs_finish_pro();
+        #[cfg(not(feature = "extras"))]
+        let need_pro = false;
         let want_hdr = (self.has_float_rt || self.has_half_float_rt) && need_pro;
         let (frame_ubo, frame_ubo_id, lights_ubo, lights_ubo_id, initial_lights) =
             init_frame_and_lights_ubos(
@@ -9484,6 +9569,7 @@ impl WebGl2Renderer {
         self.ibl_prefilter = None;
         self.targets = None;
         self.refraction = None;
+        self.refraction_alt = None;
         self.particle_quad = None;
 
         self.frame_ubo = frame_ubo;
@@ -10504,10 +10590,7 @@ impl WebGl2Renderer {
         {
             self.state.bind_texture(&self.gl, UNIT_SCENE, 0, None);
             self.state.bind_texture(&self.gl, UNIT_DEPTH, 0, None);
-            self.state.bind_texture(&self.gl, UNIT_REFRACTION, 0, None);
-            if let Some(old_refr) = self.refraction.take() {
-                old_refr.destroy(&self.gl);
-            }
+            self.destroy_refraction();
             let replacement = GlTargets::new(
                 &self.gl,
                 self.size,
@@ -11313,6 +11396,7 @@ impl WebGl2Renderer {
             .map_err(|err| js_err("light position row upload failed", err))?;
         self.last_light_data[..row_floats].copy_from_slice(&self.light_staging[..row_floats]);
         self.last_tile_key = None;
+        #[cfg(feature = "extras")]
         if let Some(pt_idx) = self.content.scene.environment.point_shadow_index
             && usize::try_from(pt_idx).is_ok_and(|i| i < count)
         {
@@ -11539,14 +11623,11 @@ impl WebGl2Renderer {
             self.state.bind_texture(&self.gl, UNIT_SCENE, 0, None);
             self.state.bind_texture(&self.gl, UNIT_BLOOM, 0, None);
             self.state.bind_texture(&self.gl, UNIT_DEPTH, 0, None);
-            self.state.bind_texture(&self.gl, UNIT_REFRACTION, 0, None);
             #[cfg(feature = "extras")]
             if let Some(old_bloom) = self.bloom.take() {
                 old_bloom.destroy(&self.gl);
             }
-            if let Some(old_refr) = self.refraction.take() {
-                old_refr.destroy(&self.gl);
-            }
+            self.destroy_refraction();
             #[cfg(feature = "extras")]
             if let Some(old_wboit) = self.wboit.take() {
                 old_wboit.destroy(&self.gl);
@@ -14715,6 +14796,96 @@ impl WebGl2Renderer {
         Ok(())
     }
 
+    /// Free GPU and CPU backing storage for a geometry (`kind == 0`) or 2D texture (`kind == 1`)
+    /// while preserving slot indices across rapid VRM/outfit hot-swapping and context restore.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub fn release_resource(&mut self, kind: u32, idx: usize) {
+        if kind == 0 {
+            if idx >= self.content.meshes.len() {
+                return;
+            }
+            self.clear_mega_batches();
+            self.state.unbind_vao(&self.gl);
+            self.content.meshes[idx].release_gpu(&self.gl);
+            if let Some(morph) = self.content.morphs.get_mut(idx).and_then(Option::take) {
+                morph.destroy(&self.gl);
+            }
+            if let Some(stream) = self
+                .content
+                .skins
+                .streams
+                .get_mut(idx)
+                .and_then(Option::take)
+            {
+                if let Some(vbo) = &stream.override_vbo {
+                    self.gl.delete_buffer(Some(vbo));
+                }
+                if let GlSkinSource::Standalone { skin_id: sid } = stream.source
+                    && let Some(st) = self.content.skins.standalone.get_mut(sid)
+                {
+                    if let Some(pos) = st.geom_indices.iter().position(|&g| g == idx) {
+                        st.geom_indices.swap_remove(pos);
+                    }
+                    for entry in &mut st.geom_packed {
+                        if entry.0 == idx {
+                            entry.1.clear();
+                            entry.3.clear();
+                        }
+                    }
+                    if st.geom_indices.is_empty() {
+                        st.palette.destroy(&self.gl);
+                        st.palette.skin_matrices.clear();
+                        st.geom_packed.clear();
+                    }
+                }
+            }
+            if let Some(g) = self.content.scene.geometries.get_mut(idx) {
+                g.vertices = Vec::new();
+                g.indices = Vec::new();
+            }
+            if let Some(ca) = self.content.scene.geometry_custom_attrs.get_mut(idx) {
+                *ca = Vec::new();
+            }
+            for i in 0..self.content.scene.instances.len() {
+                if self.content.scene.instances[i].geometry == idx {
+                    let _ = self.set_instance_visible(i, false);
+                }
+            }
+            self.content.invalidate_models_vbo();
+        } else if kind == 1 {
+            if let Some(slot) = self.content.surfaces.textures.get_mut(idx) {
+                for tex_opt in [&mut slot.srgb, &mut slot.linear] {
+                    if let Some((tex, tag)) = tex_opt.take() {
+                        self.state.unbind_texture_tag(&self.gl, tag);
+                        self.gl.delete_texture(Some(&tex));
+                    }
+                }
+                slot.width = 0;
+                slot.height = 0;
+                slot.compressed = false;
+            }
+            if let Some(bmp) = self.retained_bitmaps.get_mut(idx).and_then(Option::take) {
+                bmp.close();
+            }
+            if let Some(src) = self.retained_dom_sources.get_mut(idx) {
+                *src = None;
+            }
+            if let Some(tex) = self.content.scene.textures.get_mut(idx) {
+                tex.width = 1;
+                tex.height = 1;
+                tex.rgba = vec![255; 4];
+            }
+            if let Some(ct) = self.content.scene.compressed_textures.get_mut(idx) {
+                *ct = None;
+            }
+            if let Some(fmt) = self.content.scene.texture_formats.get_mut(idx) {
+                *fmt = TextureFormat2D::Rgba8;
+            }
+        }
+        self.content.previous = None;
+    }
+
     #[allow(clippy::too_many_lines)]
     fn execute_render_pass(
         &mut self,
@@ -14833,6 +15004,9 @@ impl WebGl2Renderer {
         {
             if desc.color_write != Some(false) || desc.clear_color.is_some() {
                 rt.msaa_color_dirty = true;
+                if rt.mipmaps {
+                    rt.mipmaps_dirty = true;
+                }
             }
             if rt.depth_tex.is_some() {
                 rt.msaa_depth_dirty = true;
@@ -15053,8 +15227,58 @@ impl WebGl2Renderer {
         let pass_res = (|| -> Result<()> {
             self.draw_mega_batches(camera, None)?;
             let batch_count = self.content.plan.batches.len();
-            for batch_idx in 0..batch_count {
-                self.draw_main_batch(batch_idx, camera, eff_seconds, gl_vp, false, false)?;
+            let want_refraction = desc.color_write != Some(false)
+                && !desc.wireframe
+                && (self.content.plan.has_transmissive
+                    || self
+                        .batch_range_raw_needs(0..batch_count, TextureBindingSource::SceneColor));
+            if want_refraction {
+                let trans_start = if self.content.plan.has_transmissive {
+                    self.content.plan.transmissive_range.start
+                } else {
+                    (0..batch_count)
+                        .find(|&idx| {
+                            self.content.scene.materials[self.content.plan.batches[idx].material]
+                                .is_blended()
+                        })
+                        .unwrap_or(batch_count)
+                };
+                let mut any_deferred = false;
+                for batch_idx in 0..trans_start {
+                    if self.batch_range_raw_needs(
+                        batch_idx..(batch_idx + 1),
+                        TextureBindingSource::SceneColor,
+                    ) {
+                        any_deferred = true;
+                    } else {
+                        self.draw_main_batch(batch_idx, camera, eff_seconds, gl_vp, false, false)?;
+                    }
+                }
+                self.resolve_refraction_from_pass(desc.target, target_size, desc.scissor)?;
+                if any_deferred {
+                    for batch_idx in 0..trans_start {
+                        if self.batch_range_raw_needs(
+                            batch_idx..(batch_idx + 1),
+                            TextureBindingSource::SceneColor,
+                        ) {
+                            self.draw_main_batch(
+                                batch_idx,
+                                camera,
+                                eff_seconds,
+                                gl_vp,
+                                true,
+                                false,
+                            )?;
+                        }
+                    }
+                }
+                for batch_idx in trans_start..batch_count {
+                    self.draw_main_batch(batch_idx, camera, eff_seconds, gl_vp, true, false)?;
+                }
+            } else {
+                for batch_idx in 0..batch_count {
+                    self.draw_main_batch(batch_idx, camera, eff_seconds, gl_vp, false, false)?;
+                }
             }
             if desc.override_material.is_none()
                 && !desc.wireframe
@@ -15149,6 +15373,9 @@ impl WebGl2Renderer {
         {
             if desc.color_write != Some(false) || desc.clear_color.is_some() {
                 rt.msaa_color_dirty = true;
+                if rt.mipmaps {
+                    rt.mipmaps_dirty = true;
+                }
             }
             if rt.depth_tex.is_some() {
                 rt.msaa_depth_dirty = true;
@@ -15274,6 +15501,9 @@ impl WebGl2Renderer {
                 .zip(prog.tex_slots.iter_mut())
                 .enumerate()
             {
+                if *loc_id == 0 {
+                    continue;
+                }
                 let unit = usize_u32(unit_idx);
                 bind_raw_texture_source(
                     &tex_env,
@@ -15285,14 +15515,16 @@ impl WebGl2Renderer {
                 )?;
                 let unit_i = gl_i32(unit);
                 if *last_unit != unit_i {
-                    if *loc_id != 0 {
-                        self.state.cmd.uniform_1i(*loc_id, unit_i);
-                    }
+                    self.state.cmd.uniform_1i(*loc_id, unit_i);
                     *last_unit = unit_i;
                 }
             }
         } else {
             for (unit_idx, (name, &source)) in textures.iter().enumerate() {
+                let loc_id = prog.ensure_uniform_loc(&self.gl, name, &self.state);
+                if loc_id == 0 {
+                    continue;
+                }
                 let unit = usize_u32(unit_idx);
                 bind_raw_texture_source(
                     &tex_env,
@@ -15302,10 +15534,7 @@ impl WebGl2Renderer {
                     source,
                     false,
                 )?;
-                let loc_id = prog.ensure_uniform_loc(&self.gl, name, &self.state);
-                if loc_id != 0 {
-                    self.state.cmd.uniform_1i(loc_id, gl_i32(unit));
-                }
+                self.state.cmd.uniform_1i(loc_id, gl_i32(unit));
             }
         }
 
@@ -15321,8 +15550,23 @@ impl WebGl2Renderer {
             | TextureBindingSource::RenderTargetAttachment { target: id, .. }
                 if exclude != Some(id) =>
             {
+                let att = match src {
+                    TextureBindingSource::RenderTargetAttachment { attachment, .. } => attachment,
+                    _ => 0,
+                };
+                let mut need_mips = false;
                 if let Some(Some(rt)) = self.render_targets.get_mut(id) {
                     rt.resolve_msaa_parts(&self.gl, &mut self.state, true, false);
+                    if rt.mipmaps
+                        && rt.mipmaps_dirty
+                        && rt.color_attachments.get(att).is_some_and(|a| a.3)
+                    {
+                        rt.mipmaps_dirty = false;
+                        need_mips = true;
+                    }
+                }
+                if need_mips {
+                    let _ = self.generate_render_target_mipmap(id, att);
                 }
             }
             TextureBindingSource::RenderTargetDepth(id) if exclude != Some(id) => {
@@ -15411,21 +15655,20 @@ impl WebGl2Renderer {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn read_render_target_pixels(
+    #[inline(never)]
+    fn prepare_readback(
         &mut self,
         target: Option<usize>,
         attachment: usize,
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
-    ) -> Result<Vec<u8>> {
+        rect: [u32; 4],
+        max_pixels: u32,
+    ) -> Result<(Option<WebGlFramebuffer>, RenderTargetFormat, bool, usize)> {
+        let [x, y, width, height] = rect;
         let pixels = width
             .checked_mul(height)
             .context("read_pixels dimensions overflow")?;
         crate::scene::check(
-            pixels > 0 && pixels <= crate::render_graph::MAX_READ_PIXELS,
+            pixels > 0 && pixels <= max_pixels,
             "read_pixels count out of range",
         )?;
         let (fbo, bounds, fmt) = if let Some(rt_id) = target {
@@ -15449,80 +15692,146 @@ impl WebGl2Renderer {
             x.saturating_add(width) <= bounds[0] && y.saturating_add(height) <= bounds[1],
             "read_pixels rectangle exceeds target bounds",
         )?;
+        let read_as_float = match fmt {
+            RenderTargetFormat::Rgba16Float
+            | RenderTargetFormat::R16Float
+            | RenderTargetFormat::Rg16Float => self.has_float_rt || self.has_half_float_rt,
+            RenderTargetFormat::Rg32Float | RenderTargetFormat::Rgba32Float => self.has_float_rt,
+            _ => false,
+        };
+        Ok((fbo, fmt, read_as_float, (pixels as usize) * 4))
+    }
+
+    #[inline(never)]
+    fn read_pixels_view(
+        &mut self,
+        fbo: Option<&WebGlFramebuffer>,
+        attachment: usize,
+        rect: [u32; 4],
+        gl_fmt: u32,
+        gl_type: u32,
+        dst: &js_sys::Object,
+    ) -> Result<()> {
+        let [x, y, width, height] = rect;
         self.state.flush();
-        self.gl.bind_framebuffer(GL::FRAMEBUFFER, fbo.as_ref());
+        self.gl.bind_framebuffer(GL::FRAMEBUFFER, fbo);
         if fbo.is_some() {
             self.gl
                 .read_buffer(GL::COLOR_ATTACHMENT0 + usize_u32(attachment));
         }
-        let byte_len = (pixels as usize) * 4;
-        let mut out = vec![0u8; byte_len];
-        let can_read_half = self.has_float_rt || self.has_half_float_rt;
-        let read_as_float = match fmt {
-            RenderTargetFormat::Rgba16Float
-            | RenderTargetFormat::R16Float
-            | RenderTargetFormat::Rg16Float => can_read_half,
-            RenderTargetFormat::Rg32Float | RenderTargetFormat::Rgba32Float => self.has_float_rt,
-            _ => false,
-        };
-        let read_res = if read_as_float {
-            let mut fbuf = vec![0.0_f32; byte_len];
-            let view = Float32Array::new_with_length(usize_u32(byte_len));
-            let r = self.gl.read_pixels_with_array_buffer_view_and_dst_offset(
-                gl_i32(x),
-                gl_i32(y),
-                gl_i32(width),
-                gl_i32(height),
-                GL::RGBA,
-                GL::FLOAT,
-                view.as_ref(),
-                0,
-            );
-            if r.is_ok() {
-                view.copy_to(&mut fbuf);
-                for (dst, &v) in out.iter_mut().zip(&fbuf) {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let b = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    *dst = b;
-                }
-            }
-            r
-        } else if matches!(fmt, RenderTargetFormat::Rgba32Uint) {
-            let mut ubuf = vec![0u32; byte_len];
-            let view = Uint32Array::new_with_length(usize_u32(byte_len));
-            let r = self.gl.read_pixels_with_array_buffer_view_and_dst_offset(
-                gl_i32(x),
-                gl_i32(y),
-                gl_i32(width),
-                gl_i32(height),
-                GL::RGBA_INTEGER,
-                GL::UNSIGNED_INT,
-                view.as_ref(),
-                0,
-            );
-            if r.is_ok() {
-                view.copy_to(&mut ubuf);
-                for (dst, &v) in out.iter_mut().zip(&ubuf) {
-                    *dst = u8::try_from(v.min(255)).unwrap_or(255);
-                }
-            }
-            r
-        } else {
-            self.gl.read_pixels_with_opt_u8_array(
-                gl_i32(x),
-                gl_i32(y),
-                gl_i32(width),
-                gl_i32(height),
-                GL::RGBA,
-                GL::UNSIGNED_BYTE,
-                Some(&mut out),
-            )
-        };
+        let read_res = self.gl.read_pixels_with_array_buffer_view_and_dst_offset(
+            gl_i32(x),
+            gl_i32(y),
+            gl_i32(width),
+            gl_i32(height),
+            gl_fmt,
+            gl_type,
+            dst,
+            0,
+        );
         if fbo.is_some() {
             self.gl.read_buffer(GL::COLOR_ATTACHMENT0);
         }
         self.gl.bind_framebuffer(GL::FRAMEBUFFER, None);
-        read_res.map_err(|err| js_err("readPixels failed", err))?;
+        read_res.map_err(|err| js_err("readPixels failed", err))
+    }
+
+    /// Zero-copy binary RGBA8 (`is_float == false`) or RGBA32F (`is_float == true`) readback
+    /// directly into a JS typed array. Returns `0` on direct read, `1` if the target is float/half
+    /// and needs a `Float32Array`, or `2` if the target is RGBA8 and needs a `Uint8Array`.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub fn read_target_pixels_direct(
+        &mut self,
+        target: Option<usize>,
+        attachment: usize,
+        rect: [u32; 4],
+        is_float: bool,
+        dst: &js_sys::Object,
+    ) -> Result<u32> {
+        let (fbo, _fmt, read_as_float, _) =
+            self.prepare_readback(target, attachment, rect, 16_777_216)?;
+        if read_as_float != is_float {
+            return Ok(if read_as_float { 1 } else { 2 });
+        }
+        self.read_pixels_view(
+            fbo.as_ref(),
+            attachment,
+            rect,
+            GL::RGBA,
+            if is_float {
+                GL::FLOAT
+            } else {
+                GL::UNSIGNED_BYTE
+            },
+            dst,
+        )?;
+        Ok(0)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn read_render_target_pixels(
+        &mut self,
+        target: Option<usize>,
+        attachment: usize,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        let rect = [x, y, width, height];
+        let (fbo, fmt, read_as_float, byte_len) = self.prepare_readback(
+            target,
+            attachment,
+            rect,
+            crate::render_graph::MAX_READ_PIXELS,
+        )?;
+        let mut out = vec![0u8; byte_len];
+        if read_as_float {
+            let mut fbuf = vec![0.0_f32; byte_len];
+            let view = Float32Array::new_with_length(usize_u32(byte_len));
+            self.read_pixels_view(
+                fbo.as_ref(),
+                attachment,
+                rect,
+                GL::RGBA,
+                GL::FLOAT,
+                view.as_ref(),
+            )?;
+            view.copy_to(&mut fbuf);
+            for (dst, &v) in out.iter_mut().zip(&fbuf) {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    *dst = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                }
+            }
+        } else if matches!(fmt, RenderTargetFormat::Rgba32Uint) {
+            let mut ubuf = vec![0u32; byte_len];
+            let view = Uint32Array::new_with_length(usize_u32(byte_len));
+            self.read_pixels_view(
+                fbo.as_ref(),
+                attachment,
+                rect,
+                GL::RGBA_INTEGER,
+                GL::UNSIGNED_INT,
+                view.as_ref(),
+            )?;
+            view.copy_to(&mut ubuf);
+            for (dst, &v) in out.iter_mut().zip(&ubuf) {
+                *dst = u8::try_from(v.min(255)).unwrap_or(255);
+            }
+        } else {
+            let view = Uint8Array::new_with_length(usize_u32(byte_len));
+            self.read_pixels_view(
+                fbo.as_ref(),
+                attachment,
+                rect,
+                GL::RGBA,
+                GL::UNSIGNED_BYTE,
+                view.as_ref(),
+            )?;
+            view.copy_to(&mut out);
+        }
         Ok(out)
     }
 
@@ -16537,56 +16846,124 @@ impl WebGl2Renderer {
         Ok(())
     }
 
-    fn resolve_refraction_target(&mut self) -> Result<()> {
-        let targets_hdr = self.targets.as_ref().expect("targets initialized").hdr;
-        let msaa_fbo = self
-            .targets
-            .as_ref()
-            .expect("targets initialized")
-            .msaa_fbo
-            .clone();
-        let need_alloc = self
-            .refraction
-            .as_ref()
-            .is_none_or(|r| r.size != self.size || r.hdr != targets_hdr);
-        if need_alloc {
-            self.state.bind_texture(&self.gl, UNIT_REFRACTION, 0, None);
-            if let Some(old) = self.refraction.take() {
+    fn destroy_refraction(&mut self) {
+        self.state.bind_texture(&self.gl, UNIT_REFRACTION, 0, None);
+        for slot in [&mut self.refraction, &mut self.refraction_alt] {
+            if let Some(old) = slot.take() {
+                self.state.unbind_texture_tag(&self.gl, old.tex.1);
                 old.destroy(&self.gl);
             }
-            let built = GlRefractionTarget::new(&self.gl, self.size, targets_hdr, &mut self.state)?;
-            self.refraction = Some(built);
         }
-        let width = gl_i32(self.size[0]);
-        let height = gl_i32(self.size[1]);
-        self.state.bind_texture(&self.gl, UNIT_REFRACTION, 0, None);
+    }
+
+    #[inline(never)]
+    fn resolve_refraction_target_from(
+        &mut self,
+        read_fbo: Option<&WebGlFramebuffer>,
+        restore_fbo: Option<&WebGlFramebuffer>,
+        source_size: [u32; 2],
+        source_hdr: bool,
+        restore_scissor: bool,
+    ) -> Result<()> {
+        let matches = |r: &Option<GlRefractionTarget>| {
+            r.as_ref()
+                .is_some_and(|t| t.size == source_size && t.hdr == source_hdr)
+        };
+        if !matches(&self.refraction) {
+            std::mem::swap(&mut self.refraction, &mut self.refraction_alt);
+            if !matches(&self.refraction) {
+                if let Some(old) = self.refraction.take() {
+                    self.state.unbind_texture_tag(&self.gl, old.tex.1);
+                    old.destroy(&self.gl);
+                }
+                self.refraction = Some(GlRefractionTarget::new(
+                    &self.gl,
+                    source_size,
+                    source_hdr,
+                    &mut self.state,
+                )?);
+            }
+        }
+        let refr_tag = self.refraction.as_ref().unwrap().tex.1;
+        self.state.unbind_texture_tag(&self.gl, refr_tag);
+        if restore_scissor {
+            self.state.cmd.disable(GL::SCISSOR_TEST);
+        }
         self.state.flush();
-        let refr = self
-            .refraction
-            .as_ref()
-            .expect("refraction target initialized");
-        self.gl
-            .bind_framebuffer(GL::READ_FRAMEBUFFER, Some(&msaa_fbo));
+        let (w, h) = (gl_i32(source_size[0]), gl_i32(source_size[1]));
+        let refr = self.refraction.as_ref().unwrap();
+        self.gl.bind_framebuffer(GL::READ_FRAMEBUFFER, read_fbo);
         self.gl
             .bind_framebuffer(GL::DRAW_FRAMEBUFFER, Some(&refr.fbo));
-        self.gl.blit_framebuffer(
-            0,
-            0,
-            width,
-            height,
-            0,
-            0,
-            width,
-            height,
-            GL::COLOR_BUFFER_BIT,
-            GL::NEAREST,
-        );
+        self.gl
+            .blit_framebuffer(0, 0, w, h, 0, 0, w, h, GL::COLOR_BUFFER_BIT, GL::NEAREST);
         self.state
             .bind_texture(&self.gl, UNIT_REFRACTION, refr.tex.1, Some(&refr.tex.0));
         self.state.flush();
         self.gl.generate_mipmap(GL::TEXTURE_2D);
-        self.gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&msaa_fbo));
+        self.gl.bind_framebuffer(GL::FRAMEBUFFER, restore_fbo);
+        if restore_scissor {
+            self.state.cmd.enable(GL::SCISSOR_TEST);
+        }
         Ok(())
+    }
+
+    fn resolve_refraction_from_pass(
+        &mut self,
+        target_rt: Option<usize>,
+        target_size: [u32; 2],
+        restore_scissor: Option<[u32; 4]>,
+    ) -> Result<()> {
+        let Some(rt_id) = target_rt else {
+            return self.resolve_refraction_target_from(
+                None,
+                None,
+                target_size,
+                false,
+                restore_scissor.is_some(),
+            );
+        };
+        let Some(rt) = self.render_targets.get_mut(rt_id).and_then(Option::as_mut) else {
+            return Ok(());
+        };
+        let first_fmt = rt.color_attachments.first().map(|a| a.2);
+        let pre_resolved = if rt.samples > 1 && first_fmt == Some(RenderTargetFormat::Rgba32Float) {
+            rt.msaa_color_dirty = true;
+            rt.resolve_msaa_parts(&self.gl, &mut self.state, true, false);
+            true
+        } else {
+            false
+        };
+        let hdr = (self.has_float_rt || self.has_half_float_rt)
+            && matches!(
+                first_fmt,
+                Some(RenderTargetFormat::Rgba16Float | RenderTargetFormat::Rgba32Float)
+            );
+        let draw_fbo = rt.msaa_fbo.as_ref().unwrap_or(&rt.fbo).clone();
+        let src_fbo = if pre_resolved {
+            rt.fbo.clone()
+        } else {
+            draw_fbo.clone()
+        };
+        self.resolve_refraction_target_from(
+            Some(&src_fbo),
+            Some(&draw_fbo),
+            target_size,
+            hdr,
+            restore_scissor.is_some(),
+        )
+    }
+
+    fn resolve_refraction_target(&mut self) -> Result<()> {
+        let targets = self.targets.as_ref().expect("targets initialized");
+        let (targets_hdr, msaa_fbo) = (targets.hdr, targets.msaa_fbo.clone());
+        self.resolve_refraction_target_from(
+            Some(&msaa_fbo),
+            Some(&msaa_fbo),
+            self.size,
+            targets_hdr,
+            false,
+        )
     }
 
     fn resolve_scene_depth_snapshot(&mut self) -> Result<()> {
@@ -17782,6 +18159,9 @@ impl WebGl2Renderer {
                     .zip(prog.tex_slots.iter_mut())
                     .enumerate()
                 {
+                    if *loc_id == 0 {
+                        continue;
+                    }
                     let unit = usize_u32(unit_idx);
                     if unit >= user_unit_cap {
                         break;
@@ -17796,9 +18176,7 @@ impl WebGl2Renderer {
                     )?;
                     let unit_i = gl_i32(unit);
                     if *last_unit != unit_i {
-                        if *loc_id != 0 {
-                            self.state.cmd.uniform_1i(*loc_id, unit_i);
-                        }
+                        self.state.cmd.uniform_1i(*loc_id, unit_i);
                         *last_unit = unit_i;
                     }
                 }
@@ -18926,7 +19304,10 @@ impl Drop for WebGl2Renderer {
         if let Some(targets) = &self.targets {
             targets.destroy(&self.gl);
         }
-        if let Some(refr) = &self.refraction {
+        for refr in [&self.refraction, &self.refraction_alt]
+            .into_iter()
+            .flatten()
+        {
             refr.destroy(&self.gl);
         }
         #[cfg(feature = "extras")]

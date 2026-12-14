@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as T from 'three';
-import { importThree, cameraView, translateThreeShaderToKomyo, KomyoWebGLRenderer } from '../web/three-adapter.js';
+import { importThree, cameraView, translateThreeShaderToKomyo, KomyoWebGLRenderer, KOMYO_SCENE_COLOR_TEXTURE } from '../web/three-adapter.js';
 
 // Capture the exact typed arrays at the Wasm boundary without requiring a GPU.
 class Capture {
@@ -1328,4 +1328,171 @@ test('KomyoWebGLRenderer incremental mutateScene, RG32F/RGBA32F RTs, bare Mesh q
   renderer.render(scene, cam);
   assert.equal(uploadCount, 1, 'scene.remove must NOT re-upload');
   assert.ok(mutations.flat().some(o => o.op === 'remove_instance'));
+});
+
+test('Gacha Mirror Vault: incremental SkinnedMesh+morph swap, InstancedBufferAttribute dirty sync, VRAM release, shader slot reuse, and binary readTargetPixels', () => {
+  let uploadCount = 0;
+  let nextGeomId = 1;
+  let nextMatId = 1;
+  let nextInstId = 1;
+  let nextSkinId = 0;
+  let nextTexId = 10;
+  let nextRtId = 0;
+  const released = [];
+  const rawCalls = [];
+  const customAttrCalls = [];
+  const morphTargetCalls = [];
+  const morphWeightCalls = [];
+  const binaryReads = [];
+  const viewer = {
+    upload(descJson) {
+      uploadCount++;
+      const d = JSON.parse(descJson);
+      nextGeomId = d.geometries.length;
+      nextMatId = d.materials.length;
+      nextInstId = d.instances.length;
+      nextTexId = d.textures.length;
+    },
+    setTransforms() {},
+    setEnvironment() {},
+    setActiveLayerMask() {},
+    setCameraViewProj() {},
+    setInstanceState() {},
+    setInstanceRangeVisible() {},
+    setRawShader(slot, json) { rawCalls.push({ slot, desc: JSON.parse(json) }); },
+    setRawShaderUniforms() {},
+    setGeometryCustomAttr(g, s, n, d) { customAttrCalls.push({ g, s, n, len: d.length, div: 0 }); },
+    setGeometryCustomAttrEx(g, s, n, d, div) { customAttrCalls.push({ g, s, n, len: d.length, div }); },
+    setMorphTargets(g, tc) { morphTargetCalls.push({ g, tc }); },
+    setGeometryMorphWeights(g, w) { morphWeightCalls.push({ g, w: Array.from(w) }); },
+    setSkinMatrices() {},
+    addTexture() { return nextTexId++; },
+    addDataTexture() { return nextTexId++; },
+    updateTexture() {},
+    updateDataTexture() {},
+    attachSkinnedMesh() {
+      return JSON.stringify({ geometry_id: nextGeomId++, instance_id: nextInstId++, skin_id: nextSkinId++ });
+    },
+    mutateScene(opsJson) {
+      const ops = JSON.parse(opsJson);
+      const geometry_ids = [], material_ids = [], instance_ids = [];
+      for (const o of ops) {
+        if (o.op === 'add_geometry') geometry_ids.push(nextGeomId++);
+        if (o.op === 'add_material') material_ids.push(nextMatId++);
+        if (o.op === 'add_instance') instance_ids.push(nextInstId++);
+      }
+      return JSON.stringify({ geometry_ids, material_ids, instance_ids });
+    },
+    releaseResource(kind, id) { released.push({ kind, id }); },
+    readTargetPixels(targetId, att, x, y, w, h, isFloat, dst) {
+      binaryReads.push({ targetId, att, x, y, w, h, isF32: isFloat, len: dst.length });
+      dst[0] = isFloat ? 0.75 : 222;
+      return 0;
+    },
+    renderGraph(cmdJson) {
+      const cmd = JSON.parse(cmdJson);
+      if (cmd.op === 'create_target') return JSON.stringify({ created_targets: [nextRtId++] });
+      return JSON.stringify({ passes_executed: 1 });
+    },
+  };
+
+  const renderer = new KomyoWebGLRenderer(viewer, { width: 256, height: 256 });
+  const scene = new T.Scene();
+  const cam = new T.PerspectiveCamera(50, 1, 0.1, 50);
+  cam.position.set(0, 0, 5);
+
+  // 1. Custom refraction ShaderMaterial using KOMYO_SCENE_COLOR_TEXTURE
+  const refrMat = new T.ShaderMaterial({
+    uniforms: { tOpaque: { value: KOMYO_SCENE_COLOR_TEXTURE } },
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'uniform sampler2D tOpaque; varying vec2 vUv; void main(){ gl_FragColor = texture2D(tOpaque, vUv); }',
+  });
+  scene.add(new T.Mesh(new T.BoxGeometry(1, 1, 1), refrMat));
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 1);
+  assert.equal(rawCalls[0].desc.textures.tOpaque.kind, 'scene_color');
+
+  // 2. Dynamically add a SkinnedMesh with morph targets + glamour ShaderMaterial via reconcileScene (0 re-upload)
+  const makeIdol = (tint) => {
+    const geo = new T.BoxGeometry(0.5, 1, 0.5);
+    const vCnt = geo.attributes.position.count;
+    const sIdx = new Uint16Array(vCnt * 4);
+    const sWgt = new Float32Array(vCnt * 4);
+    for (let i = 0; i < vCnt; i++) sWgt[i * 4] = 1;
+    geo.setAttribute('skinIndex', new T.Uint16BufferAttribute(sIdx, 4));
+    geo.setAttribute('skinWeight', new T.Float32BufferAttribute(sWgt, 4));
+    const delta = new Float32Array(vCnt * 3);
+    delta[1] = 0.25;
+    geo.morphAttributes.position = [new T.BufferAttribute(delta, 3)];
+    const bone = new T.Bone();
+    const skel = new T.Skeleton([bone]);
+    const tex = new T.DataTexture(new Uint8Array([255, 128, 200, 255]), 1, 1);
+    const mat = new T.ShaderMaterial({
+      uniforms: { uIdolPrismFoil: { value: tint }, uMap: { value: tex } },
+      vertexShader: 'void main(){ gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: 'uniform float uIdolPrismFoil; uniform sampler2D uMap; void main(){ gl_FragColor = vec4(uIdolPrismFoil, 0.5, 0.8, 1.0); }',
+    });
+    const sm = new T.SkinnedMesh(geo, mat);
+    sm.add(bone);
+    sm.bind(skel);
+    sm.morphTargetInfluences = [0.6];
+    return { sm, geo, mat, tex };
+  };
+
+  const idolA = makeIdol(0.2);
+  scene.add(idolA.sm);
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 1, 'adding SkinnedMesh+morph must NOT re-upload full scene');
+  assert.equal(morphTargetCalls.length, 1);
+  assert.ok(morphWeightCalls.some(c => Math.abs(c.w[0] - 0.6) < 1e-5));
+  const idolASlot = rawCalls[rawCalls.length - 1].slot;
+
+  // Swap idolA -> idolB with disposal -> VRAM released AND identical shader slot reused!
+  scene.remove(idolA.sm);
+  idolA.geo.dispose();
+  idolA.tex.dispose();
+  idolA.mat.dispose();
+  assert.ok(released.some(r => r.kind === 0), 'disposed SkinnedMesh geometry must call releaseResource(0)');
+  assert.ok(released.some(r => r.kind === 1), 'disposed texture must call releaseResource(1)');
+
+  const idolB = makeIdol(0.9);
+  scene.add(idolB.sm);
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 1, 'swapping SkinnedMesh must NOT re-upload full scene');
+  const idolBSlot = rawCalls[rawCalls.length - 1].slot;
+  assert.equal(idolBSlot, idolASlot, 'identical glamour GLSL must recycle disposed raw shader slot for zero-compile reuse');
+
+  // 3. Dynamically add dormant InstancedMesh (count=0, cap=180) + burst count=180 + live InstancedBufferAttribute dirty sync
+  const shardGeo = new T.BoxGeometry(0.1, 0.1, 0.1);
+  const metaArr = new Float32Array(180 * 4);
+  const shardMeta = new T.InstancedBufferAttribute(metaArr, 4);
+  shardGeo.setAttribute('aShardMeta', shardMeta);
+  const shardMat = new T.ShaderMaterial({
+    vertexShader: 'attribute vec4 aShardMeta; varying vec4 vM; void main(){ vM = aShardMeta; gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'varying vec4 vM; void main(){ gl_FragColor = vM; }',
+  });
+  const shards = new T.InstancedMesh(shardGeo, shardMat, 180);
+  shards.count = 0;
+  scene.add(shards);
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 1, 'adding dormant InstancedMesh must NOT re-upload');
+  const beforeDirty = customAttrCalls.length;
+  shards.count = 180;
+  metaArr[0] = 1.0;
+  shardMeta.needsUpdate = true;
+  renderer.render(scene, cam);
+  assert.equal(customAttrCalls.length, beforeDirty + 1, 'dirty InstancedBufferAttribute must re-upload in sync()');
+  assert.equal(customAttrCalls[customAttrCalls.length - 1].div, 1);
+
+  // 4. Zero-copy binary readRenderTargetPixels (Uint8Array + Float32Array)
+  const rt = new T.WebGLRenderTarget(420, 236);
+  const u8 = new Uint8Array(420 * 236 * 4);
+  const f32 = new Float32Array(64 * 64 * 4);
+  renderer.readRenderTargetPixels(rt, 0, 0, 420, 236, u8);
+  renderer.readRenderTargetPixels(rt, 0, 0, 64, 64, f32);
+  assert.equal(binaryReads.length, 2);
+  assert.equal(binaryReads[0].isF32, false);
+  assert.equal(u8[0], 222);
+  assert.equal(binaryReads[1].isF32, true);
+  assert.equal(f32[0], 0.75);
 });

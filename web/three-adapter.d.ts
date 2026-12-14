@@ -151,6 +151,7 @@ export interface UploadTarget {
   setRawShaderUniforms?(slot: number, json: string): void;
   uploadTexture3D?(width: number, height: number, depth: number, format: Texture3DFormat, data: Uint8Array, samplerJson?: string): number;
   setGeometryCustomAttr?(geomIndex: number, slot: number, name: string, data: Float32Array): void;
+  setGeometryCustomAttrEx?(geomIndex: number, slot: number, name: string, data: Float32Array, divisor: number): void;
   updateGeometryVertices?(geomId: number, vertices: Float32Array, vertexOffset: number): void;
   mutateScene?(opsJson: string): string;
   attachSkinnedMesh?(specJson: string, vertices: Float32Array, indices: Uint32Array, joints: Uint16Array, weights: Float32Array): string;
@@ -160,6 +161,8 @@ export interface UploadTarget {
   setCameraViewProj?(view: Float32Array | null, proj: Float32Array | null): void;
   setOverrideMaterial?(matIdx: number | null): void;
   detachOutfit?(actorId: number, instanceIds?: Uint32Array | null): number;
+  releaseResource?(kind: number, id: number): void;
+  readTargetPixels?(targetId: number, attachment: number, x: number, y: number, width: number, height: number, isFloat: boolean, dst: Uint8Array | Float32Array): number;
   uploadKtx2?(bytes: Uint8Array): number;
   prewarmShaders?(): number;
   pendingShaderCompiles?(): number;
@@ -177,7 +180,17 @@ export interface SceneBridge {
    * GPU skin bone palettes, 256-target sparse GPU morph weights, live raw shader uniforms,
    * material hot-swaps, and camera layer masks in O(1) without full scene re-import. */
   sync(camera?: SourceCamera): void;
+  /** Incrementally add/remove static, SkinnedMesh, morphed, multi-material, and InstancedMesh
+   * objects without triggering a full scene upload. */
+  reconcileScene(): boolean;
 }
+
+/** Sentinel Three.js texture binding that samples Komyo's live opaque-pass backdrop (`scene_color`)
+ * inside any custom refraction `ShaderMaterial` with zero extra pass or feedback loop. */
+export const KOMYO_SCENE_COLOR_TEXTURE: Readonly<{
+  isTexture: true;
+  userData: Readonly<{ komyoBinding: 'scene_color' }>;
+}>;
 
 export interface SceneRoot {
   traverseVisible(callback: (object: unknown) => void): void;

@@ -1318,6 +1318,47 @@ impl Viewer {
             }
         }
     }
+    /// Free GPU and CPU storage for a geometry (`kind == 0`) or 2D texture (`kind == 1`).
+    #[wasm_bindgen(js_name=releaseResource)]
+    pub fn release_resource(&mut self, kind: u32, id: u32) {
+        #[cfg(feature = "webgl")]
+        if let Backend::WebGl2(gpu) = &mut self.backend {
+            gpu.release_resource(kind, id as usize);
+        }
+        #[cfg(not(feature = "webgl"))]
+        let _ = (kind, id);
+    }
+    /// Zero-copy binary RGBA8 (`is_float == false`) or RGBA32F (`is_float == true`) readback from
+    /// a user render target (`target_id >= 0`) or FBO 0 (`target_id < 0`), with automatic MSAA resolve.
+    /// # Errors
+    /// Rejects invalid targets, out-of-bounds rectangles, or unsupported backends.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name=readTargetPixels)]
+    pub fn read_target_pixels(
+        &mut self,
+        target_id: i32,
+        attachment: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        is_float: bool,
+        dst: &js_sys::Object,
+    ) -> Result<u32, JsValue> {
+        match &mut self.backend {
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu
+                .read_target_pixels_direct(
+                    usize::try_from(target_id).ok(),
+                    attachment as usize,
+                    [x, y, width, height],
+                    is_float,
+                    dst,
+                )
+                .map_err(error),
+            Backend::WebGpu { .. } => Err(error("binary target pixel readback requires WebGL2")),
+        }
+    }
     /// Initiate async/parallel shader prewarming (`KHR_parallel_shader_compile` on WebGL 2).
     #[wasm_bindgen(js_name=prewarmShaders)]
     pub fn prewarm_shaders(&mut self) -> Result<u32, JsValue> {

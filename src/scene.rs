@@ -725,7 +725,9 @@ impl Material {
                 self.normal_scale,
                 self.alpha_cutoff,
                 self.anisotropy_rotation,
+                #[cfg(feature = "extras")]
                 self.stylized_param,
+                #[cfg(feature = "extras")]
                 self.time_phase,
             ],
             "non-finite material",
@@ -753,11 +755,14 @@ impl Material {
             &[self.thickness, self.attenuation_distance],
             "material parameter out of range",
         )?;
-        check(
-            self.stylized_mode <= STYLIZED_DISSOLVE,
-            "stylized_mode must be in 0..=4",
-        )?;
-        check_finite(&self.custom_params, "custom_params must be finite")?;
+        #[cfg(feature = "extras")]
+        {
+            check(
+                self.stylized_mode <= STYLIZED_DISSOLVE,
+                "stylized_mode must be in 0..=4",
+            )?;
+            check_finite(&self.custom_params, "custom_params must be finite")?;
+        }
         self.validate_pipeline_and_shaders()?;
         for t in [
             self.base_map,
@@ -1006,7 +1011,9 @@ impl SceneLight {
             &self.position,
             &self.direction,
             &self.color,
+            #[cfg(feature = "extras")]
             &self.area_right,
+            #[cfg(feature = "extras")]
             &self.area_up,
         ] {
             check_finite(v, "non-finite light parameter")?;
@@ -1017,7 +1024,9 @@ impl SceneLight {
                 self.range,
                 self.inner_cone,
                 self.outer_cone,
+                #[cfg(feature = "extras")]
                 self.area_width,
+                #[cfg(feature = "extras")]
                 self.area_height,
             ],
             "non-finite light parameter",
@@ -1025,6 +1034,7 @@ impl SceneLight {
         check_nonneg(&self.color, "negative light color or intensity")?;
         check(self.intensity >= 0.0, "negative light color or intensity")?;
         check(self.range >= 0.0, "negative light range")?;
+        #[cfg(feature = "extras")]
         check(
             self.area_width >= 0.0 && self.area_height >= 0.0,
             "negative area light dimensions",
@@ -1041,6 +1051,7 @@ impl SceneLight {
         if matches!(self.kind, LightKind::Point | LightKind::Spot) {
             check(self.range > 0.0, "point/spot light range must be positive")?;
         }
+        #[cfg(feature = "extras")]
         if self.kind == LightKind::Area {
             check(
                 self.area_width > 0.0 && self.area_height > 0.0,
@@ -1358,11 +1369,16 @@ impl EnvironmentConfig {
                 self.fog_far,
                 self.fog_density,
                 self.fog_height_falloff,
-                self.bloom_intensity,
-                self.bloom_threshold,
-                self.bloom_radius,
                 self.exposure,
+                #[cfg(feature = "extras")]
+                self.bloom_intensity,
+                #[cfg(feature = "extras")]
+                self.bloom_threshold,
+                #[cfg(feature = "extras")]
+                self.bloom_radius,
+                #[cfg(feature = "extras")]
                 self.vignette,
+                #[cfg(feature = "extras")]
                 self.chromatic_aberration,
             ],
             "environment scalar parameters must be finite and non-negative",
@@ -1374,16 +1390,25 @@ impl EnvironmentConfig {
         )?;
         check_ranges(
             &[
-                (self.ssao_intensity, 0.0, 2.0),
-                (self.ssao_radius, 0.05, 5.0),
-                (self.dof_focus, 0.1, 500.0),
-                (self.dof_aperture, 0.0, 1.0),
-                (self.dof_max_blur, 0.0, 12.0),
                 (self.shadow_softness, 0.0, 4.0),
-                (self.saturation, 0.0, 2.5),
-                (self.contrast, 0.5, 2.0),
-                (self.temperature, -1.0, 1.0),
                 (self.hdr_env_intensity, 0.0, 10.0),
+                #[cfg(feature = "extras")]
+                (self.ssao_intensity, 0.0, 2.0),
+                #[cfg(feature = "extras")]
+                (self.ssao_radius, 0.05, 5.0),
+                #[cfg(feature = "extras")]
+                (self.dof_focus, 0.1, 500.0),
+                #[cfg(feature = "extras")]
+                (self.dof_aperture, 0.0, 1.0),
+                #[cfg(feature = "extras")]
+                (self.dof_max_blur, 0.0, 12.0),
+                #[cfg(feature = "extras")]
+                (self.saturation, 0.0, 2.5),
+                #[cfg(feature = "extras")]
+                (self.contrast, 0.5, 2.0),
+                #[cfg(feature = "extras")]
+                (self.temperature, -1.0, 1.0),
+                #[cfg(feature = "extras")]
                 (self.ssr_intensity, 0.0, 1.0),
             ],
             "environment parameter out of range",
@@ -1411,24 +1436,27 @@ impl EnvironmentConfig {
             matches!(self.shadow_cascades, 1..=3),
             "shadow_cascades must be 1, 2, or 3",
         )?;
-        check(
-            (4..=64).contains(&self.ssr_max_steps),
-            "ssr_max_steps must be in 4..=64",
-        )?;
-        check(
-            (1..=5).contains(&self.bloom_mip_levels),
-            "bloom_mip_levels must be in 1..=5",
-        )?;
+        #[cfg(feature = "extras")]
+        {
+            check(
+                (4..=64).contains(&self.ssr_max_steps),
+                "ssr_max_steps must be in 4..=64",
+            )?;
+            check(
+                (1..=5).contains(&self.bloom_mip_levels),
+                "bloom_mip_levels must be in 1..=5",
+            )?;
+            if let Some(idx) = self.point_shadow_index {
+                check(
+                    usize::try_from(idx).is_ok_and(|i| i < MAX_SCENE_LIGHTS),
+                    "point_shadow_index out of range",
+                )?;
+            }
+        }
         if let Some(idx) = self.spot_shadow_index {
             check(
                 usize::from(idx) < MAX_SCENE_LIGHTS,
                 "spot_shadow_index out of range",
-            )?;
-        }
-        if let Some(idx) = self.point_shadow_index {
-            check(
-                usize::try_from(idx).is_ok_and(|i| i < MAX_SCENE_LIGHTS),
-                "point_shadow_index out of range",
             )?;
         }
         if let Some(b) = self.shadow_bounds {

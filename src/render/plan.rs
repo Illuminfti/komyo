@@ -1195,11 +1195,15 @@ impl Plan {
                     .then(a.cmp(b))
             });
         }
-        let has_inst_attrs = |geom: usize| -> bool {
+        let is_instanced_pool = |idx: usize, geom: usize| -> bool {
             scene
                 .geometry_custom_attrs
                 .get(geom)
                 .is_some_and(|attrs| attrs.iter().any(|a| a.divisor > 0))
+                || (scene.materials[scene.instances[idx].material]
+                    .raw_shader
+                    .is_some()
+                    && !scene.instance_state(idx).frustum_culled)
         };
         if !self.shadow_only && self.blend.len() > 1 {
             let distance = |idx: usize| {
@@ -1214,8 +1218,8 @@ impl Plan {
                 let oa = scene.effective_render_order(*a);
                 let ob = scene.effective_render_order(*b);
                 oa.cmp(&ob).then_with(|| {
-                    let a_inst = has_inst_attrs(ia.geometry);
-                    let b_inst = has_inst_attrs(ib.geometry);
+                    let a_inst = is_instanced_pool(*a, ia.geometry);
+                    let b_inst = is_instanced_pool(*b, ib.geometry);
                     if a_inst && b_inst {
                         ia.geometry
                             .cmp(&ib.geometry)
@@ -1318,7 +1322,7 @@ impl Plan {
                     frustum_culled = st.frustum_culled;
                 }
                 let inst = scene.instances[idx];
-                let instanced_pool = has_inst_attrs(inst.geometry);
+                let instanced_pool = is_instanced_pool(idx, inst.geometry);
                 let in_view = if instanced_pool || !frustum_culled {
                     true
                 } else if self.shadow_only {
