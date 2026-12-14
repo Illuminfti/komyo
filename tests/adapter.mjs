@@ -1205,5 +1205,127 @@ test('supports mat3/vec2[]/vec3[]/mat4[] uniforms, InstancedMesh instanceMatrix,
   mainScene.overrideMaterial = null;
   mainScene.add(new T.Mesh(new T.BoxGeometry(1, 1, 1), new T.MeshBasicMaterial({ color: 0x00ff00 })));
   renderer.render(mainScene, cam);
-  assert.equal(uploadCount, 2, 'dynamic scene.add() must re-sync scene structure');
+  assert.equal(uploadCount, 2, 'dynamic scene.add() falls back cleanly when mutateScene lacks geometry_ids');
+});
+
+test('KomyoWebGLRenderer incremental mutateScene, RG32F/RGBA32F RTs, bare Mesh quad, RT dispose, viewport isolation and r170 APIs', () => {
+  let uploadCount = 0;
+  let nextTargetId = 0, nextGeomId = 1, nextMatId = 1, nextInstId = 1;
+  const graphCalls = [];
+  const rawShaders = new Map();
+  const mutations = [];
+  const dataTexUpdates = [];
+  const target = {
+    upload() { uploadCount++; },
+    setTransforms() {},
+    setVertices() {},
+    setEnvironment() {},
+    setActiveLayerMask() {},
+    setCameraViewProj() {},
+    setInstanceState() {},
+    setInstanceRangeVisible() {},
+    setGeometryDrawRange() {},
+    updateTexture(id, w, h, rgba) { dataTexUpdates.push({ kind: 'rgba8', id, w, h, len: rgba.length }); },
+    updateDataTexture(id, w, h, fmt, bytes) { dataTexUpdates.push({ kind: fmt, id, w, h, len: bytes.length }); },
+    setRawShader(slot, json) { rawShaders.set(slot, JSON.parse(json)); },
+    setRawShaderUniforms() {},
+    mutateScene(json) {
+      const ops = JSON.parse(json);
+      mutations.push(ops);
+      const geometry_ids = ops.filter(o => o.op === 'add_geometry').map(() => nextGeomId++);
+      const material_ids = ops.filter(o => o.op === 'add_material').map(() => nextMatId++);
+      const instance_ids = ops.filter(o => o.op === 'add_instance').map(() => nextInstId++);
+      return JSON.stringify({ geometry_ids, material_ids, instance_ids });
+    },
+    renderGraph(json) {
+      const cmd = JSON.parse(json);
+      graphCalls.push(cmd);
+      if (cmd.op === 'create_target') return JSON.stringify({ created_targets: [nextTargetId++] });
+      return JSON.stringify({});
+    },
+  };
+
+  const renderer = new KomyoWebGLRenderer(target, { width: 256, height: 256 });
+  assert.equal(renderer.xr.isPresenting, false);
+  assert.equal(typeof renderer.state.reset, 'function');
+  assert.equal(typeof renderer.extensions.has, 'function');
+  assert.equal(typeof renderer.properties.get, 'function');
+  assert.equal(renderer.debug.checkShaderErrors, true);
+  assert.equal(renderer.getActiveCubeFace(), 0);
+  assert.equal(renderer.getActiveMipmapLevel(), 0);
+  assert.equal(typeof renderer.renderLists.dispose, 'function');
+
+  // Verify RG32F, RGBA32F, R16F RT formats and dispose() -> destroy_target
+  const rtRg32 = new T.WebGLRenderTarget(64, 64, { format: T.RGFormat, type: T.FloatType });
+  const rtRgba32 = new T.WebGLRenderTarget(64, 64, { format: T.RGBAFormat, type: T.FloatType });
+  const rtR16 = new T.WebGLRenderTarget(64, 64, { format: T.RedFormat, type: T.HalfFloatType });
+  renderer.setRenderTarget(rtRg32, 2, 1);
+  assert.equal(renderer.getActiveCubeFace(), 2);
+  assert.equal(renderer.getActiveMipmapLevel(), 1);
+  renderer.setRenderTarget(rtRgba32);
+  renderer.setRenderTarget(rtR16);
+  const creates = graphCalls.filter(c => c.op === 'create_target').map(c => c.format);
+  assert.deepEqual(creates, ['rg32_float', 'rgba32_float', 'r16_float']);
+  rtRg32.dispose();
+  rtRgba32.dispose();
+  rtR16.dispose();
+  assert.equal(graphCalls.filter(c => c.op === 'destroy_target').length, 3);
+
+  // Bare THREE.Mesh fullscreen quad (AnimePostPipeline pattern) + output_srgb on screen
+  const quadMat = new T.ShaderMaterial({
+    toneMapped: false,
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: 'varying vec2 vUv; void main(){ gl_FragColor = vec4(vUv, 0.0, 1.0); #include <colorspace_fragment> }',
+  });
+  const quadMesh = new T.Mesh(new T.PlaneGeometry(2, 2), quadMat);
+  const orthoCam = new T.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  renderer.setRenderTarget(null);
+  renderer.render(quadMesh, orthoCam);
+  const blitScreen = graphCalls.filter(c => c.op === 'blit_post_pass').pop();
+  assert.equal(blitScreen.target, null);
+  assert.equal(blitScreen.output_srgb, true);
+
+  // Viewport isolation: screen setViewport must NOT leak into subsequent half-res RT
+  renderer.setViewport(0, 0, 256, 256);
+  const halfRt = new T.WebGLRenderTarget(64, 64);
+  renderer.setRenderTarget(halfRt);
+  renderer.render(quadMesh, orthoCam);
+  const blitHalf = graphCalls.filter(c => c.op === 'blit_post_pass').pop();
+  assert.equal(blitHalf.viewport, undefined);
+  assert.equal(blitHalf.output_srgb, false);
+  renderer.setRenderTarget(null);
+  halfRt.dispose();
+
+  // Incremental geo.index.needsUpdate, scene.add, scene.remove, DataTexture.needsUpdate with ZERO extra uploads
+  const scene = new T.Scene();
+  scene.background = new T.Color(0x204080);
+  const dt = new T.DataTexture(new Uint8Array([255, 0, 0, 255]), 1, 1);
+  const dynGeo = new T.BoxGeometry(1, 1, 1);
+  const baseMesh = new T.Mesh(dynGeo, new T.MeshBasicMaterial({ map: dt }));
+  scene.add(baseMesh);
+  const cam = new T.PerspectiveCamera(50, 1, 0.1, 50);
+  cam.position.set(0, 0, 5);
+  renderer.autoClear = false;
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 1);
+  const bgPass = graphCalls.filter(c => c.op === 'render_pass').pop();
+  assert.ok(Array.isArray(bgPass.clear_color), 'scene.background must clear even when autoClear=false');
+  assert.equal(bgPass.output_srgb, true);
+
+  dt.image.data.set([0, 255, 0, 255]);
+  dt.needsUpdate = true;
+  dynGeo.index.needsUpdate = true;
+  const extra = new T.Mesh(new T.BoxGeometry(0.5, 0.5, 0.5), new T.MeshBasicMaterial({ color: 0x00ff00 }));
+  scene.add(extra);
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 1, 'index update + DataTexture + scene.add must NOT re-upload');
+  assert.ok(mutations.flat().some(o => o.op === 'update_geometry_indices'));
+  assert.ok(mutations.flat().some(o => o.op === 'add_geometry'));
+  assert.ok(mutations.flat().some(o => o.op === 'add_instance'));
+  assert.equal(dataTexUpdates.length, 1);
+
+  scene.remove(extra);
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 1, 'scene.remove must NOT re-upload');
+  assert.ok(mutations.flat().some(o => o.op === 'remove_instance'));
 });

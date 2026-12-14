@@ -373,6 +373,13 @@ fn map_rt_format(fmt: RenderTargetFormat, is_gl: bool) -> TextureFormat {
     match fmt {
         RenderTargetFormat::Rgba8Unorm => TextureFormat::Rgba8Unorm,
         RenderTargetFormat::Rgba16Float => TextureFormat::Rgba16Float,
+        RenderTargetFormat::Rgba32Float => {
+            if is_gl {
+                TextureFormat::Rgba16Float
+            } else {
+                TextureFormat::Rgba32Float
+            }
+        }
         RenderTargetFormat::Rg32Float => {
             if is_gl {
                 TextureFormat::Rgba16Float

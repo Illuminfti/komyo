@@ -2068,7 +2068,7 @@ impl GlMesh {
         state: &mut GlState,
     ) -> Result<Self> {
         let mut custom_attr_vbos: [Option<WebGlBuffer>; MAX_CUSTOM_VERTEX_ATTRS] =
-            std::array::from_fn(|_| None);
+            [const { None }; MAX_CUSTOM_VERTEX_ATTRS];
         let mut custom_attr_divisors = [0u32; MAX_CUSTOM_VERTEX_ATTRS];
         let mut custom_attr_caps = [0usize; MAX_CUSTOM_VERTEX_ATTRS];
         let (vbo, solid_ibo, index_type) = if defer_gpu_buffers {
@@ -6089,6 +6089,7 @@ impl GlRawShader {
     }
 }
 
+#[inline(never)]
 fn gl_rt_format_spec(
     fmt: RenderTargetFormat,
     has_float_rt: bool,
@@ -6101,6 +6102,15 @@ fn gl_rt_format_spec(
         }
         RenderTargetFormat::Rgba16Float => {
             if can_half {
+                (GL::RGBA16F, GL::RGBA, GL::HALF_FLOAT, GL::LINEAR, true)
+            } else {
+                (GL::RGBA8, GL::RGBA, GL::UNSIGNED_BYTE, GL::LINEAR, true)
+            }
+        }
+        RenderTargetFormat::Rgba32Float => {
+            if has_float_rt {
+                (GL::RGBA32F, GL::RGBA, GL::FLOAT, GL::NEAREST, false)
+            } else if can_half {
                 (GL::RGBA16F, GL::RGBA, GL::HALF_FLOAT, GL::LINEAR, true)
             } else {
                 (GL::RGBA8, GL::RGBA, GL::UNSIGNED_BYTE, GL::LINEAR, true)
@@ -7096,7 +7106,7 @@ impl Resident {
                     solid_ibo: None,
                     #[cfg(feature = "extras")]
                     wire_ibo: None,
-                    custom_attr_vbos: std::array::from_fn(|_| None),
+                    custom_attr_vbos: [const { None }; MAX_CUSTOM_VERTEX_ATTRS],
                     custom_attr_divisors: [0u32; MAX_CUSTOM_VERTEX_ATTRS],
                     custom_attr_caps: [0usize; MAX_CUSTOM_VERTEX_ATTRS],
                     solid_pose_vaos: Vec::new(),
@@ -7631,7 +7641,7 @@ impl Default for ContextOptions {
         Self {
             antialias: false,
             alpha: false,
-            depth: false,
+            depth: true,
             stencil: true,
             preserve_drawing_buffer: false,
             power_preference: "high-performance".to_string(),
@@ -8825,6 +8835,23 @@ impl WebGl2Renderer {
             self.upload_lights_ubo();
         }
         Ok(self.targets.as_mut().expect("targets initialized"))
+    }
+
+    #[inline(never)]
+    fn sync_lights_if_dirty(&mut self) -> Result<()> {
+        if !self.lights_dirty {
+            return Ok(());
+        }
+        self.content.surfaces.ensure_env_texture(
+            &self.gl,
+            &self.content.scene,
+            &self.retained_bitmaps,
+            &mut self.state,
+        )?;
+        self.update_light_data_texture()?;
+        self.upload_lights_ubo();
+        self.lights_dirty = false;
+        Ok(())
     }
 
     fn upload_lights_ubo(&mut self) {
@@ -10511,16 +10538,8 @@ impl WebGl2Renderer {
             self.shadow_size = target_shadow;
             self.content.previous = None;
         }
-        self.content.surfaces.ensure_env_texture(
-            &self.gl,
-            &self.content.scene,
-            &self.retained_bitmaps,
-            &mut self.state,
-        )?;
-        self.update_light_data_texture()?;
-        self.upload_lights_ubo();
-        self.lights_dirty = false;
-        Ok(())
+        self.lights_dirty = true;
+        self.sync_lights_if_dirty()
     }
 
     #[inline(never)]
@@ -13916,7 +13935,7 @@ impl WebGl2Renderer {
         let eye = view.eye();
         let camera = Camera::default();
         let mut frame = Frame::new(camera, self.content.extent, [width, height], true);
-        frame.set_gl_view_proj(wgpu_vp, gl_vp, eye, self.explicit_view_proj);
+        frame.set_gl_view_proj(wgpu_vp, gl_vp, eye, None);
         frame.eye[..3].copy_from_slice(&eye.to_array());
         frame.options = [
             1.0 / (width.max(1) as f32),
@@ -14527,7 +14546,7 @@ impl WebGl2Renderer {
         let view = View::new(vp, eye)?;
         let wgpu_vp = view.view_projection();
         let gl_vp = to_gl_clip_upright(wgpu_vp);
-        let mut frame = Frame::new(Camera::default(), self.content.extent, self.size, true);
+        let mut frame = Frame::new(Camera::default(), self.content.extent, self.size, false);
         frame.eye[..3].copy_from_slice(&eye.to_array());
         frame.set_gl_view_proj(wgpu_vp, gl_vp, eye, self.explicit_view_proj);
         let default_sun = Vec3::new(frame.sun[0], frame.sun[1], frame.sun[2]);
@@ -14537,15 +14556,7 @@ impl WebGl2Renderer {
         }
         self.write_frame_ubo_slice(&frame);
         if self.lights_dirty {
-            self.content.surfaces.ensure_env_texture(
-                &self.gl,
-                &self.content.scene,
-                &self.retained_bitmaps,
-                &mut self.state,
-            )?;
-            self.update_light_data_texture()?;
-            self.upload_lights_ubo();
-            self.lights_dirty = false;
+            self.sync_lights_if_dirty()?;
         }
         self.render_graph_shadow_pass_once(
             wgpu_vp,
@@ -14903,6 +14914,11 @@ impl WebGl2Renderer {
         let eye = Vec3::new(frame.eye[0], frame.eye[1], frame.eye[2]);
 
         let mut gl_frame = frame;
+        gl_frame.options[2] = if desc.target.is_none() && desc.output_srgb == Some(true) {
+            1.0
+        } else {
+            0.0
+        };
         gl_frame.set_gl_view_proj(
             wgpu_vp,
             gl_vp,
@@ -14916,15 +14932,7 @@ impl WebGl2Renderer {
         self.write_frame_ubo_slice(&gl_frame);
 
         if self.lights_dirty {
-            self.content.surfaces.ensure_env_texture(
-                &self.gl,
-                &self.content.scene,
-                &self.retained_bitmaps,
-                &mut self.state,
-            )?;
-            self.update_light_data_texture()?;
-            self.upload_lights_ubo();
-            self.lights_dirty = false;
+            self.sync_lights_if_dirty()?;
         }
 
         self.update_tile_grid_texture(wgpu_vp, eye)?;
@@ -15108,6 +15116,17 @@ impl WebGl2Renderer {
         if let Some(dtag) = target_depth_tag {
             self.state.unbind_texture_tag(&self.gl, dtag);
         }
+
+        if self.lights_dirty {
+            self.sync_lights_if_dirty()?;
+        }
+        let mut blit_frame = self.last_gl_frame.unwrap_or_else(Frame::zeroed);
+        blit_frame.options[2] = if desc.target.is_none() && desc.output_srgb == Some(true) {
+            1.0
+        } else {
+            0.0
+        };
+        self.write_frame_ubo_slice(&blit_frame);
 
         let res = self.execute_blit_post_pass_inner(
             slot,
@@ -15443,7 +15462,7 @@ impl WebGl2Renderer {
             RenderTargetFormat::Rgba16Float
             | RenderTargetFormat::R16Float
             | RenderTargetFormat::Rg16Float => can_read_half,
-            RenderTargetFormat::Rg32Float => self.has_float_rt,
+            RenderTargetFormat::Rg32Float | RenderTargetFormat::Rgba32Float => self.has_float_rt,
             _ => false,
         };
         let read_res = if read_as_float {
@@ -15843,7 +15862,7 @@ impl WebGl2Renderer {
             },
             self.content.extent,
             self.size,
-            true,
+            false,
         );
         if let Some(v) = view {
             frame.view_proj = v.view_projection().to_cols_array_2d();
@@ -17450,7 +17469,9 @@ impl WebGl2Renderer {
             self.state.bind_texture(&self.gl, UNIT_BASE, tag, Some(tex));
         }
         if choice.has(DRAW_FULL_MAPS) {
-            let is_mtoon = self.content.scene.materials[mat_idx].mtoon.is_some();
+            let mtoon = self.content.scene.materials[mat_idx].mtoon.as_ref();
+            let mr_srgb = mtoon.is_some_and(|mt| mt.shade_multiply_texture.is_some());
+            let occ_srgb = mtoon.is_some_and(|mt| mt.matcap_texture.is_some());
             let (n_tex, n_tag) =
                 self.content
                     .surfaces
@@ -17460,7 +17481,7 @@ impl WebGl2Renderer {
             let (mr_tex, mr_tag) =
                 self.content
                     .surfaces
-                    .texture_for(mat_idx, 2, is_mtoon, &self.white_tex);
+                    .texture_for(mat_idx, 2, mr_srgb, &self.white_tex);
             self.state
                 .bind_texture(&self.gl, UNIT_MR, mr_tag, Some(mr_tex));
             let (e_tex, e_tag) =
@@ -17472,7 +17493,7 @@ impl WebGl2Renderer {
             let (o_tex, o_tag) =
                 self.content
                     .surfaces
-                    .texture_for(mat_idx, 4, is_mtoon, &self.white_tex);
+                    .texture_for(mat_idx, 4, occ_srgb, &self.white_tex);
             self.state
                 .bind_texture(&self.gl, UNIT_OCCLUSION, o_tag, Some(o_tex));
         }

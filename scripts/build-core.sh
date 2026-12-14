@@ -35,6 +35,7 @@ opt_and_link() {
                 "$opt_level"
                 --converge
                 --merge-similar-functions
+                --reorder-functions-by-name
                 --low-memory-unused
                 --zero-filled-memory
                 --strip-debug

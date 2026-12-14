@@ -30,6 +30,8 @@ pub enum RenderTargetFormat {
     Rgba8Unorm,
     /// Half-float linear HDR RGBA (`RGBA16F` / `Rgba16Float`).
     Rgba16Float,
+    /// Full 32-bit float linear HDR RGBA (`RGBA32F` / `Rgba32Float`).
+    Rgba32Float,
     /// Two-channel 32-bit float (`RG32F` / `Rg32Float`, e.g. motion vectors or moments).
     Rg32Float,
     /// Single-channel 8-bit unsigned normalized (`R8` / `R8Unorm`, e.g. AO/mask targets).
@@ -172,6 +174,9 @@ pub struct RenderPassDesc {
     pub light: u32,
     /// Wireframe rendering toggle.
     pub wireframe: bool,
+    /// Optional display encoding toggle (`Some(true)` applies active tonemapping + IEC sRGB OETF
+    /// on direct-to-screen passes `target: None`; offscreen RTs stay linear HDR).
+    pub output_srgb: Option<bool>,
 }
 
 impl Default for RenderPassDesc {
@@ -193,6 +198,7 @@ impl Default for RenderPassDesc {
             seconds: 0.0,
             light: 0,
             wireframe: false,
+            output_srgb: None,
         }
     }
 }
@@ -266,6 +272,8 @@ pub struct BlitPostPassDesc {
     pub textures: SmallMap<String, TextureBindingSource>,
     /// Optional per-pass uniform overrides applied to `shader_slot` before drawing.
     pub uniforms: SmallMap<String, UniformValue>,
+    /// Optional display encoding signal (`u_options.z = 1.0`) when blitting to screen `target: None`.
+    pub output_srgb: Option<bool>,
 }
 
 impl BlitPostPassDesc {
@@ -457,6 +465,7 @@ impl<'de> Deserialize<'de> for RenderGraphCommand {
             seconds: Option<f32>,
             light: Option<u32>,
             wireframe: Option<bool>,
+            output_srgb: Option<bool>,
             shader_slot: Option<usize>,
             blend_mode: Option<BlendMode>,
             #[cfg_attr(feature = "serde-wire", serde(default))]
@@ -533,6 +542,7 @@ impl<'de> Deserialize<'de> for RenderGraphCommand {
                     seconds: w.seconds.unwrap_or(def.seconds),
                     light: w.light.unwrap_or(def.light),
                     wireframe: w.wireframe.unwrap_or(def.wireframe),
+                    output_srgb: w.output_srgb,
                 })))
             }
             "blit_post_pass" => Ok(Self::BlitPostPass(Box::new(BlitPostPassDesc {
@@ -546,6 +556,7 @@ impl<'de> Deserialize<'de> for RenderGraphCommand {
                 scissor: w.scissor,
                 textures: w.textures,
                 uniforms: w.uniforms,
+                output_srgb: w.output_srgb,
             }))),
             "generate_mipmap" => Ok(Self::GenerateMipmap {
                 target: w

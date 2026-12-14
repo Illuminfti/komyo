@@ -161,8 +161,21 @@ pub(super) fn build_ksl_material_sources(
         defines.push_str("#define KOMYO_WBOIT 1\n");
     }
     let fs_with_defs = inject_after_version(FS_MAIN, &defines);
-    let fs = fs_with_defs.replace("// __KSL_FRAGMENT_FN__", &compiled.glsl_fragment_fn);
+    let fs_exp = expand_fs_pragmas(Cow::Owned(fs_with_defs));
+    let fs = fs_exp.replace("// __KSL_FRAGMENT_FN__", &compiled.glsl_fragment_fn);
     (vs, fs)
+}
+
+#[cfg(feature = "extras")]
+#[inline(never)]
+fn expand_fs_pragmas(fs: Cow<'static, str>) -> Cow<'static, str> {
+    if !fs.contains("#pragma komyo_") {
+        return fs;
+    }
+    Cow::Owned(
+        fs.replace("#pragma komyo_fs_ubos", GLSL_FS_UBOS)
+            .replace("#pragma komyo_display_out", GLSL_DISPLAY_OUT),
+    )
 }
 
 #[cfg(feature = "extras")]
@@ -282,7 +295,7 @@ impl ProgramKind {
     #[cfg(feature = "extras")]
     #[allow(clippy::too_many_lines)]
     pub fn sources(self) -> (Cow<'static, str>, Cow<'static, str>) {
-        match self {
+        let (vs, fs) = match self {
             Self::Finish => (Cow::Borrowed(VS_FINISH), Cow::Borrowed(FS_FINISH)),
             Self::ProjectSkin1IdRaw => (
                 Cow::Borrowed(VS_PROJECTED_SKIN1_ID),
@@ -532,7 +545,8 @@ impl ProgramKind {
                     "#define KOMYO_MTOON_OUTLINE 1\n",
                 )),
             ),
-        }
+        };
+        (vs, expand_fs_pragmas(fs))
     }
 
     #[cfg(not(feature = "extras"))]
@@ -801,7 +815,7 @@ void main() {
     }
     if (data.a >= 0.998) {
         if (no_tm) {
-            o_color = vec4(clamp(data.rgb, vec3(0.0), vec3(1.0)), 1.0);
+            o_color = vec4(fast_iec_srgb(clamp(data.rgb * u_sky_color.w, vec3(0.0), vec3(1.0))), 1.0);
             return;
         }
         o_color = vec4(film_iec_srgb(data.rgb * u_sky_color.w), 1.0);
@@ -818,8 +832,8 @@ void main() {
         bg_lin = fast_pow_22(backdrop);
     }
     if (no_tm) {
-        vec3 fg = clamp(data.rgb / data.a, vec3(0.0), vec3(1.0));
-        o_color = vec4(mix(fast_iec_srgb(bg_lin), fg, data.a), 1.0);
+        vec3 fg = clamp(max(data.rgb / data.a, vec3(0.0)) * u_sky_color.w, vec3(0.0), vec3(1.0));
+        o_color = vec4(fast_iec_srgb(bg_lin * (1.0 - data.a) + fg * data.a), 1.0);
         return;
     }
     vec3 lin = max(data.rgb / data.a, vec3(0.0)) * u_sky_color.w;
@@ -1493,9 +1507,7 @@ void main() {
 ";
 
 #[cfg(feature = "extras")]
-const FS_COLOR: &str = r"#version 300 es
-precision highp float;
-layout(std140) uniform FrameBlock {
+const GLSL_FS_UBOS: &str = r"layout(std140) uniform FrameBlock {
     mat4 u_vp;
     mat4 u_light_vp;
     vec4 u_eye;
@@ -1539,20 +1551,10 @@ layout(std140) uniform LightsBlock {
     vec4 u_csm_splits;
     mat4 u_csm_vp[3];
     vec4 u_sh9[9];
-};
-uniform sampler2D u_base_map;
-uniform sampler2D u_emissive_map;
-in vec3 v_world;
-in vec2 v_uv;
-in vec4 v_color;
-in float v_handed;
-#ifdef KOMYO_WBOIT
-layout(location = 0) out vec4 o_accum;
-layout(location = 1) out vec4 o_reveal;
-#else
-out vec4 o_color;
-#endif
-vec2 uv_xform(vec2 p, int i) {
+};";
+
+#[cfg(feature = "extras")]
+const GLSL_DISPLAY_OUT: &str = r"vec2 uv_xform(vec2 p, int i) {
     vec3 q = vec3(p, 1.0);
     return vec2(dot(u_uv_rows[i].xyz, q), dot(u_uv_rows[i + 1].xyz, q));
 }
@@ -1572,6 +1574,52 @@ vec3 apply_fog(vec3 col, vec3 world_pos) {
     }
     return mix(col, u_fog_color.rgb, clamp(factor, 0.0, 1.0));
 }
+vec3 komyo_display_out(vec3 lin) {
+    vec3 c = max(lin, vec3(0.0)) * u_sky_color.w;
+    int tm = int(u_sun_dir.w + 0.5);
+    vec3 m;
+    if (tm == 4) {
+        m = clamp(c, vec3(0.0), vec3(1.0));
+    } else if (tm == 3) {
+        m = c / (vec3(1.0) + c);
+    } else if (tm == 2) {
+        float x = min(c.r, min(c.g, c.b));
+        float off = x < 0.08 ? x - 6.25 * x * x : 0.04;
+        c -= off;
+        float pk = max(c.r, max(c.g, c.b));
+        if (pk < 0.8) { m = c; }
+        else {
+            float np = 1.0 - 0.04 / (pk - 0.6);
+            c *= np / pk;
+            m = mix(c, vec3(np), 1.0 - 1.0 / (0.15 * (pk - np) + 1.0));
+        }
+    } else {
+        const mat3 ai = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777);
+        const mat3 ao = mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602);
+        vec3 v = ai * (c / 0.6);
+        m = clamp(ao * ((v * (v + 0.0245786) - 0.000090537) / (v * (0.983729 * v + 0.4329510) + 0.238081)), vec3(0.0), vec3(1.0));
+    }
+    m = clamp(m, vec3(0.0), vec3(1.0));
+    return mix(pow(m, vec3(1.0 / 2.4)) * 1.055 - 0.055, m * 12.92, lessThanEqual(m, vec3(0.0031308)));
+}";
+
+#[cfg(feature = "extras")]
+const FS_COLOR: &str = r"#version 300 es
+precision highp float;
+#pragma komyo_fs_ubos
+uniform sampler2D u_base_map;
+uniform sampler2D u_emissive_map;
+in vec3 v_world;
+in vec2 v_uv;
+in vec4 v_color;
+in float v_handed;
+#ifdef KOMYO_WBOIT
+layout(location = 0) out vec4 o_accum;
+layout(location = 1) out vec4 o_reveal;
+#else
+out vec4 o_color;
+#endif
+#pragma komyo_display_out
 void main() {
     if (u_clip_shadow.x > 0.5) {
         for (int i = 0; i < 4; i++) {
@@ -1600,7 +1648,8 @@ void main() {
     o_accum = vec4(out_rgb * a, a) * w;
     o_reveal = vec4(-log(max(1.0 - a, 1e-4)), 0.0, 0.0, 0.0);
 #else
-    o_color = vec4(out_rgb, u_flags.y > 0.5 ? alpha : 1.0);
+    vec3 out_c = u_options.z > 0.5 ? komyo_display_out(out_rgb) : out_rgb;
+    o_color = vec4(out_c, u_flags.y > 0.5 ? alpha : 1.0);
 #endif
 }
 ";
@@ -1761,51 +1810,7 @@ precision highp float;
 precision highp int;
 precision highp usampler2D;
 precision highp sampler2DShadow;
-layout(std140) uniform FrameBlock {
-    mat4 u_vp;
-    mat4 u_light_vp;
-    vec4 u_eye;
-    vec4 u_sun;
-    vec4 u_options;
-};
-layout(std140) uniform MaterialBlock {
-    vec4 u_base;
-    vec4 u_emission;
-    vec4 u_options_m;
-    vec4 u_flags;
-    vec4 u_uv_rows[8];
-    vec4 u_phys0;
-    vec4 u_phys1;
-    vec4 u_phys2;
-    vec4 u_occ_uv[2];
-    vec4 u_phys3;
-    vec4 u_phys4;
-    vec4 u_phys5;
-    vec4 u_stylized;
-    vec4 u_custom_p0;
-    vec4 u_custom_p1;
-};
-layout(std140) uniform LightsBlock {
-    vec4 u_light_meta;
-    vec4 u_ambient_sky;
-    vec4 u_ambient_gnd;
-    vec4 u_fog_color;
-    vec4 u_fog_params;
-    vec4 u_sky_color;
-    vec4 u_sun_dir;
-    vec4 u_post_params;
-    vec4 u_post_extra;
-    vec4 u_ssao_dof;
-    vec4 u_grade_dof;
-    vec4 u_hdr_env_params;
-    vec4 u_clip_planes[4];
-    vec4 u_clip_shadow;
-    vec4 u_point_shadow_pos;
-    vec4 u_point_shadow_cfg;
-    vec4 u_csm_splits;
-    mat4 u_csm_vp[3];
-    vec4 u_sh9[9];
-};
+#pragma komyo_fs_ubos
 uniform sampler2D u_base_map;
 uniform sampler2D u_normal_map;
 uniform sampler2D u_mr_map;
@@ -1835,6 +1840,8 @@ layout(location = 1) out vec4 o_reveal;
 out vec4 o_color;
 #endif
 
+#pragma komyo_display_out
+
 void emit_fragment(vec3 rgb, float alpha, vec3 world_pos) {
 #ifdef KOMYO_WBOIT
     float a = clamp(alpha, 0.0, 0.999);
@@ -1844,14 +1851,11 @@ void emit_fragment(vec3 rgb, float alpha, vec3 world_pos) {
     o_accum = vec4(rgb * a, a) * w;
     o_reveal = vec4(-log(max(1.0 - a, 1e-4)), 0.0, 0.0, 0.0);
 #else
-    o_color = vec4(rgb, u_flags.y > 0.5 ? alpha : 1.0);
+    vec3 out_c = u_options.z > 0.5 ? komyo_display_out(rgb) : rgb;
+    o_color = vec4(out_c, u_flags.y > 0.5 ? alpha : 1.0);
 #endif
 }
 
-vec2 uv_xform(vec2 p, int i) {
-    vec3 q = vec3(p, 1.0);
-    return vec2(dot(u_uv_rows[i].xyz, q), dot(u_uv_rows[i + 1].xyz, q));
-}
 vec3 safe_unit(vec3 v) { return v * inversesqrt(max(1e-22, dot(v, v))); }
 
 float sample_shadow_region(vec3 q, vec2 quad_off, vec2 quad_scale, float bias_scale, float ndl) {
@@ -2292,23 +2296,6 @@ vec3 eval_direct_pbr(
     return out_lobe * radiance;
 }
 #endif
-vec3 apply_fog(vec3 col, vec3 world_pos) {
-    float mode = u_ambient_gnd.w;
-    if (mode < 0.5) { return col; }
-    float dist = length(world_pos - u_eye.xyz);
-    float factor = 0.0;
-    if (mode < 1.5) {
-        factor = clamp((dist - u_fog_params.x) / max(u_fog_params.y - u_fog_params.x, 1e-4), 0.0, 1.0);
-    } else {
-        float d = dist * u_fog_color.w;
-        factor = 1.0 - exp(-d * d);
-    }
-    if (u_fog_params.z > 0.0) {
-        factor *= exp(-max(world_pos.y, 0.0) * u_fog_params.z);
-    }
-    return mix(col, u_fog_color.rgb, clamp(factor, 0.0, 1.0));
-}
-
 #if defined(KOMYO_FS_AREA_LIGHTS) && !defined(KOMYO_FS_MTOON_ONLY)
 // Heitz 2016 LTC analytic clipped-quad irradiance + GGX specular for RectAreaLight.
 vec3 integrate_edge_vec(vec3 v1, vec3 v2) {
@@ -4784,7 +4771,7 @@ vec3 grade_and_tonemap(vec3 lin, float v_att) {
     }
     int tm = int(u_sun_dir.w + 0.5);
     if (tm == 4) {
-        return clamp(lin * v_att, vec3(0.0), vec3(1.0));
+        return fast_iec_srgb(clamp(lin * v_att, vec3(0.0), vec3(1.0)));
     }
     vec3 mapped;
     if (tm == 1) {

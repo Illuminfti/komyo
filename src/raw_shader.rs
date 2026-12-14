@@ -1110,34 +1110,37 @@ impl RawShaderDesc {
     /// skinning and sparse GPU morph target toggles.
     #[must_use]
     pub fn preprocess_glsl_vs_with_morph(&self, skinned: bool, morphed: bool) -> String {
-        let src = self.effective_glsl_vs();
-        let mut out = src.replace("#pragma komyo_frame", GLSL_PRAGMA_FRAME_VS);
-        out = out.replace("#pragma komyo_lights", GLSL_PRAGMA_LIGHTS);
-        out = out.replace(
-            "#pragma komyo_skin",
-            if skinned {
-                GLSL_PRAGMA_SKIN_ON
-            } else {
-                GLSL_PRAGMA_SKIN_OFF
-            },
-        );
-        out = out.replace(
-            "#pragma komyo_morph",
-            if morphed {
-                GLSL_PRAGMA_MORPH_ON
-            } else {
-                GLSL_PRAGMA_MORPH_OFF
-            },
-        );
-        out = out.replace(
-            "#pragma komyo_custom_attrs",
-            if skinned {
-                GLSL_PRAGMA_CUSTOM_ATTRS_SKINNED
-            } else {
-                GLSL_PRAGMA_CUSTOM_ATTRS_STATIC
-            },
-        );
-        out
+        replace_pairs(
+            &self.effective_glsl_vs(),
+            &[
+                ("#pragma komyo_frame", GLSL_PRAGMA_FRAME_VS),
+                ("#pragma komyo_lights", GLSL_PRAGMA_LIGHTS),
+                (
+                    "#pragma komyo_skin",
+                    if skinned {
+                        GLSL_PRAGMA_SKIN_ON
+                    } else {
+                        GLSL_PRAGMA_SKIN_OFF
+                    },
+                ),
+                (
+                    "#pragma komyo_morph",
+                    if morphed {
+                        GLSL_PRAGMA_MORPH_ON
+                    } else {
+                        GLSL_PRAGMA_MORPH_OFF
+                    },
+                ),
+                (
+                    "#pragma komyo_custom_attrs",
+                    if skinned {
+                        GLSL_PRAGMA_CUSTOM_ATTRS_SKINNED
+                    } else {
+                        GLSL_PRAGMA_CUSTOM_ATTRS_STATIC
+                    },
+                ),
+            ],
+        )
     }
 
     /// Count user-declared `uniform sampler*` bindings in the fragment shader (stripping `//` and
@@ -1179,137 +1182,167 @@ impl RawShaderDesc {
         allow_ibl_sampler: bool,
     ) -> String {
         let src = self.effective_glsl_fs();
-        let mut out = src.replace("#pragma komyo_frame", GLSL_PRAGMA_FRAME_FS);
-        let has_lights = out.contains("#pragma komyo_lights");
-        let has_shadow = out.contains("#pragma komyo_shadow");
-        if has_lights {
-            let lights_fs = concat_strs(&[GLSL_PRAGMA_LIGHTS, "\n", GLSL_PRAGMA_CLIP_FS]);
-            out = out.replace("#pragma komyo_lights", &lights_fs);
-        }
-        if has_shadow {
-            let sh = if allow_shadow_sampler {
-                GLSL_PRAGMA_SHADOW
+        let has_lights = src.contains("#pragma komyo_lights");
+        let lights_fs = concat_strs(&[GLSL_PRAGMA_LIGHTS, "\n", GLSL_PRAGMA_CLIP_FS]);
+        let sh = if allow_shadow_sampler {
+            GLSL_PRAGMA_SHADOW
+        } else {
+            GLSL_PRAGMA_SHADOW_OFF
+        };
+        let sh_full = if has_lights {
+            Cow::Borrowed(sh)
+        } else {
+            Cow::Owned(concat_strs(&[GLSL_PRAGMA_LIGHTS, "\n", sh]))
+        };
+        let ibl = concat_strs(&[
+            GLSL_PRAGMA_IBL_SH9,
+            "\n",
+            if allow_ibl_sampler {
+                GLSL_PRAGMA_IBL_TEX
             } else {
-                GLSL_PRAGMA_SHADOW_OFF
-            };
-            if has_lights {
-                out = out.replace("#pragma komyo_shadow", sh);
-            } else {
-                let combined = concat_strs(&[GLSL_PRAGMA_LIGHTS, "\n", sh]);
-                out = out.replace("#pragma komyo_shadow", &combined);
-            }
-        }
-        if out.contains("#pragma komyo_ibl") {
-            let ibl = concat_strs(&[
-                GLSL_PRAGMA_IBL_SH9,
-                "\n",
-                if allow_ibl_sampler {
-                    GLSL_PRAGMA_IBL_TEX
-                } else {
-                    GLSL_PRAGMA_IBL_FALLBACK
-                },
-            ]);
-            out = out.replace("#pragma komyo_ibl", &ibl);
-        }
-        out
+                GLSL_PRAGMA_IBL_FALLBACK
+            },
+        ]);
+        replace_pairs(
+            &src,
+            &[
+                ("#pragma komyo_frame", GLSL_PRAGMA_FRAME_FS),
+                ("#pragma komyo_lights", &lights_fs),
+                ("#pragma komyo_shadow", &sh_full),
+                ("#pragma komyo_ibl", &ibl),
+            ],
+        )
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn count_fs_uniform_samplers(bytes: &[u8]) -> usize {
-    fn parse_simple_dim(slice: &[u8]) -> usize {
-        // Parse integer literal or simple sum `A + B` inside `[...]`; fallback 1 for macros.
-        let mut sum = 0usize;
-        let mut cur = 0usize;
-        let mut has_digit = false;
-        let mut has_ident = false;
-        for &b in slice {
-            if b.is_ascii_digit() {
-                cur = cur.saturating_mul(10).saturating_add(usize::from(b - b'0'));
-                has_digit = true;
-            } else if b == b'+' {
-                sum = sum.saturating_add(cur);
-                cur = 0;
-            } else if b.is_ascii_alphabetic() || b == b'_' {
-                has_ident = true;
-            }
-        }
-        sum = sum.saturating_add(cur);
-        if has_digit && !has_ident && sum > 0 {
-            sum
-        } else {
-            1
+#[inline(never)]
+fn replace_pairs(src: &str, pairs: &[(&str, &str)]) -> String {
+    let mut out = src.to_owned();
+    for &(from, to) in pairs {
+        if out.contains(from) {
+            out = out.replace(from, to);
         }
     }
-    let len = bytes.len();
-    let mut pos = 0usize;
-    let mut paren = 0u32;
-    let mut brace = 0u32;
-    let mut state = 0u8; // 0: start, 1: saw uniform, 2: saw sampler, 3: ignore until ';'
-    let mut type_arr = 1usize;
-    let mut decl_arr = 1usize;
-    let mut saw_decl_name = false;
-    let mut total = 0usize;
-    // Track preprocessor branch stack: (branch_max, cur_branch_count, is_if_zero)
-    let mut pp_stack: Vec<(usize, usize, bool)> = Vec::new();
-    let mut dead_depth = 0u32;
+    out
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_lines)]
+fn count_fs_uniform_samplers(bytes: &[u8]) -> usize {
+    fn is_id(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+    fn eval_dim(slice: &[u8], macros: &[(&[u8], usize)]) -> Option<usize> {
+        let (mut sum, mut i, mut ok) = (0usize, 0usize, false);
+        while i < slice.len() {
+            let b = slice[i];
+            if b.is_ascii_whitespace() || matches!(b, b'+' | b'(' | b')') {
+                i += 1;
+            } else if b.is_ascii_digit() {
+                let mut cur = 0usize;
+                while i < slice.len() && slice[i].is_ascii_digit() {
+                    cur = cur
+                        .saturating_mul(10)
+                        .saturating_add(usize::from(slice[i] - b'0'));
+                    i += 1;
+                }
+                sum = sum.saturating_add(cur);
+                ok = true;
+            } else if is_id(b) {
+                let s = i;
+                while i < slice.len() && is_id(slice[i]) {
+                    i += 1;
+                }
+                let &(_, v) = macros.iter().rev().find(|&&(k, _)| k == &slice[s..i])?;
+                sum = sum.saturating_add(v);
+                ok = true;
+            } else {
+                return None;
+            }
+        }
+        (ok && sum > 0).then_some(sum)
+    }
+    let is_zero = |r: &[u8]| {
+        let t = r.trim_ascii_start();
+        t.first() == Some(&b'0') && t.get(1).is_none_or(u8::is_ascii_whitespace)
+    };
+    let (len, mut pos, mut paren, mut brace) = (bytes.len(), 0usize, 0u32, 0u32);
+    let (mut state, mut type_arr, mut decl_arr, mut saw_name, mut total) =
+        (0u8, 1usize, 1usize, false, 0usize);
+    let mut macros: Vec<(&[u8], usize)> = Vec::new();
+    let mut pp: Vec<(usize, usize, bool)> = Vec::new();
+    let mut dead = 0u32;
     while pos < len {
         let ch = bytes[pos];
-        if ch == b'/' && pos + 1 < len && bytes[pos + 1] == b'/' {
+        if ch == b'/' && pos + 1 < len && (bytes[pos + 1] == b'/' || bytes[pos + 1] == b'*') {
+            let block = bytes[pos + 1] == b'*';
             pos += 2;
-            while pos < len && bytes[pos] != b'\n' {
+            while pos < len {
+                if block && pos + 1 < len && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                    pos += 2;
+                    break;
+                }
+                if !block && bytes[pos] == b'\n' {
+                    break;
+                }
                 pos += 1;
             }
-            continue;
-        }
-        if ch == b'/' && pos + 1 < len && bytes[pos + 1] == b'*' {
-            pos += 2;
-            while pos + 1 < len && !(bytes[pos] == b'*' && bytes[pos + 1] == b'/') {
-                pos += 1;
-            }
-            pos = (pos + 2).min(len);
             continue;
         }
         if ch == b'#' && paren == 0 && brace == 0 {
-            let line_start = pos + 1;
+            let ls = pos + 1;
             while pos < len && bytes[pos] != b'\n' {
                 pos += 1;
             }
-            let line = bytes[line_start..pos].trim_ascii();
-            if line.starts_with(b"if") {
-                let rest = line[2..].trim_ascii_start();
-                let is_zero = !line.starts_with(b"ifdef")
-                    && !line.starts_with(b"ifndef")
-                    && (rest == b"0" || rest.starts_with(b"0 "));
-                if is_zero {
-                    dead_depth += 1;
-                }
-                pp_stack.push((0, 0, is_zero));
-            } else if line.starts_with(b"elif") || line.starts_with(b"else") {
-                if let Some(top) = pp_stack.last_mut() {
-                    if top.2 {
-                        dead_depth = dead_depth.saturating_sub(1);
-                        top.2 = false;
+            let line = bytes[ls..pos].trim_ascii();
+            if dead == 0
+                && let Some(r) = line.strip_prefix(b"define")
+                && r.first().is_some_and(u8::is_ascii_whitespace)
+            {
+                let r = r.trim_ascii_start();
+                let n = r.iter().take_while(|&&b| is_id(b)).count();
+                if n > 0 && r.get(n).is_some_and(u8::is_ascii_whitespace) {
+                    let mut val_s = r[n..].trim_ascii();
+                    if let Some(c) = val_s.windows(2).position(|w| w == b"//") {
+                        val_s = val_s[..c].trim_ascii();
                     }
+                    if let Some(val) = eval_dim(val_s, &macros) {
+                        macros.push((&r[..n], val));
+                    }
+                }
+            } else if line.starts_with(b"if") {
+                let z = !line.starts_with(b"ifdef")
+                    && !line.starts_with(b"ifndef")
+                    && is_zero(&line[2..]);
+                dead += u32::from(z);
+                pp.push((0, 0, z));
+            } else if line.starts_with(b"elif") || line.starts_with(b"else") {
+                let ez = line.starts_with(b"elif") && is_zero(&line[4..]);
+                if let Some(top) = pp.last_mut() {
+                    if top.2 {
+                        dead = dead.saturating_sub(1);
+                    }
+                    top.2 = ez;
+                    dead += u32::from(ez);
                     top.0 = top.0.max(top.1);
                     top.1 = 0;
                 }
             } else if line.starts_with(b"endif")
-                && let Some(top) = pp_stack.pop()
+                && let Some(top) = pp.pop()
             {
                 if top.2 {
-                    dead_depth = dead_depth.saturating_sub(1);
+                    dead = dead.saturating_sub(1);
                 }
-                let branch_total = top.0.max(top.1);
-                if let Some(parent) = pp_stack.last_mut() {
-                    parent.1 += branch_total;
+                let bt = top.0.max(top.1);
+                if let Some(p) = pp.last_mut() {
+                    p.1 += bt;
                 } else {
-                    total += branch_total;
+                    total += bt;
                 }
             }
             continue;
         }
-        if dead_depth > 0 {
+        if dead > 0 {
             pos += 1;
             continue;
         }
@@ -1335,8 +1368,8 @@ fn count_fs_uniform_samplers(bytes: &[u8]) -> usize {
             b';' | b',' if paren == 0 && brace == 0 => {
                 if state == 2 {
                     let cnt = type_arr.saturating_mul(decl_arr);
-                    if let Some(top) = pp_stack.last_mut() {
-                        top.1 += cnt;
+                    if let Some(t) = pp.last_mut() {
+                        t.1 += cnt;
                     } else {
                         total += cnt;
                     }
@@ -1346,17 +1379,17 @@ fn count_fs_uniform_samplers(bytes: &[u8]) -> usize {
                     type_arr = 1;
                 }
                 decl_arr = 1;
-                saw_decl_name = false;
+                saw_name = false;
                 pos += 1;
             }
             b'[' if paren == 0 && brace == 0 && state == 2 => {
                 pos += 1;
-                let arr_start = pos;
+                let s = pos;
                 while pos < len && bytes[pos] != b']' {
                     pos += 1;
                 }
-                let dim = parse_simple_dim(&bytes[arr_start..pos]);
-                if saw_decl_name {
+                let dim = eval_dim(&bytes[s..pos], &macros).unwrap_or(1);
+                if saw_name {
                     decl_arr = dim;
                 } else {
                     type_arr = dim;
@@ -1366,16 +1399,16 @@ fn count_fs_uniform_samplers(bytes: &[u8]) -> usize {
                 }
             }
             _ if paren == 0 && brace == 0 && (ch.is_ascii_alphabetic() || ch == b'_') => {
-                let start = pos;
-                while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                let s = pos;
+                while pos < len && is_id(bytes[pos]) {
                     pos += 1;
                 }
-                let tok = &bytes[start..pos];
+                let tok = &bytes[s..pos];
                 if state == 0 && tok == b"uniform" {
                     state = 1;
                     type_arr = 1;
                     decl_arr = 1;
-                    saw_decl_name = false;
+                    saw_name = false;
                 } else if state == 1 {
                     if tok.starts_with(b"sampler")
                         || tok.starts_with(b"isampler")
@@ -1386,13 +1419,13 @@ fn count_fs_uniform_samplers(bytes: &[u8]) -> usize {
                         state = 3;
                     }
                 } else if state == 2 {
-                    saw_decl_name = true;
+                    saw_name = true;
                 }
             }
             _ => pos += 1,
         }
     }
-    while let Some(top) = pp_stack.pop() {
+    for top in pp {
         total += top.0.max(top.1);
     }
     total
@@ -1566,11 +1599,15 @@ precision highp float;
 #define NUM_MAPS 2
 #if 0
 uniform sampler2D dead_tex[8];
+#elif 0
+uniform sampler2D still_dead[6];
+#else
+uniform sampler2D live_macro_arr[NUM_MAPS + 1];
 #endif
 #ifdef BRANCH_A
 uniform sampler2D[2] a_pair, b_pair;
 #else
-uniform sampler2D alt_tex[NUM_MAPS + 1];
+uniform sampler2D alt_tex[NUM_MAPS + 2];
 #endif
 out vec4 o_col;
 void main() { o_col = vec4(1.0); }
@@ -1581,8 +1618,8 @@ void main() { o_col = vec4(1.0); }
             glsl_fs: fs.into(),
             ..RawShaderDesc::default()
         };
-        // Branch A = 2*2 = 4, Branch B = 2+1 = 3 -> max(4, 3) = 4, ignoring #if 0 dead_tex[8]
-        assert_eq!(desc.declared_fs_user_samplers(), 4);
+        // #if 0 / #elif 0 ignored -> else live_macro_arr[2+1] = 3; BRANCH_A = 4, else alt_tex[2+2] = 4 -> total 3 + 4 = 7
+        assert_eq!(desc.declared_fs_user_samplers(), 7);
     }
 
     #[test]

@@ -75,6 +75,7 @@ impl Frame {
     /// origin) from `(wgpu_vp, eye)` and matching projection matrix `P = gl_vp * V^-1` so
     /// `P * V == gl_vp` for both perspective and orthographic cameras.
     #[must_use]
+    #[inline(never)]
     #[allow(dead_code)]
     pub(crate) fn derive_view_proj(wgpu_vp: Mat4, gl_vp: Mat4, eye: Vec3) -> (Mat4, Mat4) {
         let r0 = wgpu_vp.row(0).truncate();
@@ -118,6 +119,7 @@ impl Frame {
         (view, proj)
     }
 
+    #[inline(never)]
     #[allow(dead_code)]
     pub(crate) fn set_gl_view_proj(
         &mut self,
@@ -127,9 +129,22 @@ impl Frame {
         explicit: Option<(Mat4, Mat4)>,
     ) {
         self.view_proj = gl_vp.to_cols_array_2d();
-        let (view, proj) = if let Some((v, _)) = explicit {
+        let (view, proj) = if let Some((v, p)) = explicit {
             let v_inv = v.inverse();
-            if v_inv.is_finite() {
+            let mut ok =
+                v_inv.is_finite() && (v_inv.w_axis.truncate() - eye).length_squared() < 1e-2;
+            if ok {
+                let pv = p * v;
+                for c in 0..4 {
+                    let mut u = wgpu_vp.col(c);
+                    u.z = u.z * 2.0 - u.w;
+                    if pv.col(c).distance(u) > 0.05 * (1.0 + u.length()) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
                 (v, gl_vp * v_inv)
             } else {
                 Self::derive_view_proj(wgpu_vp, gl_vp, eye)
@@ -142,6 +157,7 @@ impl Frame {
     }
 
     // Viewport edges are limited to 8192 and the preset is in 0..4.
+    #[inline(never)]
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn new(camera: Camera, b: Bounds, size: [u32; 2], srgb: bool) -> Self {
         let aspect = size[0] as f32 / size[1] as f32;
@@ -238,5 +254,20 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(max_err < 1e-3, "P*V mismatch: max_err={max_err}");
+
+        // Stale explicit_view_proj from a different camera MUST be ignored in favor of derived V/P!
+        let stale_eye = Vec3::new(-50.0, 10.0, -30.0);
+        let stale_v = Mat4::look_at_rh(stale_eye, Vec3::ZERO, Vec3::Y);
+        let stale_p = Mat4::perspective_rh_gl(60.0_f32.to_radians(), 16.0 / 9.0, 0.1, 100.0);
+        let mut frame = Frame::zeroed();
+        frame.set_gl_view_proj(wgpu_vp, gl_vp, eye, Some((stale_v, stale_p)));
+        let chosen_v = Mat4::from_cols_array_2d(&frame.view);
+        let chosen_dist = (chosen_v * glam::Vec4::new(20.0, 0.0, 1.0, 1.0))
+            .truncate()
+            .length();
+        assert!(
+            (chosen_dist - 2.0).abs() < 1e-3,
+            "stale explicit_view_proj leaked into secondary pass: dist={chosen_dist}"
+        );
     }
 }

@@ -78,10 +78,19 @@ fn main() {
 
     let webgl_src = fs::read_to_string("src/render/webgl_shaders.rs")
         .expect("read src/render/webgl_shaders.rs");
+    let fs_ubos = extract_const_str(&webgl_src, "GLSL_FS_UBOS")
+        .expect("missing shader const GLSL_FS_UBOS in webgl_shaders.rs");
+    let display_out = extract_const_str(&webgl_src, "GLSL_DISPLAY_OUT")
+        .expect("missing shader const GLSL_DISPLAY_OUT in webgl_shaders.rs");
     let mut shaders_out = String::with_capacity(64 * 1024);
     for &name in CORE_WEBGL_SHADERS {
-        let body = extract_const_str(&webgl_src, name)
+        let mut body = extract_const_str(&webgl_src, name)
             .unwrap_or_else(|| panic!("missing shader const {name} in webgl_shaders.rs"));
+        if body.contains("#pragma komyo_") {
+            body = body
+                .replace("#pragma komyo_fs_ubos", &fs_ubos)
+                .replace("#pragma komyo_display_out", &display_out);
+        }
         let min = minify_glsl(&body, DEAD_CORE_DEFS, ALWAYS_CORE_DEFS);
         emit_const(&mut shaders_out, name, &min);
     }

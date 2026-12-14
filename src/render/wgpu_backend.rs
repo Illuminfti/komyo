@@ -2308,7 +2308,7 @@ impl Renderer {
                 Format::R16Float => 2,
                 Format::Rgba8Unorm | Format::Rgba8UnormSrgb | Format::Rg16Float => 4,
                 Format::Rgba16Float | Format::Rg32Float => 8,
-                Format::Rgba32Uint => 16,
+                Format::Rgba32Float | Format::Rgba32Uint => 16,
                 _ => return Ok(vec![0u8; px_count * 4]),
             };
             let row_bytes = width * bpp;
@@ -6828,7 +6828,8 @@ fn resolve_raw_2d_view<'a>(
             .get(idx)
             .and_then(Option::as_ref)
             .map_or(black_tex, |rt| {
-                if (rt.format == Format::Rg32Float && !float32_filterable)
+                if ((rt.format == Format::Rg32Float || rt.format == Format::Rgba32Float)
+                    && !float32_filterable)
                     || rt.format == Format::Rgba32Uint
                 {
                     black_tex

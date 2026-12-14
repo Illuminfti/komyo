@@ -137,7 +137,9 @@ export interface UploadTarget {
   loadHdrEnvironment?(bytes: Uint8Array, intensity?: number, rotation?: number): number;
   setStudioHdr?(intensity?: number, rotation?: number): number;
   addTexture?(width: number, height: number, rgba: Uint8Array, samplerJson?: string): number;
+  addDataTexture?(width: number, height: number, format: string, data: Uint8Array, samplerJson?: string): number;
   updateTexture?(texId: number, width: number, height: number, rgba: Uint8Array): void;
+  updateDataTexture?(texId: number, width: number, height: number, format: string, data: Uint8Array): void;
   updateTextureFromSource?(texId: number, source: HTMLCanvasElement | OffscreenCanvas | ImageBitmap | HTMLImageElement | HTMLVideoElement): void;
   setGeometryDrawRange?(geomIndex: number, start: number, count: number): void;
   setClipPlanes?(planes: Float32Array): void;
@@ -218,6 +220,7 @@ export interface TranslateShaderOptions {
   instanceColorSlot?: number | null;
   isInstanced?: boolean;
   forceFullscreenQuad?: boolean;
+  toneMapped?: boolean;
   applyTonemap?: boolean;
   applyColorspace?: boolean;
   supportsSkinning?: boolean;
@@ -241,10 +244,31 @@ export class KomyoWebGLRenderer {
   autoClearColor: boolean;
   autoClearDepth: boolean;
   autoClearStencil: boolean;
+  sortObjects: boolean;
+  clippingPlanes: unknown[];
+  localClippingEnabled: boolean;
   outputColorSpace: string;
   toneMapping: number;
   toneMappingExposure: number;
   shadowMap: { enabled: boolean; autoUpdate: boolean; needsUpdate: boolean; type: number };
+  debug: { checkShaderErrors: boolean; onShaderError: ((...args: unknown[]) => void) | null };
+  xr: {
+    enabled: boolean;
+    isPresenting: boolean;
+    getCamera(): unknown;
+    setAnimationLoop(cb: ((...args: unknown[]) => void) | null): void;
+    addEventListener(type: string, fn: (...args: unknown[]) => void): void;
+    removeEventListener(type: string, fn: (...args: unknown[]) => void): void;
+  };
+  state: { reset(): void; buffers: Record<string, Record<string, (...args: unknown[]) => void>> };
+  extensions: { get(name: string): unknown; has(name: string): boolean };
+  properties: {
+    get(obj: object): Record<string, unknown>;
+    remove(obj: object): void;
+    update(obj: object, key: string, value: unknown): void;
+    dispose(): void;
+  };
+  renderLists: { dispose(): void; get(scene: unknown, renderCallDepth?: number): Record<string, unknown> };
   capabilities: {
     isWebGL2: boolean;
     maxTextures: number;
@@ -262,6 +286,7 @@ export class KomyoWebGLRenderer {
   setPixelRatio(value: number): void;
   getSize(target?: { x: number; y: number }): { x: number; y: number };
   getDrawingBufferSize(target?: { x: number; y: number }): { x: number; y: number };
+  setDrawingBufferSize(width: number, height: number, pixelRatio?: number): void;
   setSize(width: number, height: number, updateStyle?: boolean): void;
   setViewport(x: number | { x?: number; y?: number; z?: number; w?: number; width?: number; height?: number }, y?: number, width?: number, height?: number): void;
   getViewport(target?: { x: number; y: number; z: number; w: number }): { x: number; y: number; z: number; w: number };
@@ -272,8 +297,11 @@ export class KomyoWebGLRenderer {
   setClearColor(color: number | { r?: number; g?: number; b?: number }, alpha?: number): void;
   getClearColor(target?: { r: number; g: number; b: number }): { r: number; g: number; b: number };
   getClearAlpha(): number;
+  setClearAlpha(alpha: number): void;
   getRenderTarget(): unknown;
-  setRenderTarget(renderTarget: unknown): void;
+  getActiveCubeFace(): number;
+  getActiveMipmapLevel(): number;
+  setRenderTarget(renderTarget: unknown, activeCubeFace?: number, activeMipmapLevel?: number): void;
   clear(color?: boolean, depth?: boolean, stencil?: boolean): void;
   clearColor(): void;
   clearDepth(): void;
@@ -281,6 +309,7 @@ export class KomyoWebGLRenderer {
   compile(scene: SceneRoot, camera: SourceCamera): void;
   compileAsync(scene: SceneRoot, camera: SourceCamera): Promise<SceneRoot>;
   render(scene: SceneRoot, camera: SourceCamera): void;
+  copyTextureToTexture(srcTexture: unknown, dstTexture: unknown, srcRegion?: unknown, dstPosition?: unknown): void;
   readRenderTargetPixels(renderTarget: unknown, x: number, y: number, width: number, height: number, buffer: ArrayLike<number> & { [index: number]: number }): void;
   dispose(): void;
 }

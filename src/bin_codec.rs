@@ -1497,6 +1497,7 @@ pub(crate) fn encode_packed_vrma(vrma: &VrmaClip) -> Vec<u8> {
     }
     w.pod_slice(&vrma.rest_world_rotations);
     w.vec3(vrma.rest_hips_translation);
+    w.pod_slice(&vrma.hips_parent_world_mat.to_cols_array());
     w.opt_usize(vrma.hips_node);
     w.f32(vrma.source_hips_height);
     w.usize(vrma.node_parents.len());
@@ -1572,6 +1573,12 @@ pub(crate) fn decode_packed_vrma(bytes: &[u8]) -> Result<VrmaClip> {
     }
     let rest_world_rotations = r.pod_vec::<Quat>(65_536);
     let rest_hips_translation = r.vec3();
+    let hp_cols = r.pod_vec::<f32>(16);
+    let hips_parent_world_mat = if hp_cols.len() == 16 {
+        Mat4::from_cols_slice(&hp_cols)
+    } else {
+        Mat4::IDENTITY
+    };
     let hips_node = r.opt_usize();
     let source_hips_height = r.f32();
     let np_len = r.count(65_536);
@@ -1601,6 +1608,7 @@ pub(crate) fn decode_packed_vrma(bytes: &[u8]) -> Result<VrmaClip> {
         human_bones,
         rest_world_rotations,
         rest_hips_translation,
+        hips_parent_world_mat,
         hips_node,
         source_hips_height,
         node_parents,

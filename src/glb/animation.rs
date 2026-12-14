@@ -15,7 +15,7 @@ use anyhow::Result;
 use anyhow::{Context, bail, ensure};
 #[cfg(feature = "glb-parse")]
 use glam::Vec4;
-use glam::{Quat, Vec3};
+use glam::{Mat4, Quat, Vec3};
 
 #[cfg(feature = "glb-parse")]
 #[allow(clippy::wildcard_imports)]
@@ -1040,6 +1040,7 @@ pub struct VrmaClip {
     pub(crate) human_bones: Vec<(String, usize)>,
     pub(crate) rest_world_rotations: Vec<Quat>,
     pub(crate) rest_hips_translation: Vec3,
+    pub(crate) hips_parent_world_mat: Mat4,
     pub(crate) hips_node: Option<usize>,
     pub(crate) source_hips_height: f32,
     pub(crate) node_parents: Vec<Option<usize>>,
@@ -1155,6 +1156,10 @@ impl VrmaClip {
             }
         }
         let rest_hips_translation = hips_node.map_or(Vec3::ZERO, |h| rest_local_trans[h]);
+        let hips_parent_world_mat = hips_node
+            .and_then(|h| node_parents.get(h).copied().flatten())
+            .and_then(|p| rest_world_mats.get(p).copied())
+            .unwrap_or(Mat4::IDENTITY);
         let source_hips_height = hips_node
             .map(|h| rest_world_mats[h].w_axis.y.abs())
             .filter(|&y| y.is_finite() && y > 0.05)
@@ -1169,6 +1174,7 @@ impl VrmaClip {
             human_bones,
             rest_world_rotations,
             rest_hips_translation,
+            hips_parent_world_mat,
             hips_node,
             source_hips_height,
             node_parents,
@@ -1222,10 +1228,10 @@ impl VrmaClip {
             quats.push(q_norm);
         }
         let hips_delta = self.hips_node.and_then(|h| {
-            sampled
-                .translations
-                .get(h)
-                .map(|&t| t - self.rest_hips_translation)
+            sampled.translations.get(h).map(|&t| {
+                self.hips_parent_world_mat
+                    .transform_vector3(t - self.rest_hips_translation)
+            })
         });
         target_rig.set_normalized_humanoid_pose(
             &names,
@@ -1700,6 +1706,44 @@ mod tests {
         assert!(
             (happy_w - 0.75).abs() < 1e-4,
             "VRMA expression weight expected 0.75, got {happy_w}"
+        );
+    }
+
+    #[test]
+    fn vrma_hips_delta_transforms_from_parent_local_to_world_space() {
+        // Source VRMA has root parent rotated +90 deg around Y and scaled 2x;
+        // hips local +X delta (+0.5) must become world -Z delta (-1.0) after parent transform!
+        let mut vrma = super::VrmaClip {
+            clip: super::FullClip::new(
+                &[Vec3::new(0.0, 0.5, 0.0)],
+                &[Quat::IDENTITY],
+                &[Vec3::ONE],
+                1.0,
+                false,
+            )
+            .unwrap(),
+            human_bones: Vec::new(),
+            rest_world_rotations: Vec::new(),
+            rest_hips_translation: Vec3::new(0.0, 0.5, 0.0),
+            hips_parent_world_mat: Mat4::from_scale_rotation_translation(
+                Vec3::splat(2.0),
+                Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                Vec3::ZERO,
+            ),
+            hips_node: Some(0),
+            source_hips_height: 1.0,
+            node_parents: vec![None],
+            expression_nodes: Vec::new(),
+            look_at_node: None,
+        };
+        let packed = crate::bin_codec::encode_packed_vrma(&vrma);
+        vrma = crate::bin_codec::decode_packed_vrma(&packed).unwrap();
+        let world_delta = vrma
+            .hips_parent_world_mat
+            .transform_vector3(Vec3::new(0.5, 0.0, 0.0));
+        assert!(
+            world_delta.abs_diff_eq(Vec3::new(0.0, 0.0, -1.0), 1e-4),
+            "parent-local hips delta failed transform: got {world_delta:?}"
         );
     }
 }

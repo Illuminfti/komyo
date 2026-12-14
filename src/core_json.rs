@@ -859,6 +859,7 @@ fn parse_rt_format(v: &JsonVal) -> Result<RenderTargetFormat> {
     match v.req_str("RenderTargetFormat")? {
         "rgba8_unorm" | "rgba8" => Ok(RenderTargetFormat::Rgba8Unorm),
         "rgba16_float" | "rgba16f" => Ok(RenderTargetFormat::Rgba16Float),
+        "rgba32_float" | "rgba32f" => Ok(RenderTargetFormat::Rgba32Float),
         "rg32_float" | "rg32f" => Ok(RenderTargetFormat::Rg32Float),
         "r8_unorm" | "r8" => Ok(RenderTargetFormat::R8Unorm),
         "r16_float" | "r16f" => Ok(RenderTargetFormat::R16Float),
@@ -970,6 +971,7 @@ pub(crate) fn parse_render_graph_cmd_val(v: &JsonVal) -> Result<RenderGraphComma
             v.set_f32("seconds", &mut d.seconds)?;
             v.set_u32("light", &mut d.light)?;
             v.set_bool("wireframe", &mut d.wireframe)?;
+            v.set_opt_bool("output_srgb", &mut d.output_srgb)?;
             Ok(RenderGraphCommand::RenderPass(Box::new(d)))
         }
         "blit_post_pass" => {
@@ -990,6 +992,7 @@ pub(crate) fn parse_render_graph_cmd_val(v: &JsonVal) -> Result<RenderGraphComma
             if let Some(x) = v.opt("uniforms") {
                 d.uniforms = parse_uniforms_map_val(x)?;
             }
+            v.set_opt_bool("output_srgb", &mut d.output_srgb)?;
             Ok(RenderGraphCommand::BlitPostPass(Box::new(d)))
         }
         "generate_mipmap" => {
