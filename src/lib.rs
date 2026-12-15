@@ -291,8 +291,8 @@ pub mod voxel;
 pub use voxel::{
     BuildingStamp, CapsuleResolution, CarveReceipt, ChunkKey, ChunkMesh, DESTRUCT_ANCHORED,
     DESTRUCT_INDESTRUCTIBLE, DestructionCluster, DestructionRayHit, DestructionWorld,
-    DetachedCluster, VoxelEditOp, VoxelMaterialDef, VoxelMaterialPalette, VoxelMeshMode,
-    VoxelRayHit, VoxelStats, VoxelWorld, shibuya_mat,
+    DetachedCluster, FracturedCluster, FracturedPieceInfo, VoxelEditOp, VoxelMaterialDef,
+    VoxelMaterialPalette, VoxelMeshMode, VoxelRayHit, VoxelStats, VoxelWorld, shibuya_mat,
 };
 #[cfg(feature = "ozz")]
 pub mod ozz;

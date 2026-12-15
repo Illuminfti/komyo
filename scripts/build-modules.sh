@@ -92,6 +92,19 @@ if (typeof clusters[0].sourceId !== "number" || !Array.isArray(clusters[0].halfE
 const cv = dw.detachedClusterVertices(clusters[0].id);
 const ci = dw.detachedClusterIndices(clusters[0].id);
 if (cv.length === 0 || ci.length === 0) throw new Error("empty detached cluster mesh");
+// Smoke-test opt-in sealed multi-piece fracture API on the detached tower cluster
+const fracMeta = JSON.parse(dw.fractureCluster(clusters[0].id, 5, 7));
+if (fracMeta.pieceCount !== 5 || fracMeta.pieces.length !== 5 || fracMeta.vertexCount <= 0) {
+  throw new Error("bad fractureCluster metadata: " + JSON.stringify(fracMeta));
+}
+const fv = dw.fracturedClusterVertices();
+const fi = dw.fracturedClusterIndices();
+const fp = dw.fracturedClusterPieceIds();
+const ff = dw.fracturedClusterIsFractureFace();
+if (fv.length !== fracMeta.vertexCount * 8 || fi.length !== fracMeta.indexCount || fp.length !== fracMeta.vertexCount || ff.length !== fracMeta.vertexCount) {
+  throw new Error("fractureCluster buffer length mismatch");
+}
+dw.clearFractureCache();
 // Test flush seam into untouched neighbor tile 3
 const seamDirty = dw.carveBox(-7.5, -1.5, -12.0, -6.01, 0.0, -10.5);
 if (!seamDirty.includes(2) || !seamDirty.includes(3)) throw new Error("expected untouched neighbor tile 3 dirty: " + Array.from(seamDirty));

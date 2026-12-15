@@ -31,6 +31,7 @@ export class DestructionWorld {
      */
     carveSphere(x: number, y: number, z: number, radius: number): Uint32Array;
     cellSize(): number;
+    clearFractureCache(): void;
     /**
      * Triangle indices for `cutMeshVertices(sourceId)`.
      */
@@ -45,6 +46,19 @@ export class DestructionWorld {
      * All erased global grid cell coordinates `[gx, gy, gz, ...]` for `sourceId`.
      */
     erasedCells(source_id: number): Int32Array;
+    /**
+     * Opt-in fracture splitter for large detached clusters: partitions the retained cluster into
+     * `1..=6` watertight sealed 6-connected sub-pieces in ONE combined render mesh (same 8-float
+     * vertex format as `detachedClusterVertices` plus per-vertex `Uint8Array` piece IDs).
+     * Returns camelCase JSON `{ clusterId, pieceCount, vertexCount, indexCount, pieces: [...] }`.
+     * Read the generated buffers via `fracturedClusterVertices()`, `fracturedClusterIndices()`,
+     * `fracturedClusterPieceIds()`, and `fracturedClusterIsFractureFace()`.
+     */
+    fractureCluster(cluster_id: number, target_pieces?: number | null, seed?: number | null): string;
+    fracturedClusterIndices(): Uint32Array;
+    fracturedClusterIsFractureFace(): Uint8Array;
+    fracturedClusterPieceIds(): Uint8Array;
+    fracturedClusterVertices(): Float32Array;
     isCompletelyRemoved(source_id: number): boolean;
     /**
      * Create a sparse exact-bounds destruction world (`cell_size = 0.75`, `bedrock_y = -4.5`).
@@ -126,11 +140,17 @@ export interface InitOutput {
     readonly destructionworld_carveCapsule: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
     readonly destructionworld_carveSphere: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly destructionworld_cellSize: (a: number) => number;
+    readonly destructionworld_clearFractureCache: (a: number) => void;
     readonly destructionworld_cutMeshIndices: (a: number, b: number) => [number, number];
     readonly destructionworld_cutMeshVertices: (a: number, b: number) => [number, number];
     readonly destructionworld_detachedClusterIndices: (a: number, b: number) => [number, number];
     readonly destructionworld_detachedClusterVertices: (a: number, b: number) => [number, number];
     readonly destructionworld_erasedCells: (a: number, b: number) => [number, number];
+    readonly destructionworld_fractureCluster: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly destructionworld_fracturedClusterIndices: (a: number) => [number, number];
+    readonly destructionworld_fracturedClusterIsFractureFace: (a: number) => [number, number];
+    readonly destructionworld_fracturedClusterPieceIds: (a: number) => [number, number];
+    readonly destructionworld_fracturedClusterVertices: (a: number) => [number, number];
     readonly destructionworld_isCompletelyRemoved: (a: number, b: number) => number;
     readonly destructionworld_new: (a: number, b: number) => [number, number, number];
     readonly destructionworld_newlyCarvedCells: (a: number) => [number, number];

@@ -34,7 +34,8 @@
     clippy::type_complexity
 )]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 use anyhow::{Result, ensure};
 use glam::{IVec3, Vec3};
@@ -2931,6 +2932,47 @@ pub struct DestructionCluster {
     pub indices: Vec<u32>,
 }
 
+/// Metadata for one sealed sub-piece produced by [`DestructionWorld::fracture_cluster`].
+#[derive(Clone, Copy, Debug)]
+pub struct FracturedPieceInfo {
+    pub piece_id: u8,
+    pub voxel_count: u32,
+    /// Piece center of mass relative to the parent cluster's `center`.
+    pub center: Vec3,
+    pub half_extents: Vec3,
+    pub mass_fraction: f32,
+    /// Unit outward separation direction from the parent cluster center.
+    pub impulse_dir: Vec3,
+}
+
+/// Single combined render mesh containing `1..=6` watertight sealed sub-pieces of a detached
+/// [`DestructionCluster`], preserving original exterior positions/normals/UVs plus newly exposed
+/// internal fracture faces and a 1-byte per-vertex piece ID.
+#[derive(Clone, Debug, Default)]
+pub struct FracturedCluster {
+    pub cluster_id: u32,
+    pub pieces: Vec<FracturedPieceInfo>,
+    /// Interleaved `8` floats/vertex (`[px, py, pz, nx, ny, nz, u, v]`) in cluster-local coords.
+    pub vertices: Vec<f32>,
+    /// Triangle indices with outward CCW winding for every sealed piece.
+    pub indices: Vec<u32>,
+    /// Per-vertex piece ID (`0..pieces.len()-1`), length `vertices.len() / 8`.
+    pub piece_ids: Vec<u8>,
+    /// Per-vertex fracture-seam mask (`0 = original exterior`, `1 = internal fracture cut`),
+    /// length `vertices.len() / 8`.
+    pub is_fracture_face: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct RetainedClusterVoxels {
+    source_id: u32,
+    origin: IVec3,
+    box_min: Vec3,
+    box_max: Vec3,
+    center: Vec3,
+    cells: Vec<[u32; 3]>,
+}
+
 /// Result of a raycast against [`DestructionWorld`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DestructionRayHit {
@@ -3092,6 +3134,8 @@ pub struct DestructionWorld {
     last_newly_erased: HashMap<usize, Vec<i32>>,
     pending_clusters: Vec<DestructionCluster>,
     retained_cluster_meshes: HashMap<u32, (Vec<f32>, Vec<u32>)>,
+    retained_cluster_voxels: HashMap<u32, RetainedClusterVoxels>,
+    last_fracture: FracturedCluster,
     drained_cluster_ids: Vec<u32>,
     next_cluster_id: u32,
 }
@@ -3118,6 +3162,8 @@ impl DestructionWorld {
             last_newly_erased: HashMap::new(),
             pending_clusters: Vec::new(),
             retained_cluster_meshes: HashMap::new(),
+            retained_cluster_voxels: HashMap::new(),
+            last_fracture: FracturedCluster::default(),
             drained_cluster_ids: Vec::new(),
             next_cluster_id: 1,
         })
@@ -3171,6 +3217,8 @@ impl DestructionWorld {
         self.last_newly_erased.clear();
         self.pending_clusters.clear();
         self.retained_cluster_meshes.clear();
+        self.retained_cluster_voxels.clear();
+        self.last_fracture = FracturedCluster::default();
         self.drained_cluster_ids.clear();
 
         for i in 0..n {
@@ -3411,6 +3459,7 @@ impl DestructionWorld {
         // Release meshes from clusters drained on a prior frame so memory stays bounded.
         for cid in self.drained_cluster_ids.drain(..) {
             self.retained_cluster_meshes.remove(&cid);
+            self.retained_cluster_voxels.remove(&cid);
         }
         self.last_newly_carved.clear();
         self.last_newly_erased.clear();
@@ -3995,6 +4044,21 @@ impl DestructionWorld {
             self.next_cluster_id = self.next_cluster_id.wrapping_add(1);
             self.retained_cluster_meshes
                 .insert(cid, (vertices.clone(), indices.clone()));
+            let cells: Vec<[u32; 3]> = comp
+                .iter()
+                .map(|&(lx, ly, lz, _, _)| [lx as u32, ly as u32, lz as u32])
+                .collect();
+            self.retained_cluster_voxels.insert(
+                cid,
+                RetainedClusterVoxels {
+                    source_id: id as u32,
+                    origin,
+                    box_min: bmin,
+                    box_max: bmax,
+                    center,
+                    cells,
+                },
+            );
             self.pending_clusters.push(DestructionCluster {
                 id: cid,
                 source_id: id as u32,
@@ -4828,6 +4892,509 @@ impl DestructionWorld {
     /// Explicitly release a retained detached cluster mesh after uploading it to the GPU.
     pub fn release_cluster_mesh(&mut self, cluster_id: u32) {
         self.retained_cluster_meshes.remove(&cluster_id);
+        self.retained_cluster_voxels.remove(&cluster_id);
+    }
+
+    /// Clear the scratch buffer held for the most recent [`Self::fracture_cluster`] call.
+    pub fn clear_fracture_cache(&mut self) {
+        self.last_fracture = FracturedCluster::default();
+    }
+
+    /// Opt-in fracture splitter for large detached clusters: partitions the cluster's voxels into
+    /// `1..=6` deterministic 6-connected sealed sub-pieces and builds ONE combined render mesh
+    /// with the exact same `8`-float vertex layout (`[px, py, pz, nx, ny, nz, u, v]`), original
+    /// exterior positions/normals/UVs, sealed internal fracture faces, and a 1-byte per-vertex
+    /// piece ID (`0..piece_count-1`).
+    ///
+    /// Leaves raycasts, residual boxes, cut faces, edit logs, and detached island counts untouched.
+    pub fn fracture_cluster(
+        &mut self,
+        cluster_id: u32,
+        target_pieces: Option<u32>,
+        seed: Option<u32>,
+    ) -> Option<&FracturedCluster> {
+        let rv = self.retained_cluster_voxels.get(&cluster_id)?.clone();
+        if rv.cells.is_empty() {
+            return None;
+        }
+        let n = rv.cells.len();
+        let requested = match target_pieces {
+            Some(req) => req.clamp(1, 6) as usize,
+            None => {
+                if n < 8 {
+                    1
+                } else if n <= 48 {
+                    3
+                } else if n <= 160 {
+                    4
+                } else if n <= 480 {
+                    5
+                } else {
+                    6
+                }
+            }
+        };
+        let piece_count = requested.min(n).max(1);
+
+        let mut min_x = usize::MAX;
+        let mut min_y = usize::MAX;
+        let mut min_z = usize::MAX;
+        let mut max_x = 0_usize;
+        let mut max_y = 0_usize;
+        let mut max_z = 0_usize;
+        for &[lx, ly, lz] in &rv.cells {
+            let (lx, ly, lz) = (lx as usize, ly as usize, lz as usize);
+            min_x = min_x.min(lx);
+            min_y = min_y.min(ly);
+            min_z = min_z.min(lz);
+            max_x = max_x.max(lx);
+            max_y = max_y.max(ly);
+            max_z = max_z.max(lz);
+        }
+        let sx = max_x - min_x + 1;
+        let sy = max_y - min_y + 1;
+        let sz = max_z - min_z + 1;
+        let oidx = |x: usize, y: usize, z: usize| (y * sz + z) * sx + x;
+
+        let cs = self.cell_size;
+        let mut occ_idx = vec![-1_i32; sx * sy * sz];
+        let mut bounds_local: Vec<(Vec3, Vec3)> = Vec::with_capacity(n);
+        let mut cell_centers: Vec<Vec3> = Vec::with_capacity(n);
+        let mut cell_vols: Vec<f32> = Vec::with_capacity(n);
+        let mut cmin_all = Vec3::splat(f32::INFINITY);
+        let mut cmax_all = Vec3::splat(f32::NEG_INFINITY);
+
+        for (i, &[lx, ly, lz]) in rv.cells.iter().enumerate() {
+            let x = lx as usize - min_x;
+            let y = ly as usize - min_y;
+            let z = lz as usize - min_z;
+            occ_idx[oidx(x, y, z)] = i as i32;
+            let gx = (rv.origin.x + lx as i32) as f32;
+            let gy = (rv.origin.y + ly as i32) as f32;
+            let gz = (rv.origin.z + lz as i32) as f32;
+            let mn = Vec3::new(
+                (gx * cs).max(rv.box_min.x),
+                (gy * cs).max(rv.box_min.y),
+                (gz * cs).max(rv.box_min.z),
+            );
+            let mx = Vec3::new(
+                ((gx + 1.0) * cs).min(rv.box_max.x),
+                ((gy + 1.0) * cs).min(rv.box_max.y),
+                ((gz + 1.0) * cs).min(rv.box_max.z),
+            );
+            let p0 = mn - rv.center;
+            let p1 = mx - rv.center;
+            let sz_v = (mx - mn).max(Vec3::splat(1e-3));
+            let vol = sz_v.x * sz_v.y * sz_v.z;
+            let mid = (p0 + p1) * 0.5;
+            cmin_all = cmin_all.min(p0);
+            cmax_all = cmax_all.max(p1);
+            bounds_local.push((p0, p1));
+            cell_centers.push(mid);
+            cell_vols.push(vol);
+        }
+
+        let splitmix32 = |mut x: u32| -> u32 {
+            x = x.wrapping_add(0x9e37_79b9);
+            x = (x ^ (x >> 16)).wrapping_mul(0x85eb_ca6b);
+            x = (x ^ (x >> 13)).wrapping_mul(0xc2b2_ae35);
+            x ^ (x >> 16)
+        };
+        let hash01 =
+            |v: u32| -> f32 { (splitmix32(v) & 0x00ff_ffff) as f32 * (1.0 / 16_777_216.0) };
+        // Derive the fracture seed strictly from cluster-invariant geometry + source_id + explicit
+        // seed (never transient `cluster_id`), so identical detached clusters produce bit-identical
+        // fracture patterns across worlds, replays, and discovery orders.
+        let gmin_x = (rv.origin.x + min_x as i32) as u32;
+        let gmin_y = (rv.origin.y + min_y as i32) as u32;
+        let gmin_z = (rv.origin.z + min_z as i32) as u32;
+        let gmax_x = (rv.origin.x + max_x as i32) as u32;
+        let gmax_y = (rv.origin.y + max_y as i32) as u32;
+        let gmax_z = (rv.origin.z + max_z as i32) as u32;
+        let geom_hash = splitmix32(
+            rv.source_id.wrapping_mul(0x9e37_79b9)
+                ^ (n as u32).wrapping_mul(0x85eb_ca6b)
+                ^ splitmix32(gmin_x ^ gmin_y.rotate_left(11) ^ gmin_z.rotate_left(22))
+                ^ splitmix32(gmax_x ^ gmax_y.rotate_left(7) ^ gmax_z.rotate_left(17))
+                    .wrapping_mul(0xc2b2_ae35),
+        );
+        let base_seed = splitmix32(geom_hash ^ seed.unwrap_or(0).wrapping_mul(0x7feb_352d));
+
+        let mut piece_of = vec![0_u8; n];
+        if piece_count > 1 {
+            // Pick `piece_count` well-separated seeds via deterministic jittered farthest-point sampling,
+            // starting near an extremity along the cluster's longest world axis.
+            let span = (cmax_all - cmin_all).max(Vec3::splat(1e-4));
+            let major_axis = if span.x >= span.y && span.x >= span.z {
+                0
+            } else if span.y >= span.z {
+                1
+            } else {
+                2
+            };
+            let axis_val = |p: Vec3| match major_axis {
+                0 => p.x,
+                1 => p.y,
+                _ => p.z,
+            };
+            let mut seed0 = 0_usize;
+            let mut best0 = f32::NEG_INFINITY;
+            for (i, &c) in cell_centers.iter().enumerate() {
+                let jitter = (hash01(base_seed ^ (i as u32).wrapping_mul(0x27d4_eb2d)) - 0.5)
+                    * (span[major_axis] * 0.12);
+                let score = axis_val(c) + jitter;
+                if score > best0 {
+                    best0 = score;
+                    seed0 = i;
+                }
+            }
+            let mut seeds: Vec<usize> = Vec::with_capacity(piece_count);
+            seeds.push(seed0);
+            let mut last_seed = seed0;
+            let mut min_d2 = vec![f32::INFINITY; n];
+            while seeds.len() < piece_count {
+                let last_c = cell_centers[last_seed];
+                for (i, &c) in cell_centers.iter().enumerate() {
+                    let d2 = c.distance_squared(last_c);
+                    if d2 < min_d2[i] {
+                        min_d2[i] = d2;
+                    }
+                }
+                let s_salt = base_seed ^ (seeds.len() as u32).wrapping_mul(0x1656_67b1);
+                let mut best_i = 0_usize;
+                let mut best_score = -1.0_f32;
+                for (i, &d2) in min_d2.iter().enumerate() {
+                    if d2 <= 0.0 && seeds.contains(&i) {
+                        continue;
+                    }
+                    let jitter =
+                        0.82 + 0.36 * hash01(s_salt ^ (i as u32).wrapping_mul(0x27d4_eb2d));
+                    let score = d2 * jitter;
+                    if score > best_score {
+                        best_score = score;
+                        best_i = i;
+                    }
+                }
+                last_seed = best_i;
+                seeds.push(best_i);
+            }
+
+            // Grow `piece_count` strictly 6-connected regions via deterministic jittered Dijkstra.
+            piece_of.fill(u8::MAX);
+            let mut heap: BinaryHeap<Reverse<(u32, usize, u8)>> =
+                BinaryHeap::with_capacity(n.min(4096));
+            for (pid, &s_idx) in seeds.iter().enumerate() {
+                heap.push(Reverse((0, s_idx, pid as u8)));
+            }
+            while let Some(Reverse((dist_q, u, pid))) = heap.pop() {
+                if piece_of[u] != u8::MAX {
+                    continue;
+                }
+                piece_of[u] = pid;
+                let [lx, ly, lz] = rv.cells[u];
+                let x = lx as usize - min_x;
+                let y = ly as usize - min_y;
+                let z = lz as usize - min_z;
+                let mut try_push = |nx: usize, ny: usize, nz: usize| {
+                    let v = occ_idx[oidx(nx, ny, nz)];
+                    if v >= 0 {
+                        let vu = v as usize;
+                        if piece_of[vu] == u8::MAX {
+                            let h = splitmix32(
+                                base_seed
+                                    ^ (vu as u32).wrapping_mul(0x9e37_79b9)
+                                    ^ u32::from(pid).wrapping_mul(0x517c_c1b7),
+                            );
+                            let step = 100 + (h % 95);
+                            heap.push(Reverse((dist_q.saturating_add(step), vu, pid)));
+                        }
+                    }
+                };
+                if x > 0 {
+                    try_push(x - 1, y, z);
+                }
+                if x + 1 < sx {
+                    try_push(x + 1, y, z);
+                }
+                if y > 0 {
+                    try_push(x, y - 1, z);
+                }
+                if y + 1 < sy {
+                    try_push(x, y + 1, z);
+                }
+                if z > 0 {
+                    try_push(x, y, z - 1);
+                }
+                if z + 1 < sz {
+                    try_push(x, y, z + 1);
+                }
+            }
+            // Defensive fallback if any cell remained unassigned.
+            for (i, slot) in piece_of.iter_mut().enumerate() {
+                if *slot == u8::MAX {
+                    let mut best_p = 0_u8;
+                    let mut best_d = f32::INFINITY;
+                    let c = cell_centers[i];
+                    for (pid, &s_idx) in seeds.iter().enumerate() {
+                        let d = c.distance_squared(cell_centers[s_idx]);
+                        if d < best_d {
+                            best_d = d;
+                            best_p = pid as u8;
+                        }
+                    }
+                    *slot = best_p;
+                }
+            }
+        }
+
+        // Build per-voxel piece grid (`0 = empty`, `1..=piece_count = piece_id + 1`).
+        let mut piece_grid = vec![0_u8; sx * sy * sz];
+        for (i, &[lx, ly, lz]) in rv.cells.iter().enumerate() {
+            piece_grid[oidx(
+                lx as usize - min_x,
+                ly as usize - min_y,
+                lz as usize - min_z,
+            )] = piece_of[i] + 1;
+        }
+
+        // Compute per-piece physical properties (center, half_extents, mass_fraction, impulse_dir).
+        let mut p_voxels = vec![0_u32; piece_count];
+        let mut p_vol = vec![0.0_f32; piece_count];
+        let mut p_wcenter = vec![Vec3::ZERO; piece_count];
+        let mut p_min = vec![Vec3::splat(f32::INFINITY); piece_count];
+        let mut p_max = vec![Vec3::splat(f32::NEG_INFINITY); piece_count];
+        let mut total_vol = 0.0_f32;
+        for i in 0..n {
+            let pid = piece_of[i] as usize;
+            let vol = cell_vols[i];
+            let (p0, p1) = bounds_local[i];
+            p_voxels[pid] += 1;
+            p_vol[pid] += vol;
+            total_vol += vol;
+            p_wcenter[pid] += cell_centers[i] * vol;
+            p_min[pid] = p_min[pid].min(p0);
+            p_max[pid] = p_max[pid].max(p1);
+        }
+        let inv_total_vol = 1.0 / total_vol.max(1e-5);
+        let mut pieces = Vec::with_capacity(piece_count);
+        for pid in 0..piece_count {
+            let pc = p_wcenter[pid] / p_vol[pid].max(1e-5);
+            let phe = ((p_max[pid] - p_min[pid]) * 0.5).max(Vec3::splat(0.05));
+            let impulse = (pc + Vec3::new(0.0, 0.25, 0.0)).normalize_or_zero();
+            pieces.push(FracturedPieceInfo {
+                piece_id: pid as u8,
+                voxel_count: p_voxels[pid],
+                center: pc,
+                half_extents: phe,
+                mass_fraction: p_vol[pid] * inv_total_vol,
+                impulse_dir: impulse,
+            });
+        }
+
+        // Pass 1: count all exterior + sealed internal fracture faces.
+        let mut total_faces = 0_usize;
+        for (i, &[lx, ly, lz]) in rv.cells.iter().enumerate() {
+            let x = lx as usize - min_x;
+            let y = ly as usize - min_y;
+            let z = lz as usize - min_z;
+            let my_val = piece_of[i] + 1;
+            if x + 1 >= sx || piece_grid[oidx(x + 1, y, z)] != my_val {
+                total_faces += 1;
+            }
+            if x == 0 || piece_grid[oidx(x - 1, y, z)] != my_val {
+                total_faces += 1;
+            }
+            if y + 1 >= sy || piece_grid[oidx(x, y + 1, z)] != my_val {
+                total_faces += 1;
+            }
+            if y == 0 || piece_grid[oidx(x, y - 1, z)] != my_val {
+                total_faces += 1;
+            }
+            if z + 1 >= sz || piece_grid[oidx(x, y, z + 1)] != my_val {
+                total_faces += 1;
+            }
+            if z == 0 || piece_grid[oidx(x, y, z - 1)] != my_val {
+                total_faces += 1;
+            }
+        }
+
+        // Pass 2: emit single combined render mesh with exact same 8-float vertex format + 1B piece_id.
+        let mut verts = Vec::with_capacity(total_faces * 32);
+        let mut idxs = Vec::with_capacity(total_faces * 6);
+        let mut piece_ids = Vec::with_capacity(total_faces * 4);
+        let mut is_fracture_face = Vec::with_capacity(total_faces * 4);
+        let mut emit =
+            |pid: u8, frac: u8, nrm: [f32; 3], pts: [[f32; 3]; 4], uvs: [[f32; 2]; 4]| {
+                let bi = (verts.len() / 8) as u32;
+                for k in 0..4 {
+                    verts.extend_from_slice(&[
+                        pts[k][0], pts[k][1], pts[k][2], nrm[0], nrm[1], nrm[2], uvs[k][0],
+                        uvs[k][1],
+                    ]);
+                }
+                idxs.extend_from_slice(&[bi, bi + 1, bi + 2, bi, bi + 2, bi + 3]);
+                piece_ids.extend_from_slice(&[pid, pid, pid, pid]);
+                is_fracture_face.extend_from_slice(&[frac, frac, frac, frac]);
+            };
+
+        for (i, &[lx, ly, lz]) in rv.cells.iter().enumerate() {
+            let x = lx as usize - min_x;
+            let y = ly as usize - min_y;
+            let z = lz as usize - min_z;
+            let pid = piece_of[i];
+            let my_val = pid + 1;
+            let (p0, p1) = bounds_local[i];
+
+            let nb_px = if x + 1 < sx {
+                piece_grid[oidx(x + 1, y, z)]
+            } else {
+                0
+            };
+            if nb_px != my_val {
+                emit(
+                    pid,
+                    u8::from(nb_px != 0),
+                    [1.0, 0.0, 0.0],
+                    [
+                        [p1.x, p0.y, p1.z],
+                        [p1.x, p0.y, p0.z],
+                        [p1.x, p1.y, p0.z],
+                        [p1.x, p1.y, p1.z],
+                    ],
+                    [[p1.z, p0.y], [p0.z, p0.y], [p0.z, p1.y], [p1.z, p1.y]],
+                );
+            }
+            let nb_nx = if x > 0 {
+                piece_grid[oidx(x - 1, y, z)]
+            } else {
+                0
+            };
+            if nb_nx != my_val {
+                emit(
+                    pid,
+                    u8::from(nb_nx != 0),
+                    [-1.0, 0.0, 0.0],
+                    [
+                        [p0.x, p0.y, p0.z],
+                        [p0.x, p0.y, p1.z],
+                        [p0.x, p1.y, p1.z],
+                        [p0.x, p1.y, p0.z],
+                    ],
+                    [[p0.z, p0.y], [p1.z, p0.y], [p1.z, p1.y], [p0.z, p1.y]],
+                );
+            }
+            let nb_py = if y + 1 < sy {
+                piece_grid[oidx(x, y + 1, z)]
+            } else {
+                0
+            };
+            if nb_py != my_val {
+                emit(
+                    pid,
+                    u8::from(nb_py != 0),
+                    [0.0, 1.0, 0.0],
+                    [
+                        [p0.x, p1.y, p1.z],
+                        [p1.x, p1.y, p1.z],
+                        [p1.x, p1.y, p0.z],
+                        [p0.x, p1.y, p0.z],
+                    ],
+                    [[p0.x, p1.z], [p1.x, p1.z], [p1.x, p0.z], [p0.x, p0.z]],
+                );
+            }
+            let nb_ny = if y > 0 {
+                piece_grid[oidx(x, y - 1, z)]
+            } else {
+                0
+            };
+            if nb_ny != my_val {
+                emit(
+                    pid,
+                    u8::from(nb_ny != 0),
+                    [0.0, -1.0, 0.0],
+                    [
+                        [p0.x, p0.y, p0.z],
+                        [p1.x, p0.y, p0.z],
+                        [p1.x, p0.y, p1.z],
+                        [p0.x, p0.y, p1.z],
+                    ],
+                    [[p0.x, p0.z], [p1.x, p0.z], [p1.x, p1.z], [p0.x, p1.z]],
+                );
+            }
+            let nb_pz = if z + 1 < sz {
+                piece_grid[oidx(x, y, z + 1)]
+            } else {
+                0
+            };
+            if nb_pz != my_val {
+                emit(
+                    pid,
+                    u8::from(nb_pz != 0),
+                    [0.0, 0.0, 1.0],
+                    [
+                        [p0.x, p0.y, p1.z],
+                        [p1.x, p0.y, p1.z],
+                        [p1.x, p1.y, p1.z],
+                        [p0.x, p1.y, p1.z],
+                    ],
+                    [[p0.x, p0.y], [p1.x, p0.y], [p1.x, p1.y], [p0.x, p1.y]],
+                );
+            }
+            let nb_nz = if z > 0 {
+                piece_grid[oidx(x, y, z - 1)]
+            } else {
+                0
+            };
+            if nb_nz != my_val {
+                emit(
+                    pid,
+                    u8::from(nb_nz != 0),
+                    [0.0, 0.0, -1.0],
+                    [
+                        [p1.x, p0.y, p0.z],
+                        [p0.x, p0.y, p0.z],
+                        [p0.x, p1.y, p0.z],
+                        [p1.x, p1.y, p0.z],
+                    ],
+                    [[p1.x, p0.y], [p0.x, p0.y], [p0.x, p1.y], [p1.x, p1.y]],
+                );
+            }
+        }
+
+        self.last_fracture = FracturedCluster {
+            cluster_id,
+            pieces,
+            vertices: verts,
+            indices: idxs,
+            piece_ids,
+            is_fracture_face,
+        };
+        Some(&self.last_fracture)
+    }
+
+    /// Access the most recent [`Self::fracture_cluster`] interleaved vertices (`8` floats/vert).
+    #[must_use]
+    pub fn fractured_cluster_vertices(&self) -> &[f32] {
+        &self.last_fracture.vertices
+    }
+
+    /// Access the most recent [`Self::fracture_cluster`] triangle indices.
+    #[must_use]
+    pub fn fractured_cluster_indices(&self) -> &[u32] {
+        &self.last_fracture.indices
+    }
+
+    /// Access the most recent [`Self::fracture_cluster`] per-vertex piece IDs (`0..piece_count-1`).
+    #[must_use]
+    pub fn fractured_cluster_piece_ids(&self) -> &[u8] {
+        &self.last_fracture.piece_ids
+    }
+
+    /// Access the most recent [`Self::fracture_cluster`] per-vertex fracture-face mask
+    /// (`0 = original exterior/facade`, `1 = newly exposed internal fracture seam`).
+    #[must_use]
+    pub fn fractured_cluster_is_fracture_face(&self) -> &[u8] {
+        &self.last_fracture.is_fracture_face
     }
 
     /// Number of cluster meshes currently retained in memory (for tests/telemetry).
@@ -5480,5 +6047,203 @@ mod tests {
             assert!(v[1] >= -1e-4 && v[1] <= 6.0 + 1e-4);
             assert!(v[2] >= 20.1 - 1e-4 && v[2] <= 29.8 + 1e-4);
         }
+    }
+
+    #[test]
+    fn destruction_world_fracture_cluster_seals_pieces_preserves_exterior_and_stays_isolated() {
+        let mut dw = DestructionWorld::new(0.75, -4.5).unwrap();
+        let bounds = [
+            -49.75, 0.0, -20.5, -42.75, 12.25, -11.0, // shop/tower slab
+            -60.0, -5.25, -30.0, -30.0, 0.0, 0.0, // anchored ground
+        ];
+        let flags = [0, DESTRUCT_ANCHORED];
+        assert_eq!(dw.register_boxes(&bounds, Some(&flags)).unwrap(), 2);
+
+        let dirty = dw.carve_box(
+            Vec3::new(-49.95, 0.85, -20.7),
+            Vec3::new(-42.55, 3.8, -10.8),
+        );
+        assert!(dirty.contains(&0));
+        let clusters = dw.take_detached_clusters();
+        let tower = clusters
+            .iter()
+            .find(|c| c.source_id == 0)
+            .expect("upper shop slab must detach");
+        let cid = tower.id;
+        let orig_verts = dw.detached_cluster_vertices(cid).to_vec();
+        let orig_idxs = dw.detached_cluster_indices(cid).to_vec();
+        let orig_res = dw.residual_boxes(0);
+        let orig_cut = dw.cut_mesh_vertices(0).to_vec();
+        let orig_ray = dw.raycast(Vec3::new(-46.0, 0.4, -25.0), Vec3::new(0.0, 0.0, 1.0), 30.0);
+
+        // 1) target_pieces=1 must be bit-identical to detached_cluster_vertices/indices.
+        let one = dw
+            .fracture_cluster(cid, Some(1), Some(0))
+            .expect("cluster must fracture into 1 piece")
+            .clone();
+        assert_eq!(one.pieces.len(), 1);
+        assert_eq!(one.vertices, orig_verts);
+        assert_eq!(one.indices, orig_idxs);
+        assert!(one.piece_ids.iter().all(|&p| p == 0));
+        assert!(one.is_fracture_face.iter().all(|&f| f == 0));
+
+        // 2) Multi-piece (5 pieces) must seal every piece watertightly, preserve exact exterior quads,
+        //    stay deterministic, and leave raycast/residuals/cut faces completely untouched.
+        let five = dw
+            .fracture_cluster(cid, Some(5), Some(42))
+            .expect("cluster must fracture into 5 pieces")
+            .clone();
+        let five_repeat = dw
+            .fracture_cluster(cid, Some(5), Some(42))
+            .expect("fracture must be deterministic")
+            .clone();
+        assert_eq!(five.vertices, five_repeat.vertices);
+        assert_eq!(five.indices, five_repeat.indices);
+        assert_eq!(five.piece_ids, five_repeat.piece_ids);
+        assert_eq!(five.is_fracture_face, five_repeat.is_fracture_face);
+
+        assert_eq!(five.pieces.len(), 5);
+        let sum_vox: u32 = five.pieces.iter().map(|p| p.voxel_count).sum();
+        assert_eq!(sum_vox, tower.voxel_count);
+        let sum_mass: f32 = five.pieces.iter().map(|p| p.mass_fraction).sum();
+        assert!(
+            (sum_mass - 1.0).abs() < 1e-4,
+            "mass_fraction sum={sum_mass}"
+        );
+        for (i, p) in five.pieces.iter().enumerate() {
+            assert_eq!(usize::from(p.piece_id), i);
+            assert!(p.voxel_count > 50, "piece {i} too small: {}", p.voxel_count);
+            assert!(
+                p.center.is_finite() && p.half_extents.is_finite() && p.impulse_dir.is_finite()
+            );
+        }
+
+        let vcount = five.vertices.len() / 8;
+        assert_eq!(five.piece_ids.len(), vcount);
+        assert_eq!(five.is_fracture_face.len(), vcount);
+
+        // Divergence-theorem closure check per piece + exact exterior quad preservation + seam pairing.
+        let mut piece_flux = [Vec3::ZERO; 5];
+        let mut fracture_flux = Vec3::ZERO;
+        let mut piece_frac_quads = [0_usize; 5];
+        let mut ext_verts_collected = Vec::with_capacity(orig_verts.len());
+        for q in 0..(vcount / 4) {
+            let v0 = q * 4;
+            let pid = five.piece_ids[v0] as usize;
+            let is_frac = five.is_fracture_face[v0];
+            assert!(pid < 5);
+            for k in 1..4 {
+                assert_eq!(five.piece_ids[v0 + k] as usize, pid);
+                assert_eq!(five.is_fracture_face[v0 + k], is_frac);
+            }
+            let pt = |k: usize| {
+                let o = (v0 + k) * 8;
+                Vec3::new(five.vertices[o], five.vertices[o + 1], five.vertices[o + 2])
+            };
+            let p0 = pt(0);
+            let p1 = pt(1);
+            let p2 = pt(2);
+            let p3 = pt(3);
+            let nrm = Vec3::new(
+                five.vertices[v0 * 8 + 3],
+                five.vertices[v0 * 8 + 4],
+                five.vertices[v0 * 8 + 5],
+            );
+            let area_vec = 0.5 * ((p1 - p0).cross(p2 - p0) + (p2 - p0).cross(p3 - p0));
+            assert!(
+                area_vec.dot(nrm) > 0.0,
+                "quad {q} winding must align with outward normal {nrm:?}, got {area_vec:?}"
+            );
+            piece_flux[pid] += area_vec;
+            if is_frac == 1 {
+                fracture_flux += area_vec;
+                piece_frac_quads[pid] += 1;
+            } else {
+                ext_verts_collected.extend_from_slice(&five.vertices[(v0 * 8)..((v0 + 4) * 8)]);
+            }
+        }
+        assert_eq!(
+            ext_verts_collected, orig_verts,
+            "all exterior quads (is_fracture_face=0) must be bit-identical to detached_cluster_vertices"
+        );
+        for (pid, &flux) in piece_flux.iter().enumerate() {
+            assert!(
+                flux.length() < 1e-3,
+                "piece {pid} must be watertight closed (flux={flux:?})"
+            );
+            assert!(
+                piece_frac_quads[pid] > 0,
+                "piece {pid} must have sealed internal fracture faces"
+            );
+        }
+        assert!(
+            fracture_flux.length() < 1e-3,
+            "opposing internal fracture faces must cancel out (flux={fracture_flux:?})"
+        );
+
+        // Verify zero side effects on existing APIs.
+        assert_eq!(dw.detached_cluster_vertices(cid), orig_verts.as_slice());
+        assert_eq!(dw.detached_cluster_indices(cid), orig_idxs.as_slice());
+        assert_eq!(dw.residual_boxes(0), orig_res);
+        assert_eq!(dw.cut_mesh_vertices(0), orig_cut.as_slice());
+        assert_eq!(
+            dw.raycast(Vec3::new(-46.0, 0.4, -25.0), Vec3::new(0.0, 0.0, 1.0), 30.0,),
+            orig_ray
+        );
+
+        // Verify auto piece count (None -> 6 for >480 voxels) and bounded lifecycle cleanup.
+        let auto = dw
+            .fracture_cluster(cid, None, None)
+            .expect("auto fracture must succeed");
+        assert_eq!(auto.pieces.len(), 6);
+
+        // Verify cross-world determinism independent of transient cluster_id handle numbering:
+        // World B detaches an unrelated slab first so the identical shop slab gets a different cid.
+        let mut dw_b = DestructionWorld::new(0.75, -4.5).unwrap();
+        let bounds_b = [
+            -49.75, 0.0, -20.5, -42.75, 12.25, -11.0, // identical source 0
+            -60.0, -5.25, -30.0, -30.0, 0.0, 0.0, // anchored ground
+            10.0, 2.0, 10.0, 13.0, 5.0,
+            13.0, // unrelated floating slab to advance next_cluster_id
+        ];
+        let flags_b = [0, DESTRUCT_ANCHORED, 0];
+        assert_eq!(dw_b.register_boxes(&bounds_b, Some(&flags_b)).unwrap(), 3);
+        let _ = dw_b.carve_box(Vec3::new(9.5, 1.5, 9.5), Vec3::new(11.0, 3.0, 11.0));
+        let pre_clusters = dw_b.take_detached_clusters();
+        assert!(
+            !pre_clusters.is_empty(),
+            "pre-carve must advance cluster_id"
+        );
+        let _ = dw_b.carve_box(
+            Vec3::new(-49.95, 0.85, -20.7),
+            Vec3::new(-42.55, 3.8, -10.8),
+        );
+        let clusters_b = dw_b.take_detached_clusters();
+        let tower_b = clusters_b
+            .iter()
+            .find(|c| c.source_id == 0)
+            .expect("tower must detach in world B");
+        assert_ne!(
+            tower_b.id, cid,
+            "test must exercise distinct transient cluster_id handles"
+        );
+        let five_b = dw_b
+            .fracture_cluster(tower_b.id, Some(5), Some(42))
+            .expect("world B fracture must succeed")
+            .clone();
+        assert_eq!(five_b.vertices, five.vertices);
+        assert_eq!(five_b.indices, five.indices);
+        assert_eq!(five_b.piece_ids, five.piece_ids);
+        assert_eq!(five_b.is_fracture_face, five.is_fracture_face);
+        let auto_b = dw_b
+            .fracture_cluster(tower_b.id, None, None)
+            .expect("world B auto fracture must succeed");
+        assert_eq!(auto_b.piece_ids, auto.piece_ids);
+        assert_eq!(auto_b.vertices, auto.vertices);
+
+        dw.release_cluster_mesh(cid);
+        assert!(dw.fracture_cluster(cid, Some(4), None).is_none());
+        dw.clear_fracture_cache();
+        assert!(dw.fractured_cluster_vertices().is_empty());
     }
 }

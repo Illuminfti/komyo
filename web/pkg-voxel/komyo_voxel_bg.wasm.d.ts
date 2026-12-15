@@ -11,11 +11,17 @@ export const destructionworld_carveBox: (a: number, b: number, c: number, d: num
 export const destructionworld_carveCapsule: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
 export const destructionworld_carveSphere: (a: number, b: number, c: number, d: number, e: number) => [number, number];
 export const destructionworld_cellSize: (a: number) => number;
+export const destructionworld_clearFractureCache: (a: number) => void;
 export const destructionworld_cutMeshIndices: (a: number, b: number) => [number, number];
 export const destructionworld_cutMeshVertices: (a: number, b: number) => [number, number];
 export const destructionworld_detachedClusterIndices: (a: number, b: number) => [number, number];
 export const destructionworld_detachedClusterVertices: (a: number, b: number) => [number, number];
 export const destructionworld_erasedCells: (a: number, b: number) => [number, number];
+export const destructionworld_fractureCluster: (a: number, b: number, c: number, d: number) => [number, number];
+export const destructionworld_fracturedClusterIndices: (a: number) => [number, number];
+export const destructionworld_fracturedClusterIsFractureFace: (a: number) => [number, number];
+export const destructionworld_fracturedClusterPieceIds: (a: number) => [number, number];
+export const destructionworld_fracturedClusterVertices: (a: number) => [number, number];
 export const destructionworld_isCompletelyRemoved: (a: number, b: number) => number;
 export const destructionworld_new: (a: number, b: number) => [number, number, number];
 export const destructionworld_newlyCarvedCells: (a: number) => [number, number];

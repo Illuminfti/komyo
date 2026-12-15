@@ -230,6 +230,87 @@ impl DestructionWorld {
         self.inner.release_cluster_mesh(cluster_id);
     }
 
+    /// Opt-in fracture splitter for large detached clusters: partitions the retained cluster into
+    /// `1..=6` watertight sealed 6-connected sub-pieces in ONE combined render mesh (same 8-float
+    /// vertex format as `detachedClusterVertices` plus per-vertex `Uint8Array` piece IDs).
+    /// Returns camelCase JSON `{ clusterId, pieceCount, vertexCount, indexCount, pieces: [...] }`.
+    /// Read the generated buffers via `fracturedClusterVertices()`, `fracturedClusterIndices()`,
+    /// `fracturedClusterPieceIds()`, and `fracturedClusterIsFractureFace()`.
+    #[wasm_bindgen(js_name = fractureCluster)]
+    pub fn fracture_cluster(
+        &mut self,
+        cluster_id: u32,
+        target_pieces: Option<u32>,
+        seed: Option<u32>,
+    ) -> String {
+        let Some(fc) = self.inner.fracture_cluster(cluster_id, target_pieces, seed) else {
+            return format!(
+                "{{\"clusterId\":{cluster_id},\"pieceCount\":0,\"vertexCount\":0,\"indexCount\":0,\"pieces\":[]}}"
+            );
+        };
+        let mut s = String::with_capacity(96 + fc.pieces.len() * 144);
+        let _ = write!(
+            s,
+            "{{\"clusterId\":{},\"pieceCount\":{},\"vertexCount\":{},\"indexCount\":{},\"pieces\":[",
+            fc.cluster_id,
+            fc.pieces.len(),
+            fc.vertices.len() / 8,
+            fc.indices.len(),
+        );
+        for (i, p) in fc.pieces.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(
+                s,
+                "{{\"pieceId\":{},\"voxelCount\":{},\"center\":[{:.5},{:.5},{:.5}],\"halfExtents\":[{:.5},{:.5},{:.5}],\"massFraction\":{:.5},\"impulseDir\":[{:.5},{:.5},{:.5}]}}",
+                p.piece_id,
+                p.voxel_count,
+                p.center.x,
+                p.center.y,
+                p.center.z,
+                p.half_extents.x,
+                p.half_extents.y,
+                p.half_extents.z,
+                p.mass_fraction,
+                p.impulse_dir.x,
+                p.impulse_dir.y,
+                p.impulse_dir.z,
+            );
+        }
+        s.push_str("]}");
+        s
+    }
+
+    #[wasm_bindgen(js_name = fracturedClusterVertices)]
+    #[must_use]
+    pub fn fractured_cluster_vertices(&self) -> Vec<f32> {
+        self.inner.fractured_cluster_vertices().to_vec()
+    }
+
+    #[wasm_bindgen(js_name = fracturedClusterIndices)]
+    #[must_use]
+    pub fn fractured_cluster_indices(&self) -> Vec<u32> {
+        self.inner.fractured_cluster_indices().to_vec()
+    }
+
+    #[wasm_bindgen(js_name = fracturedClusterPieceIds)]
+    #[must_use]
+    pub fn fractured_cluster_piece_ids(&self) -> Vec<u8> {
+        self.inner.fractured_cluster_piece_ids().to_vec()
+    }
+
+    #[wasm_bindgen(js_name = fracturedClusterIsFractureFace)]
+    #[must_use]
+    pub fn fractured_cluster_is_fracture_face(&self) -> Vec<u8> {
+        self.inner.fractured_cluster_is_fracture_face().to_vec()
+    }
+
+    #[wasm_bindgen(js_name = clearFractureCache)]
+    pub fn clear_fracture_cache(&mut self) {
+        self.inner.clear_fracture_cache();
+    }
+
     /// Raycast against surviving intact and residual solid AABBs.
     /// Returns `[distance, px, py, pz, nx, ny, nz, sourceId]` or empty array on miss.
     #[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
