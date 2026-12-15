@@ -2982,16 +2982,946 @@ pub struct DestructionRayHit {
     pub source_id: u32,
 }
 
+const BRICK_EMPTY: [u64; 8] = [0; 8];
+
+#[inline]
+const fn brick_is_empty(b: &[u64; 8]) -> bool {
+    (b[0] | b[1] | b[2] | b[3] | b[4] | b[5] | b[6] | b[7]) == 0
+}
+
+#[inline]
+const fn brick_is_full(b: &[u64; 8]) -> bool {
+    (b[0] & b[1] & b[2] & b[3] & b[4] & b[5] & b[6] & b[7]) == u64::MAX
+}
+
+#[inline]
+const fn brick_popcount(b: &[u64; 8]) -> u32 {
+    b[0].count_ones()
+        + b[1].count_ones()
+        + b[2].count_ones()
+        + b[3].count_ones()
+        + b[4].count_ones()
+        + b[5].count_ones()
+        + b[6].count_ones()
+        + b[7].count_ones()
+}
+
+#[inline]
+fn brick_or_changed(dst: &mut [u64; 8], src: &[u64; 8]) -> u32 {
+    let mut added = 0_u32;
+    for sy in 0..8 {
+        let newly = src[sy] & !dst[sy];
+        if newly != 0 {
+            dst[sy] |= newly;
+            added += newly.count_ones();
+        }
+    }
+    added
+}
+
+#[inline]
+fn brick_covers_all(erased: &[u64; 8], valid: &[u64; 8]) -> bool {
+    for sy in 0..8 {
+        if (erased[sy] & valid[sy]) != valid[sy] {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn axis_sub_range(g: i32, cs: f32, bmin: f32, bmax: f32) -> (u8, u8, u8) {
+    let base = g as f32 * cs;
+    if base >= bmin - 1e-5 && base + cs <= bmax + 1e-5 {
+        return (0xFF, 0, 7);
+    }
+    let fine = cs * 0.125;
+    let mut mask = 0_u8;
+    let mut lo = 8_u8;
+    let mut hi = 0_u8;
+    for s in 0..8_u8 {
+        let m0 = (base + f32::from(s) * fine).max(bmin);
+        let m1 = (base + f32::from(s + 1) * fine).min(bmax);
+        if m1 > m0 + 1e-5 {
+            mask |= 1 << s;
+            if lo == 8 {
+                lo = s;
+            }
+            hi = s;
+        }
+    }
+    (mask, lo, hi)
+}
+
+#[inline]
+fn valid_xz_mask(x_mask: u8, z_mask: u8) -> u64 {
+    if x_mask == 0xFF && z_mask == 0xFF {
+        return u64::MAX;
+    }
+    let mut out = 0_u64;
+    let row = u64::from(x_mask);
+    for sz in 0..8 {
+        if (z_mask & (1 << sz)) != 0 {
+            out |= row << (sz * 8);
+        }
+    }
+    out
+}
+
+#[inline(never)]
+fn cell_valid_bricks(
+    g: IVec3,
+    cs: f32,
+    bmin: Vec3,
+    bmax: Vec3,
+    is_terrain: bool,
+    bedrock_y: f32,
+) -> ([u64; 8], [u64; 8]) {
+    let (xm, _, _) = axis_sub_range(g.x, cs, bmin.x, bmax.x);
+    let (ym, _, _) = axis_sub_range(g.y, cs, bmin.y, bmax.y);
+    let (zm, _, _) = axis_sub_range(g.z, cs, bmin.z, bmax.z);
+    if xm == 0 || ym == 0 || zm == 0 {
+        return (BRICK_EMPTY, BRICK_EMPTY);
+    }
+    let xz = valid_xz_mask(xm, zm);
+    let base_y = g.y as f32 * cs;
+    let fine = cs * 0.125;
+    let mut solid_valid = BRICK_EMPTY;
+    let mut carvable_valid = BRICK_EMPTY;
+    for sy in 0..8 {
+        if (ym & (1 << sy)) == 0 {
+            continue;
+        }
+        solid_valid[sy] = xz;
+        let my1 = (base_y + (sy + 1) as f32 * fine).min(bmax.y);
+        if !is_terrain || my1 > bedrock_y + 1e-4 {
+            carvable_valid[sy] = xz;
+        }
+    }
+    (solid_valid, carvable_valid)
+}
+
+#[inline(never)]
+fn aabb_to_brick_mask(g: IVec3, cs: f32, qmin: Vec3, qmax: Vec3) -> [u64; 8] {
+    let fine = cs * 0.125;
+    let axis_bits = |coord: i32, lo: f32, hi: f32| -> u8 {
+        let base = coord as f32 * cs;
+        let mut m = 0_u8;
+        for s in 0..8_u8 {
+            let a = base + f32::from(s) * fine;
+            let b = a + fine;
+            if a <= hi && b >= lo {
+                m |= 1 << s;
+            }
+        }
+        m
+    };
+    let xm = axis_bits(g.x, qmin.x, qmax.x);
+    let ym = axis_bits(g.y, qmin.y, qmax.y);
+    let zm = axis_bits(g.z, qmin.z, qmax.z);
+    if xm == 0 || ym == 0 || zm == 0 {
+        return BRICK_EMPTY;
+    }
+    let xz = valid_xz_mask(xm, zm);
+    let mut out = BRICK_EMPTY;
+    for (sy, slot) in out.iter_mut().enumerate() {
+        if (ym & (1 << sy)) != 0 {
+            *slot = xz;
+        }
+    }
+    out
+}
+
+/// Extract an 8x8 face slice matching `greedy_2d` `(u, v)` ordering:
+/// - `0 (+X)` / `1 (-X)`: `u = sz`, `v = sy` -> bit `(sy << 3) | sz`
+/// - `2 (+Y)` / `3 (-Y)`: `u = sx`, `v = sz` -> bit `(sz << 3) | sx`
+/// - `4 (+Z)` / `5 (-Z)`: `u = sx`, `v = sy` -> bit `(sy << 3) | sx`
+#[inline(never)]
+fn face_slice(b: &[u64; 8], dir: usize) -> u64 {
+    match dir {
+        0 | 1 => {
+            let sx = if dir == 0 { 7 } else { 0 };
+            let mut out = 0_u64;
+            for (sy, &lane) in b.iter().enumerate() {
+                for sz in 0..8 {
+                    if ((lane >> ((sz << 3) | sx)) & 1) != 0 {
+                        out |= 1_u64 << ((sy << 3) | sz);
+                    }
+                }
+            }
+            out
+        }
+        2 => b[7],
+        3 => b[0],
+        4 => {
+            let mut out = 0_u64;
+            for (sy, &lane) in b.iter().enumerate() {
+                out |= ((lane >> 56) & 0xFF) << (sy << 3);
+            }
+            out
+        }
+        _ => {
+            let mut out = 0_u64;
+            for (sy, &lane) in b.iter().enumerate() {
+                out |= (lane & 0xFF) << (sy << 3);
+            }
+            out
+        }
+    }
+}
+
+#[inline(never)]
+fn or_face_slice(dst: &mut [u64; 8], dir: usize, mask: u64) -> bool {
+    if mask == 0 {
+        return false;
+    }
+    let mut added = false;
+    match dir {
+        0 | 1 => {
+            let sx = if dir == 0 { 7 } else { 0 };
+            let mut m = mask;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let sy = bit >> 3;
+                let sz = bit & 7;
+                let b = 1_u64 << ((sz << 3) | sx);
+                if (dst[sy] & b) == 0 {
+                    dst[sy] |= b;
+                    added = true;
+                }
+            }
+        }
+        2 => {
+            if (mask & !dst[7]) != 0 {
+                dst[7] |= mask;
+                added = true;
+            }
+        }
+        3 => {
+            if (mask & !dst[0]) != 0 {
+                dst[0] |= mask;
+                added = true;
+            }
+        }
+        4 => {
+            for (sy, slot) in dst.iter_mut().enumerate() {
+                let row = ((mask >> (sy << 3)) & 0xFF) << 56;
+                if (row & !*slot) != 0 {
+                    *slot |= row;
+                    added = true;
+                }
+            }
+        }
+        _ => {
+            for (sy, slot) in dst.iter_mut().enumerate() {
+                let row = (mask >> (sy << 3)) & 0xFF;
+                if (row & !*slot) != 0 {
+                    *slot |= row;
+                    added = true;
+                }
+            }
+        }
+    }
+    added
+}
+
+#[inline(never)]
+fn brick_flood_fill(solid: &[u64; 8], reached: &mut [u64; 8]) -> bool {
+    let mut any_new = false;
+    for sy in 0..8 {
+        reached[sy] &= solid[sy];
+    }
+    loop {
+        let mut changed = false;
+        for sy in 0..8 {
+            let s = solid[sy];
+            if s == 0 {
+                continue;
+            }
+            let r = reached[sy];
+            let mut grow = r
+                | ((r & 0x7F7F_7F7F_7F7F_7F7F) << 1)
+                | ((r & 0xFEFE_FEFE_FEFE_FEFE) >> 1)
+                | (r << 8)
+                | (r >> 8);
+            if sy > 0 {
+                grow |= reached[sy - 1];
+            }
+            if sy < 7 {
+                grow |= reached[sy + 1];
+            }
+            let next = grow & s;
+            if next != r {
+                reached[sy] = next;
+                changed = true;
+                any_new = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    any_new
+}
+
+#[inline(never)]
+fn brick_solid_bounds(
+    g: IVec3,
+    cs: f32,
+    bmin: Vec3,
+    bmax: Vec3,
+    solid: &[u64; 8],
+) -> Option<(Vec3, Vec3)> {
+    let mut min_y = 8_u32;
+    let mut max_y = 0_u32;
+    let mut xz_or = 0_u64;
+    for (sy, &w) in solid.iter().enumerate() {
+        if w != 0 {
+            if min_y == 8 {
+                min_y = sy as u32;
+            }
+            max_y = sy as u32;
+            xz_or |= w;
+        }
+    }
+    if xz_or == 0 {
+        return None;
+    }
+    let min_z = xz_or.trailing_zeros() >> 3;
+    let max_z = (63 - xz_or.leading_zeros()) >> 3;
+    let x_or = (xz_or | (xz_or >> 32)) as u32;
+    let x_or = (x_or | (x_or >> 16)) as u16;
+    let x_or = (x_or | (x_or >> 8)) as u8;
+    let min_x = x_or.trailing_zeros();
+    let max_x = 7 - x_or.leading_zeros();
+    let fine = cs * 0.125;
+    let bx = g.x as f32 * cs;
+    let by = g.y as f32 * cs;
+    let bz = g.z as f32 * cs;
+    let mn = Vec3::new(
+        (bx + min_x as f32 * fine).max(bmin.x),
+        (by + min_y as f32 * fine).max(bmin.y),
+        (bz + min_z as f32 * fine).max(bmin.z),
+    );
+    let mx = Vec3::new(
+        (bx + (max_x + 1) as f32 * fine).min(bmax.x),
+        (by + (max_y + 1) as f32 * fine).min(bmax.y),
+        (bz + (max_z + 1) as f32 * fine).min(bmax.z),
+    );
+    Some((mn, mx))
+}
+
+#[inline(never)]
+fn emit_greedy_slice(
+    mask: &mut [u8],
+    nu: usize,
+    nv: usize,
+    dir: usize,
+    plane: f32,
+    bedrock_plane: f32,
+    us: &[(f32, f32)],
+    vs: &[(f32, f32)],
+    verts: &mut Vec<f32>,
+) {
+    for v in 0..nv {
+        let row_off = v * nu;
+        let mut u = 0;
+        while u < nu {
+            let tag = mask[row_off + u];
+            if tag == 0 {
+                u += 1;
+                continue;
+            }
+            let mut w = 1;
+            while u + w < nu && mask[row_off + u + w] == tag {
+                w += 1;
+            }
+            let mut h = 1;
+            'grow_v: while v + h < nv {
+                let next_off = (v + h) * nu;
+                for du in 0..w {
+                    if mask[next_off + u + du] != tag {
+                        break 'grow_v;
+                    }
+                }
+                h += 1;
+            }
+            for dv in 0..h {
+                let clear_off = (v + dv) * nu + u;
+                mask[clear_off..clear_off + w].fill(0);
+            }
+            let u0 = us[u].0;
+            let u1 = us[u + w - 1].1;
+            let v0 = vs[v].0;
+            let v1 = vs[v + h - 1].1;
+            if u1 > u0 + 1e-5 && v1 > v0 + 1e-5 {
+                let p = if tag == 2 { bedrock_plane } else { plane };
+                emit_quad_verts(verts, dir, p, u0, u1, v0, v1);
+            }
+            u += w;
+        }
+    }
+}
+
+#[inline(never)]
+fn propagate_intra_box_cell(
+    grid: &ActiveBoxGrid,
+    bmin: Vec3,
+    bmax: Vec3,
+    cs: f32,
+    cur: usize,
+    st: &mut [u8],
+    partial_reached: &mut SparseBricks,
+    pushed: &mut [usize; 6],
+) -> usize {
+    let [dx, dy, dz] = grid.dims;
+    let stride_z = dx;
+    let stride_y = dx * dz;
+    let lx = cur % dx;
+    let rem = cur / dx;
+    let lz = rem % dz;
+    let ly = rem / dz;
+    let cur_partial = grid.cells[cur] == 3;
+    let cur_brick = if cur_partial {
+        partial_reached.get(cur).copied().unwrap_or(BRICK_EMPTY)
+    } else {
+        BRICK_EMPTY
+    };
+    let dirs: [(bool, usize, usize, usize, usize, usize); 6] = [
+        (lx + 1 < dx, cur + 1, lx + 1, ly, lz, 0),
+        (lx > 0, cur.wrapping_sub(1), lx.wrapping_sub(1), ly, lz, 1),
+        (ly + 1 < dy, cur + stride_y, lx, ly + 1, lz, 2),
+        (
+            ly > 0,
+            cur.wrapping_sub(stride_y),
+            lx,
+            ly.wrapping_sub(1),
+            lz,
+            3,
+        ),
+        (lz + 1 < dz, cur + stride_z, lx, ly, lz + 1, 4),
+        (
+            lz > 0,
+            cur.wrapping_sub(stride_z),
+            lx,
+            ly,
+            lz.wrapping_sub(1),
+            5,
+        ),
+    ];
+    let mut n_pushed = 0_usize;
+    for &(ok, nidx, nlx, nly, nlz, dir) in &dirs {
+        if !ok || st[nidx] == 0 {
+            continue;
+        }
+        let nb_partial = grid.cells[nidx] == 3;
+        if !cur_partial && !nb_partial {
+            if st[nidx] == 1 {
+                st[nidx] = 2;
+                pushed[n_pushed] = nidx;
+                n_pushed += 1;
+            }
+            continue;
+        }
+        if !nb_partial && st[nidx] != 1 {
+            continue;
+        }
+        let src_brick = if cur_partial {
+            cur_brick
+        } else {
+            grid.solid_brick_at(bmin, bmax, cs, cur, lx, ly, lz)
+        };
+        let src_face = face_slice(&src_brick, dir);
+        if src_face == 0 {
+            continue;
+        }
+        let nb_solid = grid.solid_brick_at(bmin, bmax, cs, nidx, nlx, nly, nlz);
+        let contact = src_face & face_slice(&nb_solid, dir ^ 1);
+        if contact == 0 {
+            continue;
+        }
+        if nb_partial {
+            let entry = partial_reached.get_or_insert_empty(nidx);
+            if or_face_slice(entry, dir ^ 1, contact) {
+                brick_flood_fill(&nb_solid, entry);
+                st[nidx] = 2;
+                pushed[n_pushed] = nidx;
+                n_pushed += 1;
+            }
+        } else {
+            st[nidx] = 2;
+            pushed[n_pushed] = nidx;
+            n_pushed += 1;
+        }
+    }
+    n_pushed
+}
+
+#[inline(never)]
+fn emit_quad_verts(
+    verts: &mut Vec<f32>,
+    dir: usize,
+    plane: f32,
+    u0: f32,
+    u1: f32,
+    v0: f32,
+    v1: f32,
+) {
+    let (n, pts, uvs) = match dir {
+        0 => (
+            [1.0, 0.0, 0.0],
+            [
+                [plane, v0, u1],
+                [plane, v0, u0],
+                [plane, v1, u0],
+                [plane, v1, u1],
+            ],
+            [[u1, v0], [u0, v0], [u0, v1], [u1, v1]],
+        ),
+        1 => (
+            [-1.0, 0.0, 0.0],
+            [
+                [plane, v0, u0],
+                [plane, v0, u1],
+                [plane, v1, u1],
+                [plane, v1, u0],
+            ],
+            [[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
+        ),
+        2 => (
+            [0.0, 1.0, 0.0],
+            [
+                [u0, plane, v1],
+                [u1, plane, v1],
+                [u1, plane, v0],
+                [u0, plane, v0],
+            ],
+            [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+        ),
+        3 => (
+            [0.0, -1.0, 0.0],
+            [
+                [u0, plane, v0],
+                [u1, plane, v0],
+                [u1, plane, v1],
+                [u0, plane, v1],
+            ],
+            [[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
+        ),
+        4 => (
+            [0.0, 0.0, 1.0],
+            [
+                [u0, v0, plane],
+                [u1, v0, plane],
+                [u1, v1, plane],
+                [u0, v1, plane],
+            ],
+            [[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
+        ),
+        _ => (
+            [0.0, 0.0, -1.0],
+            [
+                [u1, v0, plane],
+                [u0, v0, plane],
+                [u0, v1, plane],
+                [u1, v1, plane],
+            ],
+            [[u1, v0], [u0, v0], [u0, v1], [u1, v1]],
+        ),
+    };
+    for k in 0..4 {
+        verts.extend_from_slice(&[
+            pts[k][0], pts[k][1], pts[k][2], n[0], n[1], n[2], uvs[k][0], uvs[k][1],
+        ]);
+    }
+}
+
+#[inline]
+fn emit_quad(
+    verts: &mut Vec<f32>,
+    idxs: &mut Vec<u32>,
+    dir: usize,
+    plane: f32,
+    u0: f32,
+    u1: f32,
+    v0: f32,
+    v1: f32,
+) {
+    let bi = (verts.len() / 8) as u32;
+    emit_quad_verts(verts, dir, plane, u0, u1, v0, v1);
+    idxs.extend_from_slice(&[bi, bi + 1, bi + 2, bi, bi + 2, bi + 3]);
+}
+
+#[inline(never)]
+fn emit_face_mask_8x8(
+    verts: &mut Vec<f32>,
+    dir: usize,
+    plane: f32,
+    us: &[(f32, f32); 8],
+    vs: &[(f32, f32); 8],
+    exposed_bits: u64,
+) {
+    if exposed_bits == 0 {
+        return;
+    }
+    let mut mask = [0_u8; 64];
+    let mut b = exposed_bits;
+    while b != 0 {
+        let idx = b.trailing_zeros() as usize;
+        b &= b - 1;
+        mask[idx] = 1;
+    }
+    emit_greedy_slice(&mut mask, 8, 8, dir, plane, plane, us, vs, verts);
+}
+
+#[derive(Clone, Copy)]
+enum CarveBrush {
+    Sphere {
+        center: Vec3,
+        radius: f32,
+        r2: f32,
+    },
+    Capsule {
+        a: Vec3,
+        b: Vec3,
+        ab: Vec3,
+        inv_ab_len_sq: f32,
+        radius: f32,
+        r2: f32,
+    },
+    Box {
+        min: Vec3,
+        max: Vec3,
+    },
+}
+
+impl CarveBrush {
+    #[inline]
+    fn intersects_aabb(self, min: Vec3, max: Vec3) -> bool {
+        match self {
+            Self::Sphere { center, radius, .. } => {
+                DestructionWorld::box_intersects_sphere(min, max, center, radius)
+            }
+            Self::Capsule { a, b, radius, .. } => {
+                DestructionWorld::box_intersects_capsule(min, max, a, b, radius)
+            }
+            Self::Box {
+                min: bmin,
+                max: bmax,
+            } => DestructionWorld::box_intersects_aabb(min, max, bmin, bmax),
+        }
+    }
+
+    #[inline]
+    fn point_inside_capsule(p: Vec3, a: Vec3, ab: Vec3, inv_ab_len_sq: f32, r2: f32) -> bool {
+        let t = if inv_ab_len_sq > 0.0 {
+            ((p - a).dot(ab) * inv_ab_len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (p - (a + ab * t)).length_squared() <= r2
+    }
+
+    #[inline]
+    fn contains_aabb(self, min: Vec3, max: Vec3) -> bool {
+        match self {
+            Self::Sphere { center, r2, .. } => {
+                let dx = (center.x - min.x).abs().max((max.x - center.x).abs());
+                let dy = (center.y - min.y).abs().max((max.y - center.y).abs());
+                let dz = (center.z - min.z).abs().max((max.z - center.z).abs());
+                dx * dx + dy * dy + dz * dz <= r2
+            }
+            Self::Capsule {
+                a,
+                ab,
+                inv_ab_len_sq,
+                r2,
+                ..
+            } => {
+                for &x in &[min.x, max.x] {
+                    for &y in &[min.y, max.y] {
+                        for &z in &[min.z, max.z] {
+                            if !Self::point_inside_capsule(
+                                Vec3::new(x, y, z),
+                                a,
+                                ab,
+                                inv_ab_len_sq,
+                                r2,
+                            ) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            Self::Box {
+                min: bmin,
+                max: bmax,
+            } => {
+                min.x >= bmin.x
+                    && max.x <= bmax.x
+                    && min.y >= bmin.y
+                    && max.y <= bmax.y
+                    && min.z >= bmin.z
+                    && max.z <= bmax.z
+            }
+        }
+    }
+
+    /// Evaluate exact `8x8x8` (or `4x4x4` expanded 2x2x2) erased microvoxel bitmask inside coarse
+    /// cell `g`, respecting `bedrock_y` protection.
+    #[inline(never)]
+    fn eval_brick(self, g: IVec3, cs: f32, sub: u8, bedrock_y: f32) -> [u64; 8] {
+        let bx = g.x as f32 * cs;
+        let by = g.y as f32 * cs;
+        let bz = g.z as f32 * cs;
+        let fine8 = cs * 0.125;
+        let mut out = BRICK_EMPTY;
+
+        if let Self::Box { min, max } = self {
+            let step = if sub <= 4 { cs * 0.25 } else { fine8 };
+            let n = if sub <= 4 { 4_usize } else { 8_usize };
+            let axis_bits = |base: f32, lo: f32, hi: f32| -> u8 {
+                let mut m = 0_u8;
+                for s in 0..n {
+                    let a = base + s as f32 * step;
+                    let b = a + step;
+                    if a + 1e-5 < hi && b - 1e-5 > lo {
+                        if n == 4 {
+                            m |= 0b11 << (s * 2);
+                        } else {
+                            m |= 1 << s;
+                        }
+                    }
+                }
+                m
+            };
+            let xm = axis_bits(bx, min.x, max.x);
+            let ym = axis_bits(by, min.y, max.y);
+            let zm = axis_bits(bz, min.z, max.z);
+            if xm == 0 || ym == 0 || zm == 0 {
+                return BRICK_EMPTY;
+            }
+            let xz = valid_xz_mask(xm, zm);
+            for (sy, slot) in out.iter_mut().enumerate() {
+                if (ym & (1 << sy)) == 0 {
+                    continue;
+                }
+                let my1 = by + (sy + 1) as f32 * fine8;
+                if my1 <= bedrock_y + 1e-4 {
+                    continue;
+                }
+                *slot = xz;
+            }
+            return out;
+        }
+
+        if sub <= 4 {
+            let fine4 = cs * 0.25;
+            for fy in 0..4_usize {
+                let my1 = by + (fy + 1) as f32 * fine4;
+                if my1 <= bedrock_y + 1e-4 {
+                    continue;
+                }
+                let cy = by + (fy as f32 + 0.5) * fine4;
+                for fz in 0..4_usize {
+                    let cz = bz + (fz as f32 + 0.5) * fine4;
+                    let mut row_blk = 0_u64;
+                    for fx in 0..4_usize {
+                        let cx = bx + (fx as f32 + 0.5) * fine4;
+                        let hit = match self {
+                            Self::Sphere { center, r2, .. } => {
+                                let dx = cx - center.x;
+                                let dy = cy - center.y;
+                                let dz = cz - center.z;
+                                dx * dx + dy * dy + dz * dz <= r2
+                            }
+                            Self::Capsule {
+                                a,
+                                ab,
+                                inv_ab_len_sq,
+                                r2,
+                                ..
+                            } => Self::point_inside_capsule(
+                                Vec3::new(cx, cy, cz),
+                                a,
+                                ab,
+                                inv_ab_len_sq,
+                                r2,
+                            ),
+                            Self::Box { .. } => unreachable!(),
+                        };
+                        if hit {
+                            let pair = 0b11_u64 << (fx * 2);
+                            row_blk |= (pair | (pair << 8)) << (fz * 16);
+                        }
+                    }
+                    if row_blk != 0 {
+                        out[fy * 2] |= row_blk;
+                        out[fy * 2 + 1] |= row_blk;
+                    }
+                }
+            }
+            return out;
+        }
+
+        // Exact 8x8x8 microvoxel evaluation (9.375 cm at cell_size = 0.75 m).
+        let mut xs = [0.0_f32; 8];
+        let mut zs = [0.0_f32; 8];
+        for s in 0..8 {
+            let off = (s as f32 + 0.5) * fine8;
+            xs[s] = bx + off;
+            zs[s] = bz + off;
+        }
+        match self {
+            Self::Sphere { center, r2, .. } => {
+                let mut dx2 = [0.0_f32; 8];
+                let mut dz2 = [0.0_f32; 8];
+                for s in 0..8 {
+                    let dx = xs[s] - center.x;
+                    let dz = zs[s] - center.z;
+                    dx2[s] = dx * dx;
+                    dz2[s] = dz * dz;
+                }
+                for (sy, slot) in out.iter_mut().enumerate() {
+                    let my1 = by + (sy + 1) as f32 * fine8;
+                    if my1 <= bedrock_y + 1e-4 {
+                        continue;
+                    }
+                    let dy = by + (sy as f32 + 0.5) * fine8 - center.y;
+                    let dy2 = dy * dy;
+                    if dy2 > r2 {
+                        continue;
+                    }
+                    let mut lane = 0_u64;
+                    for (sz, &dz2_s) in dz2.iter().enumerate() {
+                        let rem = r2 - dy2 - dz2_s;
+                        if rem < 0.0 {
+                            continue;
+                        }
+                        let mut row = 0_u64;
+                        for (sx, &dx2_s) in dx2.iter().enumerate() {
+                            if dx2_s <= rem {
+                                row |= 1_u64 << sx;
+                            }
+                        }
+                        lane |= row << (sz << 3);
+                    }
+                    *slot = lane;
+                }
+            }
+            Self::Capsule {
+                a,
+                ab,
+                inv_ab_len_sq,
+                r2,
+                ..
+            } => {
+                for (sy, slot) in out.iter_mut().enumerate() {
+                    let my1 = by + (sy + 1) as f32 * fine8;
+                    if my1 <= bedrock_y + 1e-4 {
+                        continue;
+                    }
+                    let cy = by + (sy as f32 + 0.5) * fine8;
+                    let mut lane = 0_u64;
+                    for (sz, &cz) in zs.iter().enumerate() {
+                        let mut row = 0_u64;
+                        for (sx, &cx) in xs.iter().enumerate() {
+                            if Self::point_inside_capsule(
+                                Vec3::new(cx, cy, cz),
+                                a,
+                                ab,
+                                inv_ab_len_sq,
+                                r2,
+                            ) {
+                                row |= 1_u64 << sx;
+                            }
+                        }
+                        lane |= row << (sz << 3);
+                    }
+                    *slot = lane;
+                }
+            }
+            Self::Box { .. } => unreachable!(),
+        }
+        out
+    }
+}
+
+/// Compact sorted sparse storage mapping local cell index (`u32`) to an `8x8x8` bitmask (`64 B`).
+/// Avoids `HashMap<usize, [u64; 8]>` codegen and keeps iteration strictly deterministic.
+#[derive(Clone, Debug, Default)]
+struct SparseBricks {
+    entries: Vec<(u32, [u64; 8])>,
+}
+
+impl SparseBricks {
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline(never)]
+    fn get(&self, idx: usize) -> Option<&[u64; 8]> {
+        let key = idx as u32;
+        self.entries
+            .binary_search_by_key(&key, |&(k, _)| k)
+            .ok()
+            .map(|p| &self.entries[p].1)
+    }
+
+    #[inline(never)]
+    fn insert(&mut self, idx: usize, val: [u64; 8]) {
+        let key = idx as u32;
+        match self.entries.binary_search_by_key(&key, |&(k, _)| k) {
+            Ok(p) => self.entries[p].1 = val,
+            Err(p) => self.entries.insert(p, (key, val)),
+        }
+    }
+
+    #[inline(never)]
+    fn get_or_insert_empty(&mut self, idx: usize) -> &mut [u64; 8] {
+        let key = idx as u32;
+        let p = match self.entries.binary_search_by_key(&key, |&(k, _)| k) {
+            Ok(p) => p,
+            Err(p) => {
+                self.entries.insert(p, (key, BRICK_EMPTY));
+                p
+            }
+        };
+        &mut self.entries[p].1
+    }
+
+    #[inline(never)]
+    fn remove(&mut self, idx: usize) -> Option<[u64; 8]> {
+        let key = idx as u32;
+        self.entries
+            .binary_search_by_key(&key, |&(k, _)| k)
+            .ok()
+            .map(|p| self.entries.remove(p).1)
+    }
+
+    #[inline]
+    fn shrink_if_empty(&mut self) {
+        if self.entries.is_empty() && self.entries.capacity() > 0 {
+            self.entries.shrink_to_fit();
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ActiveBoxGrid {
     origin: IVec3,
     dims: [usize; 3],
-    /// `0 = solid`, `1 = erased`, `2 = bedrock (solid, uncarvable below bedrock_y)`
+    /// `0 = solid`, `1 = erased`, `2 = bedrock (solid, uncarvable below bedrock_y)`,
+    /// `3 = partially carved refined cell (erased bitmask in `bricks`)`.
     cells: Vec<u8>,
+    /// Sparse `8x8x8` erased bitmasks (`1 = erased`, `0 = solid`, 64 B each) for state-`3` cells only.
+    bricks: SparseBricks,
     solid_count: u32,
     residual_aabbs: Vec<f32>,
-    cut_vertices: Vec<f32>,
-    cut_indices: Vec<u32>,
 }
 
 /// Bit-packed 8x8x8 sparse cell set (`1 bit / cell`, 64 B per 512 cells) replacing `HashSet<IVec3>`
@@ -3069,8 +3999,60 @@ impl ActiveBoxGrid {
     }
 
     #[inline]
-    fn is_solid(&self, lx: usize, ly: usize, lz: usize) -> bool {
-        self.cells[self.idx(lx, ly, lz)] != 1
+    fn solid_brick_at(
+        &self,
+        box_min: Vec3,
+        box_max: Vec3,
+        cs: f32,
+        idx: usize,
+        lx: usize,
+        ly: usize,
+        lz: usize,
+    ) -> [u64; 8] {
+        let cell = self.cells[idx];
+        if cell == 1 {
+            return BRICK_EMPTY;
+        }
+        let g = IVec3::new(
+            self.origin.x + lx as i32,
+            self.origin.y + ly as i32,
+            self.origin.z + lz as i32,
+        );
+        let (solid_valid, _) = cell_valid_bricks(g, cs, box_min, box_max, false, f32::NEG_INFINITY);
+        if cell != 3 {
+            return solid_valid;
+        }
+        let Some(erased) = self.bricks.get(idx) else {
+            return solid_valid;
+        };
+        let mut out = BRICK_EMPTY;
+        for sy in 0..8 {
+            out[sy] = solid_valid[sy] & !erased[sy];
+        }
+        out
+    }
+
+    #[inline]
+    fn is_point_solid(&self, cs: f32, probe: Vec3, lx: usize, ly: usize, lz: usize) -> bool {
+        let idx = self.idx(lx, ly, lz);
+        let cell = self.cells[idx];
+        if cell == 1 {
+            return false;
+        }
+        if cell != 3 {
+            return true;
+        }
+        let Some(erased) = self.bricks.get(idx) else {
+            return true;
+        };
+        let fine = cs * 0.125;
+        let gx = self.origin.x + lx as i32;
+        let gy = self.origin.y + ly as i32;
+        let gz = self.origin.z + lz as i32;
+        let sx = (((probe.x - gx as f32 * cs) / fine).floor() as i32).clamp(0, 7) as usize;
+        let sy = (((probe.y - gy as f32 * cs) / fine).floor() as i32).clamp(0, 7) as usize;
+        let sz = (((probe.z - gz as f32 * cs) / fine).floor() as i32).clamp(0, 7) as usize;
+        (erased[sy] & (1_u64 << ((sz << 3) | sx))) == 0
     }
 
     #[inline]
@@ -3101,6 +4083,33 @@ impl ActiveBoxGrid {
         );
         (cmin, cmax)
     }
+
+    #[inline]
+    fn tight_cell_bounds(
+        &self,
+        box_min: Vec3,
+        box_max: Vec3,
+        cell_size: f32,
+        lx: usize,
+        ly: usize,
+        lz: usize,
+    ) -> Option<(Vec3, Vec3)> {
+        let idx = self.idx(lx, ly, lz);
+        let cell = self.cells[idx];
+        if cell == 1 {
+            return None;
+        }
+        if cell != 3 {
+            return Some(self.clipped_cell_bounds(box_min, box_max, cell_size, lx, ly, lz));
+        }
+        let g = IVec3::new(
+            self.origin.x + lx as i32,
+            self.origin.y + ly as i32,
+            self.origin.z + lz as i32,
+        );
+        let solid = self.solid_brick_at(box_min, box_max, cell_size, idx, lx, ly, lz);
+        brick_solid_bounds(g, cell_size, box_min, box_max, &solid)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -3125,13 +4134,22 @@ pub struct DestructionWorld {
     inv_cell_size: f32,
     bedrock_y: f32,
     ground_y: f32,
+    /// Sparse microvoxel refinement factor (`1` = coarse default, `4` = 4^3, `8` = 8^3 = 512x vol).
+    refinement: u8,
     boxes: Vec<RegisteredBox>,
-    /// Global bit-packed set of erased `(gx, gy, gz)` grid cells across all blasts (for cross-seam checks).
+    /// Global bit-packed set of fully erased `(gx, gy, gz)` coarse cells across all blasts.
     global_carved: BitCellSet,
-    /// Packed `[gx, gy, gz, ...]` touched by the most recent carve (including empty air + detached).
+    /// Global sparse `8x8x8` erased bitmasks for partially carved boundary coarse cells only.
+    global_refined: HashMap<IVec3, [u64; 8]>,
+    /// Packed `[gx, gy, gz, ...]` fully cleared coarse cells from the most recent carve.
     last_newly_carved: Vec<i32>,
-    /// Per-source `[gx, gy, gz, ...]` erased during the most recent carve only (cleared on next carve).
+    /// Packed `[gx, gy, gz, word0, ..., word15, ...]` (19 i32s/record) updated partial coarse cells
+    /// (plus all-ones `-1` x 16 for pages dropped on transition to fully cleared) from the most recent carve.
+    last_newly_refined: Vec<i32>,
+    /// Per-source `[gx, gy, gz, ...]` coarse cells that lost material during the most recent carve.
     last_newly_erased: HashMap<usize, Vec<i32>>,
+    /// Per-source count of microvoxels (or coarse cells when `refinement == 1`) removed in the most recent carve.
+    last_newly_erased_micro: Vec<u32>,
     pending_clusters: Vec<DestructionCluster>,
     retained_cluster_meshes: HashMap<u32, (Vec<f32>, Vec<u32>)>,
     retained_cluster_voxels: HashMap<u32, RetainedClusterVoxels>,
@@ -3156,10 +4174,14 @@ impl DestructionWorld {
             inv_cell_size: 1.0 / cell_size,
             bedrock_y,
             ground_y: 0.0,
+            refinement: 1,
             boxes: Vec::new(),
             global_carved: BitCellSet::default(),
+            global_refined: HashMap::new(),
             last_newly_carved: Vec::new(),
+            last_newly_refined: Vec::new(),
             last_newly_erased: HashMap::new(),
+            last_newly_erased_micro: Vec::new(),
             pending_clusters: Vec::new(),
             retained_cluster_meshes: HashMap::new(),
             retained_cluster_voxels: HashMap::new(),
@@ -3167,6 +4189,31 @@ impl DestructionWorld {
             drained_cluster_ids: Vec::new(),
             next_cluster_id: 1,
         })
+    }
+
+    /// Opt-in sparse boundary microvoxel refinement (call before [`Self::register_boxes`]).
+    /// `0` or `1` disables refinement; `2..=4` selects `4^3` (`18.75 cm`); `5+` selects `8^3` (`9.375 cm`).
+    /// Preserved across subsequent [`Self::register_boxes`] resets.
+    ///
+    /// # Errors
+    /// Returns an error if called after boxes have already been registered.
+    pub fn enable_refinement(&mut self, subdivisions: u32) -> Result<u32> {
+        ensure!(
+            self.boxes.is_empty(),
+            "enable_refinement must be called before register_boxes"
+        );
+        let eff = match subdivisions {
+            0 | 1 => 1_u8,
+            2..=4 => 4_u8,
+            _ => 8_u8,
+        };
+        self.refinement = eff;
+        Ok(u32::from(eff))
+    }
+
+    #[must_use]
+    pub const fn refinement(&self) -> u32 {
+        self.refinement as u32
     }
 
     #[must_use]
@@ -3213,13 +4260,19 @@ impl DestructionWorld {
         self.boxes.clear();
         self.boxes.reserve(n);
         self.global_carved.clear();
+        self.global_refined.clear();
+        self.global_refined.shrink_to_fit();
         self.last_newly_carved.clear();
+        self.last_newly_refined.clear();
         self.last_newly_erased.clear();
+        self.last_newly_erased_micro.clear();
+        self.last_newly_erased_micro.resize(n, 0);
         self.pending_clusters.clear();
         self.retained_cluster_meshes.clear();
         self.retained_cluster_voxels.clear();
         self.last_fracture = FracturedCluster::default();
         self.drained_cluster_ids.clear();
+        self.next_cluster_id = 1;
 
         for i in 0..n {
             let o = i * 6;
@@ -3332,10 +4385,9 @@ impl DestructionWorld {
             origin,
             dims: [dx, dy, dz],
             cells,
+            bricks: SparseBricks::default(),
             solid_count,
-            residual_aabbs: Vec::new(),
-            cut_vertices: Vec::new(),
-            cut_indices: Vec::new(),
+            residual_aabbs: vec![bmin.x, bmin.y, bmin.z, bmax.x, bmax.y, bmax.z],
         });
     }
 
@@ -3383,20 +4435,79 @@ impl DestructionWorld {
         (closest2 - seg_pt2).length_squared() <= radius * radius
     }
 
+    #[inline(never)]
+    fn mark_global_full(
+        &mut self,
+        g: IVec3,
+        newly_carved: &mut BitCellSet,
+        refined_touched: &mut Vec<IVec3>,
+    ) {
+        if self.global_carved.contains(g) {
+            return;
+        }
+        if self.global_refined.remove(&g).is_some() {
+            refined_touched.push(g);
+        }
+        self.global_carved.insert(g);
+        newly_carved.insert(g);
+    }
+
+    #[inline(never)]
+    fn mark_global_bits(
+        &mut self,
+        g: IVec3,
+        bits: &[u64; 8],
+        newly_carved: &mut BitCellSet,
+        refined_touched: &mut Vec<IVec3>,
+    ) {
+        if self.global_carved.contains(g) || brick_is_empty(bits) {
+            return;
+        }
+        if brick_is_full(bits) {
+            self.mark_global_full(g, newly_carved, refined_touched);
+            return;
+        }
+        let entry = self.global_refined.entry(g).or_insert(BRICK_EMPTY);
+        if brick_or_changed(entry, bits) == 0 {
+            return;
+        }
+        if brick_is_full(entry) {
+            self.global_refined.remove(&g);
+            self.global_carved.insert(g);
+            newly_carved.insert(g);
+        }
+        refined_touched.push(g);
+    }
+
+    #[inline]
+    fn scale_micro_units(&self, bits: u32) -> u32 {
+        if self.refinement == 4 {
+            bits.div_ceil(8)
+        } else {
+            bits
+        }
+    }
+
     /// Carve a spherical blast into registered boxes. Returns sorted dirty `source_id`s.
     pub fn carve_sphere(&mut self, center: Vec3, radius: f32) -> Vec<u32> {
         if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
             self.last_newly_carved.clear();
+            self.last_newly_refined.clear();
+            self.last_newly_erased.clear();
+            self.last_newly_erased_micro.fill(0);
             return Vec::new();
         }
         let bmin = center - Vec3::splat(radius);
         let bmax = center + Vec3::splat(radius);
-        self.carve_with_predicate(
+        self.carve_with_brush(
             bmin,
             bmax,
             center,
-            |mn, mx| Self::box_intersects_sphere(mn, mx, center, radius),
-            |cmin, cmax| Self::box_intersects_sphere(cmin, cmax, center, radius),
+            CarveBrush::Sphere {
+                center,
+                radius,
+                r2: radius * radius,
+            },
         )
     }
 
@@ -3404,17 +4515,33 @@ impl DestructionWorld {
     pub fn carve_capsule(&mut self, a: Vec3, b: Vec3, radius: f32) -> Vec<u32> {
         if !a.is_finite() || !b.is_finite() || !radius.is_finite() || radius <= 0.0 {
             self.last_newly_carved.clear();
+            self.last_newly_refined.clear();
+            self.last_newly_erased.clear();
+            self.last_newly_erased_micro.fill(0);
             return Vec::new();
         }
         let bmin = a.min(b) - Vec3::splat(radius);
         let bmax = a.max(b) + Vec3::splat(radius);
         let center = (a + b) * 0.5;
-        self.carve_with_predicate(
+        let ab = b - a;
+        let ab_len_sq = ab.length_squared();
+        let inv_ab_len_sq = if ab_len_sq > 1e-8 {
+            1.0 / ab_len_sq
+        } else {
+            0.0
+        };
+        self.carve_with_brush(
             bmin,
             bmax,
             center,
-            |mn, mx| Self::box_intersects_capsule(mn, mx, a, b, radius),
-            |cmin, cmax| Self::box_intersects_capsule(cmin, cmax, a, b, radius),
+            CarveBrush::Capsule {
+                a,
+                b,
+                ab,
+                inv_ab_len_sq,
+                radius,
+                r2: radius * radius,
+            },
         )
     }
 
@@ -3427,16 +4554,13 @@ impl DestructionWorld {
             || min.z >= max.z
         {
             self.last_newly_carved.clear();
+            self.last_newly_refined.clear();
+            self.last_newly_erased.clear();
+            self.last_newly_erased_micro.fill(0);
             return Vec::new();
         }
         let center = (min + max) * 0.5;
-        self.carve_with_predicate(
-            min,
-            max,
-            center,
-            |mn, mx| Self::box_intersects_aabb(mn, mx, min, max),
-            |cmin, cmax| Self::box_intersects_aabb(cmin, cmax, min, max),
-        )
+        self.carve_with_brush(min, max, center, CarveBrush::Box { min, max })
     }
 
     #[allow(
@@ -3444,47 +4568,78 @@ impl DestructionWorld {
         clippy::cast_precision_loss,
         clippy::too_many_lines
     )]
-    fn carve_with_predicate<FB, FC>(
+    fn carve_with_brush(
         &mut self,
         brush_min: Vec3,
         brush_max: Vec3,
         blast_origin: Vec3,
-        box_hit: FB,
-        cell_hit: FC,
-    ) -> Vec<u32>
-    where
-        FB: Fn(Vec3, Vec3) -> bool,
-        FC: Fn(Vec3, Vec3) -> bool,
-    {
+        brush: CarveBrush,
+    ) -> Vec<u32> {
         // Release meshes from clusters drained on a prior frame so memory stays bounded.
         for cid in self.drained_cluster_ids.drain(..) {
             self.retained_cluster_meshes.remove(&cid);
             self.retained_cluster_voxels.remove(&cid);
         }
         self.last_newly_carved.clear();
+        self.last_newly_refined.clear();
         self.last_newly_erased.clear();
+        self.last_newly_erased_micro.fill(0);
         let mut newly_carved_set = BitCellSet::default();
+        let mut refined_touched: Vec<IVec3> = Vec::new();
 
         // 1) Record EVERY global grid cell touched by the brush (including empty air next to facades).
         let gmin = self.world_to_cell(brush_min);
         let gmax = self.world_to_cell(brush_max);
         let cs = self.cell_size;
+        let refined = self.refinement > 1;
+        let mut brush_full = BitCellSet::default();
+        let mut brush_masks: HashMap<IVec3, [u64; 8]> = HashMap::new();
+
         for gy in gmin.y..=gmax.y {
             let cy0 = gy as f32 * cs;
             let cy1 = cy0 + cs;
             if cy1 <= self.bedrock_y + 1e-4 {
                 continue;
             }
+            let straddles_bedrock = cy0 < self.bedrock_y - 1e-4;
             for gz in gmin.z..=gmax.z {
                 let cz0 = gz as f32 * cs;
                 let cz1 = cz0 + cs;
                 for gx in gmin.x..=gmax.x {
                     let cx0 = gx as f32 * cs;
                     let cx1 = cx0 + cs;
-                    if cell_hit(Vec3::new(cx0, cy0, cz0), Vec3::new(cx1, cy1, cz1)) {
-                        let g = IVec3::new(gx, gy, gz);
+                    let cmin = Vec3::new(cx0, cy0, cz0);
+                    let cmax = Vec3::new(cx1, cy1, cz1);
+                    if !brush.intersects_aabb(cmin, cmax) {
+                        continue;
+                    }
+                    let g = IVec3::new(gx, gy, gz);
+                    if !refined {
                         newly_carved_set.insert(g);
                         self.global_carved.insert(g);
+                    } else if !straddles_bedrock && brush.contains_aabb(cmin, cmax) {
+                        brush_full.insert(g);
+                        self.mark_global_full(g, &mut newly_carved_set, &mut refined_touched);
+                    } else {
+                        let bits = brush.eval_brick(g, cs, self.refinement, self.bedrock_y);
+                        if !brick_is_empty(&bits) {
+                            if brick_is_full(&bits) {
+                                brush_full.insert(g);
+                                self.mark_global_full(
+                                    g,
+                                    &mut newly_carved_set,
+                                    &mut refined_touched,
+                                );
+                            } else {
+                                self.mark_global_bits(
+                                    g,
+                                    &bits,
+                                    &mut newly_carved_set,
+                                    &mut refined_touched,
+                                );
+                                brush_masks.insert(g, bits);
+                            }
+                        }
                     }
                 }
             }
@@ -3494,13 +4649,15 @@ impl DestructionWorld {
         let n_boxes = self.boxes.len();
         let mut dirty_mask = vec![false; n_boxes];
         let mut dirty_any = false;
+        let sub = self.refinement;
+        let bedrock_y = self.bedrock_y;
         for (i, dirty_slot) in dirty_mask.iter_mut().enumerate() {
             if self.boxes[i].completely_removed
                 || (self.boxes[i].flags & DESTRUCT_INDESTRUCTIBLE) != 0
             {
                 continue;
             }
-            if !box_hit(self.boxes[i].min, self.boxes[i].max) {
+            if !brush.intersects_aabb(self.boxes[i].min, self.boxes[i].max) {
                 continue;
             }
             self.activate_box(i);
@@ -3508,6 +4665,7 @@ impl DestructionWorld {
             let bmax = self.boxes[i].max;
             let is_terrain = bmin.y < -0.05;
             let mut changed = false;
+            let mut micro_removed = 0_u32;
             if let Some(grid) = &mut self.boxes[i].active {
                 let [dx, dy, dz] = grid.dims;
                 #[allow(clippy::cast_possible_wrap)]
@@ -3529,31 +4687,127 @@ impl DestructionWorld {
                         for lz in (z0 as usize)..=(z1 as usize) {
                             for lx in (x0 as usize)..=(x1 as usize) {
                                 let idx = grid.idx(lx, ly, lz);
-                                if grid.cells[idx] != 0 {
-                                    continue; // already erased (1) or bedrock (2)
-                                }
-                                let (cmin, cmax) =
-                                    grid.clipped_cell_bounds(bmin, bmax, cs, lx, ly, lz);
-                                if is_terrain && cmax.y <= self.bedrock_y + 1e-4 {
-                                    continue;
-                                }
-                                if cell_hit(cmin, cmax) {
-                                    grid.cells[idx] = 1;
-                                    grid.solid_count = grid.solid_count.saturating_sub(1);
+                                let cell = grid.cells[idx];
+                                if refined {
+                                    if cell == 1 || cell == 2 {
+                                        continue;
+                                    }
                                     let gx = grid.origin.x + lx as i32;
                                     let gy = grid.origin.y + ly as i32;
                                     let gz = grid.origin.z + lz as i32;
-                                    erased_buf.extend_from_slice(&[gx, gy, gz]);
                                     let gv = IVec3::new(gx, gy, gz);
-                                    newly_carved_set.insert(gv);
-                                    self.global_carved.insert(gv);
-                                    changed = true;
+                                    if brush_full.contains(gv) {
+                                        let (sv, cv) = cell_valid_bricks(
+                                            gv, cs, bmin, bmax, is_terrain, bedrock_y,
+                                        );
+                                        if brick_is_empty(&cv) {
+                                            continue;
+                                        }
+                                        if brick_covers_all(&cv, &sv) {
+                                            let prev = if cell == 3 {
+                                                grid.bricks.remove(idx).unwrap_or(BRICK_EMPTY)
+                                            } else {
+                                                BRICK_EMPTY
+                                            };
+                                            let mut rem_bits = 0_u32;
+                                            for sy in 0..8 {
+                                                rem_bits += (sv[sy] & !prev[sy]).count_ones();
+                                            }
+                                            grid.cells[idx] = 1;
+                                            grid.solid_count = grid.solid_count.saturating_sub(1);
+                                            if rem_bits > 0 {
+                                                erased_buf.extend_from_slice(&[gx, gy, gz]);
+                                                micro_removed += rem_bits;
+                                                changed = true;
+                                            }
+                                        } else {
+                                            // Bedrock straddles this cell: only carve `cv`.
+                                            let entry = grid.bricks.get_or_insert_empty(idx);
+                                            let newly = brick_or_changed(entry, &cv);
+                                            if newly > 0 {
+                                                grid.cells[idx] = 3;
+                                                erased_buf.extend_from_slice(&[gx, gy, gz]);
+                                                micro_removed += newly;
+                                                changed = true;
+                                            }
+                                        }
+                                    } else if let Some(bits) = brush_masks.get(&gv) {
+                                        let (sv, cv) = cell_valid_bricks(
+                                            gv, cs, bmin, bmax, is_terrain, bedrock_y,
+                                        );
+                                        let mut eff = BRICK_EMPTY;
+                                        for sy in 0..8 {
+                                            eff[sy] = bits[sy] & cv[sy];
+                                        }
+                                        if brick_is_empty(&eff) {
+                                            continue;
+                                        }
+                                        if cell == 0 {
+                                            let newly = brick_popcount(&eff);
+                                            if brick_covers_all(&eff, &sv) {
+                                                grid.cells[idx] = 1;
+                                                grid.solid_count =
+                                                    grid.solid_count.saturating_sub(1);
+                                            } else {
+                                                grid.cells[idx] = 3;
+                                                grid.bricks.insert(idx, eff);
+                                            }
+                                            erased_buf.extend_from_slice(&[gx, gy, gz]);
+                                            micro_removed += newly;
+                                            changed = true;
+                                        } else {
+                                            let entry = grid.bricks.get_or_insert_empty(idx);
+                                            let newly = brick_or_changed(entry, &eff);
+                                            if newly == 0 {
+                                                continue;
+                                            }
+                                            if brick_covers_all(entry, &sv) {
+                                                grid.bricks.remove(idx);
+                                                grid.cells[idx] = 1;
+                                                grid.solid_count =
+                                                    grid.solid_count.saturating_sub(1);
+                                            }
+                                            erased_buf.extend_from_slice(&[gx, gy, gz]);
+                                            micro_removed += newly;
+                                            changed = true;
+                                        }
+                                    }
+                                } else {
+                                    if cell != 0 {
+                                        continue;
+                                    }
+                                    let (cmin, cmax) =
+                                        grid.clipped_cell_bounds(bmin, bmax, cs, lx, ly, lz);
+                                    if is_terrain && cmax.y <= bedrock_y + 1e-4 {
+                                        continue;
+                                    }
+                                    if brush.intersects_aabb(cmin, cmax) {
+                                        grid.cells[idx] = 1;
+                                        grid.solid_count = grid.solid_count.saturating_sub(1);
+                                        let gx = grid.origin.x + lx as i32;
+                                        let gy = grid.origin.y + ly as i32;
+                                        let gz = grid.origin.z + lz as i32;
+                                        erased_buf.extend_from_slice(&[gx, gy, gz]);
+                                        let gv = IVec3::new(gx, gy, gz);
+                                        newly_carved_set.insert(gv);
+                                        self.global_carved.insert(gv);
+                                        micro_removed += 1;
+                                        changed = true;
+                                    }
                                 }
                             }
                         }
                     }
                     if !erased_buf.is_empty() {
                         self.last_newly_erased.insert(i, erased_buf);
+                    }
+                    if micro_removed > 0 {
+                        let scaled = if sub == 4 {
+                            micro_removed.div_ceil(8)
+                        } else {
+                            micro_removed
+                        };
+                        self.last_newly_erased_micro[i] = scaled;
                     }
                 }
             }
@@ -3565,6 +4819,7 @@ impl DestructionWorld {
 
         if !dirty_any {
             self.finalize_newly_carved(&newly_carved_set);
+            self.finalize_newly_refined(&mut refined_touched);
             return Vec::new();
         }
 
@@ -3579,7 +4834,12 @@ impl DestructionWorld {
             terrain_queue.dedup();
             let batch = std::mem::take(&mut terrain_queue);
             for id in batch {
-                if self.resolve_box_structural_support(id, blast_origin, &mut newly_carved_set) {
+                if self.resolve_box_structural_support(
+                    id,
+                    blast_origin,
+                    &mut newly_carved_set,
+                    &mut refined_touched,
+                ) {
                     for &nb in &self.boxes[id].neighbors {
                         if self.boxes[nb].min.y < -0.05
                             && self.boxes[nb].active.is_some()
@@ -3601,7 +4861,78 @@ impl DestructionWorld {
         //        multi-story stacks) resolve to a unique, order-independent fixed point with zero
         //        floating orphans from severed neighbor upper halves. Repeat whenever newly
         //        unsupported intact boxes stacked above (`supports`) are activated.
-        let mut support_seeds: Vec<usize> = (0..n_boxes).filter(|&id| dirty_mask[id]).collect();
+        // Exact Local Support Invariance fast-path: if a dirty non-terrain box is grounded at y<=0,
+        // none of its newly erased cells touch any other active non-terrain neighbor, and every
+        // surviving cell inside the box itself remains 6-connected to ground (zero detached cells),
+        // then no other active neighbor's grounded path could have been broken -> skip expanding
+        // the full multi-building component BFS!
+        let cell_list_touches_box = |erased_slice: &[i32], o_min: Vec3, o_max: Vec3| -> bool {
+            if erased_slice.is_empty() {
+                return false;
+            }
+            let pad = cs + 0.08;
+            erased_slice.chunks_exact(3).any(|c| {
+                let cx0 = c[0] as f32 * cs;
+                let cy0 = c[1] as f32 * cs;
+                let cz0 = c[2] as f32 * cs;
+                cx0 + pad >= o_min.x
+                    && cx0 - 0.08 <= o_max.x
+                    && cy0 + pad >= o_min.y
+                    && cy0 - 0.08 <= o_max.y
+                    && cz0 + pad >= o_min.z
+                    && cz0 - 0.08 <= o_max.z
+            })
+        };
+        let mut support_seeds: Vec<usize> = Vec::new();
+        for (id, &is_dirty) in dirty_mask.iter().enumerate() {
+            if !is_dirty {
+                continue;
+            }
+            let b = &self.boxes[id];
+            let erased_slice = self
+                .last_newly_erased
+                .get(&id)
+                .map_or(&[][..], Vec::as_slice);
+            if b.min.y < -0.05 {
+                // Only wake buildings standing on this terrain tile whose footprint was actually touched!
+                let touches_supported = b.supports.iter().any(|&up_id| {
+                    let u = &self.boxes[up_id];
+                    !u.completely_removed
+                        && (u.flags & (DESTRUCT_ANCHORED | DESTRUCT_INDESTRUCTIBLE)) == 0
+                        && cell_list_touches_box(erased_slice, u.min, u.max)
+                });
+                if touches_supported {
+                    support_seeds.push(id);
+                }
+                continue;
+            }
+            if b.completely_removed
+                || b.active.is_none()
+                || (b.flags & (DESTRUCT_ANCHORED | DESTRUCT_INDESTRUCTIBLE)) != 0
+            {
+                continue;
+            }
+            let touches_active_nb = b.neighbors.iter().any(|&nb| {
+                let o = &self.boxes[nb];
+                o.min.y >= -0.05
+                    && o.active.is_some()
+                    && !o.completely_removed
+                    && cell_list_touches_box(erased_slice, o.min, o.max)
+            });
+            let can_fast_check = !touches_active_nb
+                && b.min.y <= self.ground_y + 0.06
+                && b.supports.iter().all(|&up_id| {
+                    self.boxes[up_id].completely_removed
+                        || self.boxes[up_id].active.is_some()
+                        || self.box_has_live_support_below(up_id)
+                });
+            if can_fast_check
+                && self.verify_box_self_grounded(id, &mut newly_carved_set, &mut refined_touched)
+            {
+                continue;
+            }
+            support_seeds.push(id);
+        }
         let mut in_comp = vec![false; n_boxes];
         let mut comp_vec: Vec<usize> = Vec::new();
         let mut expand: VecDeque<usize> = VecDeque::new();
@@ -3639,6 +4970,10 @@ impl DestructionWorld {
                     comp_vec.push(id);
                     expand.push_back(id);
                 } else if b.min.y < -0.05 {
+                    let erased_slice = self
+                        .last_newly_erased
+                        .get(&id)
+                        .map_or(&[][..], Vec::as_slice);
                     for &up_id in &b.supports {
                         let ub = &self.boxes[up_id];
                         if ub.min.y >= -0.05
@@ -3646,6 +4981,7 @@ impl DestructionWorld {
                             && ub.active.is_some()
                             && (ub.flags & (DESTRUCT_ANCHORED | DESTRUCT_INDESTRUCTIBLE)) == 0
                             && !in_comp[up_id]
+                            && cell_list_touches_box(erased_slice, ub.min, ub.max)
                         {
                             in_comp[up_id] = true;
                             comp_vec.push(up_id);
@@ -3677,6 +5013,7 @@ impl DestructionWorld {
                     &in_comp,
                     blast_origin,
                     &mut newly_carved_set,
+                    &mut refined_touched,
                 );
                 for id in detached_ids {
                     dirty_mask[id] = true;
@@ -3708,10 +5045,9 @@ impl DestructionWorld {
             std::mem::swap(&mut support_seeds, &mut next_seeds);
         }
 
-        // Also mark adjacent seam neighbors of dirty boxes so cross-seam cut faces update accurately,
-        // INCLUDING untouched neighbor boxes whose seam face borders a newly carved cell (e.g. carve
-        // wholly within one terrain tile ending flush at its shared edge with an untouched neighbor).
-        let mut rebuild_mask = dirty_mask.clone();
+        // Also mark adjacent seam neighbors of dirty boxes whose shared boundary actually borders a
+        // newly erased cell (including untouched neighbor boxes such as an adjacent terrain tile).
+        let mut seam_mask = vec![false; n_boxes];
         let mut untouched_mask = vec![false; n_boxes];
         for (id, &is_dirty) in dirty_mask.iter().enumerate() {
             if !is_dirty {
@@ -3721,28 +5057,30 @@ impl DestructionWorld {
                 .last_newly_erased
                 .get(&id)
                 .map_or(&[][..], Vec::as_slice);
+            if erased_slice.is_empty() {
+                continue;
+            }
+            let seam_pad = cs + 0.08;
             for &nb in &self.boxes[id].neighbors {
-                if self.boxes[nb].completely_removed {
+                if self.boxes[nb].completely_removed || dirty_mask[nb] || seam_mask[nb] {
                     continue;
                 }
-                if self.boxes[nb].active.is_some() {
-                    rebuild_mask[nb] = true;
-                } else if !erased_slice.is_empty() && !untouched_mask[nb] {
-                    let omin = self.boxes[nb].min;
-                    let omax = self.boxes[nb].max;
-                    let seam_pad = cs + 0.08;
-                    let touches_seam = erased_slice.chunks_exact(3).any(|c| {
-                        let cx0 = c[0] as f32 * cs;
-                        let cy0 = c[1] as f32 * cs;
-                        let cz0 = c[2] as f32 * cs;
-                        cx0 + seam_pad >= omin.x
-                            && cx0 - 0.08 <= omax.x
-                            && cy0 + seam_pad >= omin.y
-                            && cy0 - 0.08 <= omax.y
-                            && cz0 + seam_pad >= omin.z
-                            && cz0 - 0.08 <= omax.z
-                    });
-                    if touches_seam {
+                let omin = self.boxes[nb].min;
+                let omax = self.boxes[nb].max;
+                let touches_seam = erased_slice.chunks_exact(3).any(|c| {
+                    let cx0 = c[0] as f32 * cs;
+                    let cy0 = c[1] as f32 * cs;
+                    let cz0 = c[2] as f32 * cs;
+                    cx0 + seam_pad >= omin.x
+                        && cx0 - 0.08 <= omax.x
+                        && cy0 + seam_pad >= omin.y
+                        && cy0 - 0.08 <= omax.y
+                        && cz0 + seam_pad >= omin.z
+                        && cz0 - 0.08 <= omax.z
+                });
+                if touches_seam {
+                    seam_mask[nb] = true;
+                    if self.boxes[nb].active.is_none() {
                         untouched_mask[nb] = true;
                     }
                 }
@@ -3751,29 +5089,49 @@ impl DestructionWorld {
         for (nb, &want) in untouched_mask.iter().enumerate() {
             if want && self.boxes[nb].active.is_none() && !self.boxes[nb].completely_removed {
                 self.activate_box(nb);
-                rebuild_mask[nb] = true;
             }
         }
 
-        // 4) Rebuild greedy residual AABBs, interior cut-face meshes, and erased cell lists
-        //    in strict ascending `source_id` order.
+        // 4) Rebuild greedy residual AABBs ONLY for boxes that lost solid material (cut meshes are
+        //    generated on-demand by `cut_mesh_vertices` so zero stale mesh memory accumulates!).
         let mut out = Vec::new();
         for id in 0..n_boxes {
-            if rebuild_mask[id] {
-                self.rebuild_box_outputs(id);
-                dirty_mask[id] = true;
-            }
             if dirty_mask[id] {
+                self.rebuild_residual_aabbs(id);
+            }
+            if dirty_mask[id] || seam_mask[id] {
                 out.push(id as u32);
             }
         }
 
         self.finalize_newly_carved(&newly_carved_set);
+        self.finalize_newly_refined(&mut refined_touched);
         out
     }
 
     fn finalize_newly_carved(&mut self, set: &BitCellSet) {
         set.push_sorted_coords(&mut self.last_newly_carved);
+    }
+
+    #[inline(never)]
+    fn finalize_newly_refined(&mut self, touched: &mut Vec<IVec3>) {
+        if touched.is_empty() {
+            return;
+        }
+        touched.sort_unstable_by_key(|g| (g.y, g.z, g.x));
+        touched.dedup();
+        self.last_newly_refined.reserve(touched.len() * 19);
+        for &g in touched.iter() {
+            self.last_newly_refined.extend_from_slice(&[g.x, g.y, g.z]);
+            if let Some(brick) = self.global_refined.get(&g) {
+                for &lane in brick {
+                    self.last_newly_refined.push((lane as u32) as i32);
+                    self.last_newly_refined.push(((lane >> 32) as u32) as i32);
+                }
+            } else {
+                self.last_newly_refined.extend_from_slice(&[-1_i32; 16]);
+            }
+        }
     }
 
     /// True if registered box `id` has at least one live solid cell directly beneath its footprint
@@ -3819,17 +5177,16 @@ impl DestructionWorld {
                     for ly in (y0 as usize)..=(y1 as usize) {
                         for lz in (z0 as usize)..=(z1 as usize) {
                             for lx in (x0 as usize)..=(x1 as usize) {
-                                if !grid.is_solid(lx, ly, lz) {
-                                    continue;
-                                }
-                                let (cmin, cmax) = grid.clipped_cell_bounds(
+                                let Some((cmin, cmax)) = grid.tight_cell_bounds(
                                     s.min,
                                     s.max,
                                     self.cell_size,
                                     lx,
                                     ly,
                                     lz,
-                                );
+                                ) else {
+                                    continue;
+                                };
                                 if cmax.y >= b.min.y - 0.12
                                     && cmin.y <= b.min.y + 0.12
                                     && cmax.x > b.min.x + 1e-4
@@ -3898,8 +5255,11 @@ impl DestructionWorld {
                             if val == 1 {
                                 continue;
                             }
-                            let (cmin, _) =
-                                grid.clipped_cell_bounds(b.min, b.max, self.cell_size, lx, ly, lz);
+                            let Some((cmin, _)) =
+                                grid.tight_cell_bounds(b.min, b.max, self.cell_size, lx, ly, lz)
+                            else {
+                                continue;
+                            };
                             if val == 2
                                 || (is_terrain && cmin.y <= self.bedrock_y + 0.08)
                                 || (!is_terrain && cmin.y <= self.ground_y + 0.06)
@@ -3966,17 +5326,16 @@ impl DestructionWorld {
             for ly in (y0 as usize)..=(y1 as usize) {
                 for lz in (z0 as usize)..=(z1 as usize) {
                     for lx in (x0 as usize)..=(x1 as usize) {
-                        if !ogrid.is_solid(lx, ly, lz) {
-                            continue;
-                        }
-                        let (omin, omax) = ogrid.clipped_cell_bounds(
+                        let Some((omin, omax)) = ogrid.tight_cell_bounds(
                             other.min,
                             other.max,
                             self.cell_size,
                             lx,
                             ly,
                             lz,
-                        );
+                        ) else {
+                            continue;
+                        };
                         // Gravity acts downward: a neighbor cell strictly above `cmin` cannot suspend `id` in tension.
                         if omin.y <= cmin.y + 0.08
                             && Self::box_intersects_aabb(qmin, qmax, omin, omax)
@@ -3990,6 +5349,326 @@ impl DestructionWorld {
         false
     }
 
+    /// Seed grounded microvoxels inside a partial (`cells[idx] == 3`) cell from ground/bedrock and
+    /// externally grounded neighbors, then flood-fill within the `8x8x8` solid brick.
+    #[inline(never)]
+    fn seed_partial_cell_support(
+        &self,
+        id: usize,
+        lx: usize,
+        ly: usize,
+        lz: usize,
+        solid: &[u64; 8],
+        grounded_neighbors: &[usize],
+    ) -> [u64; 8] {
+        let b = &self.boxes[id];
+        let Some(grid) = b.active.as_ref() else {
+            return BRICK_EMPTY;
+        };
+        let cs = self.cell_size;
+        let fine = cs * 0.125;
+        let is_terrain = b.min.y < -0.05;
+        let g = IVec3::new(
+            grid.origin.x + lx as i32,
+            grid.origin.y + ly as i32,
+            grid.origin.z + lz as i32,
+        );
+        let by = g.y as f32 * cs;
+        let mut seed = BRICK_EMPTY;
+        for sy in 0..8 {
+            if solid[sy] == 0 {
+                continue;
+            }
+            let my0 = (by + sy as f32 * fine).max(b.min.y);
+            let my1 = (by + (sy + 1) as f32 * fine).min(b.max.y);
+            if (is_terrain && (my1 <= self.bedrock_y + 1e-4 || my0 <= self.bedrock_y + 0.08))
+                || (!is_terrain && my0 <= self.ground_y + 0.06)
+            {
+                seed[sy] |= solid[sy];
+            }
+        }
+        if !grounded_neighbors.is_empty()
+            && let Some((smin, smax)) = brick_solid_bounds(g, cs, b.min, b.max, solid)
+        {
+            let eps = 0.08_f32;
+            let qmin = smin - Vec3::splat(eps);
+            let qmax = smax + Vec3::splat(eps);
+            for &nb in grounded_neighbors {
+                let other = &self.boxes[nb];
+                if !Self::box_intersects_aabb(qmin, qmax, other.min, other.max) {
+                    continue;
+                }
+                if let Some(ogrid) = &other.active {
+                    let [odx, ody, odz] = ogrid.dims;
+                    let lo = self.world_to_cell(qmin);
+                    let hi = self.world_to_cell(qmax);
+                    let x0 = (lo.x - ogrid.origin.x).clamp(0, odx as i32);
+                    let x1 = (hi.x - ogrid.origin.x).clamp(-1, odx as i32 - 1);
+                    let y0 = (lo.y - ogrid.origin.y).clamp(0, ody as i32);
+                    let y1 = (hi.y - ogrid.origin.y).clamp(-1, ody as i32 - 1);
+                    let z0 = (lo.z - ogrid.origin.z).clamp(0, odz as i32);
+                    let z1 = (hi.z - ogrid.origin.z).clamp(-1, odz as i32 - 1);
+                    if x0 <= x1 && y0 <= y1 && z0 <= z1 {
+                        for oly in (y0 as usize)..=(y1 as usize) {
+                            for olz in (z0 as usize)..=(z1 as usize) {
+                                for olx in (x0 as usize)..=(x1 as usize) {
+                                    let Some((omin, omax)) = ogrid
+                                        .tight_cell_bounds(other.min, other.max, cs, olx, oly, olz)
+                                    else {
+                                        continue;
+                                    };
+                                    if !Self::box_intersects_aabb(qmin, qmax, omin, omax) {
+                                        continue;
+                                    }
+                                    let mask = aabb_to_brick_mask(
+                                        g,
+                                        cs,
+                                        omin - Vec3::splat(eps),
+                                        omax + Vec3::splat(eps),
+                                    );
+                                    for sy in 0..8 {
+                                        let my0 = (by + sy as f32 * fine).max(b.min.y);
+                                        if omin.y <= my0 + eps {
+                                            seed[sy] |= solid[sy] & mask[sy];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let mask = aabb_to_brick_mask(
+                        g,
+                        cs,
+                        other.min - Vec3::splat(eps),
+                        other.max + Vec3::splat(eps),
+                    );
+                    for sy in 0..8 {
+                        let my0 = (by + sy as f32 * fine).max(b.min.y);
+                        if other.min.y <= my0 + eps {
+                            seed[sy] |= solid[sy] & mask[sy];
+                        }
+                    }
+                }
+            }
+        }
+        if !brick_is_empty(&seed) {
+            brick_flood_fill(solid, &mut seed);
+        }
+        seed
+    }
+
+    /// Strip disconnected floating microvoxel specks from partially supported state-`3` cells so
+    /// zero ungrounded fine slivers remain after support BFS.
+    #[inline(never)]
+    fn strip_floating_microvoxels_for_box(
+        &mut self,
+        id: usize,
+        state: &[u8],
+        partial_reached: &SparseBricks,
+        newly_carved_set: &mut BitCellSet,
+        refined_touched: &mut Vec<IVec3>,
+    ) -> bool {
+        if self.refinement <= 1 {
+            return false;
+        }
+        let bmin = self.boxes[id].min;
+        let bmax = self.boxes[id].max;
+        let cs = self.cell_size;
+        let Some(grid) = self.boxes[id].active.as_ref() else {
+            return false;
+        };
+        if grid.bricks.is_empty() {
+            return false;
+        }
+        let [dx, _, dz] = grid.dims;
+        let origin = grid.origin;
+        let mut strips: Vec<(usize, IVec3, [u64; 8], u32)> = Vec::new();
+        for &(idx_u32, _) in &grid.bricks.entries {
+            let idx = idx_u32 as usize;
+            if grid.cells[idx] != 3 || state[idx] != 2 {
+                continue;
+            }
+            let lx = idx % dx;
+            let rem = idx / dx;
+            let lz = rem % dz;
+            let ly = rem / dz;
+            let solid = grid.solid_brick_at(bmin, bmax, cs, idx, lx, ly, lz);
+            let reached = partial_reached.get(idx).copied().unwrap_or(BRICK_EMPTY);
+            let mut floating = BRICK_EMPTY;
+            for sy in 0..8 {
+                floating[sy] = solid[sy] & !reached[sy];
+            }
+            let pop = brick_popcount(&floating);
+            if pop > 0 {
+                let g = IVec3::new(
+                    origin.x + lx as i32,
+                    origin.y + ly as i32,
+                    origin.z + lz as i32,
+                );
+                strips.push((idx, g, floating, pop));
+            }
+        }
+        if strips.is_empty() {
+            return false;
+        }
+        for (idx, g, floating, pop) in strips {
+            if let Some(grid) = &mut self.boxes[id].active {
+                let entry = grid.bricks.get_or_insert_empty(idx);
+                let _ = brick_or_changed(entry, &floating);
+                let (sv, _) = cell_valid_bricks(g, cs, bmin, bmax, false, f32::NEG_INFINITY);
+                if brick_covers_all(entry, &sv) {
+                    grid.bricks.remove(idx);
+                    grid.cells[idx] = 1;
+                    grid.solid_count = grid.solid_count.saturating_sub(1);
+                }
+            }
+            let erased_entry = self.last_newly_erased.entry(id).or_default();
+            if !erased_entry.chunks_exact(3).any(|c| c == [g.x, g.y, g.z]) {
+                erased_entry.extend_from_slice(&[g.x, g.y, g.z]);
+            }
+            let scaled = self.scale_micro_units(pop);
+            self.last_newly_erased_micro[id] += scaled;
+            self.mark_global_bits(g, &floating, newly_carved_set, refined_touched);
+        }
+        true
+    }
+
+    /// Verify that every surviving solid cell of a ground-resting box `id` is 6-connected to
+    /// `y <= ground_y` purely within `id` itself (stripping any disconnected intra-cell microvoxel
+    /// slivers if `refinement > 1`). Returns `true` iff zero coarse cells are unsupported.
+    #[inline(never)]
+    fn verify_box_self_grounded(
+        &mut self,
+        id: usize,
+        newly_carved_set: &mut BitCellSet,
+        refined_touched: &mut Vec<IVec3>,
+    ) -> bool {
+        let bmin = self.boxes[id].min;
+        let bmax = self.boxes[id].max;
+        let cs = self.cell_size;
+        let Some(grid) = self.boxes[id].active.as_ref() else {
+            return true;
+        };
+        if grid.solid_count == 0 {
+            self.boxes[id].completely_removed = true;
+            return true;
+        }
+        let [dx, dy, dz] = grid.dims;
+        let total = dx * dy * dz;
+        let has_partials = self.refinement > 1 && !grid.bricks.is_empty();
+        let mut state = vec![0_u8; total];
+        let mut partial_reached = SparseBricks::default();
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        let mut solid_cells = 0_u32;
+        for ly in 0..dy {
+            let cy0 = ((grid.origin.y + ly as i32) as f32 * cs).max(bmin.y);
+            let layer_grounded = cy0 <= self.ground_y + 0.06;
+            for lz in 0..dz {
+                for lx in 0..dx {
+                    let idx = (ly * dz + lz) * dx + lx;
+                    let cell_val = grid.cells[idx];
+                    if cell_val == 1 {
+                        continue;
+                    }
+                    solid_cells += 1;
+                    if cell_val == 3 {
+                        if layer_grounded {
+                            let solid = grid.solid_brick_at(bmin, bmax, cs, idx, lx, ly, lz);
+                            let seed = self.seed_partial_cell_support(id, lx, ly, lz, &solid, &[]);
+                            if !brick_is_empty(&seed) {
+                                partial_reached.insert(idx, seed);
+                                state[idx] = 2;
+                                queue.push_back(idx);
+                                continue;
+                            }
+                        }
+                        state[idx] = 1;
+                    } else if cell_val == 2 || layer_grounded {
+                        state[idx] = 2;
+                        queue.push_back(idx);
+                    } else {
+                        state[idx] = 1;
+                    }
+                }
+            }
+        }
+        let mut reached_cells = queue.len() as u32;
+        if has_partials {
+            let mut pushed = [0_usize; 6];
+            while let Some(cur) = queue.pop_front() {
+                let n_p = propagate_intra_box_cell(
+                    grid,
+                    bmin,
+                    bmax,
+                    cs,
+                    cur,
+                    &mut state,
+                    &mut partial_reached,
+                    &mut pushed,
+                );
+                for &nidx in &pushed[..n_p] {
+                    queue.push_back(nidx);
+                }
+            }
+            if state.contains(&1) {
+                return false;
+            }
+        } else {
+            let stride_z = dx;
+            let stride_y = dx * dz;
+            while let Some(cur) = queue.pop_front() {
+                let lx = cur % dx;
+                let rem = cur / dx;
+                let lz = rem % dz;
+                let ly = rem / dz;
+                if lx > 0 && state[cur - 1] == 1 {
+                    state[cur - 1] = 2;
+                    reached_cells += 1;
+                    queue.push_back(cur - 1);
+                }
+                if lx + 1 < dx && state[cur + 1] == 1 {
+                    state[cur + 1] = 2;
+                    reached_cells += 1;
+                    queue.push_back(cur + 1);
+                }
+                if lz > 0 && state[cur - stride_z] == 1 {
+                    state[cur - stride_z] = 2;
+                    reached_cells += 1;
+                    queue.push_back(cur - stride_z);
+                }
+                if lz + 1 < dz && state[cur + stride_z] == 1 {
+                    state[cur + stride_z] = 2;
+                    reached_cells += 1;
+                    queue.push_back(cur + stride_z);
+                }
+                if ly > 0 && state[cur - stride_y] == 1 {
+                    state[cur - stride_y] = 2;
+                    reached_cells += 1;
+                    queue.push_back(cur - stride_y);
+                }
+                if ly + 1 < dy && state[cur + stride_y] == 1 {
+                    state[cur + stride_y] = 2;
+                    reached_cells += 1;
+                    queue.push_back(cur + stride_y);
+                }
+            }
+            if reached_cells < solid_cells {
+                return false;
+            }
+        }
+        if has_partials {
+            let _ = self.strip_floating_microvoxels_for_box(
+                id,
+                &state,
+                &partial_reached,
+                newly_carved_set,
+                refined_touched,
+            );
+        }
+        true
+    }
+
     /// Run local BFS inside active box `id` to detach any unsupported connected solid
     /// components (including standalone floating slabs!) into [`DestructionCluster`]s.
     #[allow(
@@ -3997,11 +5676,13 @@ impl DestructionWorld {
         clippy::cast_precision_loss,
         clippy::too_many_lines
     )]
+    #[inline(never)]
     fn resolve_box_structural_support(
         &mut self,
         id: usize,
         blast_origin: Vec3,
         newly_carved_set: &mut BitCellSet,
+        refined_touched: &mut Vec<IVec3>,
     ) -> bool {
         if self.boxes[id].completely_removed {
             return false;
@@ -4024,6 +5705,7 @@ impl DestructionWorld {
         let total = dx * dy * dz;
         let cs = self.cell_size;
         let is_terrain = bmin.y < -0.05;
+        let has_partials = self.refinement > 1 && !grid.bricks.is_empty();
 
         // Pre-compute independently grounded neighbors once (O(deg)) instead of per-voxel.
         // Exclude any box supported ON TOP of `id` (`self.boxes[id].supports`) and exclude `id`
@@ -4043,6 +5725,7 @@ impl DestructionWorld {
 
         // Pre-seed anchored/supported solid cells.
         let mut state = vec![0_u8; total]; // 0=erased, 1=solid unvisited, 2=supported, 3=detached
+        let mut partial_reached = SparseBricks::default();
         let mut queue: VecDeque<usize> = VecDeque::new();
         for ly in 0..dy {
             for lz in 0..dz {
@@ -4050,6 +5733,25 @@ impl DestructionWorld {
                     let idx = (ly * dz + lz) * dx + lx;
                     let cell_val = grid.cells[idx];
                     if cell_val == 1 {
+                        continue;
+                    }
+                    if cell_val == 3 {
+                        let solid = grid.solid_brick_at(bmin, bmax, cs, idx, lx, ly, lz);
+                        let seed = self.seed_partial_cell_support(
+                            id,
+                            lx,
+                            ly,
+                            lz,
+                            &solid,
+                            &grounded_neighbors,
+                        );
+                        if brick_is_empty(&seed) {
+                            state[idx] = 1;
+                        } else {
+                            partial_reached.insert(idx, seed);
+                            state[idx] = 2;
+                            queue.push_back(idx);
+                        }
                         continue;
                     }
                     let (cmin, cmax) = grid.clipped_cell_bounds(bmin, bmax, cs, lx, ly, lz);
@@ -4074,52 +5776,91 @@ impl DestructionWorld {
         }
 
         // Flood-fill support within this box.
-        let stride_z = dx;
-        let stride_y = dx * dz;
-        while let Some(cur) = queue.pop_front() {
-            let lx = cur % dx;
-            let rem = cur / dx;
-            let lz = rem % dz;
-            let ly = rem / dz;
-            if lx > 0 && state[cur - 1] == 1 {
-                state[cur - 1] = 2;
-                queue.push_back(cur - 1);
+        if has_partials {
+            let mut pushed = [0_usize; 6];
+            while let Some(cur) = queue.pop_front() {
+                let n_p = propagate_intra_box_cell(
+                    grid,
+                    bmin,
+                    bmax,
+                    cs,
+                    cur,
+                    &mut state,
+                    &mut partial_reached,
+                    &mut pushed,
+                );
+                for &nidx in &pushed[..n_p] {
+                    queue.push_back(nidx);
+                }
             }
-            if lx + 1 < dx && state[cur + 1] == 1 {
-                state[cur + 1] = 2;
-                queue.push_back(cur + 1);
-            }
-            if lz > 0 && state[cur - stride_z] == 1 {
-                state[cur - stride_z] = 2;
-                queue.push_back(cur - stride_z);
-            }
-            if lz + 1 < dz && state[cur + stride_z] == 1 {
-                state[cur + stride_z] = 2;
-                queue.push_back(cur + stride_z);
-            }
-            if ly > 0 && state[cur - stride_y] == 1 {
-                state[cur - stride_y] = 2;
-                queue.push_back(cur - stride_y);
-            }
-            if ly + 1 < dy && state[cur + stride_y] == 1 {
-                state[cur + stride_y] = 2;
-                queue.push_back(cur + stride_y);
+        } else {
+            let stride_z = dx;
+            let stride_y = dx * dz;
+            while let Some(cur) = queue.pop_front() {
+                let lx = cur % dx;
+                let rem = cur / dx;
+                let lz = rem % dz;
+                let ly = rem / dz;
+                if lx > 0 && state[cur - 1] == 1 {
+                    state[cur - 1] = 2;
+                    queue.push_back(cur - 1);
+                }
+                if lx + 1 < dx && state[cur + 1] == 1 {
+                    state[cur + 1] = 2;
+                    queue.push_back(cur + 1);
+                }
+                if lz > 0 && state[cur - stride_z] == 1 {
+                    state[cur - stride_z] = 2;
+                    queue.push_back(cur - stride_z);
+                }
+                if lz + 1 < dz && state[cur + stride_z] == 1 {
+                    state[cur + stride_z] = 2;
+                    queue.push_back(cur + stride_z);
+                }
+                if ly > 0 && state[cur - stride_y] == 1 {
+                    state[cur - stride_y] = 2;
+                    queue.push_back(cur - stride_y);
+                }
+                if ly + 1 < dy && state[cur + stride_y] == 1 {
+                    state[cur + stride_y] = 2;
+                    queue.push_back(cur + stride_y);
+                }
             }
         }
 
-        self.detach_unsupported_components_for_box(id, &mut state, blast_origin, newly_carved_set)
+        let stripped = if has_partials {
+            self.strip_floating_microvoxels_for_box(
+                id,
+                &state,
+                &partial_reached,
+                newly_carved_set,
+                refined_touched,
+            )
+        } else {
+            false
+        };
+        let detached = self.detach_unsupported_components_for_box(
+            id,
+            &mut state,
+            blast_origin,
+            newly_carved_set,
+            refined_touched,
+        );
+        stripped || detached
     }
 
     /// Joint order-independent groundedness BFS across an active non-terrain component.
     /// Support propagates between active neighbors ONLY from cells already proven reachable from
     /// true ground, bedrock, or an externally grounded intact/anchored/terrain neighbor, so
     /// severed upper halves of adjacent boxes can never mutually or transiently prop each other up.
+    #[inline(never)]
     fn resolve_active_component_structural_support(
         &mut self,
         comp_vec: &[usize],
         in_comp: &[bool],
         blast_origin: Vec3,
         newly_carved_set: &mut BitCellSet,
+        refined_touched: &mut Vec<IVec3>,
     ) -> Vec<usize> {
         let n_comp = comp_vec.len();
         let mut id_to_ci = vec![u32::MAX; self.boxes.len()];
@@ -4130,8 +5871,10 @@ impl DestructionWorld {
         let cs = self.cell_size;
         let eps = 0.08_f32;
         let mut states: Vec<Vec<u8>> = Vec::with_capacity(n_comp);
+        let mut partial_reached: Vec<SparseBricks> = vec![SparseBricks::default(); n_comp];
         let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
         let mut comp_neighbors: Vec<Vec<usize>> = vec![Vec::new(); n_comp];
+        let mut any_partials = false;
 
         for (ci, &id) in comp_vec.iter().enumerate() {
             let b = &self.boxes[id];
@@ -4144,6 +5887,9 @@ impl DestructionWorld {
             if grid.solid_count == 0 {
                 states.push(Vec::new());
                 continue;
+            }
+            if self.refinement > 1 && !grid.bricks.is_empty() {
+                any_partials = true;
             }
 
             for &nb in &b.neighbors {
@@ -4176,6 +5922,14 @@ impl DestructionWorld {
                 })
                 .collect();
 
+            let mut ext_min = Vec3::splat(f32::INFINITY);
+            let mut ext_max = Vec3::splat(f32::NEG_INFINITY);
+            for &nb in &ext_grounded {
+                ext_min = ext_min.min(self.boxes[nb].min);
+                ext_max = ext_max.max(self.boxes[nb].max);
+            }
+            let ext_pad = Vec3::splat(eps);
+
             let [dx, dy, dz] = grid.dims;
             let total = dx * dy * dz;
             let mut st = vec![0_u8; total];
@@ -4187,10 +5941,35 @@ impl DestructionWorld {
                         if cell_val == 1 {
                             continue;
                         }
+                        if cell_val == 3 {
+                            let solid = grid.solid_brick_at(bmin, bmax, cs, idx, lx, ly, lz);
+                            let seed = self.seed_partial_cell_support(
+                                id,
+                                lx,
+                                ly,
+                                lz,
+                                &solid,
+                                &ext_grounded,
+                            );
+                            if brick_is_empty(&seed) {
+                                st[idx] = 1;
+                            } else {
+                                partial_reached[ci].insert(idx, seed);
+                                st[idx] = 2;
+                                queue.push_back((ci, idx));
+                            }
+                            continue;
+                        }
                         let (cmin, cmax) = grid.clipped_cell_bounds(bmin, bmax, cs, lx, ly, lz);
                         let grounded = cell_val == 2 || cmin.y <= self.ground_y + 0.06;
                         let supported = grounded
                             || (!ext_grounded.is_empty()
+                                && Self::box_intersects_aabb(
+                                    cmin - ext_pad,
+                                    cmax + ext_pad,
+                                    ext_min,
+                                    ext_max,
+                                )
                                 && self.cell_supported_by_grounded_neighbors(
                                     &ext_grounded,
                                     cmin,
@@ -4208,7 +5987,9 @@ impl DestructionWorld {
             states.push(st);
         }
 
-        // Joint BFS: intra-box 6-connected propagation + cross-box propagation from proven-grounded cells.
+        // Phase 1: Fast intra-box 6-connected propagation inside each box first (ZERO cross-box
+        // checks while cells reach ground within their own box!).
+        let mut pushed = [0_usize; 6];
         while let Some((ci, cur)) = queue.pop_front() {
             let id = comp_vec[ci];
             let b = &self.boxes[id];
@@ -4216,14 +5997,27 @@ impl DestructionWorld {
                 continue;
             };
             let [dx, dy, dz] = grid.dims;
-            let stride_z = dx;
-            let stride_y = dx * dz;
             let lx = cur % dx;
             let rem = cur / dx;
             let lz = rem % dz;
             let ly = rem / dz;
-
-            {
+            if any_partials {
+                let n_p = propagate_intra_box_cell(
+                    grid,
+                    b.min,
+                    b.max,
+                    cs,
+                    cur,
+                    &mut states[ci],
+                    &mut partial_reached[ci],
+                    &mut pushed,
+                );
+                for &nidx in &pushed[..n_p] {
+                    queue.push_back((ci, nidx));
+                }
+            } else {
+                let stride_z = dx;
+                let stride_y = dx * dz;
                 let st = &mut states[ci];
                 if lx > 0 && st[cur - 1] == 1 {
                     st[cur - 1] = 2;
@@ -4250,52 +6044,273 @@ impl DestructionWorld {
                     queue.push_back((ci, cur + stride_y));
                 }
             }
+        }
 
-            if comp_neighbors[ci].is_empty() {
+        // Compute which boxes STILL have unreached coarse cells or partially reached bricks.
+        // If ZERO boxes need cross-box support (the 99% common case!), skip Phase 2 completely!
+        let mut needs_cross = vec![false; n_comp];
+        let mut target_bounds: Vec<(Vec3, Vec3)> =
+            vec![(Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)); n_comp];
+        let mut any_needs_cross = false;
+        for (ci, &id) in comp_vec.iter().enumerate() {
+            let b = &self.boxes[id];
+            let Some(grid) = b.active.as_ref() else {
+                continue;
+            };
+            if states[ci].is_empty() {
                 continue;
             }
-            let (umin, umax) = grid.clipped_cell_bounds(b.min, b.max, cs, lx, ly, lz);
-            let qmin = umin - Vec3::splat(eps);
-            let qmax = umax + Vec3::splat(eps);
-            for &cj in &comp_neighbors[ci] {
-                let nid = comp_vec[cj];
-                let other = &self.boxes[nid];
-                if !Self::box_intersects_aabb(qmin, qmax, other.min, other.max) {
+            let [dx, _dy, dz] = grid.dims;
+            let mut tmin = Vec3::splat(f32::INFINITY);
+            let mut tmax = Vec3::splat(f32::NEG_INFINITY);
+            let mut need = false;
+            for (idx, &s) in states[ci].iter().enumerate() {
+                if s == 1 {
+                    let lx = idx % dx;
+                    let rem = idx / dx;
+                    let lz = rem % dz;
+                    let ly = rem / dz;
+                    let (mn, mx) = grid.clipped_cell_bounds(b.min, b.max, cs, lx, ly, lz);
+                    tmin = tmin.min(mn);
+                    tmax = tmax.max(mx);
+                    need = true;
+                }
+            }
+            if any_partials && !grid.bricks.is_empty() {
+                for &(idx_u32, _) in &grid.bricks.entries {
+                    let idx = idx_u32 as usize;
+                    if states[ci][idx] != 2 {
+                        continue;
+                    }
+                    let lx = idx % dx;
+                    let rem = idx / dx;
+                    let lz = rem % dz;
+                    let ly = rem / dz;
+                    let solid = grid.solid_brick_at(b.min, b.max, cs, idx, lx, ly, lz);
+                    let reached = partial_reached[ci].get(idx).copied().unwrap_or(BRICK_EMPTY);
+                    if solid != reached {
+                        let (mn, mx) = grid.clipped_cell_bounds(b.min, b.max, cs, lx, ly, lz);
+                        tmin = tmin.min(mn);
+                        tmax = tmax.max(mx);
+                        need = true;
+                    }
+                }
+            }
+            if need {
+                needs_cross[ci] = true;
+                target_bounds[ci] = (tmin - Vec3::splat(eps), tmax + Vec3::splat(eps));
+                any_needs_cross = true;
+            }
+        }
+
+        // Phase 2: Cross-box propagation ONLY into boxes that still have unreached cells/microvoxels,
+        // pruned tightly to their unreached bounding boxes!
+        if any_needs_cross {
+            for (ci, &id) in comp_vec.iter().enumerate() {
+                if comp_neighbors[ci].is_empty() || states[ci].is_empty() {
                     continue;
                 }
-                let Some(ogrid) = other.active.as_ref() else {
+                let b = &self.boxes[id];
+                let Some(grid) = b.active.as_ref() else {
                     continue;
                 };
-                if states[cj].is_empty() {
+                // Union of active unreached neighbor target bounds overlapping `b`.
+                let mut qmin = Vec3::splat(f32::INFINITY);
+                let mut qmax = Vec3::splat(f32::NEG_INFINITY);
+                let mut has_target = false;
+                for &cj in &comp_neighbors[ci] {
+                    if needs_cross[cj]
+                        && Self::box_intersects_aabb(
+                            b.min,
+                            b.max,
+                            target_bounds[cj].0,
+                            target_bounds[cj].1,
+                        )
+                    {
+                        qmin = qmin.min(target_bounds[cj].0);
+                        qmax = qmax.max(target_bounds[cj].1);
+                        has_target = true;
+                    }
+                }
+                if !has_target {
                     continue;
                 }
-                let [odx, ody, odz] = ogrid.dims;
+                let [dx, dy, dz] = grid.dims;
                 let lo = self.world_to_cell(qmin);
                 let hi = self.world_to_cell(qmax);
-                let x0 = (lo.x - ogrid.origin.x).clamp(0, odx as i32);
-                let x1 = (hi.x - ogrid.origin.x).clamp(-1, odx as i32 - 1);
-                let y0 = (lo.y - ogrid.origin.y).clamp(0, ody as i32);
-                let y1 = (hi.y - ogrid.origin.y).clamp(-1, ody as i32 - 1);
-                let z0 = (lo.z - ogrid.origin.z).clamp(0, odz as i32);
-                let z1 = (hi.z - ogrid.origin.z).clamp(-1, odz as i32 - 1);
-                if x0 > x1 || y0 > y1 || z0 > z1 {
+                let x0 = (lo.x - grid.origin.x).clamp(0, dx as i32);
+                let x1 = (hi.x - grid.origin.x).clamp(-1, dx as i32 - 1);
+                let y0 = (lo.y - grid.origin.y).clamp(0, dy as i32);
+                let y1 = (hi.y - grid.origin.y).clamp(-1, dy as i32 - 1);
+                let z0 = (lo.z - grid.origin.z).clamp(0, dz as i32);
+                let z1 = (hi.z - grid.origin.z).clamp(-1, dz as i32 - 1);
+                if x0 <= x1 && y0 <= y1 && z0 <= z1 {
+                    for ly in (y0 as usize)..=(y1 as usize) {
+                        for lz in (z0 as usize)..=(z1 as usize) {
+                            for lx in (x0 as usize)..=(x1 as usize) {
+                                let idx = grid.idx(lx, ly, lz);
+                                if states[ci][idx] == 2 {
+                                    queue.push_back((ci, idx));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            while let Some((ci, cur)) = queue.pop_front() {
+                let id = comp_vec[ci];
+                let b = &self.boxes[id];
+                let Some(grid) = b.active.as_ref() else {
+                    continue;
+                };
+                let [dx, dy, dz] = grid.dims;
+                let lx = cur % dx;
+                let rem = cur / dx;
+                let lz = rem % dz;
+                let ly = rem / dz;
+                if any_partials {
+                    let n_p = propagate_intra_box_cell(
+                        grid,
+                        b.min,
+                        b.max,
+                        cs,
+                        cur,
+                        &mut states[ci],
+                        &mut partial_reached[ci],
+                        &mut pushed,
+                    );
+                    for &nidx in &pushed[..n_p] {
+                        queue.push_back((ci, nidx));
+                    }
+                } else {
+                    let stride_z = dx;
+                    let stride_y = dx * dz;
+                    let st = &mut states[ci];
+                    if lx > 0 && st[cur - 1] == 1 {
+                        st[cur - 1] = 2;
+                        queue.push_back((ci, cur - 1));
+                    }
+                    if lx + 1 < dx && st[cur + 1] == 1 {
+                        st[cur + 1] = 2;
+                        queue.push_back((ci, cur + 1));
+                    }
+                    if lz > 0 && st[cur - stride_z] == 1 {
+                        st[cur - stride_z] = 2;
+                        queue.push_back((ci, cur - stride_z));
+                    }
+                    if lz + 1 < dz && st[cur + stride_z] == 1 {
+                        st[cur + stride_z] = 2;
+                        queue.push_back((ci, cur + stride_z));
+                    }
+                    if ly > 0 && st[cur - stride_y] == 1 {
+                        st[cur - stride_y] = 2;
+                        queue.push_back((ci, cur - stride_y));
+                    }
+                    if ly + 1 < dy && st[cur + stride_y] == 1 {
+                        st[cur + stride_y] = 2;
+                        queue.push_back((ci, cur + stride_y));
+                    }
+                }
+
+                if comp_neighbors[ci].is_empty() {
                     continue;
                 }
-                let ost = &mut states[cj];
-                for oly in (y0 as usize)..=(y1 as usize) {
-                    for olz in (z0 as usize)..=(z1 as usize) {
-                        for olx in (x0 as usize)..=(x1 as usize) {
-                            let nidx = ogrid.idx(olx, oly, olz);
-                            if ost[nidx] != 1 {
-                                continue;
-                            }
-                            let (vmin, vmax) =
-                                ogrid.clipped_cell_bounds(other.min, other.max, cs, olx, oly, olz);
-                            if umin.y <= vmin.y + eps
-                                && Self::box_intersects_aabb(qmin, qmax, vmin, vmax)
-                            {
-                                ost[nidx] = 2;
-                                queue.push_back((cj, nidx));
+                let (umin, umax) = if grid.cells[cur] == 3 {
+                    let g = IVec3::new(
+                        grid.origin.x + lx as i32,
+                        grid.origin.y + ly as i32,
+                        grid.origin.z + lz as i32,
+                    );
+                    let reached = partial_reached[ci].get(cur).copied().unwrap_or(BRICK_EMPTY);
+                    let Some(bounds) = brick_solid_bounds(g, cs, b.min, b.max, &reached) else {
+                        continue;
+                    };
+                    bounds
+                } else {
+                    grid.clipped_cell_bounds(b.min, b.max, cs, lx, ly, lz)
+                };
+                let qmin = umin - Vec3::splat(eps);
+                let qmax = umax + Vec3::splat(eps);
+                for &cj in &comp_neighbors[ci] {
+                    if !needs_cross[cj] {
+                        continue;
+                    }
+                    if !Self::box_intersects_aabb(
+                        umin,
+                        umax,
+                        target_bounds[cj].0,
+                        target_bounds[cj].1,
+                    ) {
+                        continue;
+                    }
+                    let nid = comp_vec[cj];
+                    let other = &self.boxes[nid];
+                    let Some(ogrid) = other.active.as_ref() else {
+                        continue;
+                    };
+                    if states[cj].is_empty() {
+                        continue;
+                    }
+                    let [odx, ody, odz] = ogrid.dims;
+                    let lo = self.world_to_cell(qmin);
+                    let hi = self.world_to_cell(qmax);
+                    let x0 = (lo.x - ogrid.origin.x).clamp(0, odx as i32);
+                    let x1 = (hi.x - ogrid.origin.x).clamp(-1, odx as i32 - 1);
+                    let y0 = (lo.y - ogrid.origin.y).clamp(0, ody as i32);
+                    let y1 = (hi.y - ogrid.origin.y).clamp(-1, ody as i32 - 1);
+                    let z0 = (lo.z - ogrid.origin.z).clamp(0, odz as i32);
+                    let z1 = (hi.z - ogrid.origin.z).clamp(-1, odz as i32 - 1);
+                    if x0 > x1 || y0 > y1 || z0 > z1 {
+                        continue;
+                    }
+                    let ost = &mut states[cj];
+                    let fine = cs * 0.125;
+                    for oly in (y0 as usize)..=(y1 as usize) {
+                        for olz in (z0 as usize)..=(z1 as usize) {
+                            for olx in (x0 as usize)..=(x1 as usize) {
+                                let nidx = ogrid.idx(olx, oly, olz);
+                                let nb_partial = ogrid.cells[nidx] == 3;
+                                if !nb_partial {
+                                    if ost[nidx] != 1 {
+                                        continue;
+                                    }
+                                    let (vmin, vmax) = ogrid.clipped_cell_bounds(
+                                        other.min, other.max, cs, olx, oly, olz,
+                                    );
+                                    if umin.y <= vmin.y + eps
+                                        && Self::box_intersects_aabb(qmin, qmax, vmin, vmax)
+                                    {
+                                        ost[nidx] = 2;
+                                        queue.push_back((cj, nidx));
+                                    }
+                                } else if ost[nidx] != 0 {
+                                    let ng = IVec3::new(
+                                        ogrid.origin.x + olx as i32,
+                                        ogrid.origin.y + oly as i32,
+                                        ogrid.origin.z + olz as i32,
+                                    );
+                                    let nb_solid = ogrid.solid_brick_at(
+                                        other.min, other.max, cs, nidx, olx, oly, olz,
+                                    );
+                                    let overlap = aabb_to_brick_mask(ng, cs, qmin, qmax);
+                                    let by = ng.y as f32 * cs;
+                                    let mut add = BRICK_EMPTY;
+                                    for sy in 0..8 {
+                                        let my0 = (by + sy as f32 * fine).max(other.min.y);
+                                        if umin.y <= my0 + eps {
+                                            add[sy] = nb_solid[sy] & overlap[sy];
+                                        }
+                                    }
+                                    if !brick_is_empty(&add) {
+                                        let entry = partial_reached[cj].get_or_insert_empty(nidx);
+                                        if brick_or_changed(entry, &add) > 0 {
+                                            brick_flood_fill(&nb_solid, entry);
+                                            ost[nidx] = 2;
+                                            queue.push_back((cj, nidx));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -4315,28 +6330,44 @@ impl DestructionWorld {
                 }
                 continue;
             }
-            if self.detach_unsupported_components_for_box(
+            let stripped = if any_partials {
+                self.strip_floating_microvoxels_for_box(
+                    id,
+                    &states[ci],
+                    &partial_reached[ci],
+                    newly_carved_set,
+                    refined_touched,
+                )
+            } else {
+                false
+            };
+            let detached = self.detach_unsupported_components_for_box(
                 id,
                 &mut states[ci],
                 blast_origin,
                 newly_carved_set,
-            ) {
+                refined_touched,
+            );
+            if stripped || detached {
                 detached_ids.push(id);
             }
         }
         detached_ids
     }
 
+    #[inline(never)]
     fn detach_unsupported_components_for_box(
         &mut self,
         id: usize,
         state: &mut [u8],
         blast_origin: Vec3,
         newly_carved_set: &mut BitCellSet,
+        refined_touched: &mut Vec<IVec3>,
     ) -> bool {
         let bmin = self.boxes[id].min;
         let bmax = self.boxes[id].max;
         let cs = self.cell_size;
+        let refined = self.refinement > 1;
         let Some(grid) = self.boxes[id].active.as_ref() else {
             return false;
         };
@@ -4406,21 +6437,74 @@ impl DestructionWorld {
                 }
             }
 
-            // Erase detached cells from the source box + record them in newly_carved_set.
+            // Erase detached cells from the source box + record them in global mask.
+            let mut detached_global: Vec<(IVec3, [u64; 8], bool)> = Vec::new();
+            let mut detached_micro = 0_u32;
             if let Some(g) = &mut self.boxes[id].active {
                 let erased_entry = self.last_newly_erased.entry(id).or_default();
                 for &(lx, ly, lz, _, _) in &comp {
                     let idx = g.idx(lx, ly, lz);
-                    if g.cells[idx] != 1 {
-                        g.cells[idx] = 1;
-                        g.solid_count = g.solid_count.saturating_sub(1);
+                    let cell_val = g.cells[idx];
+                    if cell_val != 1 {
                         let gx = origin.x + lx as i32;
                         let gy = origin.y + ly as i32;
                         let gz = origin.z + lz as i32;
-                        erased_entry.extend_from_slice(&[gx, gy, gz]);
                         let gv = IVec3::new(gx, gy, gz);
-                        newly_carved_set.insert(gv);
-                        self.global_carved.insert(gv);
+                        let prev = if cell_val == 3 {
+                            g.bricks.remove(idx)
+                        } else {
+                            None
+                        };
+                        g.cells[idx] = 1;
+                        g.solid_count = g.solid_count.saturating_sub(1);
+                        if cell_val != 3 || !erased_entry.chunks_exact(3).any(|c| c == [gx, gy, gz])
+                        {
+                            erased_entry.extend_from_slice(&[gx, gy, gz]);
+                        }
+                        if refined {
+                            let (sv, _) =
+                                cell_valid_bricks(gv, cs, bmin, bmax, false, f32::NEG_INFINITY);
+                            let mut rem_bits = 0_u32;
+                            let prev_b = prev.unwrap_or(BRICK_EMPTY);
+                            for sy in 0..8 {
+                                rem_bits += (sv[sy] & !prev_b[sy]).count_ones();
+                            }
+                            detached_micro += rem_bits;
+                            detached_global.push((gv, sv, brick_is_full(&sv)));
+                        } else {
+                            detached_micro += 1;
+                            newly_carved_set.insert(gv);
+                            self.global_carved.insert(gv);
+                        }
+                    }
+                }
+            }
+            if detached_micro > 0 {
+                let scaled = self.scale_micro_units(detached_micro);
+                self.last_newly_erased_micro[id] += scaled;
+            }
+            if refined {
+                for (gv, sv, is_full_cell) in detached_global {
+                    if is_full_cell {
+                        self.mark_global_full(gv, newly_carved_set, refined_touched);
+                    } else {
+                        let c0 = Vec3::new(gv.x as f32 * cs, gv.y as f32 * cs, gv.z as f32 * cs);
+                        let c1 = c0 + Vec3::splat(cs);
+                        let other_box_in_cell = self.boxes[id].neighbors.iter().any(|&nb| {
+                            let o = &self.boxes[nb];
+                            !o.completely_removed
+                                && o.min.x < c1.x - 1e-4
+                                && o.max.x > c0.x + 1e-4
+                                && o.min.y < c1.y - 1e-4
+                                && o.max.y > c0.y + 1e-4
+                                && o.min.z < c1.z - 1e-4
+                                && o.max.z > c0.z + 1e-4
+                        });
+                        if other_box_in_cell {
+                            self.mark_global_bits(gv, &sv, newly_carved_set, refined_touched);
+                        } else {
+                            self.mark_global_full(gv, newly_carved_set, refined_touched);
+                        }
                     }
                 }
             }
@@ -4529,15 +6613,6 @@ impl DestructionWorld {
         }
         let mut verts = Vec::with_capacity(exposed_faces * 32);
         let mut idxs = Vec::with_capacity(exposed_faces * 6);
-        let mut emit = |n: [f32; 3], pts: [[f32; 3]; 4], uvs: [[f32; 2]; 4]| {
-            let bi = (verts.len() / 8) as u32;
-            for k in 0..4 {
-                verts.extend_from_slice(&[
-                    pts[k][0], pts[k][1], pts[k][2], n[0], n[1], n[2], uvs[k][0], uvs[k][1],
-                ]);
-            }
-            idxs.extend_from_slice(&[bi, bi + 1, bi + 2, bi, bi + 2, bi + 3]);
-        };
         for &(lx, ly, lz, mn, mx) in comp {
             let x = lx - min_x;
             let y = ly - min_y;
@@ -4545,83 +6620,89 @@ impl DestructionWorld {
             let p0 = mn - center;
             let p1 = mx - center;
             if x + 1 >= sx || !occ[oidx(x + 1, y, z)] {
-                emit(
-                    [1.0, 0.0, 0.0],
-                    [
-                        [p1.x, p0.y, p1.z],
-                        [p1.x, p0.y, p0.z],
-                        [p1.x, p1.y, p0.z],
-                        [p1.x, p1.y, p1.z],
-                    ],
-                    [[p1.z, p0.y], [p0.z, p0.y], [p0.z, p1.y], [p1.z, p1.y]],
-                );
+                emit_quad(&mut verts, &mut idxs, 0, p1.x, p0.z, p1.z, p0.y, p1.y);
             }
             if x == 0 || !occ[oidx(x - 1, y, z)] {
-                emit(
-                    [-1.0, 0.0, 0.0],
-                    [
-                        [p0.x, p0.y, p0.z],
-                        [p0.x, p0.y, p1.z],
-                        [p0.x, p1.y, p1.z],
-                        [p0.x, p1.y, p0.z],
-                    ],
-                    [[p0.z, p0.y], [p1.z, p0.y], [p1.z, p1.y], [p0.z, p1.y]],
-                );
+                emit_quad(&mut verts, &mut idxs, 1, p0.x, p0.z, p1.z, p0.y, p1.y);
             }
             if y + 1 >= sy || !occ[oidx(x, y + 1, z)] {
-                emit(
-                    [0.0, 1.0, 0.0],
-                    [
-                        [p0.x, p1.y, p1.z],
-                        [p1.x, p1.y, p1.z],
-                        [p1.x, p1.y, p0.z],
-                        [p0.x, p1.y, p0.z],
-                    ],
-                    [[p0.x, p1.z], [p1.x, p1.z], [p1.x, p0.z], [p0.x, p0.z]],
-                );
+                emit_quad(&mut verts, &mut idxs, 2, p1.y, p0.x, p1.x, p0.z, p1.z);
             }
             if y == 0 || !occ[oidx(x, y - 1, z)] {
-                emit(
-                    [0.0, -1.0, 0.0],
-                    [
-                        [p0.x, p0.y, p0.z],
-                        [p1.x, p0.y, p0.z],
-                        [p1.x, p0.y, p1.z],
-                        [p0.x, p0.y, p1.z],
-                    ],
-                    [[p0.x, p0.z], [p1.x, p0.z], [p1.x, p1.z], [p0.x, p1.z]],
-                );
+                emit_quad(&mut verts, &mut idxs, 3, p0.y, p0.x, p1.x, p0.z, p1.z);
             }
             if z + 1 >= sz || !occ[oidx(x, y, z + 1)] {
-                emit(
-                    [0.0, 0.0, 1.0],
-                    [
-                        [p0.x, p0.y, p1.z],
-                        [p1.x, p0.y, p1.z],
-                        [p1.x, p1.y, p1.z],
-                        [p0.x, p1.y, p1.z],
-                    ],
-                    [[p0.x, p0.y], [p1.x, p0.y], [p1.x, p1.y], [p0.x, p1.y]],
-                );
+                emit_quad(&mut verts, &mut idxs, 4, p1.z, p0.x, p1.x, p0.y, p1.y);
             }
             if z == 0 || !occ[oidx(x, y, z - 1)] {
-                emit(
-                    [0.0, 0.0, -1.0],
-                    [
-                        [p1.x, p0.y, p0.z],
-                        [p0.x, p0.y, p0.z],
-                        [p0.x, p1.y, p0.z],
-                        [p1.x, p1.y, p0.z],
-                    ],
-                    [[p1.x, p0.y], [p0.x, p0.y], [p0.x, p1.y], [p1.x, p1.y]],
-                );
+                emit_quad(&mut verts, &mut idxs, 5, p0.z, p0.x, p1.x, p0.y, p1.y);
             }
         }
         (verts, idxs)
     }
 
-    /// Check whether a world point just outside a face lies inside a solid cell of any neighbor box
-    /// (for cross-tile terrain seams such as the 4-tile corner at `x = -6, z = -6`).
+    #[inline]
+    fn had_neighbor_box(&self, id: usize, probe: Vec3) -> bool {
+        self.boxes[id].neighbors.iter().any(|&nb| {
+            let o = &self.boxes[nb];
+            probe.x >= o.min.x - 0.02
+                && probe.x <= o.max.x + 0.02
+                && probe.y >= o.min.y - 0.02
+                && probe.y <= o.max.y + 0.02
+                && probe.z >= o.min.z - 0.02
+                && probe.z <= o.max.z + 0.02
+        })
+    }
+
+    #[inline]
+    fn is_global_probe_carved(&self, probe: Vec3) -> bool {
+        let g = self.world_to_cell(probe);
+        if self.global_carved.contains(g) {
+            return true;
+        }
+        let Some(brick) = self.global_refined.get(&g) else {
+            return false;
+        };
+        let cs = self.cell_size;
+        let fine = cs * 0.125;
+        let sx = (((probe.x - g.x as f32 * cs) / fine).floor() as i32).clamp(0, 7) as usize;
+        let sy = (((probe.y - g.y as f32 * cs) / fine).floor() as i32).clamp(0, 7) as usize;
+        let sz = (((probe.z - g.z as f32 * cs) / fine).floor() as i32).clamp(0, 7) as usize;
+        (brick[sy] & (1_u64 << ((sz << 3) | sx))) != 0
+    }
+
+    #[inline]
+    fn has_partial_neighbor_at(&self, id: usize, g: IVec3) -> bool {
+        for &nb in &self.boxes[id].neighbors {
+            let other = &self.boxes[nb];
+            if other.completely_removed {
+                continue;
+            }
+            let Some(ogrid) = &other.active else {
+                continue;
+            };
+            if ogrid.bricks.is_empty() {
+                continue;
+            }
+            let lx = g.x - ogrid.origin.x;
+            let ly = g.y - ogrid.origin.y;
+            let lz = g.z - ogrid.origin.z;
+            if lx >= 0
+                && ly >= 0
+                && lz >= 0
+                && (lx as usize) < ogrid.dims[0]
+                && (ly as usize) < ogrid.dims[1]
+                && (lz as usize) < ogrid.dims[2]
+                && ogrid.cells[ogrid.idx(lx as usize, ly as usize, lz as usize)] == 3
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Check whether a world point just outside a face lies inside a solid cell (or solid microvoxel)
+    /// of any neighbor box (for cross-tile terrain seams such as the 4-tile corner at `x = -6, z = -6`).
     fn is_solid_in_any_neighbor(&self, id: usize, probe: Vec3) -> bool {
         for &nb in &self.boxes[id].neighbors {
             let other = &self.boxes[nb];
@@ -4651,7 +6732,13 @@ impl DestructionWorld {
                 && (lx as usize) < ogrid.dims[0]
                 && (ly as usize) < ogrid.dims[1]
                 && (lz as usize) < ogrid.dims[2]
-                && ogrid.is_solid(lx as usize, ly as usize, lz as usize)
+                && ogrid.is_point_solid(
+                    self.cell_size,
+                    probe,
+                    lx as usize,
+                    ly as usize,
+                    lz as usize,
+                )
             {
                 return true;
             }
@@ -4659,33 +6746,89 @@ impl DestructionWorld {
         false
     }
 
-    /// Rebuild greedy-merged clipped residual AABBs, newly exposed interior cut-face
-    /// mesh ONLY (no exterior art faces, plus rendered bedrock cap at `bedrock_y`),
-    /// and complete erased cell coordinate list for box `id`.
+    #[inline(never)]
+    fn emit_box_boundary_seam_8x8(
+        &self,
+        id: usize,
+        verts: &mut Vec<f32>,
+        dir: usize,
+        plane: f32,
+        us: &[(f32, f32); 8],
+        vs: &[(f32, f32); 8],
+        solid_face_bits: u64,
+    ) {
+        if solid_face_bits == 0 {
+            return;
+        }
+        let probe_eps = (self.cell_size * 0.125 * 0.4).min(0.04);
+        let mut exposed = 0_u64;
+        let mut b = solid_face_bits;
+        while b != 0 {
+            let bit = b.trailing_zeros() as usize;
+            b &= b - 1;
+            let u = bit & 7;
+            let v = bit >> 3;
+            let (u0, u1) = us[u];
+            let (v0, v1) = vs[v];
+            if u1 <= u0 + 1e-5 || v1 <= v0 + 1e-5 {
+                continue;
+            }
+            let mu = (u0 + u1) * 0.5;
+            let mv = (v0 + v1) * 0.5;
+            let probe = match dir {
+                0 => Vec3::new(plane + probe_eps, mv, mu),
+                1 => Vec3::new(plane - probe_eps, mv, mu),
+                2 => Vec3::new(mu, plane + probe_eps, mv),
+                3 => Vec3::new(mu, plane - probe_eps, mv),
+                4 => Vec3::new(mu, mv, plane + probe_eps),
+                _ => Vec3::new(mu, mv, plane - probe_eps),
+            };
+            if self.had_neighbor_box(id, probe)
+                && self.is_global_probe_carved(probe)
+                && !self.is_solid_in_any_neighbor(id, probe)
+            {
+                exposed |= 1_u64 << bit;
+            }
+        }
+        emit_face_mask_8x8(verts, dir, plane, us, vs, exposed);
+    }
+
+    /// Rebuild greedy-merged clipped residual AABBs for box `id` (freed immediately if empty).
+    #[inline(never)]
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
         clippy::too_many_lines
     )]
-    fn rebuild_box_outputs(&mut self, id: usize) {
+    fn rebuild_residual_aabbs(&mut self, id: usize) {
         let bmin = self.boxes[id].min;
         let bmax = self.boxes[id].max;
         let cs = self.cell_size;
-        let is_terrain = bmin.y < -0.05;
+        let fine = cs * 0.125;
         let Some(grid_ro) = self.boxes[id].active.as_ref() else {
             return;
         };
         if grid_ro.solid_count == 0 {
             self.boxes[id].completely_removed = true;
-            // Free per-box grid & mesh buffers immediately once fully demolished.
             self.boxes[id].active = None;
             return;
         }
         let [dx, dy, dz] = grid_ro.dims;
         let origin = grid_ro.origin;
-        let cells_snapshot = grid_ro.cells.clone();
+        let cells_snapshot = &grid_ro.cells;
+        let bricks_snapshot = &grid_ro.bricks;
 
-        // 1) 3D greedy AABB merger over remaining solid cells (clipped strictly to [bmin..bmax]).
+        let micro_intervals = |g_coord: i32, lo_b: f32, hi_b: f32| -> [(f32, f32); 8] {
+            let base = g_coord as f32 * cs;
+            let mut out = [(0.0_f32, 0.0_f32); 8];
+            for (s, slot) in out.iter_mut().enumerate() {
+                let a = (base + s as f32 * fine).max(lo_b);
+                let b = (base + (s + 1) as f32 * fine).min(hi_b);
+                *slot = (a, b);
+            }
+            out
+        };
+
         let mut visited = vec![false; dx * dy * dz];
         let mut residual_aabbs = Vec::new();
         let cidx = |x: usize, y: usize, z: usize| (y * dz + z) * dx + x;
@@ -4693,21 +6836,23 @@ impl DestructionWorld {
             for lz in 0..dz {
                 for lx in 0..dx {
                     let i = cidx(lx, ly, lz);
-                    if cells_snapshot[i] == 1 || visited[i] {
+                    let cell = cells_snapshot[i];
+                    if cell == 1 || cell == 3 || visited[i] {
                         continue;
                     }
                     let mut wx = 1;
-                    while lx + wx < dx
-                        && cells_snapshot[cidx(lx + wx, ly, lz)] != 1
-                        && !visited[cidx(lx + wx, ly, lz)]
-                    {
+                    while lx + wx < dx {
+                        let j = cidx(lx + wx, ly, lz);
+                        if cells_snapshot[j] == 1 || cells_snapshot[j] == 3 || visited[j] {
+                            break;
+                        }
                         wx += 1;
                     }
                     let mut wz = 1;
                     'grow_z: while lz + wz < dz {
                         for x in lx..(lx + wx) {
                             let j = cidx(x, ly, lz + wz);
-                            if cells_snapshot[j] == 1 || visited[j] {
+                            if cells_snapshot[j] == 1 || cells_snapshot[j] == 3 || visited[j] {
                                 break 'grow_z;
                             }
                         }
@@ -4718,7 +6863,7 @@ impl DestructionWorld {
                         for z in lz..(lz + wz) {
                             for x in lx..(lx + wx) {
                                 let j = cidx(x, ly + wy, z);
-                                if cells_snapshot[j] == 1 || visited[j] {
+                                if cells_snapshot[j] == 1 || cells_snapshot[j] == 3 || visited[j] {
                                     break 'grow_y;
                                 }
                             }
@@ -4745,45 +6890,189 @@ impl DestructionWorld {
             }
         }
 
-        // 3) Newly exposed INTERIOR cut-face quads ONLY (plus bedrock cap at bedrock_y),
-        //    greedily merged per cardinal orientation within this source only,
-        //    strictly clipped to original [bmin..bmax], with cross-seam tile continuity!
-        let mut cut_vertices = Vec::new();
-        let mut cut_indices = Vec::new();
-        let emit_face = |verts: &mut Vec<f32>,
-                         idxs: &mut Vec<u32>,
-                         n: [f32; 3],
-                         pts: [[f32; 3]; 4],
-                         uvs: [[f32; 2]; 4]| {
-            let bi = (verts.len() / 8) as u32;
-            for k in 0..4 {
-                verts.extend_from_slice(&[
-                    pts[k][0], pts[k][1], pts[k][2], n[0], n[1], n[2], uvs[k][0], uvs[k][1],
-                ]);
+        // Sparse direct iteration over partial `8x8x8` bricks only (deterministic sorted order).
+        for &(idx_u32, erased) in &bricks_snapshot.entries {
+            let i = idx_u32 as usize;
+            if cells_snapshot[i] != 3 {
+                continue;
             }
-            idxs.extend_from_slice(&[bi, bi + 1, bi + 2, bi, bi + 2, bi + 3]);
+            let lx = i % dx;
+            let rem = i / dx;
+            let lz = rem % dz;
+            let ly = rem / dz;
+            let gx = origin.x + lx as i32;
+            let gy = origin.y + ly as i32;
+            let gz = origin.z + lz as i32;
+            let mxs = micro_intervals(gx, bmin.x, bmax.x);
+            let mys = micro_intervals(gy, bmin.y, bmax.y);
+            let mzs = micro_intervals(gz, bmin.z, bmax.z);
+            let (sv, _) = cell_valid_bricks(
+                IVec3::new(gx, gy, gz),
+                cs,
+                bmin,
+                bmax,
+                false,
+                f32::NEG_INFINITY,
+            );
+            let mut solid = BRICK_EMPTY;
+            for sy in 0..8 {
+                solid[sy] = sv[sy] & !erased[sy];
+            }
+            let mut bvis = BRICK_EMPTY;
+            for sy in 0..8 {
+                let mut rem_y = solid[sy] & !bvis[sy];
+                if rem_y == 0 {
+                    continue;
+                }
+                for sz in 0..8 {
+                    let row = (rem_y >> (sz << 3)) & 0xFF;
+                    if row == 0 {
+                        continue;
+                    }
+                    let mut sx = 0;
+                    while sx < 8 {
+                        if ((row >> sx) & 1) == 0 {
+                            sx += 1;
+                            continue;
+                        }
+                        let mut wx = 1;
+                        while sx + wx < 8 && ((row >> (sx + wx)) & 1) != 0 {
+                            wx += 1;
+                        }
+                        let row_mask = ((1_u64 << wx) - 1) << sx;
+                        let mut wz = 1;
+                        while sz + wz < 8 && ((rem_y >> ((sz + wz) << 3)) & row_mask) == row_mask {
+                            wz += 1;
+                        }
+                        let mut rect_mask = 0_u64;
+                        for dz_i in 0..wz {
+                            rect_mask |= row_mask << ((sz + dz_i) << 3);
+                        }
+                        let mut wy = 1;
+                        while sy + wy < 8
+                            && ((solid[sy + wy] & !bvis[sy + wy]) & rect_mask) == rect_mask
+                        {
+                            wy += 1;
+                        }
+                        for dy_i in 0..wy {
+                            bvis[sy + dy_i] |= rect_mask;
+                        }
+                        rem_y &= !rect_mask;
+                        let mn_x = mxs[sx].0;
+                        let mn_y = mys[sy].0;
+                        let mn_z = mzs[sz].0;
+                        let mx_x = mxs[sx + wx - 1].1;
+                        let mx_y = mys[sy + wy - 1].1;
+                        let mx_z = mzs[sz + wz - 1].1;
+                        if mx_x > mn_x + 1e-5 && mx_y > mn_y + 1e-5 && mx_z > mn_z + 1e-5 {
+                            residual_aabbs.extend_from_slice(&[mn_x, mn_y, mn_z, mx_x, mx_y, mx_z]);
+                        }
+                        sx += wx;
+                    }
+                }
+            }
+        }
+
+        if let Some(grid) = &mut self.boxes[id].active {
+            grid.bricks.shrink_if_empty();
+            grid.residual_aabbs = residual_aabbs;
+        }
+    }
+
+    /// Compute newly exposed INTERIOR cut-face vertices on demand (`8` floats/vert:
+    /// `px,py,pz, nx,ny,nz, u,v`, pure 4-vertex quads matching `[v,v+1,v+2,v,v+2,v+3]`)
+    /// so zero stale cut-mesh buffers accumulate in memory over long sessions.
+    #[inline(never)]
+    #[must_use]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::too_many_lines
+    )]
+    pub fn cut_mesh_vertices(&self, source_id: usize) -> Vec<f32> {
+        let Some(b) = self.boxes.get(source_id) else {
+            return Vec::new();
         };
+        if b.completely_removed {
+            return Vec::new();
+        }
+        let Some(grid_ro) = b.active.as_ref() else {
+            return Vec::new();
+        };
+        let id = source_id;
+        let bmin = b.min;
+        let bmax = b.max;
+        let cs = self.cell_size;
+        let fine = cs * 0.125;
+        let is_terrain = bmin.y < -0.05;
+        let refined = self.refinement > 1;
+        let [dx, dy, dz] = grid_ro.dims;
+        let origin = grid_ro.origin;
+        let cells_snapshot = &grid_ro.cells;
+        let bricks_snapshot = &grid_ro.bricks;
+        let cidx = |x: usize, y: usize, z: usize| (y * dz + z) * dx + x;
+
+        let micro_intervals = |g_coord: i32, lo_b: f32, hi_b: f32| -> [(f32, f32); 8] {
+            let base = g_coord as f32 * cs;
+            let mut out = [(0.0_f32, 0.0_f32); 8];
+            for (s, slot) in out.iter_mut().enumerate() {
+                let a = (base + s as f32 * fine).max(lo_b);
+                let b = (base + (s + 1) as f32 * fine).min(hi_b);
+                *slot = (a, b);
+            }
+            out
+        };
+        let solid_brick_snap = |idx: usize, gx: i32, gy: i32, gz: i32| -> [u64; 8] {
+            let cell = cells_snapshot[idx];
+            if cell == 1 {
+                return BRICK_EMPTY;
+            }
+            let (sv, _) = cell_valid_bricks(
+                IVec3::new(gx, gy, gz),
+                cs,
+                bmin,
+                bmax,
+                false,
+                f32::NEG_INFINITY,
+            );
+            if cell != 3 {
+                return sv;
+            }
+            let Some(erased) = bricks_snapshot.get(idx) else {
+                return sv;
+            };
+            let mut out = BRICK_EMPTY;
+            for sy in 0..8 {
+                out[sy] = sv[sy] & !erased[sy];
+            }
+            out
+        };
+
+        let mut cut_vertices = Vec::new();
 
         let mut xs = Vec::with_capacity(dx);
         for lx in 0..dx {
             let gx = origin.x + lx as i32;
-            let a = (gx as f32 * cs).max(bmin.x);
-            let b = ((gx + 1) as f32 * cs).min(bmax.x);
-            xs.push((a, b, b > a + 1e-5));
+            xs.push((
+                (gx as f32 * cs).max(bmin.x),
+                ((gx + 1) as f32 * cs).min(bmax.x),
+            ));
         }
         let mut ys = Vec::with_capacity(dy);
         for ly in 0..dy {
             let gy = origin.y + ly as i32;
-            let a = (gy as f32 * cs).max(bmin.y);
-            let b = ((gy + 1) as f32 * cs).min(bmax.y);
-            ys.push((a, b, b > a + 1e-5));
+            ys.push((
+                (gy as f32 * cs).max(bmin.y),
+                ((gy + 1) as f32 * cs).min(bmax.y),
+            ));
         }
         let mut zs = Vec::with_capacity(dz);
         for lz in 0..dz {
             let gz = origin.z + lz as i32;
-            let a = (gz as f32 * cs).max(bmin.z);
-            let b = ((gz + 1) as f32 * cs).min(bmax.z);
-            zs.push((a, b, b > a + 1e-5));
+            zs.push((
+                (gz as f32 * cs).max(bmin.z),
+                ((gz + 1) as f32 * cs).min(bmax.z),
+            ));
         }
 
         // Face flag bits: 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z, 6=bedrock_cap (+Y clamped to bedrock_y).
@@ -4791,31 +7080,45 @@ impl DestructionWorld {
         let mut slice_x = vec![0_u8; dx];
         let mut slice_y = vec![0_u8; dy];
         let mut slice_z = vec![0_u8; dz];
+        let probe_eps = if refined {
+            (fine * 0.4).min(0.04)
+        } else {
+            0.04
+        };
 
-        for (ly, &(y0, y1, y_ok)) in ys.iter().enumerate() {
-            if !y_ok {
+        for (ly, &(y0, y1)) in ys.iter().enumerate() {
+            if y1 <= y0 + 1e-5 {
                 continue;
             }
             let gy = origin.y + ly as i32;
             let mid_y = (y0 + y1) * 0.5;
-            for (lz, &(z0, z1, z_ok)) in zs.iter().enumerate() {
-                if !z_ok {
+            for (lz, &(z0, z1)) in zs.iter().enumerate() {
+                if z1 <= z0 + 1e-5 {
                     continue;
                 }
                 let gz = origin.z + lz as i32;
                 let mid_z = (z0 + z1) * 0.5;
-                for (lx, &(x0, x1, x_ok)) in xs.iter().enumerate() {
-                    if !x_ok {
+                for (lx, &(x0, x1)) in xs.iter().enumerate() {
+                    if x1 <= x0 + 1e-5 {
                         continue;
                     }
                     let i = cidx(lx, ly, lz);
                     let cell = cells_snapshot[i];
-                    if cell == 1 {
+                    if cell == 1 || cell == 3 {
                         continue;
                     }
                     let gx = origin.x + lx as i32;
                     let mid_x = (x0 + x1) * 0.5;
-                    let should_emit = |dlx: i32, dly: i32, dlz: i32| -> bool {
+                    let mut f = 0_u8;
+                    let dirs: [(i32, i32, i32, usize); 6] = [
+                        (1, 0, 0, 0),
+                        (-1, 0, 0, 1),
+                        (0, 1, 0, 2),
+                        (0, -1, 0, 3),
+                        (0, 0, 1, 4),
+                        (0, 0, -1, 5),
+                    ];
+                    for &(dlx, dly, dlz, dir) in &dirs {
                         let nx = lx as i32 + dlx;
                         let ny = ly as i32 + dly;
                         let nz = lz as i32 + dlz;
@@ -4826,75 +7129,135 @@ impl DestructionWorld {
                             && (ny as usize) < dy
                             && (nz as usize) < dz
                         {
-                            // Inside this box: emit ONLY if neighbor cell was erased!
-                            #[allow(clippy::cast_sign_loss)]
-                            return cells_snapshot[cidx(nx as usize, ny as usize, nz as usize)]
-                                == 1;
-                        }
-                        // At box boundary: emit ONLY if adjacent global cell was carved
-                        // AND no intact/solid neighbor box still covers that seam!
-                        let ng = IVec3::new(gx + dlx, gy + dly, gz + dlz);
-                        if !self.global_carved.contains(ng) {
-                            return false;
+                            let nidx = cidx(nx as usize, ny as usize, nz as usize);
+                            let nb = cells_snapshot[nidx];
+                            if nb == 1 {
+                                f |= 1 << dir;
+                                if dir == 2 && is_terrain && cell == 2 {
+                                    f |= 1 << 6;
+                                }
+                            } else if nb == 3 {
+                                let self_solid = solid_brick_snap(i, gx, gy, gz);
+                                let nb_solid = solid_brick_snap(nidx, gx + dlx, gy + dly, gz + dlz);
+                                let exposed =
+                                    face_slice(&self_solid, dir) & !face_slice(&nb_solid, dir ^ 1);
+                                if exposed != 0 {
+                                    let mxs = micro_intervals(gx, bmin.x, bmax.x);
+                                    let mys = micro_intervals(gy, bmin.y, bmax.y);
+                                    let mzs = micro_intervals(gz, bmin.z, bmax.z);
+                                    let (plane, us, vs) = match dir {
+                                        0 => (x1, &mzs, &mys),
+                                        1 => (x0, &mzs, &mys),
+                                        2 => (
+                                            if is_terrain && cell == 2 {
+                                                y1.min(self.bedrock_y)
+                                            } else {
+                                                y1
+                                            },
+                                            &mxs,
+                                            &mzs,
+                                        ),
+                                        3 => (y0, &mxs, &mzs),
+                                        4 => (z1, &mxs, &mys),
+                                        _ => (z0, &mxs, &mys),
+                                    };
+                                    emit_face_mask_8x8(
+                                        &mut cut_vertices,
+                                        dir,
+                                        plane,
+                                        us,
+                                        vs,
+                                        exposed,
+                                    );
+                                }
+                            }
+                            continue;
                         }
                         let probe = Vec3::new(
                             if dlx > 0 {
-                                x1 + 0.04
+                                x1 + probe_eps
                             } else if dlx < 0 {
-                                x0 - 0.04
+                                x0 - probe_eps
                             } else {
                                 mid_x
                             },
                             if dly > 0 {
-                                y1 + 0.04
+                                y1 + probe_eps
                             } else if dly < 0 {
-                                y0 - 0.04
+                                y0 - probe_eps
                             } else {
                                 mid_y
                             },
                             if dlz > 0 {
-                                z1 + 0.04
+                                z1 + probe_eps
                             } else if dlz < 0 {
-                                z0 - 0.04
+                                z0 - probe_eps
                             } else {
                                 mid_z
                             },
                         );
-                        // Only emit seam wall when another box originally bordered this face (cross-tile seam),
-                        // NOT on free exterior walls that already have bespoke art!
-                        let had_neighbor_box = self.boxes[id].neighbors.iter().any(|&nb| {
-                            let o = &self.boxes[nb];
-                            probe.x >= o.min.x - 0.02
-                                && probe.x <= o.max.x + 0.02
-                                && probe.y >= o.min.y - 0.02
-                                && probe.y <= o.max.y + 0.02
-                                && probe.z >= o.min.z - 0.02
-                                && probe.z <= o.max.z + 0.02
-                        });
-                        had_neighbor_box && !self.is_solid_in_any_neighbor(id, probe)
-                    };
-
-                    let mut f = 0_u8;
-                    if should_emit(1, 0, 0) {
-                        f |= 1 << 0;
-                    }
-                    if should_emit(-1, 0, 0) {
-                        f |= 1 << 1;
-                    }
-                    if should_emit(0, 1, 0) {
-                        f |= 1 << 2;
-                        if is_terrain && cell == 2 {
-                            f |= 1 << 6;
+                        if refined {
+                            let pg = self.world_to_cell(probe);
+                            let full_global = self.global_carved.contains(pg);
+                            let partial_global = self.global_refined.contains_key(&pg);
+                            if !full_global && !partial_global {
+                                continue;
+                            }
+                            if full_global && !self.has_partial_neighbor_at(id, pg) {
+                                if self.had_neighbor_box(id, probe)
+                                    && !self.is_solid_in_any_neighbor(id, probe)
+                                {
+                                    f |= 1 << dir;
+                                    if dir == 2 && is_terrain && cell == 2 {
+                                        f |= 1 << 6;
+                                    }
+                                }
+                            } else {
+                                let self_solid = solid_brick_snap(i, gx, gy, gz);
+                                let self_face = face_slice(&self_solid, dir);
+                                if self_face != 0 {
+                                    let mxs = micro_intervals(gx, bmin.x, bmax.x);
+                                    let mys = micro_intervals(gy, bmin.y, bmax.y);
+                                    let mzs = micro_intervals(gz, bmin.z, bmax.z);
+                                    let (plane, us, vs) = match dir {
+                                        0 => (x1, &mzs, &mys),
+                                        1 => (x0, &mzs, &mys),
+                                        2 => (
+                                            if is_terrain && cell == 2 {
+                                                y1.min(self.bedrock_y)
+                                            } else {
+                                                y1
+                                            },
+                                            &mxs,
+                                            &mzs,
+                                        ),
+                                        3 => (y0, &mxs, &mzs),
+                                        4 => (z1, &mxs, &mys),
+                                        _ => (z0, &mxs, &mys),
+                                    };
+                                    self.emit_box_boundary_seam_8x8(
+                                        id,
+                                        &mut cut_vertices,
+                                        dir,
+                                        plane,
+                                        us,
+                                        vs,
+                                        self_face,
+                                    );
+                                }
+                            }
+                        } else {
+                            let ng = IVec3::new(gx + dlx, gy + dly, gz + dlz);
+                            if self.global_carved.contains(ng)
+                                && self.had_neighbor_box(id, probe)
+                                && !self.is_solid_in_any_neighbor(id, probe)
+                            {
+                                f |= 1 << dir;
+                                if dir == 2 && is_terrain && cell == 2 {
+                                    f |= 1 << 6;
+                                }
+                            }
                         }
-                    }
-                    if should_emit(0, -1, 0) {
-                        f |= 1 << 3;
-                    }
-                    if should_emit(0, 0, 1) {
-                        f |= 1 << 4;
-                    }
-                    if should_emit(0, 0, -1) {
-                        f |= 1 << 5;
                     }
                     if f != 0 {
                         face_flags[i] = f;
@@ -4902,45 +7265,6 @@ impl DestructionWorld {
                         slice_y[ly] |= f & 0b00_1100;
                         slice_z[lz] |= f & 0b11_0000;
                     }
-                }
-            }
-        }
-
-        fn greedy_2d(
-            mask: &mut [u8],
-            nu: usize,
-            nv: usize,
-            mut on_rect: impl FnMut(usize, usize, usize, usize, u8),
-        ) {
-            for v in 0..nv {
-                let row_off = v * nu;
-                let mut u = 0;
-                while u < nu {
-                    let tag = mask[row_off + u];
-                    if tag == 0 {
-                        u += 1;
-                        continue;
-                    }
-                    let mut w = 1;
-                    while u + w < nu && mask[row_off + u + w] == tag {
-                        w += 1;
-                    }
-                    let mut h = 1;
-                    'grow_v: while v + h < nv {
-                        let next_off = (v + h) * nu;
-                        for du in 0..w {
-                            if mask[next_off + u + du] != tag {
-                                break 'grow_v;
-                            }
-                        }
-                        h += 1;
-                    }
-                    for dv in 0..h {
-                        let clear_off = (v + dv) * nu + u;
-                        mask[clear_off..clear_off + w].fill(0);
-                    }
-                    on_rect(u, v, w, h, tag);
-                    u += w;
                 }
             }
         }
@@ -4953,45 +7277,16 @@ impl DestructionWorld {
             if sf == 0 {
                 continue;
             }
-            if (sf & (1 << 0)) != 0 {
-                let x = xs[lx].1;
-                let sl = &mut mask[..dz * dy];
-                for ly in 0..dy {
-                    for lz in 0..dz {
-                        sl[ly * dz + lz] = u8::from((face_flags[cidx(lx, ly, lz)] & (1 << 0)) != 0);
+            for (bit, dir, x) in [(1 << 0, 0, xs[lx].1), (1 << 1, 1, xs[lx].0)] {
+                if (sf & bit) != 0 {
+                    let sl = &mut mask[..dz * dy];
+                    for ly in 0..dy {
+                        for lz in 0..dz {
+                            sl[ly * dz + lz] = u8::from((face_flags[cidx(lx, ly, lz)] & bit) != 0);
+                        }
                     }
+                    emit_greedy_slice(sl, dz, dy, dir, x, x, &zs, &ys, &mut cut_vertices);
                 }
-                greedy_2d(sl, dz, dy, |u, v, w, h, _| {
-                    let (z0, z1) = (zs[u].0, zs[u + w - 1].1);
-                    let (y0, y1) = (ys[v].0, ys[v + h - 1].1);
-                    emit_face(
-                        &mut cut_vertices,
-                        &mut cut_indices,
-                        [1.0, 0.0, 0.0],
-                        [[x, y0, z1], [x, y0, z0], [x, y1, z0], [x, y1, z1]],
-                        [[z1, y0], [z0, y0], [z0, y1], [z1, y1]],
-                    );
-                });
-            }
-            if (sf & (1 << 1)) != 0 {
-                let x = xs[lx].0;
-                let sl = &mut mask[..dz * dy];
-                for ly in 0..dy {
-                    for lz in 0..dz {
-                        sl[ly * dz + lz] = u8::from((face_flags[cidx(lx, ly, lz)] & (1 << 1)) != 0);
-                    }
-                }
-                greedy_2d(sl, dz, dy, |u, v, w, h, _| {
-                    let (z0, z1) = (zs[u].0, zs[u + w - 1].1);
-                    let (y0, y1) = (ys[v].0, ys[v + h - 1].1);
-                    emit_face(
-                        &mut cut_vertices,
-                        &mut cut_indices,
-                        [-1.0, 0.0, 0.0],
-                        [[x, y0, z0], [x, y0, z1], [x, y1, z1], [x, y1, z0]],
-                        [[z0, y0], [z1, y0], [z1, y1], [z0, y1]],
-                    );
-                });
             }
         }
 
@@ -5013,27 +7308,17 @@ impl DestructionWorld {
                         };
                     }
                 }
-                greedy_2d(sl, dx, dz, |u, v, w, h, tag| {
-                    let (x0, x1) = (xs[u].0, xs[u + w - 1].1);
-                    let (z0, z1) = (zs[v].0, zs[v + h - 1].1);
-                    let y_cap = if tag == 2 {
-                        y_hi.min(self.bedrock_y)
-                    } else {
-                        y_hi
-                    };
-                    emit_face(
-                        &mut cut_vertices,
-                        &mut cut_indices,
-                        [0.0, 1.0, 0.0],
-                        [
-                            [x0, y_cap, z1],
-                            [x1, y_cap, z1],
-                            [x1, y_cap, z0],
-                            [x0, y_cap, z0],
-                        ],
-                        [[x0, z1], [x1, z1], [x1, z0], [x0, z0]],
-                    );
-                });
+                emit_greedy_slice(
+                    sl,
+                    dx,
+                    dz,
+                    2,
+                    y_hi,
+                    y_hi.min(self.bedrock_y),
+                    &xs,
+                    &zs,
+                    &mut cut_vertices,
+                );
             }
             if (sf & (1 << 3)) != 0 {
                 let y = ys[ly].0;
@@ -5043,17 +7328,7 @@ impl DestructionWorld {
                         sl[lz * dx + lx] = u8::from((face_flags[cidx(lx, ly, lz)] & (1 << 3)) != 0);
                     }
                 }
-                greedy_2d(sl, dx, dz, |u, v, w, h, _| {
-                    let (x0, x1) = (xs[u].0, xs[u + w - 1].1);
-                    let (z0, z1) = (zs[v].0, zs[v + h - 1].1);
-                    emit_face(
-                        &mut cut_vertices,
-                        &mut cut_indices,
-                        [0.0, -1.0, 0.0],
-                        [[x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1]],
-                        [[x0, z0], [x1, z0], [x1, z1], [x0, z1]],
-                    );
-                });
+                emit_greedy_slice(sl, dx, dz, 3, y, y, &xs, &zs, &mut cut_vertices);
             }
         }
 
@@ -5062,53 +7337,191 @@ impl DestructionWorld {
             if sf == 0 {
                 continue;
             }
-            if (sf & (1 << 4)) != 0 {
-                let z = zs[lz].1;
-                let sl = &mut mask[..dx * dy];
-                for ly in 0..dy {
-                    for lx in 0..dx {
-                        sl[ly * dx + lx] = u8::from((face_flags[cidx(lx, ly, lz)] & (1 << 4)) != 0);
+            for (bit, dir, z) in [(1 << 4, 4, zs[lz].1), (1 << 5, 5, zs[lz].0)] {
+                if (sf & bit) != 0 {
+                    let sl = &mut mask[..dx * dy];
+                    for ly in 0..dy {
+                        for lx in 0..dx {
+                            sl[ly * dx + lx] = u8::from((face_flags[cidx(lx, ly, lz)] & bit) != 0);
+                        }
                     }
+                    emit_greedy_slice(sl, dx, dy, dir, z, z, &xs, &ys, &mut cut_vertices);
                 }
-                greedy_2d(sl, dx, dy, |u, v, w, h, _| {
-                    let (x0, x1) = (xs[u].0, xs[u + w - 1].1);
-                    let (y0, y1) = (ys[v].0, ys[v + h - 1].1);
-                    emit_face(
-                        &mut cut_vertices,
-                        &mut cut_indices,
-                        [0.0, 0.0, 1.0],
-                        [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]],
-                        [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
-                    );
-                });
-            }
-            if (sf & (1 << 5)) != 0 {
-                let z = zs[lz].0;
-                let sl = &mut mask[..dx * dy];
-                for ly in 0..dy {
-                    for lx in 0..dx {
-                        sl[ly * dx + lx] = u8::from((face_flags[cidx(lx, ly, lz)] & (1 << 5)) != 0);
-                    }
-                }
-                greedy_2d(sl, dx, dy, |u, v, w, h, _| {
-                    let (x0, x1) = (xs[u].0, xs[u + w - 1].1);
-                    let (y0, y1) = (ys[v].0, ys[v + h - 1].1);
-                    emit_face(
-                        &mut cut_vertices,
-                        &mut cut_indices,
-                        [0.0, 0.0, -1.0],
-                        [[x1, y0, z], [x0, y0, z], [x0, y1, z], [x1, y1, z]],
-                        [[x1, y0], [x0, y0], [x0, y1], [x1, y1]],
-                    );
-                });
             }
         }
 
-        if let Some(grid) = &mut self.boxes[id].active {
-            grid.residual_aabbs = residual_aabbs;
-            grid.cut_vertices = cut_vertices;
-            grid.cut_indices = cut_indices;
+        // Type 3: Direct sparse iteration over partial `8x8x8` bricks only (deterministic order).
+        if !bricks_snapshot.is_empty() {
+            let x_slice_at = |b: &[u64; 8], sx: usize| -> u64 {
+                let mut out = 0_u64;
+                for (sy, &lane) in b.iter().enumerate() {
+                    for sz in 0..8 {
+                        if ((lane >> ((sz << 3) | sx)) & 1) != 0 {
+                            out |= 1_u64 << ((sy << 3) | sz);
+                        }
+                    }
+                }
+                out
+            };
+            let z_slice_at = |b: &[u64; 8], sz: usize| -> u64 {
+                let mut out = 0_u64;
+                let sh = sz << 3;
+                for (sy, &lane) in b.iter().enumerate() {
+                    out |= ((lane >> sh) & 0xFF) << (sy << 3);
+                }
+                out
+            };
+            for &(idx_u32, erased) in &bricks_snapshot.entries {
+                let i = idx_u32 as usize;
+                if cells_snapshot[i] != 3 {
+                    continue;
+                }
+                let lx = i % dx;
+                let rem = i / dx;
+                let lz = rem % dz;
+                let ly = rem / dz;
+                let gx = origin.x + lx as i32;
+                let gy = origin.y + ly as i32;
+                let gz = origin.z + lz as i32;
+                let (xm, x_lo_u8, x_hi_u8) = axis_sub_range(gx, cs, bmin.x, bmax.x);
+                let (ym, y_lo_u8, y_hi_u8) = axis_sub_range(gy, cs, bmin.y, bmax.y);
+                let (zm, z_lo_u8, z_hi_u8) = axis_sub_range(gz, cs, bmin.z, bmax.z);
+                if xm == 0 || ym == 0 || zm == 0 {
+                    continue;
+                }
+                let (x_lo, x_hi) = (usize::from(x_lo_u8), usize::from(x_hi_u8));
+                let (y_lo, y_hi) = (usize::from(y_lo_u8), usize::from(y_hi_u8));
+                let (z_lo, z_hi) = (usize::from(z_lo_u8), usize::from(z_hi_u8));
+                let mxs = micro_intervals(gx, bmin.x, bmax.x);
+                let mys = micro_intervals(gy, bmin.y, bmax.y);
+                let mzs = micro_intervals(gz, bmin.z, bmax.z);
+                let xz = valid_xz_mask(xm, zm);
+                let mut solid = BRICK_EMPTY;
+                for sy in y_lo..=y_hi {
+                    solid[sy] = xz & !erased[sy];
+                }
+                if brick_is_empty(&solid) {
+                    continue;
+                }
+
+                let mut x_sl = [0_u64; 8];
+                let mut z_sl = [0_u64; 8];
+                for (s, slot) in x_sl.iter_mut().enumerate().take(x_hi + 1).skip(x_lo) {
+                    *slot = x_slice_at(&solid, s);
+                }
+                for (s, slot) in z_sl.iter_mut().enumerate().take(z_hi + 1).skip(z_lo) {
+                    *slot = z_slice_at(&solid, s);
+                }
+
+                for sx in x_lo..x_hi {
+                    let exp_px = x_sl[sx] & !x_sl[sx + 1];
+                    if exp_px != 0 {
+                        emit_face_mask_8x8(&mut cut_vertices, 0, mxs[sx].1, &mzs, &mys, exp_px);
+                    }
+                    let exp_nx = x_sl[sx + 1] & !x_sl[sx];
+                    if exp_nx != 0 {
+                        emit_face_mask_8x8(&mut cut_vertices, 1, mxs[sx + 1].0, &mzs, &mys, exp_nx);
+                    }
+                }
+                for sy in y_lo..y_hi {
+                    let exp_py = solid[sy] & !solid[sy + 1];
+                    if exp_py != 0 {
+                        let py = if is_terrain && mys[sy].1 <= self.bedrock_y + 1e-4 {
+                            mys[sy].1.min(self.bedrock_y)
+                        } else {
+                            mys[sy].1
+                        };
+                        emit_face_mask_8x8(&mut cut_vertices, 2, py, &mxs, &mzs, exp_py);
+                    }
+                    let exp_ny = solid[sy + 1] & !solid[sy];
+                    if exp_ny != 0 {
+                        emit_face_mask_8x8(&mut cut_vertices, 3, mys[sy + 1].0, &mxs, &mzs, exp_ny);
+                    }
+                }
+                for sz in z_lo..z_hi {
+                    let exp_pz = z_sl[sz] & !z_sl[sz + 1];
+                    if exp_pz != 0 {
+                        emit_face_mask_8x8(&mut cut_vertices, 4, mzs[sz].1, &mxs, &mys, exp_pz);
+                    }
+                    let exp_nz = z_sl[sz + 1] & !z_sl[sz];
+                    if exp_nz != 0 {
+                        emit_face_mask_8x8(&mut cut_vertices, 5, mzs[sz + 1].0, &mxs, &mys, exp_nz);
+                    }
+                }
+
+                let boundary_faces: [(i32, i32, i32, usize, u64, f32); 6] = [
+                    (1, 0, 0, 0, x_sl[x_hi], mxs[x_hi].1),
+                    (-1, 0, 0, 1, x_sl[x_lo], mxs[x_lo].0),
+                    (
+                        0,
+                        1,
+                        0,
+                        2,
+                        solid[y_hi],
+                        if is_terrain && mys[y_hi].1 <= self.bedrock_y + 1e-4 {
+                            mys[y_hi].1.min(self.bedrock_y)
+                        } else {
+                            mys[y_hi].1
+                        },
+                    ),
+                    (0, -1, 0, 3, solid[y_lo], mys[y_lo].0),
+                    (0, 0, 1, 4, z_sl[z_hi], mzs[z_hi].1),
+                    (0, 0, -1, 5, z_sl[z_lo], mzs[z_lo].0),
+                ];
+                for &(dlx, dly, dlz, dir, face_bits, plane) in &boundary_faces {
+                    if face_bits == 0 {
+                        continue;
+                    }
+                    let (us, vs) = match dir {
+                        0 | 1 => (&mzs, &mys),
+                        2 | 3 => (&mxs, &mzs),
+                        _ => (&mxs, &mys),
+                    };
+                    let nx = lx as i32 + dlx;
+                    let ny = ly as i32 + dly;
+                    let nz = lz as i32 + dlz;
+                    if nx >= 0
+                        && ny >= 0
+                        && nz >= 0
+                        && (nx as usize) < dx
+                        && (ny as usize) < dy
+                        && (nz as usize) < dz
+                    {
+                        let nidx = cidx(nx as usize, ny as usize, nz as usize);
+                        match cells_snapshot[nidx] {
+                            1 => {
+                                emit_face_mask_8x8(
+                                    &mut cut_vertices,
+                                    dir,
+                                    plane,
+                                    us,
+                                    vs,
+                                    face_bits,
+                                );
+                            }
+                            3 => {
+                                let nb_solid = solid_brick_snap(nidx, gx + dlx, gy + dly, gz + dlz);
+                                let exp = face_bits & !face_slice(&nb_solid, dir ^ 1);
+                                emit_face_mask_8x8(&mut cut_vertices, dir, plane, us, vs, exp);
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        self.emit_box_boundary_seam_8x8(
+                            id,
+                            &mut cut_vertices,
+                            dir,
+                            plane,
+                            us,
+                            vs,
+                            face_bits,
+                        );
+                    }
+                }
+            }
         }
+
+        cut_vertices
     }
 
     /// Greedy-merged solid residual AABBs (`6` floats/box) clipped to original bounds.
@@ -5127,22 +7540,16 @@ impl DestructionWorld {
         }
     }
 
-    /// Newly exposed interior cut-face vertices (`8` floats/vert: `px,py,pz, nx,ny,nz, u,v`).
+    /// Triangle indices for [`Self::cut_mesh_vertices`] (`[v, v+1, v+2, v, v+2, v+3]` per quad).
     #[must_use]
-    pub fn cut_mesh_vertices(&self, source_id: usize) -> &[f32] {
-        self.boxes
-            .get(source_id)
-            .and_then(|b| b.active.as_ref())
-            .map_or(&[], |g| &g.cut_vertices)
-    }
-
-    /// Triangle indices for [`Self::cut_mesh_vertices`].
-    #[must_use]
-    pub fn cut_mesh_indices(&self, source_id: usize) -> &[u32] {
-        self.boxes
-            .get(source_id)
-            .and_then(|b| b.active.as_ref())
-            .map_or(&[], |g| &g.cut_indices)
+    pub fn cut_mesh_indices(&self, source_id: usize) -> Vec<u32> {
+        let n_quads = self.cut_mesh_vertices(source_id).len() / 32;
+        let mut out = Vec::with_capacity(n_quads * 6);
+        for q in 0..n_quads {
+            let bi = (q * 4) as u32;
+            out.extend_from_slice(&[bi, bi + 1, bi + 2, bi, bi + 2, bi + 3]);
+        }
+        out
     }
 
     /// All erased global cell coordinates `[gx, gy, gz, ...]` for `source_id`.
@@ -5197,12 +7604,37 @@ impl DestructionWorld {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// ALL global grid cells `[gx, gy, gz, ...]` touched by the most recent carve brush,
+    /// ALL global grid cells `[gx, gy, gz, ...]` fully cleared by the most recent carve brush,
     /// INCLUDING empty air cells next to facades/decorations PLUS all removed cells of
     /// detached structural clusters.
     #[must_use]
     pub fn newly_carved_cells(&self) -> &[i32] {
         &self.last_newly_carved
+    }
+
+    /// Sparse `8x8x8` bitmask deltas for partially carved global coarse cells touched by the most
+    /// recent carve: repeated 19-`i32` records `[gx, gy, gz, word0, ..., word15]` in sorted
+    /// `(gy, gz, gx)` order (`erased = 1` at bit `sx + 8 * (sz + 8 * sy)`, 32 bits per word).
+    /// All-ones (`-1` x 16) marks a previously partial page that transitioned to fully cleared.
+    #[must_use]
+    pub fn newly_refined_cells(&self) -> &[i32] {
+        &self.last_newly_refined
+    }
+
+    /// Number of microvoxels (or coarse cells when `refinement == 1`) removed from `source_id`
+    /// during the most recent carve, including additional cuts inside previously partial cells.
+    #[must_use]
+    pub fn newly_erased_micro_count(&self, source_id: usize) -> u32 {
+        self.last_newly_erased_micro
+            .get(source_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Current count of live sparse partial coarse-cell pages in the global mask.
+    #[must_use]
+    pub fn refined_page_count(&self) -> usize {
+        self.global_refined.len()
     }
 
     /// Mask metadata `[origin_gx, origin_gy, origin_gz, dim_x, dim_y, dim_z]` for an activated or removed box.
@@ -5614,15 +8046,8 @@ impl DestructionWorld {
         let mut piece_ids = Vec::with_capacity(total_faces * 4);
         let mut is_fracture_face = Vec::with_capacity(total_faces * 4);
         let mut emit =
-            |pid: u8, frac: u8, nrm: [f32; 3], pts: [[f32; 3]; 4], uvs: [[f32; 2]; 4]| {
-                let bi = (verts.len() / 8) as u32;
-                for k in 0..4 {
-                    verts.extend_from_slice(&[
-                        pts[k][0], pts[k][1], pts[k][2], nrm[0], nrm[1], nrm[2], uvs[k][0],
-                        uvs[k][1],
-                    ]);
-                }
-                idxs.extend_from_slice(&[bi, bi + 1, bi + 2, bi, bi + 2, bi + 3]);
+            |pid: u8, frac: u8, dir: usize, plane: f32, u0: f32, u1: f32, v0: f32, v1: f32| {
+                emit_quad(&mut verts, &mut idxs, dir, plane, u0, u1, v0, v1);
                 piece_ids.extend_from_slice(&[pid, pid, pid, pid]);
                 is_fracture_face.extend_from_slice(&[frac, frac, frac, frac]);
             };
@@ -5641,18 +8066,7 @@ impl DestructionWorld {
                 0
             };
             if nb_px != my_val {
-                emit(
-                    pid,
-                    u8::from(nb_px != 0),
-                    [1.0, 0.0, 0.0],
-                    [
-                        [p1.x, p0.y, p1.z],
-                        [p1.x, p0.y, p0.z],
-                        [p1.x, p1.y, p0.z],
-                        [p1.x, p1.y, p1.z],
-                    ],
-                    [[p1.z, p0.y], [p0.z, p0.y], [p0.z, p1.y], [p1.z, p1.y]],
-                );
+                emit(pid, u8::from(nb_px != 0), 0, p1.x, p0.z, p1.z, p0.y, p1.y);
             }
             let nb_nx = if x > 0 {
                 piece_grid[oidx(x - 1, y, z)]
@@ -5660,18 +8074,7 @@ impl DestructionWorld {
                 0
             };
             if nb_nx != my_val {
-                emit(
-                    pid,
-                    u8::from(nb_nx != 0),
-                    [-1.0, 0.0, 0.0],
-                    [
-                        [p0.x, p0.y, p0.z],
-                        [p0.x, p0.y, p1.z],
-                        [p0.x, p1.y, p1.z],
-                        [p0.x, p1.y, p0.z],
-                    ],
-                    [[p0.z, p0.y], [p1.z, p0.y], [p1.z, p1.y], [p0.z, p1.y]],
-                );
+                emit(pid, u8::from(nb_nx != 0), 1, p0.x, p0.z, p1.z, p0.y, p1.y);
             }
             let nb_py = if y + 1 < sy {
                 piece_grid[oidx(x, y + 1, z)]
@@ -5679,18 +8082,7 @@ impl DestructionWorld {
                 0
             };
             if nb_py != my_val {
-                emit(
-                    pid,
-                    u8::from(nb_py != 0),
-                    [0.0, 1.0, 0.0],
-                    [
-                        [p0.x, p1.y, p1.z],
-                        [p1.x, p1.y, p1.z],
-                        [p1.x, p1.y, p0.z],
-                        [p0.x, p1.y, p0.z],
-                    ],
-                    [[p0.x, p1.z], [p1.x, p1.z], [p1.x, p0.z], [p0.x, p0.z]],
-                );
+                emit(pid, u8::from(nb_py != 0), 2, p1.y, p0.x, p1.x, p0.z, p1.z);
             }
             let nb_ny = if y > 0 {
                 piece_grid[oidx(x, y - 1, z)]
@@ -5698,18 +8090,7 @@ impl DestructionWorld {
                 0
             };
             if nb_ny != my_val {
-                emit(
-                    pid,
-                    u8::from(nb_ny != 0),
-                    [0.0, -1.0, 0.0],
-                    [
-                        [p0.x, p0.y, p0.z],
-                        [p1.x, p0.y, p0.z],
-                        [p1.x, p0.y, p1.z],
-                        [p0.x, p0.y, p1.z],
-                    ],
-                    [[p0.x, p0.z], [p1.x, p0.z], [p1.x, p1.z], [p0.x, p1.z]],
-                );
+                emit(pid, u8::from(nb_ny != 0), 3, p0.y, p0.x, p1.x, p0.z, p1.z);
             }
             let nb_pz = if z + 1 < sz {
                 piece_grid[oidx(x, y, z + 1)]
@@ -5717,18 +8098,7 @@ impl DestructionWorld {
                 0
             };
             if nb_pz != my_val {
-                emit(
-                    pid,
-                    u8::from(nb_pz != 0),
-                    [0.0, 0.0, 1.0],
-                    [
-                        [p0.x, p0.y, p1.z],
-                        [p1.x, p0.y, p1.z],
-                        [p1.x, p1.y, p1.z],
-                        [p0.x, p1.y, p1.z],
-                    ],
-                    [[p0.x, p0.y], [p1.x, p0.y], [p1.x, p1.y], [p0.x, p1.y]],
-                );
+                emit(pid, u8::from(nb_pz != 0), 4, p1.z, p0.x, p1.x, p0.y, p1.y);
             }
             let nb_nz = if z > 0 {
                 piece_grid[oidx(x, y, z - 1)]
@@ -5736,18 +8106,7 @@ impl DestructionWorld {
                 0
             };
             if nb_nz != my_val {
-                emit(
-                    pid,
-                    u8::from(nb_nz != 0),
-                    [0.0, 0.0, -1.0],
-                    [
-                        [p1.x, p0.y, p0.z],
-                        [p0.x, p0.y, p0.z],
-                        [p0.x, p1.y, p0.z],
-                        [p1.x, p1.y, p0.z],
-                    ],
-                    [[p1.x, p0.y], [p0.x, p0.y], [p0.x, p1.y], [p1.x, p1.y]],
-                );
+                emit(pid, u8::from(nb_nz != 0), 5, p0.z, p0.x, p1.x, p0.y, p1.y);
             }
         }
 
@@ -6463,7 +8822,7 @@ mod tests {
         let orig_verts = dw.detached_cluster_vertices(cid).to_vec();
         let orig_idxs = dw.detached_cluster_indices(cid).to_vec();
         let orig_res = dw.residual_boxes(0);
-        let orig_cut = dw.cut_mesh_vertices(0).to_vec();
+        let orig_cut = dw.cut_mesh_vertices(0);
         let orig_ray = dw.raycast(Vec3::new(-46.0, 0.4, -25.0), Vec3::new(0.0, 0.0, 1.0), 30.0);
 
         // 1) target_pieces=1 must be bit-identical to detached_cluster_vertices/indices.
@@ -6575,7 +8934,7 @@ mod tests {
         assert_eq!(dw.detached_cluster_vertices(cid), orig_verts.as_slice());
         assert_eq!(dw.detached_cluster_indices(cid), orig_idxs.as_slice());
         assert_eq!(dw.residual_boxes(0), orig_res);
-        assert_eq!(dw.cut_mesh_vertices(0), orig_cut.as_slice());
+        assert_eq!(dw.cut_mesh_vertices(0), orig_cut);
         assert_eq!(
             dw.raycast(Vec3::new(-46.0, 0.4, -25.0), Vec3::new(0.0, 0.0, 1.0), 30.0,),
             orig_ray
@@ -6681,7 +9040,7 @@ mod tests {
             );
             let r0 = dw.residual_boxes(0);
             let r1 = dw.residual_boxes(1);
-            let c1 = dw.cut_mesh_vertices(1).to_vec();
+            let c1 = dw.cut_mesh_vertices(1);
             assert_eq!(r0.len(), 0, "run {run}: box 0 must have 0 residual boxes");
             assert_eq!(
                 r1.len() / 6,
@@ -6718,5 +9077,486 @@ mod tests {
                 baseline_clusters = Some(run_clusters);
             }
         }
+    }
+
+    #[test]
+    fn destruction_world_refined_8_enclosed_cavity_is_watertight_and_exact_volume() {
+        let mut dw = DestructionWorld::new(0.75, -4.5).unwrap();
+        assert_eq!(dw.refinement(), 1);
+        assert_eq!(dw.enable_refinement(8).unwrap(), 8);
+        assert_eq!(dw.refinement(), 8);
+        assert_eq!(
+            dw.register_boxes(&[0.0, 0.0, 0.0, 6.0, 6.0, 6.0], Some(&[DESTRUCT_ANCHORED]))
+                .unwrap(),
+            1
+        );
+        // Calling enable_refinement after register_boxes must error.
+        assert!(dw.enable_refinement(4).is_err());
+
+        // Enclosed sphere strictly inside [0..6]^3 -> cut mesh itself must be a closed watertight surface!
+        let center = Vec3::new(3.0, 3.0, 3.0);
+        let radius = 1.6_f32;
+        let dirty = dw.carve_sphere(center, radius);
+        assert_eq!(dirty, vec![0]);
+
+        let verts = dw.cut_mesh_vertices(0);
+        let idxs = dw.cut_mesh_indices(0);
+        assert!(!verts.is_empty());
+        assert_eq!(verts.len() % 32, 0, "cut mesh must be pure 4-vert quads");
+        let n_quads = verts.len() / 32;
+        assert_eq!(idxs.len(), n_quads * 6);
+
+        let mut flux = Vec3::ZERO;
+        let mut signed_vol = 0.0_f32;
+        let mut has_subgrid_coord = false;
+        for q in 0..n_quads {
+            let v0 = (q * 4) as u32;
+            assert_eq!(
+                &idxs[q * 6..q * 6 + 6],
+                &[v0, v0 + 1, v0 + 2, v0, v0 + 2, v0 + 3],
+                "quad {q} must obey static [v,v+1,v+2,v,v+2,v+3] contract"
+            );
+            let pt = |k: usize| {
+                let o = (q * 4 + k) * 8;
+                Vec3::new(verts[o], verts[o + 1], verts[o + 2])
+            };
+            let p0 = pt(0);
+            let p1 = pt(1);
+            let p2 = pt(2);
+            let p3 = pt(3);
+            let nrm = Vec3::new(verts[q * 32 + 3], verts[q * 32 + 4], verts[q * 32 + 5]);
+            for p in [p0, p1, p2, p3] {
+                assert!(p.x >= -1e-4 && p.x <= 6.0 + 1e-4);
+                assert!(p.y >= -1e-4 && p.y <= 6.0 + 1e-4);
+                assert!(p.z >= -1e-4 && p.z <= 6.0 + 1e-4);
+                // Must NEVER emit exterior art faces on [0..6]^3 outer walls.
+                let leaked_ext = (p.x < 1e-4 && nrm.x < -0.5)
+                    || (p.x > 6.0 - 1e-4 && nrm.x > 0.5)
+                    || (p.y < 1e-4 && nrm.y < -0.5)
+                    || (p.y > 6.0 - 1e-4 && nrm.y > 0.5)
+                    || (p.z < 1e-4 && nrm.z < -0.5)
+                    || (p.z > 6.0 - 1e-4 && nrm.z > 0.5);
+                assert!(!leaked_ext, "leaked exterior wall face at {p:?} n={nrm:?}");
+                let rem_x = (p.x / 0.75).fract().abs();
+                if rem_x > 0.05 && rem_x < 0.95 {
+                    has_subgrid_coord = true;
+                }
+            }
+            let area_vec = 0.5 * ((p1 - p0).cross(p2 - p0) + (p2 - p0).cross(p3 - p0));
+            assert!(
+                area_vec.dot(nrm) > 0.0,
+                "quad {q} winding must match normal {nrm:?}"
+            );
+            flux += area_vec;
+            signed_vol += p0.dot(area_vec) / 3.0;
+        }
+        assert!(
+            has_subgrid_coord,
+            "refined cut mesh must contain true 9.375 cm sub-grid coordinates"
+        );
+        assert!(
+            flux.length() < 1e-3,
+            "enclosed refined sphere cavity must be 100% watertight (flux={flux:?})"
+        );
+
+        let micro_vol = 0.09375_f32.powi(3);
+        let removed_micro = dw.newly_erased_micro_count(0);
+        let expected_carved_vol = removed_micro as f32 * micro_vol;
+        // Cavity normals point INWARD toward the empty sphere, so signed_vol == -expected_carved_vol!
+        assert!(
+            (signed_vol + expected_carved_vol).abs() < 1e-2,
+            "cavity mesh volume ({signed_vol}) must match -erased microvoxel volume (-{expected_carved_vol})"
+        );
+
+        // Residual AABBs must form an exact non-overlapping partition of the remaining solid volume!
+        let residuals = dw.residual_boxes(0);
+        let mut residual_vol = 0.0_f32;
+        for b in residuals.chunks_exact(6) {
+            assert!(b[0] < b[3] && b[1] < b[4] && b[2] < b[5]);
+            residual_vol += (b[3] - b[0]) * (b[4] - b[1]) * (b[5] - b[2]);
+        }
+        assert!(
+            ((residual_vol + expected_carved_vol) - 216.0).abs() < 1e-2,
+            "residual_vol ({residual_vol}) + carved_vol ({expected_carved_vol}) must equal 216.0"
+        );
+
+        // Overlapping capsule carve inside the same block must also remain watertight!
+        let dirty2 = dw.carve_capsule(Vec3::new(2.0, 3.0, 3.0), Vec3::new(4.2, 3.0, 3.0), 1.1);
+        assert_eq!(dirty2, vec![0]);
+        assert!(dw.newly_erased_micro_count(0) > 0);
+        let verts2 = dw.cut_mesh_vertices(0);
+        let mut flux2 = Vec3::ZERO;
+        for q in 0..(verts2.len() / 32) {
+            let pt = |k: usize| {
+                let o = (q * 4 + k) * 8;
+                Vec3::new(verts2[o], verts2[o + 1], verts2[o + 2])
+            };
+            let (p0, p1, p2, p3) = (pt(0), pt(1), pt(2), pt(3));
+            flux2 += 0.5 * ((p1 - p0).cross(p2 - p0) + (p2 - p0).cross(p3 - p0));
+        }
+        assert!(
+            flux2.length() < 1e-3,
+            "overlapping refined sphere+capsule cavity must stay watertight (flux={flux2:?})"
+        );
+    }
+
+    #[test]
+    fn destruction_world_refined_bitmask_deltas_negative_coords_and_page_drops() {
+        let mut dw = DestructionWorld::new(0.75, -4.5).unwrap();
+        assert_eq!(dw.enable_refinement(8).unwrap(), 8);
+        // Thin 0.12m storefront wall in negative coordinates + solid block beside it.
+        dw.register_boxes(
+            &[
+                -0.12, 0.0, -3.0, 0.0, 3.0, 0.0, // 0: thin negative-X wall
+                -4.5, -5.25, -4.5, 0.0, 0.0, 0.0, // 1: negative-coord terrain tile
+            ],
+            Some(&[DESTRUCT_ANCHORED, DESTRUCT_ANCHORED]),
+        )
+        .unwrap();
+
+        // Carve 1: small sphere straddling negative coords and empty air next to thin wall.
+        let c1 = Vec3::new(-0.06, 1.5, -1.5);
+        let r1 = 0.55_f32;
+        let d1 = dw.carve_sphere(c1, r1);
+        assert_eq!(d1, vec![0]);
+        assert!(dw.newly_erased_cells(0).len() >= 3);
+        assert!(dw.newly_erased_micro_count(0) > 0);
+        assert!(dw.refined_page_count() > 0);
+
+        let ref1 = dw.newly_refined_cells().to_vec();
+        let full1 = dw.newly_carved_cells().to_vec();
+        assert_eq!(ref1.len() % 19, 0);
+        assert!(!ref1.is_empty());
+
+        // Verify exact bit-order `sx + 8 * (sz + 8 * sy)` and empty-air coverage in positive X (`gx >= 0`)!
+        let mut prev_key = (i32::MIN, i32::MIN, i32::MIN);
+        let mut saw_positive_air = false;
+        let mut partial_cells_1: HashSet<IVec3> = HashSet::new();
+        for rec in ref1.chunks_exact(19) {
+            let (gx, gy, gz) = (rec[0], rec[1], rec[2]);
+            let key = (gy, gz, gx);
+            assert!(key > prev_key, "newlyRefinedCells must be strictly sorted");
+            prev_key = key;
+            if gx >= 0 {
+                saw_positive_air = true;
+            }
+            let words = &rec[3..19];
+            let all_ones = words.iter().all(|&w| w == -1);
+            assert!(!all_ones, "first carve should not emit dropped pages");
+            partial_cells_1.insert(IVec3::new(gx, gy, gz));
+            for sy in 0..8_usize {
+                for sz in 0..8_usize {
+                    for sx in 0..8_usize {
+                        let bit = sx + 8 * (sz + 8 * sy);
+                        let got = ((words[bit >> 5] as u32) >> (bit & 31)) & 1;
+                        let mc = Vec3::new(
+                            gx as f32 * 0.75 + (sx as f32 + 0.5) * 0.09375,
+                            gy as f32 * 0.75 + (sy as f32 + 0.5) * 0.09375,
+                            gz as f32 * 0.75 + (sz as f32 + 0.5) * 0.09375,
+                        );
+                        let expect = u32::from(mc.distance_squared(c1) <= r1 * r1);
+                        assert_eq!(
+                            got, expect,
+                            "bit mismatch at cell ({gx},{gy},{gz}) sub ({sx},{sy},{sz})"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_positive_air,
+            "refined mask must cover empty air cells next to facades"
+        );
+        // Full coarse cells must NEVER overlap active partial cells.
+        for c in full1.chunks_exact(3) {
+            assert!(!partial_cells_1.contains(&IVec3::new(c[0], c[1], c[2])));
+        }
+
+        // Carve 2: tiny nudge carving ONLY extra microvoxels inside already-partial coarse cells!
+        let d2 = dw.carve_sphere(Vec3::new(-0.06, 1.5, -1.4), 0.55);
+        assert!(
+            d2.contains(&0),
+            "partial->partial repeat carve must mark source dirty"
+        );
+        assert!(
+            !dw.newly_erased_cells(0).is_empty(),
+            "partial->partial repeat carve must report non-empty newlyErasedCells"
+        );
+        assert!(
+            dw.newly_erased_micro_count(0) > 0,
+            "partial->partial repeat carve must report non-zero microvoxel delta"
+        );
+        assert!(!dw.newly_refined_cells().is_empty());
+
+        // Carve 3: large sphere completely engulfing the previously partial thin-wall cells.
+        let pages_before = dw.refined_page_count();
+        let d3 = dw.carve_sphere(c1, 2.2);
+        assert!(d3.contains(&0));
+        let ref3 = dw.newly_refined_cells();
+        let full3 = dw.newly_carved_cells();
+        let mut dropped_pages: HashSet<IVec3> = HashSet::new();
+        for rec in ref3.chunks_exact(19) {
+            if rec[3..19].iter().all(|&w| w == -1) {
+                dropped_pages.insert(IVec3::new(rec[0], rec[1], rec[2]));
+            }
+        }
+        assert!(
+            !dropped_pages.is_empty(),
+            "engulfed partial pages must emit all-ones (-1 x 16) drop records"
+        );
+        let full3_set: HashSet<IVec3> = full3
+            .chunks_exact(3)
+            .map(|c| IVec3::new(c[0], c[1], c[2]))
+            .collect();
+        for g in &dropped_pages {
+            assert!(
+                full3_set.contains(g),
+                "dropped page {g:?} must also appear in newlyCarvedCells"
+            );
+        }
+        assert!(pages_before > 0);
+
+        // Carve 4: identical repeat of Carve 3 must be a complete no-op!
+        let d4 = dw.carve_sphere(c1, 2.2);
+        assert!(d4.is_empty());
+        assert!(dw.newly_carved_cells().is_empty());
+        assert!(dw.newly_refined_cells().is_empty());
+        assert_eq!(dw.newly_erased_micro_count(0), 0);
+
+        // Carve 5: engulf the rest of thin wall 0 -> completely removed with zero phantom solids.
+        let _ = dw.carve_sphere(Vec3::new(-0.06, 1.5, -1.5), 4.0);
+        assert!(dw.is_completely_removed(0));
+        assert!(dw.residual_boxes(0).is_empty());
+        assert!(dw.cut_mesh_vertices(0).is_empty());
+    }
+
+    #[test]
+    fn destruction_world_refined_cross_tile_seam_bedrock_and_greedy_collapse() {
+        let mut dw = DestructionWorld::new(0.75, -4.5).unwrap();
+        assert_eq!(dw.enable_refinement(8).unwrap(), 8);
+        #[rustfmt::skip]
+        let tiles = [
+            -18.0, -5.25, -18.0, -6.0, 0.0, -6.0, // 0: SW
+            -6.0,  -5.25, -18.0,  6.0, 0.0, -6.0, // 1: SE
+            -18.0, -5.25,  -6.0, -6.0, 0.0,  6.0, // 2: NW
+            -6.0,  -5.25,  -6.0,  6.0, 0.0,  6.0, // 3: NE
+        ];
+        let flags = [DESTRUCT_ANCHORED; 4];
+        assert_eq!(dw.register_boxes(&tiles, Some(&flags)).unwrap(), 4);
+
+        // Sphere wholly inside tile 0 that partially nibbles tile 0's edge cell right up to x = -6.0
+        // without touching tile 1 (`-7.0 + 0.99 = -6.01 < -6.0`).
+        let d_seam = dw.carve_sphere(Vec3::new(-7.0, -1.5, -12.0), 0.99);
+        assert!(d_seam.contains(&0));
+        assert!(
+            d_seam.contains(&1),
+            "untouched neighbor tile 1 must activate on flush partial seam: {d_seam:?}"
+        );
+        assert!(
+            dw.newly_erased_cells(1).is_empty(),
+            "untouched neighbor tile 1 must have 0 newlyErasedCells"
+        );
+        assert_eq!(dw.newly_erased_micro_count(1), 0);
+        let t1_verts = dw.cut_mesh_vertices(1);
+        assert!(
+            t1_verts
+                .chunks_exact(8)
+                .any(|v| (v[0] - (-6.0)).abs() < 1e-3 && v[3] < -0.9),
+            "untouched neighbor tile 1 must emit fine inward -X seam wall at x = -6.0"
+        );
+
+        // Deep corner crater down past bedrock -4.5 across all 4 tiles.
+        let d_corner = dw.carve_sphere(Vec3::new(-6.0, -2.5, -6.0), 3.0);
+        assert_eq!(d_corner, vec![0, 1, 2, 3]);
+        for tid in 0..4 {
+            let cv = dw.cut_mesh_vertices(tid);
+            assert!(
+                cv.chunks_exact(8)
+                    .any(|v| (v[1] - (-4.5)).abs() < 1e-3 && v[4] > 0.9),
+                "tile {tid} missing bedrock cap at y=-4.5"
+            );
+            let gy = dw.sample_ground_y(
+                if tid % 2 == 0 { -6.2 } else { -5.8 },
+                if tid < 2 { -6.2 } else { -5.8 },
+                1.0,
+                -10.0,
+            );
+            assert!(
+                gy.is_some_and(|y| (y - (-4.5)).abs() < 1e-3),
+                "tile {tid} bedrock must survive at -4.5, got {gy:?}"
+            );
+        }
+
+        // Clearing all overburden on tile 0 must free all its partial bricks and greedily merge its
+        // flat 16x16 bedrock cap into 1 quad (32 floats)!
+        let _ = dw.carve_box(Vec3::new(-18.5, -4.49, -18.5), Vec3::new(-5.99, 1.0, -5.99));
+        let t0_top_quads = dw
+            .cut_mesh_vertices(0)
+            .chunks_exact(32)
+            .filter(|q| (q[1] - (-4.5)).abs() < 1e-3 && q[4] > 0.9)
+            .count();
+        assert_eq!(
+            t0_top_quads, 1,
+            "fully cleared flat 16x16 bedrock tile must merge into 1 quad, got {t0_top_quads}"
+        );
+    }
+
+    #[test]
+    fn destruction_world_refined_collapse_strips_floating_slivers_and_replays_deterministically() {
+        let mut dw = DestructionWorld::new(0.75, -4.5).unwrap();
+        assert_eq!(dw.enable_refinement(8).unwrap(), 8);
+        #[rustfmt::skip]
+        let boxes = [
+            -49.75,  0.0,  -20.5, -42.75, 12.25, -11.0, // 0: Shibuya tower
+            -49.75, 12.25, -20.5, -42.75, 13.0,  -11.0, // 1: roof cap
+            0.0,     0.0,    0.0,   0.75,  3.0,    0.75, // 2: slender 1-coarse-cell pillar
+        ];
+        assert_eq!(dw.register_boxes(&boxes, None).unwrap(), 3);
+
+        // 1) Slice slender 1-coarse-cell pillar (`z in 0..0.75`) completely through the MIDDLE of
+        //    coarse cell `gy=1` (`y=0.75..1.5`) with a 0.45m-radius capsule at `y=1.125, z=0.375`:
+        //    at `z=0.047` and `z=0.703`, bottom layer `sy=0` stays grounded while top layer `sy=7`
+        //    inside the SAME coarse cell `gy=1` AND upper cells `gy=2..3` are severed and must NOT float!
+        let d_pillar = dw.carve_capsule(
+            Vec3::new(-1.0, 1.125, 0.375),
+            Vec3::new(2.0, 1.125, 0.375),
+            0.45,
+        );
+        assert!(d_pillar.contains(&2));
+        for b in dw.residual_boxes(2).chunks_exact(6) {
+            assert!(
+                b[4] <= 1.125 + 1e-3,
+                "no floating microvoxel sliver may survive above y=1.125 cut, got y_max={}",
+                b[4]
+            );
+        }
+
+        // 2) Slice tower shaft with a capsule -> upper tower + roof cap detach cleanly with zero
+        //    floating false solids and zero stale pages above the cut.
+        let _ = dw.take_detached_clusters();
+        let d_tower = dw.carve_capsule(
+            Vec3::new(-50.0, 2.4, -15.75),
+            Vec3::new(-42.0, 2.4, -15.75),
+            5.2,
+        );
+        assert!(d_tower.contains(&0) && d_tower.contains(&1));
+        assert!(
+            dw.is_completely_removed(1),
+            "roof cap must detach when refined tower shaft is severed"
+        );
+        let clusters = dw.take_detached_clusters();
+        assert!(clusters.iter().any(|c| c.source_id == 0));
+        for b in dw.residual_boxes(0).chunks_exact(6) {
+            assert!(
+                b[4] < 2.5,
+                "surviving tower residual must be grounded below cut, got y_max={}",
+                b[4]
+            );
+        }
+
+        // 3) Verify 16x repeated worlds (reset via register_boxes preserving refinement=8) are bit-identical!
+        let mut base_verts: Option<Vec<f32>> = None;
+        let mut base_res: Option<Vec<f32>> = None;
+        let mut base_ref: Option<Vec<i32>> = None;
+        let mut base_full: Option<Vec<i32>> = None;
+        for run in 0..16 {
+            assert_eq!(dw.register_boxes(&boxes, None).unwrap(), 3);
+            assert_eq!(
+                dw.refinement(),
+                8,
+                "register_boxes must preserve refinement"
+            );
+            assert_eq!(
+                dw.refined_page_count(),
+                0,
+                "register_boxes must clear pages"
+            );
+            let _ = dw.carve_sphere(Vec3::new(-46.25, 2.0, -15.75), 2.1);
+            let _ = dw.carve_capsule(
+                Vec3::new(-48.0, 2.3, -16.0),
+                Vec3::new(-44.0, 2.3, -15.0),
+                1.4,
+            );
+            let v = dw.cut_mesh_vertices(0);
+            let r = dw.residual_boxes(0);
+            let rf = dw.newly_refined_cells().to_vec();
+            let fl = dw.newly_carved_cells().to_vec();
+            if let Some(bv) = &base_verts {
+                assert_eq!(&v, bv, "run {run}: cut_mesh_vertices diverged");
+                assert_eq!(
+                    &r,
+                    base_res.as_ref().unwrap(),
+                    "run {run}: residual_boxes diverged"
+                );
+                assert_eq!(
+                    &rf,
+                    base_ref.as_ref().unwrap(),
+                    "run {run}: newly_refined diverged"
+                );
+                assert_eq!(
+                    &fl,
+                    base_full.as_ref().unwrap(),
+                    "run {run}: newly_carved diverged"
+                );
+            } else {
+                base_verts = Some(v);
+                base_res = Some(r);
+                base_ref = Some(rf);
+                base_full = Some(fl);
+            }
+        }
+    }
+
+    #[test]
+    fn destruction_world_refined_4_clamping_and_2x2x2_mask_expansion() {
+        let mut dw = DestructionWorld::new(0.75, -4.5).unwrap();
+        assert_eq!(dw.enable_refinement(3).unwrap(), 4);
+        assert_eq!(dw.refinement(), 4);
+        dw.register_boxes(&[0.0, 0.0, 0.0, 4.5, 4.5, 4.5], Some(&[DESTRUCT_ANCHORED]))
+            .unwrap();
+        let d = dw.carve_sphere(Vec3::new(2.25, 2.25, 2.25), 1.3);
+        assert_eq!(d, vec![0]);
+        let rf = dw.newly_refined_cells();
+        assert!(!rf.is_empty() && rf.len().is_multiple_of(19));
+        // Every 2x2x2 block in the 8x8x8 bitmask must be uniform (all 0 or all 1) when refinement == 4!
+        for rec in rf.chunks_exact(19) {
+            let w = &rec[3..19];
+            for fy in 0..4 {
+                for fz in 0..4 {
+                    for fx in 0..4 {
+                        let bit0 = (fx * 2) + 8 * ((fz * 2) + 8 * (fy * 2));
+                        let b0 = ((w[bit0 >> 5] as u32) >> (bit0 & 31)) & 1;
+                        for dy in 0..2 {
+                            for dz in 0..2 {
+                                for dx in 0..2 {
+                                    let bit =
+                                        (fx * 2 + dx) + 8 * ((fz * 2 + dz) + 8 * (fy * 2 + dy));
+                                    let b = ((w[bit >> 5] as u32) >> (bit & 31)) & 1;
+                                    assert_eq!(
+                                        b, b0,
+                                        "refinement=4 must emit uniform 2x2x2 blocks"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Cavity must also be watertight!
+        let verts = dw.cut_mesh_vertices(0);
+        let mut flux = Vec3::ZERO;
+        for q in 0..(verts.len() / 32) {
+            let pt = |k: usize| {
+                let o = (q * 4 + k) * 8;
+                Vec3::new(verts[o], verts[o + 1], verts[o + 2])
+            };
+            let (p0, p1, p2, p3) = (pt(0), pt(1), pt(2), pt(3));
+            flux += 0.5 * ((p1 - p0).cross(p2 - p0) + (p2 - p0).cross(p3 - p0));
+        }
+        assert!(
+            flux.length() < 1e-3,
+            "refinement=4 cavity must be watertight (flux={flux:?})"
+        );
     }
 }

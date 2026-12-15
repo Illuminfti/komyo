@@ -15,6 +15,32 @@ fn js_err(err: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&err.to_string())
 }
 
+fn push_fixed(s: &mut String, v: f32, scale: u64, width: usize) {
+    if !v.is_finite() {
+        s.push('0');
+        return;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    let q = (f64::from(v) * scale as f64).round() as i64;
+    if q < 0 {
+        s.push('-');
+    }
+    let abs = q.unsigned_abs();
+    let whole = abs / scale;
+    let frac = abs % scale;
+    let _ = write!(s, "{whole}.{frac:0width$}");
+}
+
+fn push_vec3_5(s: &mut String, v: Vec3) {
+    s.push('[');
+    push_fixed(s, v.x, 100_000, 5);
+    s.push(',');
+    push_fixed(s, v.y, 100_000, 5);
+    s.push(',');
+    push_fixed(s, v.z, 100_000, 5);
+    s.push(']');
+}
+
 /// Exact-bounds sparse destruction facade preserving bespoke non-grid boxes
 /// (thin walls, stacked roofs, and multi-tile terrain with bedrock cap).
 #[wasm_bindgen]
@@ -50,6 +76,20 @@ impl DestructionWorld {
     #[allow(clippy::cast_possible_truncation)]
     pub fn box_count(&self) -> u32 {
         self.inner.box_count() as u32
+    }
+
+    /// Opt-in sparse microvoxel boundary refinement (call before `registerBoxes`).
+    /// `0`/`1` disables refinement; `2..=4` selects `4^3` (`18.75 cm`); `5+` selects `8^3` (`9.375 cm`).
+    /// Returns the effective subdivision factor. Preserved across `registerBoxes` resets.
+    #[wasm_bindgen(js_name = enableRefinement)]
+    pub fn enable_refinement(&mut self, subdivisions: u32) -> Result<u32, JsValue> {
+        self.inner.enable_refinement(subdivisions).map_err(js_err)
+    }
+
+    /// Current boundary refinement subdivision factor (`1`, `4`, or `8`).
+    #[must_use]
+    pub fn refinement(&self) -> u32 {
+        self.inner.refinement()
     }
 
     /// Register ordered axis-aligned boxes (`6` floats per box: `minX, minY, minZ, maxX, maxY, maxZ`).
@@ -119,14 +159,14 @@ impl DestructionWorld {
     #[wasm_bindgen(js_name = cutMeshVertices)]
     #[must_use]
     pub fn cut_mesh_vertices(&self, source_id: u32) -> Vec<f32> {
-        self.inner.cut_mesh_vertices(source_id as usize).to_vec()
+        self.inner.cut_mesh_vertices(source_id as usize)
     }
 
     /// Triangle indices for `cutMeshVertices(sourceId)`.
     #[wasm_bindgen(js_name = cutMeshIndices)]
     #[must_use]
     pub fn cut_mesh_indices(&self, source_id: u32) -> Vec<u32> {
-        self.inner.cut_mesh_indices(source_id as usize).to_vec()
+        self.inner.cut_mesh_indices(source_id as usize)
     }
 
     /// All erased global grid cell coordinates `[gx, gy, gz, ...]` for `sourceId`.
@@ -143,12 +183,37 @@ impl DestructionWorld {
         self.inner.newly_erased_cells(source_id as usize).to_vec()
     }
 
-    /// ALL global grid cells `[gx, gy, gz, ...]` touched by the most recent brush
+    /// ALL global grid cells `[gx, gy, gz, ...]` fully cleared by the most recent brush
     /// (including empty air cells next to facades/decorations PLUS all removed cells of detached clusters).
     #[wasm_bindgen(js_name = newlyCarvedCells)]
     #[must_use]
     pub fn newly_carved_cells(&self) -> Vec<i32> {
         self.inner.newly_carved_cells().to_vec()
+    }
+
+    /// Sparse `8x8x8` bitmask deltas for partially carved global coarse cells from the most recent
+    /// carve: repeated 19-`i32` records `[gx, gy, gz, word0, ..., word15]` (`erased = 1` at bit
+    /// `sx + 8 * (sz + 8 * sy)`, 32 bits/word). All-ones (`-1` x 16) denotes a dropped/cleared page.
+    #[wasm_bindgen(js_name = newlyRefinedCells)]
+    #[must_use]
+    pub fn newly_refined_cells(&self) -> Vec<i32> {
+        self.inner.newly_refined_cells().to_vec()
+    }
+
+    /// Exact count of microvoxels (or coarse cells when `refinement == 1`) removed from `sourceId`
+    /// during the most recent carve, including repeated cuts inside previously partial cells.
+    #[wasm_bindgen(js_name = newlyErasedMicroCount)]
+    #[must_use]
+    pub fn newly_erased_micro_count(&self, source_id: u32) -> u32 {
+        self.inner.newly_erased_micro_count(source_id as usize)
+    }
+
+    /// Current count of live sparse partial coarse-cell pages in the global refinement mask.
+    #[wasm_bindgen(js_name = refinedPageCount)]
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn refined_page_count(&self) -> u32 {
+        self.inner.refined_page_count() as u32
     }
 
     /// Mask metadata `[originGx, originGy, originGz, dimX, dimY, dimZ]` for an active box (empty if intact).
@@ -193,21 +258,17 @@ impl DestructionWorld {
             }
             let _ = write!(
                 s,
-                "{{\"id\":{},\"sourceId\":{},\"center\":[{:.5},{:.5},{:.5}],\"halfExtents\":[{:.5},{:.5},{:.5}],\"mass\":{:.3},\"voxelCount\":{},\"velocity\":[{:.5},{:.5},{:.5}]}}",
-                c.id,
-                c.source_id,
-                c.center.x,
-                c.center.y,
-                c.center.z,
-                c.half_extents.x,
-                c.half_extents.y,
-                c.half_extents.z,
-                c.mass,
-                c.voxel_count,
-                c.velocity.x,
-                c.velocity.y,
-                c.velocity.z,
+                "{{\"id\":{},\"sourceId\":{},\"center\":",
+                c.id, c.source_id
             );
+            push_vec3_5(&mut s, c.center);
+            s.push_str(",\"halfExtents\":");
+            push_vec3_5(&mut s, c.half_extents);
+            s.push_str(",\"mass\":");
+            push_fixed(&mut s, c.mass, 1_000, 3);
+            let _ = write!(s, ",\"voxelCount\":{},\"velocity\":", c.voxel_count);
+            push_vec3_5(&mut s, c.velocity);
+            s.push('}');
         }
         s.push(']');
         s
@@ -263,20 +324,17 @@ impl DestructionWorld {
             }
             let _ = write!(
                 s,
-                "{{\"pieceId\":{},\"voxelCount\":{},\"center\":[{:.5},{:.5},{:.5}],\"halfExtents\":[{:.5},{:.5},{:.5}],\"massFraction\":{:.5},\"impulseDir\":[{:.5},{:.5},{:.5}]}}",
-                p.piece_id,
-                p.voxel_count,
-                p.center.x,
-                p.center.y,
-                p.center.z,
-                p.half_extents.x,
-                p.half_extents.y,
-                p.half_extents.z,
-                p.mass_fraction,
-                p.impulse_dir.x,
-                p.impulse_dir.y,
-                p.impulse_dir.z,
+                "{{\"pieceId\":{},\"voxelCount\":{},\"center\":",
+                p.piece_id, p.voxel_count
             );
+            push_vec3_5(&mut s, p.center);
+            s.push_str(",\"halfExtents\":");
+            push_vec3_5(&mut s, p.half_extents);
+            s.push_str(",\"massFraction\":");
+            push_fixed(&mut s, p.mass_fraction, 100_000, 5);
+            s.push_str(",\"impulseDir\":");
+            push_vec3_5(&mut s, p.impulse_dir);
+            s.push('}');
         }
         s.push_str("]}");
         s

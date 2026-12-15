@@ -43,6 +43,12 @@ export class DestructionWorld {
     detachedClusterIndices(cluster_id: number): Uint32Array;
     detachedClusterVertices(cluster_id: number): Float32Array;
     /**
+     * Opt-in sparse microvoxel boundary refinement (call before `registerBoxes`).
+     * `0`/`1` disables refinement; `2..=4` selects `4^3` (`18.75 cm`); `5+` selects `8^3` (`9.375 cm`).
+     * Returns the effective subdivision factor. Preserved across `registerBoxes` resets.
+     */
+    enableRefinement(subdivisions: number): number;
+    /**
      * All erased global grid cell coordinates `[gx, gy, gz, ...]` for `sourceId`.
      */
     erasedCells(source_id: number): Int32Array;
@@ -65,7 +71,7 @@ export class DestructionWorld {
      */
     constructor(cell_size?: number | null, bedrock_y?: number | null);
     /**
-     * ALL global grid cells `[gx, gy, gz, ...]` touched by the most recent brush
+     * ALL global grid cells `[gx, gy, gz, ...]` fully cleared by the most recent brush
      * (including empty air cells next to facades/decorations PLUS all removed cells of detached clusters).
      */
     newlyCarvedCells(): Int32Array;
@@ -74,10 +80,29 @@ export class DestructionWorld {
      */
     newlyErasedCells(source_id: number): Int32Array;
     /**
+     * Exact count of microvoxels (or coarse cells when `refinement == 1`) removed from `sourceId`
+     * during the most recent carve, including repeated cuts inside previously partial cells.
+     */
+    newlyErasedMicroCount(source_id: number): number;
+    /**
+     * Sparse `8x8x8` bitmask deltas for partially carved global coarse cells from the most recent
+     * carve: repeated 19-`i32` records `[gx, gy, gz, word0, ..., word15]` (`erased = 1` at bit
+     * `sx + 8 * (sz + 8 * sy)`, 32 bits/word). All-ones (`-1` x 16) denotes a dropped/cleared page.
+     */
+    newlyRefinedCells(): Int32Array;
+    /**
      * Raycast against surviving intact and residual solid AABBs.
      * Returns `[distance, px, py, pz, nx, ny, nz, sourceId]` or empty array on miss.
      */
     raycast(ox: number, oy: number, oz: number, dx: number, dy: number, dz: number, max_dist: number): Float32Array;
+    /**
+     * Current count of live sparse partial coarse-cell pages in the global refinement mask.
+     */
+    refinedPageCount(): number;
+    /**
+     * Current boundary refinement subdivision factor (`1`, `4`, or `8`).
+     */
+    refinement(): number;
     /**
      * Register ordered axis-aligned boxes (`6` floats per box: `minX, minY, minZ, maxX, maxY, maxZ`).
      * Optional `flags` (`u8` per box: `1 = anchored`, `2 = indestructible`).
@@ -145,6 +170,7 @@ export interface InitOutput {
     readonly destructionworld_cutMeshVertices: (a: number, b: number) => [number, number];
     readonly destructionworld_detachedClusterIndices: (a: number, b: number) => [number, number];
     readonly destructionworld_detachedClusterVertices: (a: number, b: number) => [number, number];
+    readonly destructionworld_enableRefinement: (a: number, b: number) => [number, number, number];
     readonly destructionworld_erasedCells: (a: number, b: number) => [number, number];
     readonly destructionworld_fractureCluster: (a: number, b: number, c: number, d: number) => [number, number];
     readonly destructionworld_fracturedClusterIndices: (a: number) => [number, number];
@@ -155,7 +181,11 @@ export interface InitOutput {
     readonly destructionworld_new: (a: number, b: number) => [number, number, number];
     readonly destructionworld_newlyCarvedCells: (a: number) => [number, number];
     readonly destructionworld_newlyErasedCells: (a: number, b: number) => [number, number];
+    readonly destructionworld_newlyErasedMicroCount: (a: number, b: number) => number;
+    readonly destructionworld_newlyRefinedCells: (a: number) => [number, number];
     readonly destructionworld_raycast: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
+    readonly destructionworld_refinedPageCount: (a: number) => number;
+    readonly destructionworld_refinement: (a: number) => number;
     readonly destructionworld_registerBoxes: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly destructionworld_releaseClusterMesh: (a: number, b: number) => void;
     readonly destructionworld_removedIds: (a: number) => [number, number];

@@ -6,7 +6,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-CARGO_BUILD_ARGS=(--locked --target wasm32-unknown-unknown --lib --profile web-core --config 'profile.web-core.opt-level=3')
+CARGO_BUILD_ARGS=(--locked --target wasm32-unknown-unknown --lib --profile web-core)
+VOXEL_OPT_ARG=(--config 'profile.web-core.opt-level="z"')
+OZZ_OPT_ARG=(--config 'profile.web-core.opt-level=3')
 CARGO_CMD=(cargo)
 EXTRA_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=."
 if [[ "${KOMYO_SIMD:-1}" == 1 ]]; then
@@ -50,14 +52,14 @@ minify_js() {
 }
 
 # 1) web/pkg-voxel
-"${CARGO_CMD[@]}" build "${CARGO_BUILD_ARGS[@]}" --no-default-features --features voxel-wasm
+"${CARGO_CMD[@]}" build "${CARGO_BUILD_ARGS[@]}" "${VOXEL_OPT_ARG[@]}" --no-default-features --features voxel-wasm
 mkdir -p web/pkg-voxel
 wasm-bindgen --target web --out-dir web/pkg-voxel --out-name komyo_voxel target/wasm32-unknown-unknown/web-core/komyo.wasm
 opt_wasm web/pkg-voxel/komyo_voxel_bg.wasm
 minify_js web/pkg-voxel/komyo_voxel.js
 
 # 2) web/pkg-ozz
-"${CARGO_CMD[@]}" build "${CARGO_BUILD_ARGS[@]}" --no-default-features --features ozz-wasm
+"${CARGO_CMD[@]}" build "${CARGO_BUILD_ARGS[@]}" "${OZZ_OPT_ARG[@]}" --no-default-features --features ozz-wasm
 mkdir -p web/pkg-ozz
 wasm-bindgen --target web --out-dir web/pkg-ozz --out-name komyo_ozz target/wasm32-unknown-unknown/web-core/komyo.wasm
 opt_wasm web/pkg-ozz/komyo_ozz_bg.wasm
@@ -111,6 +113,20 @@ if (!seamDirty.includes(2) || !seamDirty.includes(3)) throw new Error("expected 
 if (dw.cutMeshVertices(3).length === 0) throw new Error("untouched neighbor tile 3 missing seam wall");
 if (dw.newlyCarvedCells().length === 0) throw new Error("empty newlyCarvedCells");
 dw.free();
+
+// Smoke-test opt-in 8^3 (9.375 cm) sparse microvoxel refinement API
+const rdw = new voxel.DestructionWorld(0.75, -4.5);
+if (rdw.enableRefinement(8) !== 8 || rdw.refinement() !== 8) throw new Error("enableRefinement(8) failed");
+rdw.registerBoxes(new Float32Array([
+  -12.0, -5.25, -12.0, 0.0, 0.0, 0.0,
+   0.0,  -5.25, -12.0, 12.0, 0.0, 0.0,
+]));
+const rd1 = rdw.carveSphere(-0.4, -0.5, -6.0, 1.35);
+if (!rd1.includes(0) || !rd1.includes(1)) throw new Error("refined seam carve missing dirty tiles");
+const rmask = rdw.newlyRefinedCells();
+if (rmask.length === 0 || rmask.length % 19 !== 0) throw new Error("bad newlyRefinedCells len: " + rmask.length);
+if (rdw.newlyErasedMicroCount(0) <= 0 || rdw.refinedPageCount() <= 0) throw new Error("missing refined telemetry");
+rdw.free();
 
 // Smoke-test OzzClip & sampleClip on real C++ compiled Bunny Brawl clip if present
 const samplePath = "/tmp/bunny-ozz-h5c0/trialclips/encore_ace_serve_671c59e8f0.ozz";
