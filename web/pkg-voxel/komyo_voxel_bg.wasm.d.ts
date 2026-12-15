@@ -28,6 +28,7 @@ export const destructionworld_new: (a: number, b: number) => [number, number, nu
 export const destructionworld_newlyCarvedCells: (a: number) => [number, number];
 export const destructionworld_newlyErasedCells: (a: number, b: number) => [number, number];
 export const destructionworld_newlyErasedMicroCount: (a: number, b: number) => number;
+export const destructionworld_newlyFracturedGrains: (a: number, b: number) => [number, number];
 export const destructionworld_newlyRefinedCells: (a: number) => [number, number];
 export const destructionworld_raycast: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
 export const destructionworld_refinedPageCount: (a: number) => number;

@@ -200,6 +200,15 @@ impl DestructionWorld {
         self.inner.newly_refined_cells().to_vec()
     }
 
+    /// Opt-in bounded last-carve point samples of real newly erased material quantized onto the
+    /// exact global `cell_size / 100` lattice (`7.5 mm` when `cell_size = 0.75 m`): flat
+    /// `[px, py, pz, nx, ny, nz, sourceId, ...]` (`7` floats/grain, zero `/100` world allocation).
+    #[wasm_bindgen(js_name = newlyFracturedGrains)]
+    #[must_use]
+    pub fn newly_fractured_grains(&self, limit: u32) -> Vec<f32> {
+        self.inner.newly_fractured_grains(limit)
+    }
+
     /// Exact count of microvoxels (or coarse cells when `refinement == 1`) removed from `sourceId`
     /// during the most recent carve, including repeated cuts inside previously partial cells.
     #[wasm_bindgen(js_name = newlyErasedMicroCount)]

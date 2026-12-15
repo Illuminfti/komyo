@@ -85,6 +85,12 @@ export class DestructionWorld {
      */
     newlyErasedMicroCount(source_id: number): number;
     /**
+     * Opt-in bounded last-carve point samples of real newly erased material quantized onto the
+     * exact global `cell_size / 100` lattice (`7.5 mm` when `cell_size = 0.75 m`): flat
+     * `[px, py, pz, nx, ny, nz, sourceId, ...]` (`7` floats/grain, zero `/100` world allocation).
+     */
+    newlyFracturedGrains(limit: number): Float32Array;
+    /**
      * Sparse `8x8x8` bitmask deltas for partially carved global coarse cells from the most recent
      * carve: repeated 19-`i32` records `[gx, gy, gz, word0, ..., word15]` (`erased = 1` at bit
      * `sx + 8 * (sz + 8 * sy)`, 32 bits/word). All-ones (`-1` x 16) denotes a dropped/cleared page.
@@ -182,6 +188,7 @@ export interface InitOutput {
     readonly destructionworld_newlyCarvedCells: (a: number) => [number, number];
     readonly destructionworld_newlyErasedCells: (a: number, b: number) => [number, number];
     readonly destructionworld_newlyErasedMicroCount: (a: number, b: number) => number;
+    readonly destructionworld_newlyFracturedGrains: (a: number, b: number) => [number, number];
     readonly destructionworld_newlyRefinedCells: (a: number) => [number, number];
     readonly destructionworld_raycast: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
     readonly destructionworld_refinedPageCount: (a: number) => number;

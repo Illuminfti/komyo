@@ -126,6 +126,13 @@ if (!rd1.includes(0) || !rd1.includes(1)) throw new Error("refined seam carve mi
 const rmask = rdw.newlyRefinedCells();
 if (rmask.length === 0 || rmask.length % 19 !== 0) throw new Error("bad newlyRefinedCells len: " + rmask.length);
 if (rdw.newlyErasedMicroCount(0) <= 0 || rdw.refinedPageCount() <= 0) throw new Error("missing refined telemetry");
+const grains = rdw.newlyFracturedGrains(64);
+if (grains.length === 0 || grains.length % 7 !== 0 || grains.length > 64 * 7) {
+  throw new Error("bad newlyFracturedGrains len: " + grains.length);
+}
+if (rdw.carveSphere(-0.4, -0.5, -6.0, 1.35).length !== 0 || rdw.newlyFracturedGrains(64).length !== 0) {
+  throw new Error("repeated carve must emit zero grains");
+}
 rdw.free();
 
 // Smoke-test OzzClip & sampleClip on real C++ compiled Bunny Brawl clip if present
