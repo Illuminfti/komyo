@@ -133,7 +133,7 @@ impl DestructionWorld {
     #[wasm_bindgen(js_name = erasedCells)]
     #[must_use]
     pub fn erased_cells(&self, source_id: u32) -> Vec<i32> {
-        self.inner.erased_cells(source_id as usize).to_vec()
+        self.inner.erased_cells(source_id as usize)
     }
 
     /// Grid cell coordinates `[gx, gy, gz, ...]` erased from `sourceId` by the most recent carve.

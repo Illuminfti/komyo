@@ -2950,8 +2950,74 @@ struct ActiveBoxGrid {
     residual_aabbs: Vec<f32>,
     cut_vertices: Vec<f32>,
     cut_indices: Vec<u32>,
-    erased_coords: Vec<i32>,
-    newly_erased_coords: Vec<i32>,
+}
+
+/// Bit-packed 8x8x8 sparse cell set (`1 bit / cell`, 64 B per 512 cells) replacing `HashSet<IVec3>`
+/// so multi-million-cell destruction sessions stay in low single-digit MiB instead of hundreds of MiB.
+#[derive(Clone, Debug, Default)]
+struct BitCellSet {
+    chunks: HashMap<IVec3, [u64; 8]>,
+}
+
+impl BitCellSet {
+    #[inline]
+    fn key_and_bit(g: IVec3) -> (IVec3, usize, u64) {
+        let ck = IVec3::new(g.x.div_euclid(8), g.y.div_euclid(8), g.z.div_euclid(8));
+        #[allow(clippy::cast_sign_loss)]
+        let lx = g.x.rem_euclid(8) as usize;
+        #[allow(clippy::cast_sign_loss)]
+        let ly = g.y.rem_euclid(8) as usize;
+        #[allow(clippy::cast_sign_loss)]
+        let lz = g.z.rem_euclid(8) as usize;
+        (ck, ly, 1_u64 << ((lz << 3) | lx))
+    }
+
+    #[inline]
+    fn insert(&mut self, g: IVec3) {
+        let (ck, ly, bit) = Self::key_and_bit(g);
+        self.chunks.entry(ck).or_insert([0; 8])[ly] |= bit;
+    }
+
+    #[inline]
+    fn contains(&self, g: IVec3) -> bool {
+        let (ck, ly, bit) = Self::key_and_bit(g);
+        self.chunks.get(&ck).is_some_and(|w| (w[ly] & bit) != 0)
+    }
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.chunks.shrink_to_fit();
+    }
+
+    fn push_sorted_coords(&self, out: &mut Vec<i32>) {
+        if self.chunks.is_empty() {
+            return;
+        }
+        let mut keys: Vec<IVec3> = self.chunks.keys().copied().collect();
+        keys.sort_unstable_by_key(|k| (k.y, k.z, k.x));
+        for ck in keys {
+            let Some(words) = self.chunks.get(&ck) else {
+                continue;
+            };
+            let bx = ck.x * 8;
+            let by = ck.y * 8;
+            let bz = ck.z * 8;
+            for (ly, &w0) in words.iter().enumerate() {
+                let mut w = w0;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                let gy = by + ly as i32;
+                while w != 0 {
+                    let tz = w.trailing_zeros();
+                    w &= w - 1;
+                    #[allow(clippy::cast_possible_wrap)]
+                    let lx = (tz & 7) as i32;
+                    #[allow(clippy::cast_possible_wrap)]
+                    let lz = (tz >> 3) as i32;
+                    out.extend_from_slice(&[bx + lx, gy, bz + lz]);
+                }
+            }
+        }
+    }
 }
 
 impl ActiveBoxGrid {
@@ -3018,10 +3084,12 @@ pub struct DestructionWorld {
     bedrock_y: f32,
     ground_y: f32,
     boxes: Vec<RegisteredBox>,
-    /// Global set of erased `(gx, gy, gz)` grid cells across all blasts (for cross-seam checks).
-    global_carved: HashSet<IVec3>,
+    /// Global bit-packed set of erased `(gx, gy, gz)` grid cells across all blasts (for cross-seam checks).
+    global_carved: BitCellSet,
     /// Packed `[gx, gy, gz, ...]` touched by the most recent carve (including empty air + detached).
     last_newly_carved: Vec<i32>,
+    /// Per-source `[gx, gy, gz, ...]` erased during the most recent carve only (cleared on next carve).
+    last_newly_erased: HashMap<usize, Vec<i32>>,
     pending_clusters: Vec<DestructionCluster>,
     retained_cluster_meshes: HashMap<u32, (Vec<f32>, Vec<u32>)>,
     drained_cluster_ids: Vec<u32>,
@@ -3045,8 +3113,9 @@ impl DestructionWorld {
             bedrock_y,
             ground_y: 0.0,
             boxes: Vec::new(),
-            global_carved: HashSet::new(),
+            global_carved: BitCellSet::default(),
             last_newly_carved: Vec::new(),
+            last_newly_erased: HashMap::new(),
             pending_clusters: Vec::new(),
             retained_cluster_meshes: HashMap::new(),
             drained_cluster_ids: Vec::new(),
@@ -3099,6 +3168,7 @@ impl DestructionWorld {
         self.boxes.reserve(n);
         self.global_carved.clear();
         self.last_newly_carved.clear();
+        self.last_newly_erased.clear();
         self.pending_clusters.clear();
         self.retained_cluster_meshes.clear();
         self.drained_cluster_ids.clear();
@@ -3168,13 +3238,9 @@ impl DestructionWorld {
         Ok(n)
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn activate_box(&mut self, id: usize) {
-        if self.boxes[id].active.is_some() || self.boxes[id].completely_removed {
-            return;
-        }
-        let bmin = self.boxes[id].min;
-        let bmax = self.boxes[id].max;
+    #[inline]
+    #[allow(clippy::cast_sign_loss)]
+    fn box_grid_extents(&self, bmin: Vec3, bmax: Vec3) -> (IVec3, [usize; 3]) {
         let origin = self.world_to_cell(bmin);
         let max_cell = self.world_to_cell(Vec3::new(
             (bmax.x - 1e-4).max(bmin.x),
@@ -3184,6 +3250,17 @@ impl DestructionWorld {
         let dx = (max_cell.x - origin.x + 1).max(1) as usize;
         let dy = (max_cell.y - origin.y + 1).max(1) as usize;
         let dz = (max_cell.z - origin.z + 1).max(1) as usize;
+        (origin, [dx, dy, dz])
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn activate_box(&mut self, id: usize) {
+        if self.boxes[id].active.is_some() || self.boxes[id].completely_removed {
+            return;
+        }
+        let bmin = self.boxes[id].min;
+        let bmax = self.boxes[id].max;
+        let (origin, [dx, dy, dz]) = self.box_grid_extents(bmin, bmax);
         let total = dx * dy * dz;
         let mut cells = vec![0_u8; total];
         let is_terrain = bmin.y < -0.05;
@@ -3211,8 +3288,6 @@ impl DestructionWorld {
             residual_aabbs: Vec::new(),
             cut_vertices: Vec::new(),
             cut_indices: Vec::new(),
-            erased_coords: Vec::new(),
-            newly_erased_coords: Vec::new(),
         });
     }
 
@@ -3338,7 +3413,8 @@ impl DestructionWorld {
             self.retained_cluster_meshes.remove(&cid);
         }
         self.last_newly_carved.clear();
-        let mut newly_carved_set: HashSet<IVec3> = HashSet::new();
+        self.last_newly_erased.clear();
+        let mut newly_carved_set = BitCellSet::default();
 
         // 1) Record EVERY global grid cell touched by the brush (including empty air next to facades).
         let gmin = self.world_to_cell(brush_min);
@@ -3365,12 +3441,9 @@ impl DestructionWorld {
             }
         }
 
-        // 2) Clear per-box newly_erased_coords and carve intersecting boxes.
+        // 2) Carve intersecting boxes using clamped brush-to-grid cell ranges.
         let mut dirty: HashSet<usize> = HashSet::new();
         for i in 0..self.boxes.len() {
-            if let Some(grid) = &mut self.boxes[i].active {
-                grid.newly_erased_coords.clear();
-            }
             if self.boxes[i].completely_removed
                 || (self.boxes[i].flags & DESTRUCT_INDESTRUCTIBLE) != 0
             {
@@ -3386,29 +3459,50 @@ impl DestructionWorld {
             let mut changed = false;
             if let Some(grid) = &mut self.boxes[i].active {
                 let [dx, dy, dz] = grid.dims;
-                for ly in 0..dy {
-                    for lz in 0..dz {
-                        for lx in 0..dx {
-                            let idx = grid.idx(lx, ly, lz);
-                            if grid.cells[idx] != 0 {
-                                continue; // already erased (1) or bedrock (2)
-                            }
-                            let (cmin, cmax) = grid.clipped_cell_bounds(bmin, bmax, cs, lx, ly, lz);
-                            if is_terrain && cmax.y <= self.bedrock_y + 1e-4 {
-                                continue;
-                            }
-                            if cell_hit(cmin, cmax) {
-                                grid.cells[idx] = 1;
-                                grid.solid_count = grid.solid_count.saturating_sub(1);
-                                let gx = grid.origin.x + lx as i32;
-                                let gy = grid.origin.y + ly as i32;
-                                let gz = grid.origin.z + lz as i32;
-                                grid.newly_erased_coords.extend_from_slice(&[gx, gy, gz]);
-                                newly_carved_set.insert(IVec3::new(gx, gy, gz));
-                                self.global_carved.insert(IVec3::new(gx, gy, gz));
-                                changed = true;
+                #[allow(clippy::cast_possible_wrap)]
+                let x0 = (gmin.x - grid.origin.x).clamp(0, dx as i32);
+                #[allow(clippy::cast_possible_wrap)]
+                let x1 = (gmax.x - grid.origin.x).clamp(-1, dx as i32 - 1);
+                #[allow(clippy::cast_possible_wrap)]
+                let y0 = (gmin.y - grid.origin.y).clamp(0, dy as i32);
+                #[allow(clippy::cast_possible_wrap)]
+                let y1 = (gmax.y - grid.origin.y).clamp(-1, dy as i32 - 1);
+                #[allow(clippy::cast_possible_wrap)]
+                let z0 = (gmin.z - grid.origin.z).clamp(0, dz as i32);
+                #[allow(clippy::cast_possible_wrap)]
+                let z1 = (gmax.z - grid.origin.z).clamp(-1, dz as i32 - 1);
+                if x0 <= x1 && y0 <= y1 && z0 <= z1 {
+                    let mut erased_buf = Vec::new();
+                    #[allow(clippy::cast_sign_loss)]
+                    for ly in (y0 as usize)..=(y1 as usize) {
+                        for lz in (z0 as usize)..=(z1 as usize) {
+                            for lx in (x0 as usize)..=(x1 as usize) {
+                                let idx = grid.idx(lx, ly, lz);
+                                if grid.cells[idx] != 0 {
+                                    continue; // already erased (1) or bedrock (2)
+                                }
+                                let (cmin, cmax) =
+                                    grid.clipped_cell_bounds(bmin, bmax, cs, lx, ly, lz);
+                                if is_terrain && cmax.y <= self.bedrock_y + 1e-4 {
+                                    continue;
+                                }
+                                if cell_hit(cmin, cmax) {
+                                    grid.cells[idx] = 1;
+                                    grid.solid_count = grid.solid_count.saturating_sub(1);
+                                    let gx = grid.origin.x + lx as i32;
+                                    let gy = grid.origin.y + ly as i32;
+                                    let gz = grid.origin.z + lz as i32;
+                                    erased_buf.extend_from_slice(&[gx, gy, gz]);
+                                    let gv = IVec3::new(gx, gy, gz);
+                                    newly_carved_set.insert(gv);
+                                    self.global_carved.insert(gv);
+                                    changed = true;
+                                }
                             }
                         }
+                    }
+                    if !erased_buf.is_empty() {
+                        self.last_newly_erased.insert(i, erased_buf);
                     }
                 }
             }
@@ -3454,30 +3548,24 @@ impl DestructionWorld {
         let mut rebuild_mesh_ids: HashSet<usize> = dirty.clone();
         let mut untouched_seam_neighbors: Vec<usize> = Vec::new();
         for id in base_dirty {
-            let erased_cells: Vec<[i32; 3]> = self.boxes[id]
-                .active
-                .as_ref()
-                .map(|g| {
-                    g.newly_erased_coords
-                        .chunks_exact(3)
-                        .map(|c| [c[0], c[1], c[2]])
-                        .collect()
-                })
-                .unwrap_or_default();
+            let erased_slice = self
+                .last_newly_erased
+                .get(&id)
+                .map_or(&[][..], Vec::as_slice);
             for &nb in &self.boxes[id].neighbors {
                 if self.boxes[nb].completely_removed {
                     continue;
                 }
                 if self.boxes[nb].active.is_some() {
                     rebuild_mesh_ids.insert(nb);
-                } else if !erased_cells.is_empty() {
+                } else if !erased_slice.is_empty() {
                     let omin = self.boxes[nb].min;
                     let omax = self.boxes[nb].max;
                     let seam_pad = cs + 0.08;
-                    let touches_seam = erased_cells.iter().any(|&[gx, gy, gz]| {
-                        let cx0 = gx as f32 * cs;
-                        let cy0 = gy as f32 * cs;
-                        let cz0 = gz as f32 * cs;
+                    let touches_seam = erased_slice.chunks_exact(3).any(|c| {
+                        let cx0 = c[0] as f32 * cs;
+                        let cy0 = c[1] as f32 * cs;
+                        let cz0 = c[2] as f32 * cs;
                         cx0 + seam_pad >= omin.x
                             && cx0 - 0.08 <= omax.x
                             && cy0 + seam_pad >= omin.y
@@ -3510,13 +3598,8 @@ impl DestructionWorld {
         out
     }
 
-    fn finalize_newly_carved(&mut self, set: &HashSet<IVec3>) {
-        let mut sorted: Vec<IVec3> = set.iter().copied().collect();
-        sorted.sort_unstable_by_key(|v| (v.y, v.z, v.x));
-        self.last_newly_carved.reserve(sorted.len() * 3);
-        for v in sorted {
-            self.last_newly_carved.extend_from_slice(&[v.x, v.y, v.z]);
-        }
+    fn finalize_newly_carved(&mut self, set: &BitCellSet) {
+        set.push_sorted_coords(&mut self.last_newly_carved);
     }
 
     /// True if registered box `id` has at least one live solid cell directly beneath its footprint
@@ -3718,7 +3801,7 @@ impl DestructionWorld {
         &mut self,
         id: usize,
         blast_origin: Vec3,
-        newly_carved_set: &mut HashSet<IVec3>,
+        newly_carved_set: &mut BitCellSet,
     ) -> bool {
         if self.boxes[id].completely_removed {
             return false;
@@ -3886,6 +3969,7 @@ impl DestructionWorld {
 
             // Erase detached cells from the source box + record them in newly_carved_set.
             if let Some(g) = &mut self.boxes[id].active {
+                let erased_entry = self.last_newly_erased.entry(id).or_default();
                 for &(lx, ly, lz, _, _) in &comp {
                     let idx = g.idx(lx, ly, lz);
                     if g.cells[idx] != 1 {
@@ -3894,7 +3978,7 @@ impl DestructionWorld {
                         let gx = origin.x + lx as i32;
                         let gy = origin.y + ly as i32;
                         let gz = origin.z + lz as i32;
-                        g.newly_erased_coords.extend_from_slice(&[gx, gy, gz]);
+                        erased_entry.extend_from_slice(&[gx, gy, gz]);
                         let gv = IVec3::new(gx, gy, gz);
                         newly_carved_set.insert(gv);
                         self.global_carved.insert(gv);
@@ -4137,28 +4221,17 @@ impl DestructionWorld {
         let Some(grid_ro) = self.boxes[id].active.as_ref() else {
             return;
         };
+        if grid_ro.solid_count == 0 {
+            self.boxes[id].completely_removed = true;
+            // Free per-box grid & mesh buffers immediately once fully demolished.
+            self.boxes[id].active = None;
+            return;
+        }
         let [dx, dy, dz] = grid_ro.dims;
         let origin = grid_ro.origin;
         let cells_snapshot = grid_ro.cells.clone();
 
-        // 1) Collect all erased cells for shader discard mask.
-        let mut erased_coords = Vec::new();
-        for ly in 0..dy {
-            for lz in 0..dz {
-                for lx in 0..dx {
-                    let idx = (ly * dz + lz) * dx + lx;
-                    if cells_snapshot[idx] == 1 {
-                        erased_coords.extend_from_slice(&[
-                            origin.x + lx as i32,
-                            origin.y + ly as i32,
-                            origin.z + lz as i32,
-                        ]);
-                    }
-                }
-            }
-        }
-
-        // 2) 3D greedy AABB merger over remaining solid cells (clipped strictly to [bmin..bmax]).
+        // 1) 3D greedy AABB merger over remaining solid cells (clipped strictly to [bmin..bmax]).
         let mut visited = vec![false; dx * dy * dz];
         let mut residual_aabbs = Vec::new();
         let cidx = |x: usize, y: usize, z: usize| (y * dz + z) * dx + x;
@@ -4279,7 +4352,7 @@ impl DestructionWorld {
                         // At box boundary: emit ONLY if adjacent global cell was carved
                         // AND no intact/solid neighbor box still covers that seam!
                         let ng = IVec3::new(gx + dlx, gy + dly, gz + dlz);
-                        if !self.global_carved.contains(&ng) {
+                        if !self.global_carved.contains(ng) {
                             return false;
                         }
                         let probe = Vec3::new(
@@ -4413,7 +4486,6 @@ impl DestructionWorld {
         }
 
         if let Some(grid) = &mut self.boxes[id].active {
-            grid.erased_coords = erased_coords;
             grid.residual_aabbs = residual_aabbs;
             grid.cut_vertices = cut_vertices;
             grid.cut_indices = cut_indices;
@@ -4456,20 +4528,54 @@ impl DestructionWorld {
 
     /// All erased global cell coordinates `[gx, gy, gz, ...]` for `source_id`.
     #[must_use]
-    pub fn erased_cells(&self, source_id: usize) -> &[i32] {
-        self.boxes
-            .get(source_id)
-            .and_then(|b| b.active.as_ref())
-            .map_or(&[], |g| &g.erased_coords)
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    pub fn erased_cells(&self, source_id: usize) -> Vec<i32> {
+        let Some(b) = self.boxes.get(source_id) else {
+            return Vec::new();
+        };
+        if let Some(g) = &b.active {
+            let [dx, dy, dz] = g.dims;
+            let mut out = Vec::new();
+            for ly in 0..dy {
+                for lz in 0..dz {
+                    for lx in 0..dx {
+                        if g.cells[(ly * dz + lz) * dx + lx] == 1 {
+                            out.extend_from_slice(&[
+                                g.origin.x + lx as i32,
+                                g.origin.y + ly as i32,
+                                g.origin.z + lz as i32,
+                            ]);
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        if b.completely_removed {
+            let (origin, [dx, dy, dz]) = self.box_grid_extents(b.min, b.max);
+            let mut out = Vec::with_capacity(dx * dy * dz * 3);
+            for ly in 0..dy {
+                for lz in 0..dz {
+                    for lx in 0..dx {
+                        out.extend_from_slice(&[
+                            origin.x + lx as i32,
+                            origin.y + ly as i32,
+                            origin.z + lz as i32,
+                        ]);
+                    }
+                }
+            }
+            return out;
+        }
+        Vec::new()
     }
 
     /// Cell coordinates `[gx, gy, gz, ...]` erased from `source_id` by the most recent carve.
     #[must_use]
     pub fn newly_erased_cells(&self, source_id: usize) -> &[i32] {
-        self.boxes
-            .get(source_id)
-            .and_then(|b| b.active.as_ref())
-            .map_or(&[], |g| &g.newly_erased_coords)
+        self.last_newly_erased
+            .get(&source_id)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// ALL global grid cells `[gx, gy, gz, ...]` touched by the most recent carve brush,
@@ -4480,28 +4586,49 @@ impl DestructionWorld {
         &self.last_newly_carved
     }
 
-    /// Mask metadata `[origin_gx, origin_gy, origin_gz, dim_x, dim_y, dim_z]` for an activated box.
+    /// Mask metadata `[origin_gx, origin_gy, origin_gz, dim_x, dim_y, dim_z]` for an activated or removed box.
     #[must_use]
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     pub fn box_mask_meta(&self, source_id: usize) -> Option<[i32; 6]> {
-        let g = self.boxes.get(source_id)?.active.as_ref()?;
-        Some([
-            g.origin.x,
-            g.origin.y,
-            g.origin.z,
-            g.dims[0] as i32,
-            g.dims[1] as i32,
-            g.dims[2] as i32,
-        ])
+        let b = self.boxes.get(source_id)?;
+        if let Some(g) = b.active.as_ref() {
+            return Some([
+                g.origin.x,
+                g.origin.y,
+                g.origin.z,
+                g.dims[0] as i32,
+                g.dims[1] as i32,
+                g.dims[2] as i32,
+            ]);
+        }
+        if b.completely_removed {
+            let (origin, dims) = self.box_grid_extents(b.min, b.max);
+            return Some([
+                origin.x,
+                origin.y,
+                origin.z,
+                dims[0] as i32,
+                dims[1] as i32,
+                dims[2] as i32,
+            ]);
+        }
+        None
     }
 
     /// Binary erased mask (`1 = erased`, `0 = solid`, length `dim_x * dim_y * dim_z`) for shader discard.
     #[must_use]
     pub fn box_erased_mask(&self, source_id: usize) -> Vec<u8> {
-        let Some(g) = self.boxes.get(source_id).and_then(|b| b.active.as_ref()) else {
+        let Some(b) = self.boxes.get(source_id) else {
             return Vec::new();
         };
-        g.cells.iter().map(|&c| u8::from(c == 1)).collect()
+        if let Some(g) = b.active.as_ref() {
+            return g.cells.iter().map(|&c| u8::from(c == 1)).collect();
+        }
+        if b.completely_removed {
+            let (_, [dx, dy, dz]) = self.box_grid_extents(b.min, b.max);
+            return vec![1_u8; dx * dy * dz];
+        }
+        Vec::new()
     }
 
     /// True if all solid cells of `source_id` have been removed or detached.
