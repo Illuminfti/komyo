@@ -1049,11 +1049,11 @@ impl GlState {
         }
     }
 
-    fn unbind_vao(&mut self, _gl: &GL) {
-        if self.vao != 0 {
-            self.cmd.bind_vao(0);
-            self.vao = 0;
-        }
+    #[inline(never)]
+    fn unbind_vao(&mut self, gl: &GL) {
+        self.flush();
+        gl.bind_vertex_array(None);
+        self.vao = 0;
     }
 
     fn bind_vao(&mut self, _gl: &GL, tag: u64, vao: &WebGlVertexArrayObject) {
@@ -2150,7 +2150,6 @@ impl GlMesh {
             (None, None, idx_type)
         } else {
             state.unbind_vao(gl);
-            state.flush();
             let vertex_buf = create_buffer_data(
                 gl,
                 GL::ARRAY_BUFFER,
@@ -7060,12 +7059,13 @@ struct Resident {
     poses_vbo: Option<WebGlBuffer>,
     poses_vbo_id: u32,
     poses_cap: usize,
-    /// Monotonic bump cursor into `poses_vbo` across passes within a single frame (eliminates
-    /// mid-frame offset-0 `bufferSubData` stalls / GPU ghosting across Shadow/World/Depth/Color).
-    poses_cursor: usize,
+    /// Fixed-offset 8-slot ring cursor (`0..8`) into `poses_vbo` so consecutive passes and
+    /// in-flight frames never collide and every mesh keeps a bounded `<= 8` VAO working set.
+    poses_slot: usize,
+    /// Per-slot stride (in `Pose` elements) when ring-buffered, or `0` in single-slot mode.
+    poses_slot_stride: usize,
     /// Starting `Pose` index in `poses_vbo` for the currently active pass's `plan.poses`.
     poses_base: u32,
-    poses_frame_orphaned: bool,
     #[cfg(feature = "extras")]
     models_vbo: Option<WebGlBuffer>,
     #[cfg(feature = "extras")]
@@ -7347,9 +7347,9 @@ impl Resident {
             poses_vbo: None,
             poses_vbo_id: 0,
             poses_cap: 0,
-            poses_cursor: 0,
+            poses_slot: 0,
+            poses_slot_stride: 0,
             poses_base: 0,
-            poses_frame_orphaned: false,
             #[cfg(feature = "extras")]
             models_vbo: None,
             #[cfg(feature = "extras")]
@@ -7853,7 +7853,6 @@ fn ensure_models_vbo_cap(
         if needed > c.models_cap {
             let new_cap = needed.next_power_of_two().max(16);
             state.unbind_vao(gl);
-            state.flush();
             for mesh in &mut c.meshes {
                 mesh.drop_vaos(gl);
             }
@@ -7889,7 +7888,6 @@ fn ensure_poses_vbo_cap(
         if needed > c.poses_cap {
             let new_cap = needed.next_power_of_two().max(16);
             state.unbind_vao(gl);
-            state.flush();
             for mesh in &mut c.meshes {
                 mesh.drop_vaos(gl);
             }
@@ -7951,49 +7949,53 @@ fn upload_instance_stream(
     #[cfg(not(feature = "extras"))]
     let _ = direct_raw;
     if c.plan.need_poses {
+        const POSES_RING_SLOTS: usize = 8;
+        const POSES_RING_MAX_STRIDE: usize = 16_384;
         let n = c.plan.poses.len();
-        let min_cap = n.max(c.scene.instances.len()).max(1);
-        if c.poses_vbo.is_none() || min_cap > c.poses_cap {
-            let target_cap = if min_cap <= 16_384 {
-                min_cap.saturating_mul(4)
-            } else {
-                min_cap
-            };
-            ensure_poses_vbo_cap(gl, c, target_cap, state)?;
-            c.poses_cursor = 0;
-            c.poses_frame_orphaned = true;
-        }
-        if n > 0 && c.poses_vbo_id != 0 {
-            if c.poses_cursor.saturating_add(n) > c.poses_cap {
-                c.poses_cursor = 0;
-                c.poses_frame_orphaned = false;
+        let (base_idx, orphan) = if n > POSES_RING_MAX_STRIDE {
+            ensure_poses_vbo_cap(gl, c, n, state)?;
+            c.poses_slot_stride = 0;
+            c.poses_slot = 0;
+            (0usize, true)
+        } else {
+            let need_stride = n.max(256).next_power_of_two();
+            if c.poses_vbo.is_none() || c.poses_slot_stride == 0 || n > c.poses_slot_stride {
+                let stride = need_stride.max(c.poses_slot_stride);
+                ensure_poses_vbo_cap(gl, c, stride * POSES_RING_SLOTS, state)?;
+                c.poses_slot_stride = stride;
+                c.poses_slot = 0;
             }
-            let base_idx = usize_u32(c.poses_cursor);
-            let byte_off = usize_u32(c.poses_cursor * size_of::<Pose>());
+            let slot = c.poses_slot;
+            if n > 0 {
+                c.poses_slot = (slot + 1) & (POSES_RING_SLOTS - 1);
+            }
+            (slot * c.poses_slot_stride, false)
+        };
+        if n > 0 && c.poses_vbo_id != 0 {
+            let byte_off = usize_u32(base_idx * size_of::<Pose>());
             let data = bytemuck::cast_slice(&c.plan.poses);
-            if !c.poses_frame_orphaned && c.poses_cursor == 0 {
+            if orphan {
                 state.cmd.buffer_orphan_sub_data(
                     GL::ARRAY_BUFFER,
                     c.poses_vbo_id,
                     usize_u32(c.poses_cap * size_of::<Pose>()),
                     GL::STREAM_DRAW,
-                    byte_off,
+                    0,
                     data,
                 );
-                c.poses_frame_orphaned = true;
             } else {
                 state
                     .cmd
                     .buffer_sub_data(GL::ARRAY_BUFFER, c.poses_vbo_id, byte_off, data);
             }
-            if base_idx > 0 {
+            let base_u32 = usize_u32(base_idx);
+            if base_u32 > 0 {
                 for batch in &mut c.plan.batches {
-                    batch.range.start += base_idx;
-                    batch.range.end += base_idx;
+                    batch.range.start += base_u32;
+                    batch.range.end += base_u32;
                 }
             }
-            c.poses_base = base_idx;
-            c.poses_cursor += n;
+            c.poses_base = base_u32;
         } else {
             c.poses_base = 0;
         }
@@ -12485,7 +12487,6 @@ impl WebGl2Renderer {
                     .context("pos+normal buffer size overflow")?;
                 if mesh.dyn_pn_vbo.is_none() {
                     self.state.unbind_vao(&self.gl);
-                    self.state.flush();
                     let mut init_pn = Vec::with_capacity(geometry.vertices.len() * 6);
                     for v in &geometry.vertices {
                         init_pn.extend_from_slice(&v.position);
@@ -14491,8 +14492,6 @@ impl WebGl2Renderer {
         if self.is_context_lost() {
             return Ok(());
         }
-        self.content.poses_cursor = 0;
-        self.content.poses_frame_orphaned = false;
         self.flush_all_actor_poses();
         let mut receipt = RenderGraphReceipt::default();
         let mut shadow_rendered = false;
@@ -16209,8 +16208,6 @@ impl WebGl2Renderer {
         if self.is_context_lost() {
             return Ok(());
         }
-        self.content.poses_cursor = 0;
-        self.content.poses_frame_orphaned = false;
         #[cfg(feature = "extras")]
         if let Some(motion) = &self.content.animation {
             self.content
@@ -18978,7 +18975,6 @@ impl WebGl2Renderer {
         let mesh = &mut c.meshes[geom];
         if mesh.vbo.is_none() || mesh.solid_ibo.is_none() {
             self.state.unbind_vao(&self.gl);
-            self.state.flush();
             if let Some(stream) = c.skins.streams.get(geom).and_then(Option::as_ref)
                 && let GlSkinSource::Actor { actor, .. } = stream.source
                 && let Some(local_geom) = stream.local_geom
@@ -19021,7 +19017,6 @@ impl WebGl2Renderer {
         #[cfg(feature = "extras")]
         if wireframe && mesh.wire_ibo.is_none() {
             self.state.unbind_vao(&self.gl);
-            self.state.flush();
             let src_indices: &[u32] = if mesh.reordered {
                 &c.skins
                     .streams
@@ -19177,7 +19172,6 @@ fn build_cached_vao(
     state: &mut GlState,
 ) -> Result<CachedVao> {
     state.unbind_vao(gl);
-    state.flush();
     let vao = gl
         .create_vertex_array()
         .context("failed to allocate mesh VAO")?;

@@ -214,6 +214,135 @@ try {
   assert.ok(initial.lowerRed > 1000 && material.lowerRed === bone.lowerRed,
     'Shared edit leaked into an independently authored material');
   await page.evaluate(() => globalThis.releaseViewer());
+  if (mode === 'webgl2') {
+    const vaoPage = await browser.newPage({ viewport: { width: 128, height: 128 }, serviceWorkers: 'block' });
+    try {
+      await vaoPage.route('**/*', route => {
+        const url = route.request().url();
+        if (resources.has(url)) return route.fulfill(resources.get(url));
+        errors.push('Unexpected request outside the fixture file map');
+        return route.abort();
+      });
+      vaoPage.on('pageerror', e => errors.push(e.message));
+      vaoPage.on('console', m => {
+        if (m.type() === 'error' || /validation error|invalid shader|invalid pipeline/i.test(m.text())) {
+          errors.push(m.text().slice(0, 400));
+        }
+      });
+      await vaoPage.addInitScript(() => {
+        delete Navigator.prototype.gpu;
+        const P = WebGL2RenderingContext.prototype;
+        const vaoState = new WeakMap();
+        const glVao = new WeakMap();
+        window.__VAO_STATS__ = { created: 0, iboClobbers: 0, poseUpdates: 0 };
+        const wrap = (n, fn) => { const o = P[n]; P[n] = function(...a) { return fn(this, o, ...a); }; };
+        wrap('createVertexArray', (gl, o) => {
+          const v = o.call(gl);
+          vaoState.set(v, { ibo: null, a4Off: undefined });
+          window.__VAO_STATS__.created++;
+          return v;
+        });
+        wrap('bindVertexArray', (gl, o, v) => { glVao.set(gl, v); return o.call(gl, v); });
+        wrap('bindBuffer', (gl, o, t, b) => {
+          if (t === 0x8893) {
+            const v = glVao.get(gl);
+            if (v && vaoState.has(v)) {
+              const st = vaoState.get(v);
+              if (st.ibo !== null && st.ibo !== b) window.__VAO_STATS__.iboClobbers++;
+              st.ibo = b;
+            }
+          }
+          return o.call(gl, t, b);
+        });
+        wrap('vertexAttribPointer', (gl, o, loc, s, t, n, str, off) => {
+          if (loc === 4) {
+            const v = glVao.get(gl);
+            if (v && vaoState.has(v)) {
+              const st = vaoState.get(v);
+              if (st.a4Off !== undefined && st.a4Off !== off) window.__VAO_STATS__.poseUpdates++;
+              st.a4Off = off;
+            }
+          }
+          return o.call(gl, loc, s, t, n, str, off);
+        });
+      });
+      await vaoPage.goto(origin + '/');
+      const vaoRes = await vaoPage.evaluate(async () => {
+        const { default: init, Viewer } = await import('/pkg/komyo.js');
+        await init();
+        const canvas = document.querySelector('canvas');
+        canvas.width = 128;
+        canvas.height = 128;
+        const gl = canvas.getContext('webgl2', { antialias: false, depth: true, preserveDrawingBuffer: true });
+        const viewer = await Viewer.create(canvas);
+        viewer.resize(128, 128);
+        const quadVerts = (x0, y0, x1, y1, z) => new Float32Array([
+          x0, y0, z,  0, 0, 1,  0, 0,  1, 1, 1, 1,
+          x1, y0, z,  0, 0, 1,  1, 0,  1, 1, 1, 1,
+          x1, y1, z,  0, 0, 1,  1, 1,  1, 1, 1, 1,
+          x0, y1, z,  0, 0, 1,  0, 1,  1, 1, 1, 1,
+        ]);
+        const v0 = new Float32Array(6 * 12);
+        const q0 = quadVerts(-5, -5, -4, -4, -1);
+        v0.set(q0, 0);
+        v0.set(q0.subarray(0, 2 * 12), 4 * 12);
+        const v1 = quadVerts(-1, -1, 1, 1, 0);
+        const verts = new Float32Array(v0.length + v1.length);
+        verts.set(v0, 0);
+        verts.set(v1, v0.length);
+        const inds = new Uint32Array([0, 1, 2, 0, 2, 3, 0, 1, 2, 0, 2, 3]);
+        const mats = new Float32Array([
+          1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,
+          1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,
+        ]);
+        viewer.upload(JSON.stringify({
+          materials: [
+            { name: 'dyn_city', base_color: [0.9, 0.1, 0.1, 1], metallic: 0, roughness: 1, emissive: [0, 0, 0], unlit: true, double_sided: true, cull_mode: 'none' },
+            { name: 'cutaway', base_color: [0.1, 0.9, 0.2, 1], metallic: 0, roughness: 1, emissive: [0, 0, 0], unlit: true, double_sided: true, cull_mode: 'none' },
+          ],
+          geometries: [
+            { vertex_count: 6, index_count: 6 },
+            { vertex_count: 4, index_count: 6 },
+          ],
+          instances: [
+            { geometry: 0, material: 0 },
+            { geometry: 1, material: 1 },
+          ],
+          textures: [],
+        }), verts, inds, new Uint8Array(0), mats);
+        const px = new Uint8Array(4);
+        const view = [1,0,0,0, 0,1,0,0, 0,0,-0.01,0, 0,0,0.5,1,  0, 0, 3];
+        let badCount = 0;
+        let firstBad = null;
+        for (let f = 0; f < 80; f++) {
+          const dynIdx = (f & 1) ? new Uint32Array([2, 3, 4, 2, 4, 5]) : new Uint32Array([0, 1, 2, 0, 2, 3]);
+          viewer.updateGeometryIndices(0, dynIdx, 0);
+          for (let p = 0; p < 2; p++) {
+            viewer.renderGraph(JSON.stringify({
+              op: 'render_pass', target: null, clear_color: [0.95, 0.65, 0.45, 1], clear_depth: 1, clear_stencil: null,
+              layer_mask: 1, view, seconds: f * 0.016, output_srgb: true,
+            }));
+          }
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.readPixels(64, 64, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+          const err = gl.getError();
+          if (px[1] <= px[0] + 40 || err !== 0) {
+            badCount++;
+            if (!firstBad) firstBad = { f, rgba: Array.from(px), err };
+          }
+        }
+        viewer.free();
+        return { badCount, firstBad, vaoStats: window.__VAO_STATS__ };
+      });
+      console.log(JSON.stringify({ stage: 'vao-ibo-ring', ...vaoRes }));
+      assert.equal(vaoRes.badCount, 0, 'Dynamic index updates clobbered unrelated mesh VAO: ' + JSON.stringify(vaoRes.firstBad));
+      assert.equal(vaoRes.vaoStats.iboClobbers, 0, 'updateGeometryIndices overwrote a bound VAO ELEMENT_ARRAY_BUFFER');
+      assert.equal(vaoRes.vaoStats.poseUpdates, 0, 'Fixed 8-slot poses_vbo ring must not thrash cached VAO offsets');
+      assert.ok(vaoRes.vaoStats.created <= 24, `Expected bounded <= 24 VAOs across 160 draws, got ${vaoRes.vaoStats.created}`);
+    } finally {
+      await vaoPage.close();
+    }
+  }
   assert.deepEqual(errors, [], 'Browser errors');
 } catch (error) {
   if (errors.length) console.error(errors);
