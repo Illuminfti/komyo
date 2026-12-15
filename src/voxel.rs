@@ -3491,8 +3491,10 @@ impl DestructionWorld {
         }
 
         // 2) Carve intersecting boxes using clamped brush-to-grid cell ranges.
-        let mut dirty: HashSet<usize> = HashSet::new();
-        for i in 0..self.boxes.len() {
+        let n_boxes = self.boxes.len();
+        let mut dirty_mask = vec![false; n_boxes];
+        let mut dirty_any = false;
+        for (i, dirty_slot) in dirty_mask.iter_mut().enumerate() {
             if self.boxes[i].completely_removed
                 || (self.boxes[i].flags & DESTRUCT_INDESTRUCTIBLE) != 0
             {
@@ -3556,47 +3558,165 @@ impl DestructionWorld {
                 }
             }
             if changed {
-                dirty.insert(i);
+                *dirty_slot = true;
+                dirty_any = true;
             }
         }
 
-        if dirty.is_empty() {
+        if !dirty_any {
             self.finalize_newly_carved(&newly_carved_set);
             return Vec::new();
         }
 
-        // 3) Propagate inter-source structural support + detach unsupported islands
-        //    across every dirty box AND any boxes stacked above them (transitively).
-        let mut check_queue: VecDeque<usize> = dirty.iter().copied().collect();
-        let mut checked_stacked: HashSet<usize> = dirty.clone();
-        while let Some(id) = check_queue.pop_front() {
-            let detached_any =
-                self.resolve_box_structural_support(id, blast_origin, &mut newly_carved_set);
-            if detached_any || self.boxes[id].active.is_some() {
-                // Any box resting on top of `id` must verify it still has solid support below!
-                let above: Vec<usize> = self.boxes[id].supports.clone();
-                for up_id in above {
-                    if !self.boxes[up_id].completely_removed
-                        && (self.boxes[up_id].flags & DESTRUCT_ANCHORED) == 0
-                        && (self.boxes[up_id].flags & DESTRUCT_INDESTRUCTIBLE) == 0
-                        && checked_stacked.insert(up_id)
-                        && !self.box_has_live_support_below(up_id)
-                    {
-                        self.activate_box(up_id);
-                        dirty.insert(up_id);
-                        check_queue.push_back(up_id);
+        // 3) Deterministic fixed-point inter-source structural support propagation:
+        //    (a) Resolve carved terrain tiles (`min.y < -0.05`) in stable ascending `source_id`
+        //        order so terrain overhangs detach before buildings above query them.
+        let mut terrain_queue: Vec<usize> = (0..n_boxes)
+            .filter(|&id| dirty_mask[id] && self.boxes[id].min.y < -0.05)
+            .collect();
+        while !terrain_queue.is_empty() {
+            terrain_queue.sort_unstable();
+            terrain_queue.dedup();
+            let batch = std::mem::take(&mut terrain_queue);
+            for id in batch {
+                if self.resolve_box_structural_support(id, blast_origin, &mut newly_carved_set) {
+                    for &nb in &self.boxes[id].neighbors {
+                        if self.boxes[nb].min.y < -0.05
+                            && self.boxes[nb].active.is_some()
+                            && !self.boxes[nb].completely_removed
+                            && (self.boxes[nb].flags
+                                & (DESTRUCT_ANCHORED | DESTRUCT_INDESTRUCTIBLE))
+                                == 0
+                        {
+                            dirty_mask[nb] = true;
+                            terrain_queue.push(nb);
+                        }
                     }
                 }
             }
         }
 
+        //    (b) Resolve non-terrain active components via a joint cross-box groundedness BFS so
+        //        interdependent overlapping/adjacent active boxes (e.g. L-shaped skyscrapers or
+        //        multi-story stacks) resolve to a unique, order-independent fixed point with zero
+        //        floating orphans from severed neighbor upper halves. Repeat whenever newly
+        //        unsupported intact boxes stacked above (`supports`) are activated.
+        let mut support_seeds: Vec<usize> = (0..n_boxes).filter(|&id| dirty_mask[id]).collect();
+        let mut in_comp = vec![false; n_boxes];
+        let mut comp_vec: Vec<usize> = Vec::new();
+        let mut expand: VecDeque<usize> = VecDeque::new();
+        let mut next_seeds: Vec<usize> = Vec::new();
+        loop {
+            let mut activated: Vec<usize> = Vec::new();
+            for &id in &support_seeds {
+                let above: Vec<usize> = self.boxes[id].supports.clone();
+                for up_id in above {
+                    if !self.boxes[up_id].completely_removed
+                        && self.boxes[up_id].active.is_none()
+                        && (self.boxes[up_id].flags & (DESTRUCT_ANCHORED | DESTRUCT_INDESTRUCTIBLE))
+                            == 0
+                        && !self.box_has_live_support_below(up_id)
+                    {
+                        self.activate_box(up_id);
+                        dirty_mask[up_id] = true;
+                        activated.push(up_id);
+                    }
+                }
+            }
+            support_seeds.extend(activated);
+
+            comp_vec.clear();
+            expand.clear();
+            for &id in &support_seeds {
+                let b = &self.boxes[id];
+                if b.min.y >= -0.05
+                    && !b.completely_removed
+                    && b.active.is_some()
+                    && (b.flags & (DESTRUCT_ANCHORED | DESTRUCT_INDESTRUCTIBLE)) == 0
+                    && !in_comp[id]
+                {
+                    in_comp[id] = true;
+                    comp_vec.push(id);
+                    expand.push_back(id);
+                } else if b.min.y < -0.05 {
+                    for &up_id in &b.supports {
+                        let ub = &self.boxes[up_id];
+                        if ub.min.y >= -0.05
+                            && !ub.completely_removed
+                            && ub.active.is_some()
+                            && (ub.flags & (DESTRUCT_ANCHORED | DESTRUCT_INDESTRUCTIBLE)) == 0
+                            && !in_comp[up_id]
+                        {
+                            in_comp[up_id] = true;
+                            comp_vec.push(up_id);
+                            expand.push_back(up_id);
+                        }
+                    }
+                }
+            }
+            while let Some(id) = expand.pop_front() {
+                for &nb in &self.boxes[id].neighbors {
+                    let b = &self.boxes[nb];
+                    if b.min.y >= -0.05
+                        && !b.completely_removed
+                        && b.active.is_some()
+                        && (b.flags & (DESTRUCT_ANCHORED | DESTRUCT_INDESTRUCTIBLE)) == 0
+                        && !in_comp[nb]
+                    {
+                        in_comp[nb] = true;
+                        comp_vec.push(nb);
+                        expand.push_back(nb);
+                    }
+                }
+            }
+            comp_vec.sort_unstable();
+
+            if !comp_vec.is_empty() {
+                let detached_ids = self.resolve_active_component_structural_support(
+                    &comp_vec,
+                    &in_comp,
+                    blast_origin,
+                    &mut newly_carved_set,
+                );
+                for id in detached_ids {
+                    dirty_mask[id] = true;
+                }
+            }
+
+            next_seeds.clear();
+            for &id in &comp_vec {
+                in_comp[id] = false;
+                let above: Vec<usize> = self.boxes[id].supports.clone();
+                for up_id in above {
+                    if !self.boxes[up_id].completely_removed
+                        && self.boxes[up_id].active.is_none()
+                        && (self.boxes[up_id].flags & (DESTRUCT_ANCHORED | DESTRUCT_INDESTRUCTIBLE))
+                            == 0
+                        && !self.box_has_live_support_below(up_id)
+                    {
+                        self.activate_box(up_id);
+                        dirty_mask[up_id] = true;
+                        next_seeds.push(up_id);
+                    }
+                }
+            }
+            if next_seeds.is_empty() {
+                break;
+            }
+            next_seeds.sort_unstable();
+            next_seeds.dedup();
+            std::mem::swap(&mut support_seeds, &mut next_seeds);
+        }
+
         // Also mark adjacent seam neighbors of dirty boxes so cross-seam cut faces update accurately,
         // INCLUDING untouched neighbor boxes whose seam face borders a newly carved cell (e.g. carve
         // wholly within one terrain tile ending flush at its shared edge with an untouched neighbor).
-        let base_dirty: Vec<usize> = dirty.iter().copied().collect();
-        let mut rebuild_mesh_ids: HashSet<usize> = dirty.clone();
-        let mut untouched_seam_neighbors: Vec<usize> = Vec::new();
-        for id in base_dirty {
+        let mut rebuild_mask = dirty_mask.clone();
+        let mut untouched_mask = vec![false; n_boxes];
+        for (id, &is_dirty) in dirty_mask.iter().enumerate() {
+            if !is_dirty {
+                continue;
+            }
             let erased_slice = self
                 .last_newly_erased
                 .get(&id)
@@ -3606,8 +3726,8 @@ impl DestructionWorld {
                     continue;
                 }
                 if self.boxes[nb].active.is_some() {
-                    rebuild_mesh_ids.insert(nb);
-                } else if !erased_slice.is_empty() {
+                    rebuild_mask[nb] = true;
+                } else if !erased_slice.is_empty() && !untouched_mask[nb] {
                     let omin = self.boxes[nb].min;
                     let omax = self.boxes[nb].max;
                     let seam_pad = cs + 0.08;
@@ -3623,27 +3743,32 @@ impl DestructionWorld {
                             && cz0 - 0.08 <= omax.z
                     });
                     if touches_seam {
-                        untouched_seam_neighbors.push(nb);
+                        untouched_mask[nb] = true;
                     }
                 }
             }
         }
-        for nb in untouched_seam_neighbors {
-            if self.boxes[nb].active.is_none() && !self.boxes[nb].completely_removed {
+        for (nb, &want) in untouched_mask.iter().enumerate() {
+            if want && self.boxes[nb].active.is_none() && !self.boxes[nb].completely_removed {
                 self.activate_box(nb);
-                rebuild_mesh_ids.insert(nb);
+                rebuild_mask[nb] = true;
             }
         }
 
-        // 4) Rebuild greedy residual AABBs, interior cut-face meshes, and erased cell lists.
-        for &id in &rebuild_mesh_ids {
-            self.rebuild_box_outputs(id);
-            dirty.insert(id);
+        // 4) Rebuild greedy residual AABBs, interior cut-face meshes, and erased cell lists
+        //    in strict ascending `source_id` order.
+        let mut out = Vec::new();
+        for id in 0..n_boxes {
+            if rebuild_mask[id] {
+                self.rebuild_box_outputs(id);
+                dirty_mask[id] = true;
+            }
+            if dirty_mask[id] {
+                out.push(id as u32);
+            }
         }
 
         self.finalize_newly_carved(&newly_carved_set);
-        let mut out: Vec<u32> = dirty.into_iter().map(|i| i as u32).collect();
-        out.sort_unstable();
         out
     }
 
@@ -3732,6 +3857,28 @@ impl DestructionWorld {
         if exclude == Some(id) || !visited.insert(id) {
             return false;
         }
+        self.is_box_transitively_grounded_inner(id, &[], exclude, visited)
+    }
+
+    fn is_box_transitively_grounded_excluding(
+        &self,
+        id: usize,
+        excluded_mask: &[bool],
+        visited: &mut HashSet<usize>,
+    ) -> bool {
+        if excluded_mask.get(id).copied().unwrap_or(false) || !visited.insert(id) {
+            return false;
+        }
+        self.is_box_transitively_grounded_inner(id, excluded_mask, None, visited)
+    }
+
+    fn is_box_transitively_grounded_inner(
+        &self,
+        id: usize,
+        excluded_mask: &[bool],
+        exclude_one: Option<usize>,
+        visited: &mut HashSet<usize>,
+    ) -> bool {
         let b = &self.boxes[id];
         if b.completely_removed {
             return false;
@@ -3767,7 +3914,11 @@ impl DestructionWorld {
             return true;
         }
         for &sup in &b.supported_by {
-            if self.is_box_transitively_grounded(sup, exclude, visited) {
+            if exclude_one != Some(sup)
+                && !excluded_mask.get(sup).copied().unwrap_or(false)
+                && visited.insert(sup)
+                && self.is_box_transitively_grounded_inner(sup, excluded_mask, exclude_one, visited)
+            {
                 return true;
             }
         }
@@ -3956,9 +4107,248 @@ impl DestructionWorld {
             }
         }
 
-        // Extract unsupported components into DestructionClusters.
-        let mut any_detached = false;
+        self.detach_unsupported_components_for_box(id, &mut state, blast_origin, newly_carved_set)
+    }
+
+    /// Joint order-independent groundedness BFS across an active non-terrain component.
+    /// Support propagates between active neighbors ONLY from cells already proven reachable from
+    /// true ground, bedrock, or an externally grounded intact/anchored/terrain neighbor, so
+    /// severed upper halves of adjacent boxes can never mutually or transiently prop each other up.
+    fn resolve_active_component_structural_support(
+        &mut self,
+        comp_vec: &[usize],
+        in_comp: &[bool],
+        blast_origin: Vec3,
+        newly_carved_set: &mut BitCellSet,
+    ) -> Vec<usize> {
+        let n_comp = comp_vec.len();
+        let mut id_to_ci = vec![u32::MAX; self.boxes.len()];
+        for (ci, &id) in comp_vec.iter().enumerate() {
+            id_to_ci[id] = ci as u32;
+        }
+
+        let cs = self.cell_size;
+        let eps = 0.08_f32;
+        let mut states: Vec<Vec<u8>> = Vec::with_capacity(n_comp);
+        let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+        let mut comp_neighbors: Vec<Vec<usize>> = vec![Vec::new(); n_comp];
+
+        for (ci, &id) in comp_vec.iter().enumerate() {
+            let b = &self.boxes[id];
+            let bmin = b.min;
+            let bmax = b.max;
+            let Some(grid) = b.active.as_ref() else {
+                states.push(Vec::new());
+                continue;
+            };
+            if grid.solid_count == 0 {
+                states.push(Vec::new());
+                continue;
+            }
+
+            for &nb in &b.neighbors {
+                let cj_u32 = id_to_ci[nb];
+                if cj_u32 != u32::MAX {
+                    // Gravity acts downward: `id` may propagate support to `nb` unless `nb`
+                    // sits underneath `id` (`nb.supports.contains(&id)`).
+                    if !self.boxes[nb].supports.contains(&id)
+                        && bmin.y < self.boxes[nb].max.y - 0.05
+                    {
+                        comp_neighbors[ci].push(cj_u32 as usize);
+                    }
+                }
+            }
+
+            let ext_grounded: Vec<usize> = b
+                .neighbors
+                .iter()
+                .copied()
+                .filter(|&nb| {
+                    !in_comp[nb]
+                        && !self.boxes[nb].completely_removed
+                        && !b.supports.contains(&nb)
+                        && self.boxes[nb].min.y < bmax.y - 0.05
+                        && self.is_box_transitively_grounded_excluding(
+                            nb,
+                            in_comp,
+                            &mut HashSet::new(),
+                        )
+                })
+                .collect();
+
+            let [dx, dy, dz] = grid.dims;
+            let total = dx * dy * dz;
+            let mut st = vec![0_u8; total];
+            for ly in 0..dy {
+                for lz in 0..dz {
+                    for lx in 0..dx {
+                        let idx = (ly * dz + lz) * dx + lx;
+                        let cell_val = grid.cells[idx];
+                        if cell_val == 1 {
+                            continue;
+                        }
+                        let (cmin, cmax) = grid.clipped_cell_bounds(bmin, bmax, cs, lx, ly, lz);
+                        let grounded = cell_val == 2 || cmin.y <= self.ground_y + 0.06;
+                        let supported = grounded
+                            || (!ext_grounded.is_empty()
+                                && self.cell_supported_by_grounded_neighbors(
+                                    &ext_grounded,
+                                    cmin,
+                                    cmax,
+                                ));
+                        if supported {
+                            st[idx] = 2;
+                            queue.push_back((ci, idx));
+                        } else {
+                            st[idx] = 1;
+                        }
+                    }
+                }
+            }
+            states.push(st);
+        }
+
+        // Joint BFS: intra-box 6-connected propagation + cross-box propagation from proven-grounded cells.
+        while let Some((ci, cur)) = queue.pop_front() {
+            let id = comp_vec[ci];
+            let b = &self.boxes[id];
+            let Some(grid) = b.active.as_ref() else {
+                continue;
+            };
+            let [dx, dy, dz] = grid.dims;
+            let stride_z = dx;
+            let stride_y = dx * dz;
+            let lx = cur % dx;
+            let rem = cur / dx;
+            let lz = rem % dz;
+            let ly = rem / dz;
+
+            {
+                let st = &mut states[ci];
+                if lx > 0 && st[cur - 1] == 1 {
+                    st[cur - 1] = 2;
+                    queue.push_back((ci, cur - 1));
+                }
+                if lx + 1 < dx && st[cur + 1] == 1 {
+                    st[cur + 1] = 2;
+                    queue.push_back((ci, cur + 1));
+                }
+                if lz > 0 && st[cur - stride_z] == 1 {
+                    st[cur - stride_z] = 2;
+                    queue.push_back((ci, cur - stride_z));
+                }
+                if lz + 1 < dz && st[cur + stride_z] == 1 {
+                    st[cur + stride_z] = 2;
+                    queue.push_back((ci, cur + stride_z));
+                }
+                if ly > 0 && st[cur - stride_y] == 1 {
+                    st[cur - stride_y] = 2;
+                    queue.push_back((ci, cur - stride_y));
+                }
+                if ly + 1 < dy && st[cur + stride_y] == 1 {
+                    st[cur + stride_y] = 2;
+                    queue.push_back((ci, cur + stride_y));
+                }
+            }
+
+            if comp_neighbors[ci].is_empty() {
+                continue;
+            }
+            let (umin, umax) = grid.clipped_cell_bounds(b.min, b.max, cs, lx, ly, lz);
+            let qmin = umin - Vec3::splat(eps);
+            let qmax = umax + Vec3::splat(eps);
+            for &cj in &comp_neighbors[ci] {
+                let nid = comp_vec[cj];
+                let other = &self.boxes[nid];
+                if !Self::box_intersects_aabb(qmin, qmax, other.min, other.max) {
+                    continue;
+                }
+                let Some(ogrid) = other.active.as_ref() else {
+                    continue;
+                };
+                if states[cj].is_empty() {
+                    continue;
+                }
+                let [odx, ody, odz] = ogrid.dims;
+                let lo = self.world_to_cell(qmin);
+                let hi = self.world_to_cell(qmax);
+                let x0 = (lo.x - ogrid.origin.x).clamp(0, odx as i32);
+                let x1 = (hi.x - ogrid.origin.x).clamp(-1, odx as i32 - 1);
+                let y0 = (lo.y - ogrid.origin.y).clamp(0, ody as i32);
+                let y1 = (hi.y - ogrid.origin.y).clamp(-1, ody as i32 - 1);
+                let z0 = (lo.z - ogrid.origin.z).clamp(0, odz as i32);
+                let z1 = (hi.z - ogrid.origin.z).clamp(-1, odz as i32 - 1);
+                if x0 > x1 || y0 > y1 || z0 > z1 {
+                    continue;
+                }
+                let ost = &mut states[cj];
+                for oly in (y0 as usize)..=(y1 as usize) {
+                    for olz in (z0 as usize)..=(z1 as usize) {
+                        for olx in (x0 as usize)..=(x1 as usize) {
+                            let nidx = ogrid.idx(olx, oly, olz);
+                            if ost[nidx] != 1 {
+                                continue;
+                            }
+                            let (vmin, vmax) =
+                                ogrid.clipped_cell_bounds(other.min, other.max, cs, olx, oly, olz);
+                            if umin.y <= vmin.y + eps
+                                && Self::box_intersects_aabb(qmin, qmax, vmin, vmax)
+                            {
+                                ost[nidx] = 2;
+                                queue.push_back((cj, nidx));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut detached_ids = Vec::new();
+        for (ci, &id) in comp_vec.iter().enumerate() {
+            if states[ci].is_empty() {
+                if self.boxes[id]
+                    .active
+                    .as_ref()
+                    .is_some_and(|g| g.solid_count == 0)
+                {
+                    self.boxes[id].completely_removed = true;
+                }
+                continue;
+            }
+            if self.detach_unsupported_components_for_box(
+                id,
+                &mut states[ci],
+                blast_origin,
+                newly_carved_set,
+            ) {
+                detached_ids.push(id);
+            }
+        }
+        detached_ids
+    }
+
+    fn detach_unsupported_components_for_box(
+        &mut self,
+        id: usize,
+        state: &mut [u8],
+        blast_origin: Vec3,
+        newly_carved_set: &mut BitCellSet,
+    ) -> bool {
+        let bmin = self.boxes[id].min;
+        let bmax = self.boxes[id].max;
+        let cs = self.cell_size;
+        let Some(grid) = self.boxes[id].active.as_ref() else {
+            return false;
+        };
+        let [dx, dy, dz] = grid.dims;
+        let total = dx * dy * dz;
+        let stride_z = dx;
+        let stride_y = dx * dz;
         let origin = grid.origin;
+
+        // Extract unsupported components into DestructionClusters in deterministic cell order.
+        let mut any_detached = false;
+        let mut queue: VecDeque<usize> = VecDeque::new();
         let mut comp: Vec<(usize, usize, usize, Vec3, Vec3)> = Vec::new();
         for start in 0..total {
             if state[start] != 1 {
@@ -6245,5 +6635,88 @@ mod tests {
         assert!(dw.fracture_cluster(cid, Some(4), None).is_none());
         dw.clear_fracture_cache();
         assert!(dw.fractured_cluster_vertices().is_empty());
+    }
+
+    #[test]
+    fn destruction_world_overlapping_l_wings_detach_orphan_and_replay_deterministically() {
+        // Exact minimized 2-box / 3-capsule repro from Shibuya plan23.dat IDs [0, 6]:
+        // Box 0's severed upper half must detach completely even though Box 6 retains a ground
+        // foot below the cut, and repeated register_boxes resets must produce bit-identical
+        // residuals, cut meshes, and cluster signatures on every run.
+        let bounds = [
+            -20.5_f32,
+            0.0,
+            -20.5,
+            -11.0,
+            21.5,
+            -13.565_407,
+            -20.5,
+            0.0,
+            -20.5,
+            -13.565_407,
+            21.5,
+            -11.0,
+        ];
+        let zs = [-17.032_703_f32, -20.0, -13.907_703];
+        let mut dw = DestructionWorld::new(0.75, -4.5).unwrap();
+        let mut baseline_res0: Option<Vec<f32>> = None;
+        let mut baseline_res1: Option<Vec<f32>> = None;
+        let mut baseline_cut1: Option<Vec<f32>> = None;
+        let mut baseline_clusters: Option<Vec<(u32, u32)>> = None;
+
+        for run in 0..32 {
+            assert_eq!(dw.register_boxes(&bounds, None).unwrap(), 2);
+            let mut run_clusters = Vec::new();
+            for &z in &zs {
+                let _ =
+                    dw.carve_capsule(Vec3::new(-20.5, 4.015, z), Vec3::new(3.5, 4.015, z), 3.99);
+                for cl in dw.take_detached_clusters() {
+                    run_clusters.push((cl.source_id, cl.voxel_count));
+                    dw.release_cluster_mesh(cl.id);
+                }
+            }
+            assert!(
+                dw.is_completely_removed(0),
+                "run {run}: orphan box 0 must be completely removed after cut 3"
+            );
+            let r0 = dw.residual_boxes(0);
+            let r1 = dw.residual_boxes(1);
+            let c1 = dw.cut_mesh_vertices(1).to_vec();
+            assert_eq!(r0.len(), 0, "run {run}: box 0 must have 0 residual boxes");
+            assert_eq!(
+                r1.len() / 6,
+                1,
+                "run {run}: box 1 must retain only its grounded foot (1 residual box)"
+            );
+            // Remaining foot of box 1 must sit at ground level (`y_max < 2.0`), never floating above cut.
+            assert!(
+                r1[4] < 2.0,
+                "run {run}: surviving residual box 1 must be grounded foot, got y_max={}",
+                r1[4]
+            );
+            if let Some(b0) = &baseline_res0 {
+                assert_eq!(&r0, b0, "run {run}: residual 0 diverged");
+                assert_eq!(
+                    &r1,
+                    baseline_res1.as_ref().unwrap(),
+                    "run {run}: residual 1 diverged"
+                );
+                assert_eq!(
+                    &c1,
+                    baseline_cut1.as_ref().unwrap(),
+                    "run {run}: cut mesh 1 diverged"
+                );
+                assert_eq!(
+                    &run_clusters,
+                    baseline_clusters.as_ref().unwrap(),
+                    "run {run}: cluster sequence diverged"
+                );
+            } else {
+                baseline_res0 = Some(r0);
+                baseline_res1 = Some(r1);
+                baseline_cut1 = Some(c1);
+                baseline_clusters = Some(run_clusters);
+            }
+        }
     }
 }
