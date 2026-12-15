@@ -3474,6 +3474,48 @@ impl Renderer {
         c.previous = None;
         Ok(())
     }
+    /// Append a static/dynamic geometry directly from interleaved 12-float vertex and `u32` index
+    /// slices with zero JSON serialization overhead.
+    ///
+    /// # Errors
+    /// Rejects invalid vertex layouts, non-finite vertices, invalid triangle counts, or out-of-range indices.
+    pub fn add_geometry_raw(&mut self, vertices: &[f32], indices: &[u32]) -> Result<usize> {
+        let verts: &[Vertex] = bytemuck::try_cast_slice(vertices)
+            .map_err(|_| anyhow::anyhow!("invalid vertex layout"))?;
+        ensure!(
+            !verts.is_empty() && verts.len() <= 2_000_000,
+            "invalid vertex count"
+        );
+        ensure!(vertices.iter().all(|v| v.is_finite()), "non-finite vertex");
+        ensure!(
+            !indices.is_empty() && indices.len() <= 9_000_000 && indices.len().is_multiple_of(3),
+            "invalid triangle count"
+        );
+        ensure!(
+            indices.iter().all(|&i| (i as usize) < verts.len()),
+            "index outside geometry"
+        );
+        let geom = Geometry {
+            vertices: verts.to_vec(),
+            indices: indices.to_vec(),
+        };
+        let bounds = geom.bounds();
+        let mesh = Mesh::new(&self.device, &geom);
+        let c = &mut self.content;
+        let geom_id = c.scene.geometries.len();
+        c.scene.geometries.push(geom);
+        c.meshes.push(mesh);
+        c.projected_geoms.resize(geom_id, false);
+        c.projected_geoms.push(false);
+        c.morphs.resize_with(geom_id, || None);
+        c.morphs.push(None);
+        c.custom_attrs.resize_with(geom_id, Vec::new);
+        c.custom_attrs.push(Vec::new());
+        c.skins.resize_streams(geom_id + 1);
+        c.plan.push_geometry_bound(bounds);
+        c.previous = None;
+        Ok(geom_id)
+    }
     /// Apply a batch of O(1) structural mutations to the live retained scene graph without
     /// rebuilding unrelated GPU resources or skins.
     ///
@@ -3500,41 +3542,7 @@ impl Renderer {
                     receipt.material_ids.push(mat_id);
                 }
                 SceneMutation::AddGeometry { vertices, indices } => {
-                    let verts: &[Vertex] = bytemuck::try_cast_slice(&vertices)
-                        .map_err(|_| anyhow::anyhow!("invalid vertex layout"))?;
-                    ensure!(
-                        !verts.is_empty() && verts.len() <= 2_000_000,
-                        "invalid vertex count"
-                    );
-                    ensure!(vertices.iter().all(|v| v.is_finite()), "non-finite vertex");
-                    ensure!(
-                        !indices.is_empty()
-                            && indices.len() <= 9_000_000
-                            && indices.len().is_multiple_of(3),
-                        "invalid triangle count"
-                    );
-                    ensure!(
-                        indices.iter().all(|&i| (i as usize) < verts.len()),
-                        "index outside geometry"
-                    );
-                    let geom = Geometry {
-                        vertices: verts.to_vec(),
-                        indices,
-                    };
-                    let bounds = geom.bounds();
-                    let mesh = Mesh::new(&self.device, &geom);
-                    let c = &mut self.content;
-                    let geom_id = c.scene.geometries.len();
-                    c.scene.geometries.push(geom);
-                    c.meshes.push(mesh);
-                    c.projected_geoms.resize(geom_id, false);
-                    c.projected_geoms.push(false);
-                    c.morphs.resize_with(geom_id, || None);
-                    c.morphs.push(None);
-                    c.custom_attrs.resize_with(geom_id, Vec::new);
-                    c.custom_attrs.push(Vec::new());
-                    c.skins.resize_streams(geom_id + 1);
-                    c.plan.push_geometry_bound(bounds);
+                    let geom_id = self.add_geometry_raw(&vertices, &indices)?;
                     receipt.geometry_ids.push(geom_id);
                 }
                 SceneMutation::AddInstance {

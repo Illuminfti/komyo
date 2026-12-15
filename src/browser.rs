@@ -1073,6 +1073,25 @@ impl Viewer {
         self.bvh_tlas_dirty = false;
         Ok(())
     }
+    #[wasm_bindgen(js_name=addGeometry)]
+    pub fn add_geometry(
+        &mut self,
+        vertices: &js_sys::Float32Array,
+        indices: &js_sys::Uint32Array,
+    ) -> Result<u32, JsValue> {
+        let mut vbuf = vec![0_f32; vertices.length() as usize];
+        vertices.copy_to(&mut vbuf);
+        let mut ibuf = vec![0_u32; indices.length() as usize];
+        indices.copy_to(&mut ibuf);
+        let geom_id = match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.add_geometry_raw(&vbuf, &ibuf).map_err(error)?,
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.add_geometry_raw(&vbuf, &ibuf).map_err(error)?,
+        };
+        self.bvh = None;
+        self.bvh_tlas_dirty = false;
+        u32::try_from(geom_id).map_err(|_| JsValue::from_str("geometry id overflow"))
+    }
     /// Apply a batch of O(1) live scene mutations (`add_geometry`, `add_material`, `add_instance`,
     /// `remove_instance`, `set_instance_material`, `set_instance_visible`, `set_instance_state`,
     /// `set_instance_range_visible`) and return JSON `MutationReceipt`.
@@ -2421,6 +2440,24 @@ impl Viewer {
             seconds,
             Some(view),
         )
+    }
+    #[wasm_bindgen(js_name=lastDrawCalls)]
+    pub fn last_draw_calls(&self) -> u32 {
+        let draws = match &self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.draws(),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.draws(),
+        };
+        u32::try_from(draws).unwrap_or(u32::MAX)
+    }
+    #[wasm_bindgen(js_name=lastTriangles)]
+    pub fn last_triangles(&self) -> u32 {
+        let tris = match &self.backend {
+            Backend::WebGpu { gpu, .. } => gpu.triangles(),
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu.triangles(),
+        };
+        u32::try_from(tris).unwrap_or(u32::MAX)
     }
     pub fn stats(&mut self) -> Result<String, JsValue> {
         self.ensure_showcase()?;

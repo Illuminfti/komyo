@@ -2249,21 +2249,28 @@ test('reconcileScene geometry swap from empty BufferGeometry + AttachedBindMode 
       `skin ${sid} must land at (-45, 0, -13) without double-translation, got (${p.x}, ${p.y}, ${p.z})`);
   }
 
-  // Trigger a full bridge rebuild (e.g. adding a new Light) while cutGeo2 is still alive,
-  // then dispose cutGeo2 from Bridge #1 and verify Bridge #1's stale listener NEVER calls
-  // viewer.releaseResource with stale Bridge #1 geometry IDs on Bridge #2!
-  const staleGeo = cutGeo2;
+  // Adding a new Light now reconciles in-place (zero full bridge rebuild!).
   const extraLight = new T.PointLight(0xffffff, 1);
   scene.add(extraLight);
   renderer.render(scene, cam);
-  assert.equal(uploadCount, 2, 'adding a new Light must rebuild bridge (Bridge #2)');
+  assert.equal(uploadCount, 1, 'adding a new Light must reconcile in-place without rebuilding bridge');
+
+  // Trigger a full bridge rebuild (e.g. swapping to a second scene and back) while cutGeo2 is still alive,
+  // then dispose cutGeo2 from Bridge #1 and verify Bridge #1's stale listener NEVER calls
+  // viewer.releaseResource with stale Bridge #1 geometry IDs on Bridge #2!
+  const staleGeo = cutGeo2;
+  const otherScene = new T.Scene();
+  otherScene.add(new T.Mesh(triangle(), new T.MeshBasicMaterial({ color: 0xffffff })));
+  renderer.render(otherScene, cam);
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 3, 'switching scenes must mount fresh bridges without leaking stale dispose listeners');
   const relBeforeStaleDispose = released.length;
-  // Swap away and dispose staleGeo AFTER Bridge #2 took over: only Bridge #2's single release may run (not double/stale Bridge #1 ID!).
+  // Swap away and dispose staleGeo AFTER Bridge #3 took over: only active bridge's single release may run!
   const cutGeo3 = makeCutGeo(8, 5);
   cutaway.geometry = cutGeo3;
   staleGeo.dispose();
   const relDelta = released.slice(relBeforeStaleDispose);
-  assert.equal(relDelta.length, 1, 'disposing geometry after bridge rebuild must fire ONLY active Bridge #2 listener (no stale Bridge #1 release)');
+  assert.equal(relDelta.length, 1, 'disposing geometry after bridge rebuild must fire ONLY active bridge listener (no stale Bridge #1 release)');
 });
 
 test('dynamic index updates on 200,001+ vertex BufferGeometry preserve identity and patch only live updateRanges', () => {
@@ -2367,4 +2374,161 @@ test('dynamic index updates on 200,001+ vertex BufferGeometry preserve identity 
     assert.equal(upd[0].indices[0], 200_100);
     assert.equal(upd[0].indices[179], 200_279);
   }
+});
+
+test('binary addGeometry, aux Light/Line/Sprite/Points reconcile, zero-JSON stats, small InstancedMesh, hidden SkinnedMesh, and tracked uniform fast paths', () => {
+  let uploadCount = 0;
+  let nextGeomId = 0;
+  let nextMatId = 0;
+  let nextInstId = 0;
+  let nextSkinId = 0;
+  let statsJsonCalls = 0;
+  let setTransformsCalls = 0;
+  const binaryAddGeomCalls = [];
+  const mutOps = [];
+  const envCalls = [];
+  const lineCalls = [];
+  const spriteCalls = [];
+  const pointCalls = [];
+  const skinMatCalls = [];
+  const uniformCalls = [];
+
+  const viewer = {
+    upload(json) {
+      uploadCount++;
+      const d = JSON.parse(json);
+      nextGeomId = d.geometries.length;
+      nextMatId = d.materials.length;
+      nextInstId = d.instances.length;
+    },
+    addGeometry(verts, idxs) {
+      assert.ok(verts instanceof Float32Array);
+      assert.ok(idxs instanceof Uint32Array);
+      const id = nextGeomId++;
+      binaryAddGeomCalls.push({ id, vLen: verts.length, iLen: idxs.length });
+      return id;
+    },
+    mutateScene(json) {
+      const ops = JSON.parse(json);
+      const receipt = { geometry_ids: [], material_ids: [], instance_ids: [] };
+      for (const op of ops) {
+        mutOps.push(op);
+        if (op.op === 'add_geometry') receipt.geometry_ids.push(nextGeomId++);
+        else if (op.op === 'add_material') receipt.material_ids.push(nextMatId++);
+        else if (op.op === 'add_instance') receipt.instance_ids.push(nextInstId++);
+      }
+      return JSON.stringify(receipt);
+    },
+    attachSkinnedMesh() {
+      return JSON.stringify({ geometry_id: nextGeomId++, instance_id: nextInstId++, skin_id: nextSkinId++ });
+    },
+    setSkinMatrices(sid, buf) { skinMatCalls.push({ sid, len: buf.length }); },
+    setTransforms() { setTransformsCalls++; },
+    setEnvironment(j) { envCalls.push(JSON.parse(j)); },
+    setActiveLayerMask() {},
+    setCameraViewProj() {},
+    setInstanceState() {},
+    setInstanceRangeVisible() {},
+    setRawShader() {},
+    setRawShaderUniforms(slot, j) { uniformCalls.push({ slot, delta: JSON.parse(j) }); },
+    setLines(slot, buf) { lineCalls.push({ slot, len: buf.length }); },
+    setSprites(slot, buf) { spriteCalls.push({ slot, len: buf.length }); },
+    setPoints(slot, buf) { pointCalls.push({ slot, len: buf.length }); },
+    lastDrawCalls() { return 7; },
+    lastTriangles() { return 42; },
+    stats() { statsJsonCalls++; return JSON.stringify({ draws: 7, triangles: 42 }); },
+    renderGraph() { return JSON.stringify({ passes_executed: 1 }); },
+  };
+
+  const scene = new T.Scene();
+  const cam = new T.PerspectiveCamera(60, 1, 0.1, 100);
+  cam.position.set(0, 0, 5);
+  cam.updateMatrixWorld(true);
+
+  // Small InstancedMesh (count = 3 <= 8) + hidden SkinnedMesh + ShaderMaterial with unused Three.js boilerplate
+  const smallInst = new T.InstancedMesh(triangle(), new T.MeshBasicMaterial({ color: 0xffffff }), 3);
+  const m = new T.Matrix4();
+  for (let i = 0; i < 3; i++) {
+    m.makeTranslation(i, 0, 0);
+    smallInst.setMatrixAt(i, m);
+  }
+  smallInst.instanceMatrix.needsUpdate = true;
+  scene.add(smallInst);
+
+  const skinGeo = triangle();
+  skinGeo.setAttribute('skinIndex', new T.Uint16BufferAttribute(new Uint16Array(12), 4));
+  skinGeo.setAttribute('skinWeight', new T.Float32BufferAttribute(new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]), 4));
+  const bone = new T.Bone();
+  const skel = new T.Skeleton([bone]);
+  const hiddenSkin = new T.SkinnedMesh(skinGeo, new T.MeshBasicMaterial({ color: 0xff00ff }));
+  hiddenSkin.add(bone);
+  hiddenSkin.bind(skel);
+  hiddenSkin.visible = false;
+  scene.add(hiddenSkin);
+
+  const shaderMat = new T.ShaderMaterial({
+    vertexShader: '#version 300 es\nvoid main(){ gl_Position = vec4(0.0); }',
+    fragmentShader: '#version 300 es\nprecision highp float;\nuniform float uPhase;\nuniform vec3 uTint;\nout vec4 o;\nvoid main(){ o = vec4(uTint * uPhase, 1.0); }',
+    uniforms: {
+      uPhase: { value: 0.25 },
+      uTint: { value: new T.Vector3(1, 0, 0) },
+      uUnusedBoilerplate: { value: 1.0 },
+    },
+  });
+  scene.add(new T.Mesh(triangle(), shaderMat));
+
+  const renderer = new KomyoWebGLRenderer(viewer, { width: 128, height: 128 });
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 1);
+  assert.equal(statsJsonCalls, 0, 'must use lastDrawCalls/lastTriangles without calling JSON stats()');
+  assert.equal(renderer.info.render.calls, 7);
+  assert.equal(renderer.info.render.triangles, 42);
+  assert.equal(skinMatCalls.length, 0, 'hidden SkinnedMesh must skip bone palette uploads');
+
+  // Steady-state frame: small InstancedMesh unchanged + only unused boilerplate uniform mutated -> ZERO setTransforms, ZERO setRawShaderUniforms!
+  setTransformsCalls = 0;
+  uniformCalls.length = 0;
+  shaderMat.uniforms.uUnusedBoilerplate.value = 999.0;
+  renderer.render(scene, cam);
+  assert.equal(setTransformsCalls, 0, 'unchanged small InstancedMesh (count <= 8) must NOT trigger setTransforms');
+  assert.equal(uniformCalls.length, 0, 'mutating undeclared boilerplate uniform must NOT trigger setRawShaderUniforms');
+
+  // Mutating small InstancedMesh in-place WITHOUT needsUpdate must STILL be detected!
+  smallInst.instanceMatrix.array[12] = 4.5;
+  renderer.render(scene, cam);
+  assert.equal(setTransformsCalls, 1, 'in-place edit on small InstancedMesh without needsUpdate must still be detected');
+
+  // Mutating declared vec3 uniform in-place + unhiding SkinnedMesh must update cleanly!
+  shaderMat.uniforms.uTint.value.set(0.2, 0.4, 0.6);
+  hiddenSkin.visible = true;
+  renderer.render(scene, cam);
+  assert.equal(skinMatCalls.length, 1, 'unhiding SkinnedMesh must upload its bone palette immediately');
+  assert.equal(uniformCalls.length, 1);
+  assert.deepEqual(uniformCalls[0].delta.uTint, { type: 'vec3', value: [0.2, 0.4, 0.6] });
+
+  // Dynamically add a new Mesh + PointLight + Line + Sprite + Points -> MUST reconcile in-place (uploadCount stays 1!) and use binary addGeometry!
+  const lateMesh = new T.Mesh(triangle(), new T.MeshBasicMaterial({ color: 0x00ff00 }));
+  const lateLight = new T.PointLight(0xffaa00, 2, 10);
+  lateLight.position.set(1, 2, 3);
+  const lateLine = new T.Line(new T.BufferGeometry().setFromPoints([new T.Vector3(0, 0, 0), new T.Vector3(1, 1, 1)]), new T.LineBasicMaterial({ color: 0xffffff }));
+  const lateSprite = new T.Sprite(new T.SpriteMaterial({ color: 0xffffff }));
+  const latePoints = new T.Points(new T.BufferGeometry().setFromPoints([new T.Vector3(0, 1, 0)]), new T.PointsMaterial({ color: 0xffffff, size: 4 }));
+  scene.add(lateMesh, lateLight, lateLine, lateSprite, latePoints);
+  renderer.render(scene, cam);
+
+  assert.equal(uploadCount, 1, 'adding Mesh + Light + Line + Sprite + Points must reconcile in-place without full upload');
+  assert.equal(binaryAddGeomCalls.length, 1, 'reconcileScene must use binary viewer.addGeometry');
+  assert.equal(mutOps.filter(o => o.op === 'add_geometry').length, 0, 'binary addGeometry must skip JSON add_geometry mutation');
+  assert.ok(envCalls.some(e => Array.isArray(e.lights) && e.lights.some(l => l.kind === 'point')), 'added PointLight must update environment');
+  assert.ok(lineCalls.some(c => c.slot === 0 && c.len > 0), 'added Line must sync to overlay slot 0');
+  assert.ok(spriteCalls.some(c => c.slot === 0 && c.len > 0), 'added Sprite must sync to overlay slot 0');
+  assert.ok(pointCalls.some(c => c.slot === 0 && c.len > 0), 'added Points must sync to overlay slot 0');
+
+  // Removing Line + Sprite + Points + Light must reconcile in-place and clear vacated overlay slots!
+  scene.remove(lateLight, lateLine, lateSprite, latePoints);
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 1, 'removing Light + Line + Sprite + Points must reconcile in-place');
+  assert.equal(lineCalls.at(-1).len, 0, 'removing Line must clear slot 0');
+  assert.equal(spriteCalls.at(-1).len, 0, 'removing Sprite must clear slot 0');
+  assert.equal(pointCalls.at(-1).len, 0, 'removing Points must clear slot 0');
 });

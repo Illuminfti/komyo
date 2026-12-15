@@ -686,6 +686,23 @@ impl Viewer {
             .map_err(error)
     }
 
+    #[wasm_bindgen(js_name = addGeometry)]
+    pub fn add_geometry(
+        &mut self,
+        vertices: &js_sys::Float32Array,
+        indices: &js_sys::Uint32Array,
+    ) -> Result<u32, JsValue> {
+        let vdata = copy_f32(&mut self.scratch_f32, vertices);
+        let icount = indices.length() as usize;
+        self.scratch_u32.resize(icount, 0);
+        indices.copy_to(&mut self.scratch_u32);
+        let geom_id = self
+            .gpu
+            .add_geometry_raw(vdata, &self.scratch_u32)
+            .map_err(error)?;
+        u32::try_from(geom_id).map_err(|_| JsValue::from_str("geometry id overflow"))
+    }
+
     #[wasm_bindgen(js_name = mutateScene)]
     pub fn mutate_scene(&mut self, ops_json: &str) -> Result<String, JsValue> {
         let ops = parse_scene_mutations(ops_json).map_err(error)?;
@@ -1717,6 +1734,18 @@ impl Viewer {
                 Some(parsed),
             )
             .map_err(error)
+    }
+
+    #[must_use]
+    #[wasm_bindgen(js_name = lastDrawCalls)]
+    pub fn last_draw_calls(&self) -> u32 {
+        u32::try_from(self.gpu.draws()).unwrap_or(u32::MAX)
+    }
+
+    #[must_use]
+    #[wasm_bindgen(js_name = lastTriangles)]
+    pub fn last_triangles(&self) -> u32 {
+        u32::try_from(self.gpu.triangles()).unwrap_or(u32::MAX)
     }
 
     #[must_use]

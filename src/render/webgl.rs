@@ -93,7 +93,7 @@ const COMPRESSED_SRGB8_ALPHA8_ETC2_EAC: u32 = 0x9279;
 const COMPRESSED_RGBA_ASTC_4X4: u32 = 0x93B0;
 const COMPRESSED_SRGB8_ALPHA8_ASTC_4X4: u32 = 0x93D0;
 const UBO_FRAME: u32 = 0;
-const FRAME_UBO_SLOTS: usize = 16;
+const FRAME_UBO_SLOTS: usize = 64;
 const UBO_MATERIAL: u32 = 1;
 const UBO_JOINTS: u32 = 2;
 const UBO_LIGHTS: u32 = 3;
@@ -7940,12 +7940,22 @@ fn upload_instance_stream(
     let _ = direct_raw;
     if c.plan.need_poses {
         let n = c.plan.poses.len();
-        let needed = c
-            .poses_cursor
-            .saturating_add(n)
-            .max(c.scene.instances.len());
-        ensure_poses_vbo_cap(gl, c, needed, state)?;
+        let min_cap = n.max(c.scene.instances.len()).max(1);
+        if c.poses_vbo.is_none() || min_cap > c.poses_cap {
+            let target_cap = if min_cap <= 16_384 {
+                min_cap.saturating_mul(4)
+            } else {
+                min_cap
+            };
+            ensure_poses_vbo_cap(gl, c, target_cap, state)?;
+            c.poses_cursor = 0;
+            c.poses_frame_orphaned = true;
+        }
         if n > 0 && c.poses_vbo_id != 0 {
+            if c.poses_cursor.saturating_add(n) > c.poses_cap {
+                c.poses_cursor = 0;
+                c.poses_frame_orphaned = false;
+            }
             let base_idx = usize_u32(c.poses_cursor);
             let byte_off = usize_u32(c.poses_cursor * size_of::<Pose>());
             let data = bytemuck::cast_slice(&c.plan.poses);
@@ -12519,6 +12529,44 @@ impl WebGl2Renderer {
     /// # Errors
     /// Rejects invalid materials, geometries, transforms, instance references, or GPU allocation
     /// failures.
+    /// Append a static/dynamic geometry directly from interleaved 12-float vertex and `u32` index
+    /// slices with zero JSON serialization overhead.
+    ///
+    /// # Errors
+    /// Rejects invalid vertex layouts, non-finite vertices, invalid triangle counts, or out-of-range indices.
+    pub fn add_geometry_raw(&mut self, vertices: &[f32], indices: &[u32]) -> Result<usize> {
+        let verts_slice: &[Vertex] =
+            bytemuck::try_cast_slice(vertices).map_err(|_| anyhow!("invalid vertex layout"))?;
+        crate::scene::check(
+            !verts_slice.is_empty() && verts_slice.len() <= 2_000_000,
+            "invalid vertex count",
+        )?;
+        crate::scene::check(vertices.iter().all(|v| v.is_finite()), "non-finite vertex")?;
+        crate::scene::check(
+            !indices.is_empty() && indices.len() <= 9_000_000 && indices.len().is_multiple_of(3),
+            "invalid triangle count",
+        )?;
+        crate::scene::check(
+            indices.iter().all(|&i| (i as usize) < verts_slice.len()),
+            "index outside geometry",
+        )?;
+        let geometry = Geometry {
+            vertices: verts_slice.to_vec(),
+            indices: indices.to_vec(),
+        };
+        let bounds = geometry.bounds();
+        let mesh = GlMesh::new(&self.gl, &geometry, None, true, &mut self.state)?;
+        let c = &mut self.content;
+        let geom_id = c.scene.geometries.len();
+        c.scene.geometries.push(geometry);
+        c.meshes.push(mesh);
+        c.morphs.resize_with(geom_id + 1, || None);
+        c.skins.ensure_geometry_len(geom_id + 1);
+        c.plan.push_geometry_bound(bounds);
+        c.previous = None;
+        Ok(geom_id)
+    }
+
     #[allow(dead_code, clippy::too_many_lines)]
     #[inline(never)]
     pub fn mutate_scene(&mut self, ops: Vec<SceneMutation>) -> Result<MutationReceipt> {
@@ -12547,39 +12595,7 @@ impl WebGl2Renderer {
                     receipt.material_ids.push(mat_id);
                 }
                 SceneMutation::AddGeometry { vertices, indices } => {
-                    let verts_slice: &[Vertex] = bytemuck::try_cast_slice(&vertices)
-                        .map_err(|_| anyhow!("invalid vertex layout"))?;
-                    crate::scene::check(
-                        !verts_slice.is_empty() && verts_slice.len() <= 2_000_000,
-                        "invalid vertex count",
-                    )?;
-                    crate::scene::check(
-                        vertices.iter().all(|v| v.is_finite()),
-                        "non-finite vertex",
-                    )?;
-                    crate::scene::check(
-                        !indices.is_empty()
-                            && indices.len() <= 9_000_000
-                            && indices.len().is_multiple_of(3),
-                        "invalid triangle count",
-                    )?;
-                    crate::scene::check(
-                        indices.iter().all(|&i| (i as usize) < verts_slice.len()),
-                        "index outside geometry",
-                    )?;
-                    let geometry = Geometry {
-                        vertices: verts_slice.to_vec(),
-                        indices,
-                    };
-                    let bounds = geometry.bounds();
-                    let mesh = GlMesh::new(&self.gl, &geometry, None, true, &mut self.state)?;
-                    let c = &mut self.content;
-                    let geom_id = c.scene.geometries.len();
-                    c.scene.geometries.push(geometry);
-                    c.meshes.push(mesh);
-                    c.morphs.resize_with(geom_id + 1, || None);
-                    c.skins.ensure_geometry_len(geom_id + 1);
-                    c.plan.push_geometry_bound(bounds);
+                    let geom_id = self.add_geometry_raw(&vertices, &indices)?;
                     receipt.geometry_ids.push(geom_id);
                 }
                 SceneMutation::AddInstance {
@@ -14542,8 +14558,6 @@ impl WebGl2Renderer {
         if self.is_context_lost() {
             return Ok(receipt);
         }
-        self.content.poses_cursor = 0;
-        self.content.poses_frame_orphaned = false;
         self.flush_all_actor_poses();
         let mut shadow_rendered = false;
         let res =
