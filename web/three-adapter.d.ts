@@ -280,6 +280,7 @@ export class KomyoWebGLRenderer {
   extensions: { get(name: string): unknown; has(name: string): boolean };
   properties: {
     get(obj: object): Record<string, unknown>;
+    has(obj: object): boolean;
     remove(obj: object): void;
     update(obj: object, key: string, value: unknown): void;
     dispose(): void;
@@ -287,15 +288,25 @@ export class KomyoWebGLRenderer {
   renderLists: { dispose(): void; get(scene: unknown, renderCallDepth?: number): Record<string, unknown> };
   capabilities: {
     isWebGL2: boolean;
+    precision: string;
+    logarithmicDepthBuffer: boolean;
+    floatFragmentTextures: boolean;
+    floatVertexTextures: boolean;
     maxTextures: number;
+    maxTextureSize: number;
+    maxCubemapSize: number;
+    maxVertexUniforms: number;
+    maxFragmentUniforms: number;
     maxSamples: number;
     maxAnisotropy: number;
     getMaxAnisotropy(): number;
   };
   info: {
+    autoReset: boolean;
     render: { frame: number; calls: number; triangles: number; points: number; lines: number };
     memory: { geometries: number; textures: number };
     programs: Array<Record<string, unknown>>;
+    reset(): void;
   };
   constructor(viewer: UploadTarget, options?: { canvas?: HTMLCanvasElement; pixelRatio?: number; width?: number; height?: number });
   getContext(): WebGL2RenderingContext | null;
@@ -323,8 +334,8 @@ export class KomyoWebGLRenderer {
   clearColor(): void;
   clearDepth(): void;
   clearStencil(): void;
-  compile(scene: SceneRoot, camera: SourceCamera): void;
-  compileAsync(scene: SceneRoot, camera: SourceCamera): Promise<SceneRoot>;
+  compile(scene: SceneRoot, camera: SourceCamera, targetScene?: SceneRoot | null): void;
+  compileAsync(scene: SceneRoot, camera: SourceCamera, targetScene?: SceneRoot | null): Promise<SceneRoot>;
   render(scene: SceneRoot, camera: SourceCamera): void;
   copyTextureToTexture(srcTexture: unknown, dstTexture: unknown, srcRegion?: unknown, dstPosition?: unknown): void;
   readRenderTargetPixels(renderTarget: unknown, x: number, y: number, width: number, height: number, buffer: ArrayLike<number> & { [index: number]: number }, activeCubeFaceIndex?: number): void;

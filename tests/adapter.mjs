@@ -1742,3 +1742,219 @@ test('PMREMGenerator, CubeCamera, WebGLCubeRenderTarget, readRenderTargetPixelsA
   assert.ok(lastRaw.glsl_fs.includes('komyo_init_three_lights();'), '#include <lights_pars_begin> must wire Komyo lights');
   assert.ok(lastRaw.textures.map?.kind === 'scene2_d', 'CompressedTexture RGBAFormat fallback must bind cleanly');
 });
+
+test('KomyoWebGLRenderer info.reset/autoReset, castShadow/receiveShadow/CSM sun, GGX+normalMap, multi-light, Toon gradientMap & Lambert', () => {
+  const envCalls = [];
+  const rawCalls = [];
+  const instStates = [];
+  let statsDraws = 4;
+  let statsTris = 120;
+  const viewer = {
+    upload() {},
+    setTransforms() {},
+    setEnvironment(j) { envCalls.push(JSON.parse(j)); },
+    setInstanceState(idx, j) { instStates.push({ idx, state: JSON.parse(j) }); },
+    setRawShader(slot, j) { rawCalls.push({ slot, desc: JSON.parse(j) }); },
+    setRawShaderUniforms() {},
+    addTexture() { return 1; },
+    addDataTexture() { return 2; },
+    mutateScene(j) {
+      const ops = JSON.parse(j);
+      return JSON.stringify({
+        material_ids: ops.filter(o => o.op === 'add_material').map((_, i) => 10 + i),
+      });
+    },
+    renderGraph() { return JSON.stringify({ passes_executed: 1 }); },
+    stats() { return JSON.stringify({ draws: statsDraws, triangles: statsTris }); },
+  };
+  const renderer = new KomyoWebGLRenderer(viewer, { width: 256, height: 256 });
+  assert.equal(renderer.info.autoReset, true);
+  assert.equal(typeof renderer.info.reset, 'function');
+  assert.equal(typeof renderer.properties.has, 'function');
+  assert.ok(renderer.capabilities.maxTextureSize >= 4096);
+  assert.equal(renderer.shadowMap.enabled, false);
+
+  const scene = new T.Scene();
+  const sun = new T.DirectionalLight(0xfff4e0, 2.2);
+  sun.position.set(3, 5, 4);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(512, 512);
+  sun.shadow.bias = -0.0005;
+  sun.shadow.normalBias = 0.02;
+  const fill = new T.DirectionalLight(0x88bbff, 0.7);
+  fill.position.set(-4, 2, -2);
+  const amb = new T.AmbientLight(0x202030, 0.5);
+  const hemi = new T.HemisphereLight(0x9ec4ec, 0x241e38, 0.65);
+  const pt = new T.PointLight(0xff2d7b, 3.0, 12, 1.8);
+  pt.position.set(1, 2, 3);
+  const spot = new T.SpotLight(0x44ffcc, 2.5, 18, Math.PI / 5, 0.3, 2.0);
+  spot.position.set(-2, 4, 2);
+  scene.add(sun, fill, amb, hemi, pt, spot);
+
+  const normTex = new T.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1, T.RGBAFormat);
+  normTex.needsUpdate = true;
+  const obcMat = new T.MeshStandardMaterial({ color: 0xffffff, normalMap: normTex, roughness: 0.4, metalness: 0.2 });
+  obcMat.onBeforeCompile = (sh) => {
+    sh.fragmentShader = sh.fragmentShader.replace('#include <dithering_fragment>', '/* obc */ #include <dithering_fragment>');
+  };
+  const receiver = new T.Mesh(new T.PlaneGeometry(4, 4), obcMat);
+  receiver.castShadow = false;
+  receiver.receiveShadow = true;
+
+  const caster = new T.Mesh(new T.BoxGeometry(1, 1, 1), new T.MeshLambertMaterial({ color: 0xff3b9a }));
+  caster.castShadow = true;
+  caster.receiveShadow = false;
+
+  const grad = new T.DataTexture(new Uint8Array([60, 160, 255]), 3, 1, T.RedFormat);
+  grad.minFilter = T.NearestFilter;
+  grad.magFilter = T.NearestFilter;
+  grad.needsUpdate = true;
+  const toonMesh = new T.Mesh(new T.BoxGeometry(1, 1, 1), new T.MeshToonMaterial({ color: 0x88ccff, gradientMap: grad }));
+  toonMesh.castShadow = false;
+  toonMesh.receiveShadow = true;
+  scene.add(receiver, caster, toonMesh);
+
+  const cam = new T.PerspectiveCamera(50, 1, 0.1, 50);
+  cam.position.set(0, 1, 5);
+  renderer.shadowMap.enabled = true;
+  renderer.info.autoReset = false;
+  renderer.info.reset();
+  renderer.render(scene, cam);
+  renderer.render(scene, cam);
+  assert.equal(renderer.info.render.calls, 8, 'autoReset=false must accumulate draw calls across passes');
+  assert.equal(renderer.info.render.triangles, 240);
+  renderer.info.reset();
+  assert.equal(renderer.info.render.calls, 0);
+  renderer.info.autoReset = true;
+
+  const lastEnv = envCalls[envCalls.length - 1];
+  assert.ok(Array.isArray(lastEnv.sun_direction), 'DirectionalLight must populate env.sun_direction');
+  assert.equal(lastEnv.shadow_map_size, 512, 'sun.shadow.mapSize must populate env.shadow_map_size');
+  assert.ok(Array.isArray(lastEnv.shadow_bounds) && lastEnv.shadow_bounds.length === 6, 'sun.shadow.camera must populate env.shadow_bounds');
+  assert.ok(instStates.some(s => s.idx === 0 && s.state.cast_shadow === false), 'non-caster mesh must set cast_shadow=false');
+  assert.ok(!instStates.some(s => s.idx === 1 && s.state.cast_shadow === false), 'caster mesh must keep cast_shadow=true');
+
+  const obcRaw = rawCalls.find(r => r.desc.glsl_fs.includes('komyo_D_GGX'));
+  assert.ok(obcRaw, 'onBeforeCompile MeshStandardMaterial must emit physical GGX + DFG shader');
+  assert.ok(obcRaw.desc.glsl_fs.includes('USE_NORMALMAP_TANGENTSPACE') && obcRaw.desc.glsl_fs.includes('_k_mapN'), 'normal_fragment_maps must perturb normal');
+  assert.ok(obcRaw.desc.uniforms.u_komyo_lights?.value?.length === 33, 'multi-light pack must be bound');
+  assert.equal(obcRaw.desc.uniforms.u_komyo_lights.value[0][0], 2, '2 directional lights packed');
+  assert.equal(obcRaw.desc.uniforms.u_komyo_lights.value[0][1], 1, '1 hemisphere light packed');
+  assert.equal(obcRaw.desc.uniforms.u_komyo_lights.value[0][2], 1, '1 point light packed');
+  assert.equal(obcRaw.desc.uniforms.u_komyo_lights.value[0][3], 1, '1 spot light packed');
+  assert.equal(obcRaw.desc.uniforms.u_komyo_shadow_cfg.value[2], 1, 'receiver mesh receiveShadow=1');
+
+  const toonRaw = rawCalls.find(r => r.desc.glsl_fs.includes('getGradientIrradiance'));
+  assert.ok(toonRaw && toonRaw.desc.textures.gradientMap, 'MeshToonMaterial must bind gradientMap and cel shader');
+  const lambertRaw = rawCalls.find(r => r.desc.glsl_fs.includes('Three.js MeshLambertMaterial'));
+  assert.ok(lambertRaw && lambertRaw.desc.uniforms.u_komyo_shadow_cfg.value[2] === 0, 'MeshLambertMaterial must compile with receiveShadow=0');
+});
+
+test('highp sampler precision, overrideMaterial+reconcileScene ID alignment, Basic OBC, compile(targetScene), clear coalescing, and steady env', () => {
+  let nextMatId = 0;
+  let nextGeomId = 0;
+  let nextInstId = 0;
+  let nextRtId = 1;
+  const rgPasses = [];
+  const rawCalls = [];
+  const envCalls = [];
+  const instStates = [];
+  const addedMaterials = [];
+  const viewer = {
+    upload(descJson) {
+      const d = JSON.parse(descJson);
+      nextMatId = d.materials.length;
+      nextGeomId = d.geometries.length;
+      nextInstId = d.instances.length;
+    },
+    setTransforms() {},
+    setEnvironment(j) { envCalls.push(JSON.parse(j)); },
+    setInstanceState(idx, j) { instStates.push({ idx, state: JSON.parse(j) }); },
+    setRawShader(slot, j) { rawCalls.push({ slot, desc: JSON.parse(j) }); },
+    setRawShaderUniforms() {},
+    addTexture() { return 1; },
+    mutateScene(j) {
+      const ops = JSON.parse(j);
+      const matIds = [];
+      const geomIds = [];
+      const instIds = [];
+      for (const op of ops) {
+        if (op.op === 'add_material') {
+          addedMaterials.push({ id: nextMatId, rec: op.material });
+          matIds.push(nextMatId++);
+        } else if (op.op === 'add_geometry') {
+          geomIds.push(nextGeomId++);
+        } else if (op.op === 'add_instance') {
+          instIds.push(nextInstId++);
+        }
+      }
+      return JSON.stringify({ material_ids: matIds, geometry_ids: geomIds, instance_ids: instIds });
+    },
+    renderGraph(j) {
+      const cmd = JSON.parse(j);
+      rgPasses.push(cmd);
+      if (cmd.op === 'create_target') return JSON.stringify({ created_targets: [nextRtId++] });
+      return JSON.stringify({ passes_executed: 1 });
+    },
+    stats() { return JSON.stringify({ draws: 1, triangles: 12 }); },
+  };
+  const renderer = new KomyoWebGLRenderer(viewer, { width: 320, height: 240 });
+  const scene = new T.Scene();
+  scene.background = new T.Color(0x102030);
+  const cam = new T.PerspectiveCamera(50, 320 / 240, 0.1, 100);
+  cam.position.set(0, 0, 5);
+
+  const m1 = new T.Mesh(new T.BoxGeometry(1, 1, 1), new T.MeshStandardMaterial({ color: 0x3366ff }));
+  scene.add(m1);
+
+  // 1. Mount scene and render with an overrideMaterial (registers a standalone material via addStandaloneMaterial).
+  const rt = new T.WebGLRenderTarget(160, 120);
+  renderer.autoClear = false;
+  renderer.setRenderTarget(rt);
+  renderer.clear(true, true, false);
+  scene.overrideMaterial = new T.MeshBasicMaterial({ color: 0xffffff });
+  renderer.render(scene, cam);
+  // Coalesced clear: exactly 1 render_pass on rt (not 2!), carrying clear_color + clear_depth + override_material.
+  const rtPasses = rgPasses.filter(p => p.op === 'render_pass' && p.target === 1);
+  assert.equal(rtPasses.length, 1, 'clear() + render() on offscreen RT must coalesce into 1 render_pass');
+  assert.ok(Array.isArray(rtPasses[0].clear_color) && rtPasses[0].clear_depth === 1.0, 'coalesced pass must preserve clear flags');
+  assert.equal(rtPasses[0].override_material, 1, 'override material gets slot 1');
+
+  // 2. Add a normal-less MeshBasicMaterial onBeforeCompile mesh dynamically after overrideMaterial.
+  scene.overrideMaterial = null;
+  const noNormGeo = new T.BufferGeometry();
+  noNormGeo.setAttribute('position', new T.BufferAttribute(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), 3));
+  const basicObc = new T.MeshBasicMaterial({ color: 0xffaa00 });
+  basicObc.onBeforeCompile = (sh) => {
+    sh.fragmentShader = sh.fragmentShader.replace('#include <dithering_fragment>', '/* basic_obc */ #include <dithering_fragment>');
+  };
+  const m2 = new T.Mesh(noNormGeo, basicObc);
+  scene.add(m2);
+  // Subtree compile(m2, cam, scene) must reconcile targetScene without clobbering _mountedScene.
+  renderer.compile(m2, cam, scene);
+  assert.equal(renderer._mountedScene, scene, 'compile(subtree, cam, targetScene) must preserve mounted scene');
+  const addedBasic = addedMaterials.find(x => x.rec.raw_shader !== undefined);
+  assert.equal(addedBasic.id, 2, 'reconcileScene after overrideMaterial must assign material ID 2 (zero off-by-1 shift)');
+  const basicRaw = rawCalls.find(r => r.desc.glsl_fs.includes('basic_obc'));
+  assert.ok(basicRaw, 'MeshBasicMaterial.onBeforeCompile must emit unlit raw shader');
+  assert.ok(basicRaw.desc.glsl_fs.includes('precision highp sampler2D;'), 'translated shaders must emit precision highp sampler2D');
+  assert.ok(basicRaw.desc.glsl_vs.includes('precision highp sampler2D;'), 'vertex shaders must emit precision highp sampler2D');
+  assert.ok(basicRaw.desc.glsl_fs.includes('Three.js MeshBasicMaterial'), 'MeshBasicMaterial OBC must use unlit basic template');
+
+  // 3. Toggling scene.background between Color and null with renderGraph must not spam viewer.setEnvironment.
+  const envBefore = envCalls.length;
+  scene.background = null;
+  renderer.render(scene, cam);
+  scene.background = new T.Color(0x050508);
+  renderer.render(scene, cam);
+  assert.equal(envCalls.length, envBefore, 'scene.background toggles under renderGraph must not trigger setEnvironment churn');
+
+  // 4. Live layers.mask change must propagate via setInstanceState, and standalone clear + setRenderTarget must flush.
+  m1.layers.enable(2);
+  renderer.clear(true, false, false);
+  renderer.setRenderTarget(null);
+  const flushedClear = rgPasses.find(p => p.op === 'render_pass' && p.target === 1 && p.layer_mask === 0 && Array.isArray(p.clear_color));
+  assert.ok(flushedClear, 'clear() followed by setRenderTarget(null) must flush pending clear on the RT');
+  renderer.render(scene, cam);
+  assert.ok(instStates.some(s => s.idx === 0 && s.state.layer_mask === (m1.layers.mask >>> 0)), 'live layers.mask mutation must sync');
+});
