@@ -3486,6 +3486,7 @@ mod tests {
             wrap_v: wrap,
             filter,
             is_hdr_rgbm: false,
+            linear: false,
             mipmaps: false,
             anisotropy: 0,
         };

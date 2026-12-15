@@ -570,6 +570,7 @@ impl HdrImage {
             wrap_v: SamplerWrap::ClampToEdge,
             filter: SamplerFilter::Linear,
             is_hdr_rgbm: true,
+            linear: false,
             mipmaps: false,
             anisotropy: 0,
         }

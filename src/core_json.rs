@@ -66,6 +66,7 @@ pub(crate) fn parse_texture_sampler_val(v: &JsonVal) -> Result<TextureSampler> {
             "wrap_v",
             "filter",
             "is_hdr_rgbm",
+            "linear",
             "mipmaps",
             "anisotropy",
         ],
@@ -82,6 +83,7 @@ pub(crate) fn parse_texture_sampler_val(v: &JsonVal) -> Result<TextureSampler> {
         s.filter = parse_sampler_filter(x)?;
     }
     v.set_bool("is_hdr_rgbm", &mut s.is_hdr_rgbm)?;
+    v.set_bool("linear", &mut s.linear)?;
     v.set_bool("mipmaps", &mut s.mipmaps)?;
     if let Some(x) = v.opt("anisotropy") {
         let a = x.req_u32("TextureSampler.anisotropy")?;

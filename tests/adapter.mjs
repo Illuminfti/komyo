@@ -1958,3 +1958,114 @@ test('highp sampler precision, overrideMaterial+reconcileScene ID alignment, Bas
   renderer.render(scene, cam);
   assert.ok(instStates.some(s => s.idx === 0 && s.state.layer_mask === (m1.layers.mask >>> 0)), 'live layers.mask mutation must sync');
 });
+
+test('native linear RGBA8 textures, >4 instanced attr packing + ShaderMaterial instanceColor, and same-tick follow-up fast path', async () => {
+  const rawCalls = [];
+  const dataTexCalls = [];
+  const addTexCalls = [];
+  const setTransformCalls = [];
+  let nextTexId = 1;
+  let nextRtId = 1;
+  const viewer = {
+    upload(json, _v, _i, _r, _m) { this._scene = JSON.parse(json); },
+    setTransforms(arr) { setTransformCalls.push(arr.length); },
+    setEnvironment() {},
+    setInstanceState() {},
+    setMaterialState() {},
+    setRawShader(slot, j) { rawCalls.push({ slot, desc: JSON.parse(j) }); },
+    setRawShaderUniforms() {},
+    addDataTexture(w, h, fmt, bytes, sj) {
+      const id = nextTexId++;
+      dataTexCalls.push({ id, w, h, fmt, byteLen: bytes.byteLength, sampler: sj ? JSON.parse(sj) : null });
+      return id;
+    },
+    updateDataTexture() {},
+    addTexture(w, h, rgba, sj) {
+      const id = nextTexId++;
+      addTexCalls.push({ id, w, h, byteLen: rgba.byteLength, sampler: sj ? JSON.parse(sj) : null });
+      return id;
+    },
+    updateTexture() {},
+    renderGraph(j) {
+      const cmd = JSON.parse(j);
+      if (cmd.op === 'create_target') return JSON.stringify({ created_targets: [nextRtId++] });
+      return JSON.stringify({ passes_executed: 1 });
+    },
+    stats() { return JSON.stringify({ draws: 1, triangles: 12 }); },
+  };
+  const renderer = new KomyoWebGLRenderer(viewer, { width: 320, height: 240 });
+  const scene = new T.Scene();
+  const cam = new T.PerspectiveCamera(50, 320 / 240, 0.1, 100);
+  cam.position.set(0, 0, 5);
+
+  // 1. >1024x1024 NoColorSpace texture emits linear:true RGBA8 (never RGBA16F downscale/repack).
+  const bigLinTex = new T.DataTexture(new Uint8Array(4 * 4 * 4).fill(180), 4, 4);
+  bigLinTex.colorSpace = T.NoColorSpace;
+  bigLinTex.image = { width: 1536, height: 1536, data: new Uint8Array(1536 * 1536 * 4) };
+  const shBig = new T.ShaderMaterial({
+    uniforms: { uAtlas: { value: bigLinTex } },
+    vertexShader: 'void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'uniform sampler2D uAtlas; void main() { gl_FragColor = texture2D(uAtlas, vec2(0.5)); }',
+  });
+  scene.add(new T.Mesh(new T.PlaneGeometry(1, 1), shBig));
+
+  // 2. InstancedMesh with 6 custom InstancedBufferAttributes + ShaderMaterial instanceColor
+  //    packs into u_komyo_inst_attr_tex (RGBA32F) in 1 shared material with USE_INSTANCING_COLOR.
+  const crowdGeo = new T.BoxGeometry(1, 1, 1);
+  const cap = 8;
+  for (let i = 0; i < 6; i++) {
+    crowdGeo.setAttribute(`aCrowd${i}`, new T.InstancedBufferAttribute(new Float32Array(cap * 4).fill(i + 1), 4));
+  }
+  const crowdMat = new T.ShaderMaterial({
+    vertexShader: [
+      'attribute vec4 aCrowd0; attribute vec4 aCrowd1; attribute vec4 aCrowd2;',
+      'attribute vec4 aCrowd3; attribute vec4 aCrowd4; attribute vec4 aCrowd5;',
+      'varying vec3 vOut;',
+      'void main() {',
+      '  vOut = aCrowd0.rgb + aCrowd5.rgb;',
+      '  #ifdef USE_INSTANCING_COLOR',
+      '    vOut *= instanceColor;',
+      '  #endif',
+      '  gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0);',
+      '}',
+    ].join('\n'),
+    fragmentShader: 'varying vec3 vOut; void main() { gl_FragColor = vec4(vOut, 1.0); }',
+  });
+  const crowd = new T.InstancedMesh(crowdGeo, crowdMat, cap);
+  for (let i = 0; i < cap; i++) {
+    crowd.setMatrixAt(i, new T.Matrix4().makeTranslation(i, 0, 0));
+    crowd.setColorAt(i, new T.Color(0.2 * (i + 1), 0.5, 0.8));
+  }
+  scene.add(crowd);
+
+  // Main pass with matrixWorldAutoUpdate = true uploads transforms once.
+  renderer.render(scene, cam);
+  const uploadedBigLin = viewer._scene.textures.find(t => t.width === 1536 && t.height === 1536)
+    || addTexCalls.find(t => t.w === 1536 && t.h === 1536);
+  assert.ok(uploadedBigLin && (uploadedBigLin.linear === true || uploadedBigLin.sampler?.linear === true),
+    '1536x1536 NoColorSpace texture must upload with linear=true RGBA8');
+  assert.ok(!dataTexCalls.some(t => t.w === 1536 && t.fmt === 'rgba16f'),
+    'NoColorSpace RGBA8 texture must not repack into rgba16f');
+  const crowdRaw = rawCalls.find(r => r.desc.glsl_vs.includes('u_komyo_inst_attr_tex'));
+  assert.ok(crowdRaw, '>4 instanced attrs must pack into u_komyo_inst_attr_tex');
+  assert.ok(crowdRaw.desc.glsl_vs.includes('#define USE_INSTANCING_COLOR'),
+    'ShaderMaterial on InstancedMesh with instanceColor must define USE_INSTANCING_COLOR');
+  assert.ok(dataTexCalls.some(t => t.fmt === 'rgba32f' && t.w >= 7),
+    'packed instance attr texture must upload as rgba32f (6 attrs + instanceColor)');
+  const crowdInstMatIds = new Set(viewer._scene.instances.slice(1).map(i => i.material));
+  assert.equal(crowdInstMatIds.size, 1, 'all packed crowd instances must share 1 single material slot');
+
+  // 3. Same-tick follow-up pass (matrixWorldAutoUpdate = false) skips redundant setTransforms.
+  const callsAfterMain = setTransformCalls.length;
+  scene.matrixWorldAutoUpdate = false;
+  renderer.render(scene, cam);
+  assert.equal(setTransformCalls.length, callsAfterMain, 'same-tick follow-up pass must skip redundant setTransforms');
+
+  // 4. Next-tick manual matrixWorld mutation with matrixWorldAutoUpdate = false still syncs!
+  await Promise.resolve();
+  const mover = scene.children[0];
+  mover.matrixWorldAutoUpdate = false;
+  mover.matrixWorld.makeTranslation(9, 0, 0);
+  renderer.render(scene, cam);
+  assert.equal(setTransformCalls.length, callsAfterMain + 1, 'next-tick manual matrixWorld edit must still sync');
+});

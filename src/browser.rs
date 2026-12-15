@@ -447,6 +447,7 @@ struct StreamTextureSampler {
     wrap_v: Option<SamplerWrap>,
     filter: Option<SamplerFilter>,
     is_hdr_rgbm: Option<bool>,
+    linear: Option<bool>,
     mipmaps: Option<bool>,
     anisotropy: Option<u8>,
 }
@@ -2874,6 +2875,7 @@ fn apply_stream_samplers(layout: &str, scene: &mut Scene) -> anyhow::Result<()> 
     if !layout.contains("wrap_")
         && !layout.contains("filter")
         && !layout.contains("is_hdr_rgbm")
+        && !layout.contains("linear")
         && !layout.contains("mipmaps")
         && !layout.contains("anisotropy")
     {
@@ -2885,6 +2887,7 @@ fn apply_stream_samplers(layout: &str, scene: &mut Scene) -> anyhow::Result<()> 
             && item.wrap_v.is_none()
             && item.filter.is_none()
             && item.is_hdr_rgbm.is_none()
+            && item.linear.is_none()
             && item.mipmaps.is_none()
             && item.anisotropy.is_none()
         {
@@ -2895,6 +2898,7 @@ fn apply_stream_samplers(layout: &str, scene: &mut Scene) -> anyhow::Result<()> 
             wrap_v: item.wrap_v.unwrap_or_default(),
             filter: item.filter.unwrap_or_default(),
             is_hdr_rgbm: item.is_hdr_rgbm.unwrap_or(false),
+            linear: item.linear.unwrap_or(false),
             mipmaps: item.mipmaps.unwrap_or(false),
             anisotropy: item.anisotropy.unwrap_or(0).min(16),
         };

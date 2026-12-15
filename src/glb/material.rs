@@ -821,6 +821,7 @@ impl Importer<'_> {
             wrap_v: parse_sampler_wrap(s.wrap_t)?,
             filter,
             is_hdr_rgbm: false,
+            linear: false,
             mipmaps,
             anisotropy: 0,
         })

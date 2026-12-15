@@ -237,6 +237,7 @@ fn apply_stream_samplers(layout: &str, scene: &mut Scene) -> Result<(), anyhow::
             .opt("filter")
             .and_then(|x| parse_sampler_filter(x).ok());
         let is_hdr_rgbm = item.get("is_hdr_rgbm").and_then(JsonVal::as_bool);
+        let linear = item.get("linear").and_then(JsonVal::as_bool);
         let mipmaps = item.get("mipmaps").and_then(JsonVal::as_bool);
         let anisotropy = item
             .get("anisotropy")
@@ -246,6 +247,7 @@ fn apply_stream_samplers(layout: &str, scene: &mut Scene) -> Result<(), anyhow::
             || wrap_v.is_some()
             || filter.is_some()
             || is_hdr_rgbm.is_some()
+            || linear.is_some()
             || mipmaps.is_some()
             || anisotropy.is_some()
         {
@@ -254,6 +256,7 @@ fn apply_stream_samplers(layout: &str, scene: &mut Scene) -> Result<(), anyhow::
                 wrap_v: wrap_v.unwrap_or_default(),
                 filter: filter.unwrap_or_default(),
                 is_hdr_rgbm: is_hdr_rgbm.unwrap_or(false),
+                linear: linear.unwrap_or(false),
                 mipmaps: mipmaps.unwrap_or(false),
                 anisotropy: anisotropy.unwrap_or(0),
             };

@@ -197,6 +197,7 @@ pub struct TextureSampler {
     pub wrap_v: SamplerWrap,
     pub filter: SamplerFilter,
     pub is_hdr_rgbm: bool,
+    pub linear: bool,
     pub mipmaps: bool,
     /// Per-texture anisotropic filtering level (`0` = default auto up to 4x; `1..=16` = explicit).
     pub anisotropy: u8,
@@ -211,6 +212,7 @@ impl TextureSampler {
             wrap_v: SamplerWrap::ClampToEdge,
             filter: SamplerFilter::Linear,
             is_hdr_rgbm: true,
+            linear: false,
             mipmaps: false,
             anisotropy: 0,
         }
@@ -224,6 +226,7 @@ impl TextureSampler {
             wrap_v: SamplerWrap::Repeat,
             filter: SamplerFilter::Linear,
             is_hdr_rgbm: false,
+            linear: false,
             mipmaps: true,
             anisotropy: 0,
         }

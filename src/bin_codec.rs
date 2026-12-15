@@ -508,6 +508,7 @@ pub(crate) fn encode_packed_model(
         w.u8(wrap_u8(samp.wrap_v));
         w.bool(samp.filter == SamplerFilter::Nearest);
         w.bool(samp.is_hdr_rgbm);
+        w.bool(samp.linear);
         w.bool(samp.mipmaps);
         w.u8(samp.anisotropy);
         w.u8(tex_fmt_u8(scene.texture_format(i)));
@@ -930,6 +931,7 @@ pub(crate) fn decode_packed_model(bytes: &[u8]) -> Result<DecodedModel> {
             SamplerFilter::Linear
         };
         let is_hdr_rgbm = r.bool();
+        let linear = r.bool();
         let mipmaps = r.bool();
         let anisotropy = r.u8();
         let fmt = u8_tex_fmt(r.u8());
@@ -940,6 +942,7 @@ pub(crate) fn decode_packed_model(bytes: &[u8]) -> Result<DecodedModel> {
             wrap_v,
             filter,
             is_hdr_rgbm,
+            linear,
             mipmaps,
             anisotropy,
         };

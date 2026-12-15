@@ -1833,6 +1833,20 @@ fn create_tile_grid_texture(gl: &GL, state: &mut GlState) -> Result<(WebGlTextur
 }
 
 #[inline(never)]
+fn take_or_alloc_solid_ibo(
+    gl: &GL,
+    slot: &mut Option<std::rc::Rc<WebGlBuffer>>,
+) -> Result<std::rc::Rc<WebGlBuffer>> {
+    match slot.take() {
+        Some(existing) if std::rc::Rc::strong_count(&existing) == 1 => Ok(existing),
+        _ => Ok(std::rc::Rc::new(
+            gl.create_buffer()
+                .context("failed to allocate solid index buffer")?,
+        )),
+    }
+}
+
+#[inline(never)]
 fn create_buffer_data(gl: &GL, target: u32, data: &[u8], usage: u32) -> Result<WebGlBuffer> {
     let buffer = gl
         .create_buffer()
@@ -1852,6 +1866,7 @@ fn create_buffer_sized(gl: &GL, target: u32, byte_len: usize, usage: u32) -> Res
     Ok(buffer)
 }
 
+#[inline(never)]
 fn upload_index_data(gl: &GL, buffer: &WebGlBuffer, indices: &[u32], vertex_count: usize) -> u32 {
     gl.bind_buffer(GL::ELEMENT_ARRAY_BUFFER, Some(buffer));
     if compact_indices(vertex_count) {
@@ -2991,7 +3006,9 @@ impl GlSurfaces {
         if let Some(idx) = scene.environment.hdr_env_texture
             && idx < scene.textures.len()
         {
-            let srgb = !scene.texture_sampler(idx).is_hdr_rgbm
+            let samp = scene.texture_sampler(idx);
+            let srgb = !samp.is_hdr_rgbm
+                && !samp.linear
                 && scene.texture_format(idx) == TextureFormat2D::Rgba8;
             self.ensure_texture(gl, scene, bitmaps, idx, srgb, state)?;
         }
@@ -3006,7 +3023,9 @@ impl GlSurfaces {
         if let Some(idx) = scene.environment.hdr_env_texture
             && let Some(slot) = self.textures.get(idx)
         {
-            let srgb = !scene.texture_sampler(idx).is_hdr_rgbm
+            let samp = scene.texture_sampler(idx);
+            let srgb = !samp.is_hdr_rgbm
+                && !samp.linear
                 && scene.texture_format(idx) == TextureFormat2D::Rgba8;
             if let Some((tex, tag)) = if srgb { &slot.srgb } else { &slot.linear } {
                 return (tex, *tag);
@@ -3086,7 +3105,7 @@ impl GlSurfaces {
             state.tex_tags[unit] = 0;
             res?;
         }
-        if !updated_any && format != TextureFormat2D::Rgba8 {
+        if !updated_any && (format != TextureFormat2D::Rgba8 || sampler.linear) {
             let handle = upload_typed_texture_2d(
                 gl,
                 width,
@@ -3146,17 +3165,22 @@ impl GlSurfaces {
             return Err(anyhow!("unknown texture index"));
         };
         let is_bitmap = source.dyn_ref::<web_sys::ImageBitmap>().is_some();
-        if slot.srgb.is_none() && (slot.linear.is_none() || is_bitmap) {
-            let handle = gl
-                .create_texture()
-                .context("failed to allocate texture for DOM source")?;
-            slot.srgb = Some((handle, state.alloc_tag()));
+        let alloc_tex = |dst: &mut Option<(WebGlTexture, u64)>, st: &mut GlState| -> Result<()> {
+            if dst.is_none() {
+                let handle = gl
+                    .create_texture()
+                    .context("failed to allocate texture for DOM source")?;
+                *dst = Some((handle, st.alloc_tag()));
+            }
+            Ok(())
+        };
+        if sampler.linear || sampler.is_hdr_rgbm {
+            alloc_tex(&mut slot.linear, state)?;
+        } else if slot.srgb.is_none() && (slot.linear.is_none() || is_bitmap) {
+            alloc_tex(&mut slot.srgb, state)?;
         }
-        if is_bitmap && slot.linear.is_none() {
-            let handle = gl
-                .create_texture()
-                .context("failed to allocate linear texture for ImageBitmap")?;
-            slot.linear = Some((handle, state.alloc_tag()));
+        if is_bitmap {
+            alloc_tex(&mut slot.linear, state)?;
         }
         let same = !slot.compressed
             && slot.format == TextureFormat2D::Rgba8
@@ -5739,6 +5763,8 @@ struct GlRawProgram {
     shadow_tex_unit: i32,
     env_tex_unit: i32,
     pso_warmed: bool,
+    dirty_uniforms: u64,
+    last_time: f32,
     u_time_id: u32,
     u_bone_tex_id: u32,
     u_morph_tex_id: u32,
@@ -5805,6 +5831,8 @@ impl GlRawProgram {
             shadow_tex_unit: -1,
             env_tex_unit: -1,
             pso_warmed: false,
+            dirty_uniforms: u64::MAX,
+            last_time: f32::NAN,
             u_time_id: 0,
             u_bone_tex_id: 0,
             u_morph_tex_id: 0,
@@ -5821,6 +5849,27 @@ impl GlRawProgram {
 
     const fn is_pending(&self) -> bool {
         matches!(self.state, GlRawProgramState::Pending { .. })
+    }
+
+    #[inline(never)]
+    fn upload_uniforms(
+        &mut self,
+        gl: &GL,
+        uniforms: &crate::SmallMap<String, UniformValue>,
+        state: &mut GlState,
+    ) {
+        let mask = self.dirty_uniforms;
+        if mask == 0 {
+            return;
+        }
+        for (idx, (name, val)) in uniforms.iter().enumerate() {
+            if idx < 64 && (mask & (1u64 << idx)) == 0 {
+                continue;
+            }
+            let loc_id = self.ensure_uniform_loc(gl, name, state);
+            upload_uniform_value(&mut state.cmd, loc_id, val);
+        }
+        self.dirty_uniforms = 0;
     }
 
     fn finalize_if_ready(
@@ -5953,6 +6002,7 @@ impl GlRawProgram {
             }
         }
         self.refresh_tex_slots(gl, desc, state);
+        self.dirty_uniforms = u64::MAX;
         self.state = GlRawProgramState::Ready;
         Ok(())
     }
@@ -6041,11 +6091,13 @@ struct GlRawShader {
     hash: u64,
     allow_shadow_sampler: bool,
     allow_ibl_sampler: bool,
-    variants: [Option<GlRawProgram>; 4],
-    blit_program: Option<GlRawProgram>,
+    /// `[0..4]` = `(skinned, morphed)` mesh variants; `[4]` = fallback fullscreen blit variant.
+    variants: [Option<GlRawProgram>; 5],
 }
 
 impl GlRawShader {
+    const BLIT_VARIANT: usize = 4;
+
     const fn variant_index(skinned: bool, morphed: bool) -> usize {
         (if skinned { 2 } else { 0 }) | (if morphed { 1 } else { 0 })
     }
@@ -6069,8 +6121,7 @@ impl GlRawShader {
             hash,
             allow_shadow_sampler,
             allow_ibl_sampler,
-            variants: [Some(prog), None, None, None],
-            blit_program: None,
+            variants: [Some(prog), None, None, None, None],
         })
     }
 
@@ -6099,6 +6150,14 @@ impl GlRawShader {
         self.desc.glsl_vs.contains("gl_VertexID")
     }
 
+    fn blit_slot(&self) -> usize {
+        if self.is_fullscreen_vertex_id() && self.variants[0].is_some() {
+            0
+        } else {
+            Self::BLIT_VARIANT
+        }
+    }
+
     fn ensure_blit_program_async(
         &mut self,
         gl: &GL,
@@ -6108,7 +6167,7 @@ impl GlRawShader {
         if self.is_fullscreen_vertex_id() && self.variants[0].is_some() {
             return Ok(false);
         }
-        if self.blit_program.is_some() {
+        if self.variants[Self::BLIT_VARIANT].is_some() {
             return Ok(false);
         }
         let fs_src = self
@@ -6120,46 +6179,34 @@ impl GlRawShader {
             VS_BLIT_POST.to_owned()
         };
         let prog = GlRawProgram::start(gl, &vs_src, &fs_src, &self.desc, defer_check, state)?;
-        self.blit_program = Some(prog);
+        self.variants[Self::BLIT_VARIANT] = Some(prog);
         Ok(true)
     }
 
     fn ensure_blit_program(&mut self, gl: &GL, state: &mut GlState) -> Result<()> {
-        if self.is_fullscreen_vertex_id()
-            && let Some(prog) = self.variants[0].as_mut()
-        {
-            prog.finalize_blocking(gl, &self.desc, state)?;
-            return Ok(());
-        }
         let _ = self.ensure_blit_program_async(gl, false, state)?;
-        if let Some(prog) = self.blit_program.as_mut() {
+        let slot = self.blit_slot();
+        if let Some(prog) = self.variants[slot].as_mut() {
             prog.finalize_blocking(gl, &self.desc, state)?;
         }
         Ok(())
     }
 
     fn active_blit_program_mut(&mut self) -> Option<&mut GlRawProgram> {
-        if self.is_fullscreen_vertex_id() && self.variants[0].is_some() {
-            self.variants[0].as_mut()
-        } else {
-            self.blit_program.as_mut()
-        }
+        let slot = self.blit_slot();
+        self.variants[slot].as_mut()
     }
 
     fn has_active_program(&self, active: Option<ActiveProgram>) -> bool {
         self.variants
             .iter()
             .flatten()
-            .chain(self.blit_program.iter())
             .any(|prog| active == Some(ActiveProgram::Raw(prog.tag)))
     }
 
     fn destroy(&self, gl: &GL) {
         for prog in self.variants.iter().flatten() {
             prog.destroy(gl);
-        }
-        if let Some(blit) = &self.blit_program {
-            blit.destroy(gl);
         }
     }
 }
@@ -8062,14 +8109,18 @@ fn bind_raw_texture_source(
     match source {
         TextureBindingSource::Scene2D(tex_idx) => {
             if tex_idx < content.scene.textures.len() {
+                let want_linear = content.scene.texture_sampler(tex_idx).linear;
                 let slot_ref = &content.surfaces.textures[tex_idx];
-                if slot_ref.srgb.is_none() && slot_ref.linear.is_none() {
+                if (want_linear && slot_ref.linear.is_none())
+                    || (!want_linear && slot_ref.srgb.is_none() && slot_ref.linear.is_none())
+                {
                     // Activate the destination unit before lazy upload so earlier units stay bound.
                     state.activate_unit(env.gl, unit);
-                    let srgb = content
-                        .scene
-                        .compressed_texture_for(tex_idx)
-                        .is_none_or(|ct| ct.srgb);
+                    let srgb = !want_linear
+                        && content
+                            .scene
+                            .compressed_texture_for(tex_idx)
+                            .is_none_or(|ct| ct.srgb);
                     content.surfaces.ensure_texture(
                         env.gl,
                         &content.scene,
@@ -8080,11 +8131,12 @@ fn bind_raw_texture_source(
                     )?;
                 }
                 let slot_ref = &content.surfaces.textures[tex_idx];
-                let (tex, tag) = slot_ref
-                    .srgb
-                    .as_ref()
-                    .or(slot_ref.linear.as_ref())
-                    .map_or((&env.white_tex.0, env.white_tex.1), |(t, tg)| (t, *tg));
+                let (tex, tag) = if want_linear {
+                    slot_ref.linear.as_ref().or(slot_ref.srgb.as_ref())
+                } else {
+                    slot_ref.srgb.as_ref().or(slot_ref.linear.as_ref())
+                }
+                .map_or((&env.white_tex.0, env.white_tex.1), |(t, tg)| (t, *tg));
                 state.bind_texture(env.gl, unit, tag, Some(tex));
             } else {
                 state.bind_texture(env.gl, unit, env.white_tex.1, Some(&env.white_tex.0));
@@ -9155,12 +9207,8 @@ impl WebGl2Renderer {
             existing.desc.name = desc.name;
             existing.desc.uniforms = desc.uniforms;
             existing.desc.textures = desc.textures;
-            for prog in existing
-                .variants
-                .iter_mut()
-                .flatten()
-                .chain(existing.blit_program.iter_mut())
-            {
+            for prog in existing.variants.iter_mut().flatten() {
+                prog.dirty_uniforms = u64::MAX;
                 if matches!(prog.state, GlRawProgramState::Ready) {
                     for name in existing
                         .desc
@@ -9197,6 +9245,7 @@ impl WebGl2Renderer {
 
     /// Update one or more uniform values on an already-registered raw shader in `slot`.
     #[allow(dead_code)]
+    #[inline(never)]
     pub fn set_raw_shader_uniforms(
         &mut self,
         slot: usize,
@@ -9216,15 +9265,17 @@ impl WebGl2Renderer {
             .and_then(Option::as_mut)
             .context("raw shader slot is empty")?;
         for (name, val) in uniforms {
-            for prog in raw
-                .variants
-                .iter_mut()
-                .flatten()
-                .chain(raw.blit_program.iter_mut())
-            {
-                if matches!(prog.state, GlRawProgramState::Ready) {
+            let existed = raw
+                .desc
+                .uniforms
+                .iter()
+                .position(|(k, _)| k.as_str() == name.as_str());
+            let bit = existed.filter(|&i| i < 64).map_or(u64::MAX, |i| 1u64 << i);
+            for prog in raw.variants.iter_mut().flatten() {
+                if existed.is_none() && matches!(prog.state, GlRawProgramState::Ready) {
                     prog.ensure_uniform_loc(&self.gl, &name, &self.state);
                 }
+                prog.dirty_uniforms |= bit;
             }
             raw.desc.uniforms.insert(name, val);
         }
@@ -9240,30 +9291,9 @@ impl WebGl2Renderer {
         name: &str,
         val: UniformValue,
     ) -> Result<()> {
-        crate::scene::check(slot < MAX_RAW_SHADERS, "raw shader slot out of range")?;
-        crate::scene::check(
-            !name.is_empty() && name.len() <= 64,
-            "invalid raw shader uniform name",
-        )?;
-        val.validate()?;
-        let raw = self
-            .raw_shaders
-            .get_mut(slot)
-            .and_then(Option::as_mut)
-            .context("raw shader slot is empty")?;
-        for prog in raw
-            .variants
-            .iter_mut()
-            .flatten()
-            .chain(raw.blit_program.iter_mut())
-        {
-            if matches!(prog.state, GlRawProgramState::Ready) {
-                prog.ensure_uniform_loc(&self.gl, name, &self.state);
-            }
-        }
-        raw.desc.uniforms.insert(name.to_string(), val);
-        self.content.previous = None;
-        Ok(())
+        let mut one = SmallMap::new();
+        one.insert(name.to_owned(), val);
+        self.set_raw_shader_uniforms(slot, one)
     }
 
     /// Mark whether the underlying WebGL 2 context is currently lost (triggered by
@@ -9716,12 +9746,7 @@ impl WebGl2Renderer {
             {
                 warmed = warmed.saturating_add(1);
             }
-            for prog in raw
-                .variants
-                .iter_mut()
-                .flatten()
-                .chain(raw.blit_program.iter_mut())
-            {
+            for prog in raw.variants.iter_mut().flatten() {
                 if prog.is_pending() {
                     let _ = prog.finalize_if_ready(&self.gl, &raw.desc, &self.state)?;
                 }
@@ -10144,12 +10169,8 @@ impl WebGl2Renderer {
         self.state.cmd.viewport(0, 0, 1, 1);
         for slot in 0..self.raw_shaders.len() {
             let needs_blit_warm = self.raw_shaders[slot].as_ref().is_some_and(|raw| {
-                let prog_opt = if raw.is_fullscreen_vertex_id() && raw.variants[0].is_some() {
-                    raw.variants[0].as_ref()
-                } else {
-                    raw.blit_program.as_ref()
-                };
-                prog_opt
+                raw.variants[raw.blit_slot()]
+                    .as_ref()
                     .is_some_and(|p| matches!(p.state, GlRawProgramState::Ready) && !p.pso_warmed)
             });
             if needs_blit_warm {
@@ -10275,12 +10296,7 @@ impl WebGl2Renderer {
         let mut pending = 0u32;
         let mut finalized_any = false;
         for raw in self.raw_shaders.iter_mut().flatten() {
-            for prog in raw
-                .variants
-                .iter_mut()
-                .flatten()
-                .chain(raw.blit_program.iter_mut())
-            {
+            for prog in raw.variants.iter_mut().flatten() {
                 if prog.is_pending() {
                     match prog.finalize_if_ready(&self.gl, &raw.desc, &self.state) {
                         Ok(true) => finalized_any = true,
@@ -10966,7 +10982,7 @@ impl WebGl2Renderer {
         sampler: TextureSampler,
     ) -> Result<usize> {
         check_size(self.max_texture_size, [ct.width, ct.height])?;
-        let srgb = ct.srgb;
+        let srgb = ct.srgb && !sampler.linear;
         let tex_id = self.content.scene.push_compressed_texture(ct, Vec::new())?;
         if sampler != TextureSampler::default() || !self.content.scene.texture_samplers.is_empty() {
             self.content
@@ -11043,7 +11059,7 @@ impl WebGl2Renderer {
             .surfaces
             .textures
             .resize_with(self.content.scene.textures.len(), TextureSlot::default);
-        let srgb = format == TextureFormat2D::Rgba8 && !sampler.is_hdr_rgbm;
+        let srgb = format == TextureFormat2D::Rgba8 && !sampler.is_hdr_rgbm && !sampler.linear;
         if let Err(err) = self.content.surfaces.ensure_texture(
             &self.gl,
             &self.content.scene,
@@ -11266,12 +11282,16 @@ impl WebGl2Renderer {
     }
 
     #[inline(never)]
-    fn commit_env_patch(&mut self, need_plan_rebuild: bool) -> Result<()> {
-        self.content.scene.environment.validate()?;
+    fn commit_env_patch(&mut self, need_plan_rebuild: bool, sync_gpu: bool) -> Result<()> {
+        if sync_gpu {
+            self.content.scene.environment.validate()?;
+        }
         if need_plan_rebuild {
             self.rebuild_plan_preserving_bounds()?;
         }
-        self.sync_environment_gpu()?;
+        if sync_gpu {
+            self.sync_environment_gpu()?;
+        }
         self.content.previous = None;
         Ok(())
     }
@@ -11279,8 +11299,11 @@ impl WebGl2Renderer {
     #[allow(dead_code)]
     pub fn set_active_layer_mask(&mut self, mask: u32) -> Result<()> {
         let old = self.content.scene.environment.active_layer_mask;
+        if old == mask {
+            return Ok(());
+        }
         self.content.scene.environment.active_layer_mask = mask;
-        self.commit_env_patch((old != u32::MAX) != (mask != u32::MAX))
+        self.commit_env_patch((old != u32::MAX) != (mask != u32::MAX), false)
     }
 
     #[allow(dead_code)]
@@ -11292,8 +11315,11 @@ impl WebGl2Renderer {
             )?;
         }
         let old = self.content.scene.environment.override_material;
+        if old == mat_idx {
+            return Ok(());
+        }
         self.content.scene.environment.override_material = mat_idx;
-        self.commit_env_patch(old != mat_idx)
+        self.commit_env_patch(true, false)
     }
 
     #[allow(dead_code)]
@@ -11320,7 +11346,7 @@ impl WebGl2Renderer {
         if let Some(c) = cascades {
             env.shadow_cascades = c;
         }
-        self.commit_env_patch(false)
+        self.commit_env_patch(false, true)
     }
 
     /// Update positions of active scene lights directly from a flat `Float32Array`
@@ -11902,14 +11928,7 @@ impl WebGl2Renderer {
         if mesh.reordered || mesh.solid_ibo.is_none() {
             self.state.unbind_vao(&self.gl);
             mesh.drop_vaos(&self.gl);
-            let ibo = match mesh.solid_ibo.take() {
-                Some(existing) if std::rc::Rc::strong_count(&existing) == 1 => existing,
-                _ => std::rc::Rc::new(
-                    self.gl
-                        .create_buffer()
-                        .context("failed to allocate solid index buffer")?,
-                ),
-            };
+            let ibo = take_or_alloc_solid_ibo(&self.gl, &mut mesh.solid_ibo)?;
             mesh.index_type =
                 upload_index_data(&self.gl, &ibo, &geometry.indices, geometry.vertices.len());
             mesh.solid_ibo = Some(ibo);
@@ -12155,14 +12174,7 @@ impl WebGl2Renderer {
             }
             if mesh.is_reordered() || mesh.solid_ibo.is_none() {
                 mesh.drop_vaos(&self.gl);
-                let ibo = match mesh.solid_ibo.take() {
-                    Some(existing) if std::rc::Rc::strong_count(&existing) == 1 => existing,
-                    _ => std::rc::Rc::new(
-                        self.gl
-                            .create_buffer()
-                            .context("failed to allocate solid index buffer")?,
-                    ),
-                };
+                let ibo = take_or_alloc_solid_ibo(&self.gl, &mut mesh.solid_ibo)?;
                 mesh.index_type =
                     upload_index_data(&self.gl, &ibo, &geometry.indices, geometry.vertices.len());
                 mesh.solid_ibo = Some(ibo);
@@ -12268,13 +12280,7 @@ impl WebGl2Renderer {
             );
         }
         mesh.dynamic_vbo = true;
-        let ibo = match mesh.solid_ibo.take() {
-            Some(existing) if std::rc::Rc::strong_count(&existing) == 1 => existing,
-            _ => std::rc::Rc::new(
-                gl.create_buffer()
-                    .context("failed to allocate solid index buffer")?,
-            ),
-        };
+        let ibo = take_or_alloc_solid_ibo(gl, &mut mesh.solid_ibo)?;
         mesh.index_type = upload_index_data(gl, &ibo, &geometry.indices, geometry.vertices.len());
         mesh.solid_ibo = Some(ibo);
         #[cfg(feature = "extras")]
@@ -15015,12 +15021,69 @@ impl WebGl2Renderer {
 
         self.content.scene.environment.active_layer_mask = old_layer_mask;
         self.content.scene.environment.override_material = old_override_mat;
-        self.state.cmd.bind_framebuffer(GL::FRAMEBUFFER, 0);
-        self.state
-            .cmd
-            .viewport(0, 0, gl_i32(self.size[0]), gl_i32(self.size[1]));
         self.content.previous = None;
         res
+    }
+
+    #[inline(never)]
+    fn bind_and_clear_target(
+        &mut self,
+        desc: &RenderPassDesc,
+        target_fbo_id: u32,
+        target_size: [u32; 2],
+    ) {
+        self.state
+            .cmd
+            .bind_framebuffer(GL::FRAMEBUFFER, target_fbo_id);
+        if let Some([vx, vy, vw, vh]) = desc.viewport {
+            self.state
+                .cmd
+                .viewport(gl_i32(vx), gl_i32(vy), gl_i32(vw), gl_i32(vh));
+        } else {
+            self.state
+                .cmd
+                .viewport(0, 0, gl_i32(target_size[0]), gl_i32(target_size[1]));
+        }
+        if let Some([sx, sy, sw, sh]) = desc.scissor {
+            self.state.cmd.enable(GL::SCISSOR_TEST);
+            self.state
+                .cmd
+                .scissor(gl_i32(sx), gl_i32(sy), gl_i32(sw), gl_i32(sh));
+        } else {
+            self.state.cmd.disable(GL::SCISSOR_TEST);
+        }
+        self.state.restore_default_pipeline_state(&self.gl);
+
+        let mut clear_bits = 0u32;
+        if let Some(rgba) = desc.clear_color {
+            self.state.set_color_write(&self.gl, true);
+            self.state
+                .cmd
+                .clear_color(rgba[0], rgba[1], rgba[2], rgba[3]);
+            clear_bits |= GL::COLOR_BUFFER_BIT;
+        }
+        if let Some(depth) = desc.clear_depth {
+            self.state.set_depth_write(&self.gl, true);
+            self.state.cmd.clear_depth(depth);
+            clear_bits |= GL::DEPTH_BUFFER_BIT;
+        }
+        if let Some(stencil_val) = desc.clear_stencil {
+            self.state.stencil_state = None;
+            self.state.cmd.clear_stencil(stencil_val);
+            clear_bits |= GL::STENCIL_BUFFER_BIT;
+        }
+        if clear_bits != 0 {
+            self.state.cmd.clear(clear_bits);
+        }
+        if desc.clear_color.is_some() {
+            self.state.cmd.clear_color(0.0, 0.0, 0.0, 0.0);
+        }
+        if desc.clear_depth.is_some() {
+            self.state.cmd.clear_depth(1.0);
+        }
+        if desc.clear_stencil.is_some() {
+            self.state.cmd.clear_stencil(0);
+        }
     }
 
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -15035,6 +15098,10 @@ impl WebGl2Renderer {
         is_mirror_or_clipped: bool,
         shadow_rendered: &mut bool,
     ) -> Result<()> {
+        if desc.layer_mask == Some(0) {
+            self.bind_and_clear_target(desc, target_fbo_id, target_size);
+            return Ok(());
+        }
         #[cfg(feature = "extras")]
         if let Some(motion) = &self.content.animation {
             self.content
@@ -15126,6 +15193,8 @@ impl WebGl2Renderer {
         }
         let want_shadow_pass = !is_mirror_or_clipped
             && !*shadow_rendered
+            && desc.override_material.is_none()
+            && desc.color_write != Some(false)
             && any_lit
             && !camera.wireframe
             && (self.content.scene.environment.shadow_auto_update
@@ -15164,58 +15233,7 @@ impl WebGl2Renderer {
             self.resolve_scene_raw_rt_deps(desc.target);
         }
 
-        self.state
-            .cmd
-            .bind_framebuffer(GL::FRAMEBUFFER, target_fbo_id);
-        if let Some([vx, vy, vw, vh]) = desc.viewport {
-            self.state
-                .cmd
-                .viewport(gl_i32(vx), gl_i32(vy), gl_i32(vw), gl_i32(vh));
-        } else {
-            self.state
-                .cmd
-                .viewport(0, 0, gl_i32(target_size[0]), gl_i32(target_size[1]));
-        }
-        if let Some([sx, sy, sw, sh]) = desc.scissor {
-            self.state.cmd.enable(GL::SCISSOR_TEST);
-            self.state
-                .cmd
-                .scissor(gl_i32(sx), gl_i32(sy), gl_i32(sw), gl_i32(sh));
-        } else {
-            self.state.cmd.disable(GL::SCISSOR_TEST);
-        }
-        self.state.restore_default_pipeline_state(&self.gl);
-
-        let mut clear_bits = 0u32;
-        if let Some(rgba) = desc.clear_color {
-            self.state.set_color_write(&self.gl, true);
-            self.state
-                .cmd
-                .clear_color(rgba[0], rgba[1], rgba[2], rgba[3]);
-            clear_bits |= GL::COLOR_BUFFER_BIT;
-        }
-        if let Some(depth) = desc.clear_depth {
-            self.state.set_depth_write(&self.gl, true);
-            self.state.cmd.clear_depth(depth);
-            clear_bits |= GL::DEPTH_BUFFER_BIT;
-        }
-        if let Some(stencil_val) = desc.clear_stencil {
-            self.state.stencil_state = None;
-            self.state.cmd.clear_stencil(stencil_val);
-            clear_bits |= GL::STENCIL_BUFFER_BIT;
-        }
-        if clear_bits != 0 {
-            self.state.cmd.clear(clear_bits);
-        }
-        if desc.clear_color.is_some() {
-            self.state.cmd.clear_color(0.0, 0.0, 0.0, 0.0);
-        }
-        if desc.clear_depth.is_some() {
-            self.state.cmd.clear_depth(1.0);
-        }
-        if desc.clear_stencil.is_some() {
-            self.state.cmd.clear_stencil(0);
-        }
+        self.bind_and_clear_target(desc, target_fbo_id, target_size);
         if let Some(cw) = desc.color_write {
             self.state.set_color_write(&self.gl, cw);
         }
@@ -15382,10 +15400,6 @@ impl WebGl2Renderer {
             }
         }
 
-        self.state.cmd.bind_framebuffer(GL::FRAMEBUFFER, 0);
-        self.state
-            .cmd
-            .viewport(0, 0, gl_i32(self.size[0]), gl_i32(self.size[1]));
         self.content.previous = None;
         res
     }
@@ -15410,16 +15424,10 @@ impl WebGl2Renderer {
             .and_then(Option::as_mut)
             .context("blit post shader slot is empty")?;
         raw.ensure_blit_program(&self.gl, &mut self.state)?;
-        let raw_is_vertex_id = raw.is_fullscreen_vertex_id() && raw.variants[0].is_some();
-        let prog = if raw_is_vertex_id {
-            raw.variants[0]
-                .as_mut()
-                .context("blit post shader program missing")?
-        } else {
-            raw.blit_program
-                .as_mut()
-                .context("blit post shader program missing")?
-        };
+        let blit_slot = raw.blit_slot();
+        let prog = raw.variants[blit_slot]
+            .as_mut()
+            .context("blit post shader program missing")?;
         let raw_desc = &raw.desc;
         let use_default_textures = override_textures.is_empty();
         let textures = if use_default_textures {
@@ -15437,9 +15445,8 @@ impl WebGl2Renderer {
             self.state.cmd.use_program(prog.id);
             self.state.program = Some(active);
         }
-        for (name, val) in &raw_desc.uniforms {
-            let loc_id = prog.ensure_uniform_loc(&self.gl, name, &self.state);
-            upload_uniform_value(&mut self.state.cmd, loc_id, val);
+        if prog.dirty_uniforms != 0 {
+            prog.upload_uniforms(&self.gl, &raw_desc.uniforms, &mut self.state);
         }
 
         self.state
@@ -15494,12 +15501,21 @@ impl WebGl2Renderer {
             black_tex: &self.black_tex,
             white_3d_tex: &self.white_3d_tex,
         };
-        if use_default_textures && prog.tex_slots.len() == raw_desc.textures.len() {
-            for (unit_idx, (&source, (loc_id, last_unit))) in raw_desc
-                .textures
-                .values()
-                .zip(prog.tex_slots.iter_mut())
-                .enumerate()
+        let mut same_tex_keys = use_default_textures;
+        if !same_tex_keys && prog.tex_slots.len() == textures.len() {
+            same_tex_keys = true;
+            let mut it_a = raw_desc.textures.iter();
+            let mut it_b = textures.iter();
+            while let (Some((ka, _)), Some((kb, _))) = (it_a.next(), it_b.next()) {
+                if ka != kb {
+                    same_tex_keys = false;
+                    break;
+                }
+            }
+        }
+        if same_tex_keys && prog.tex_slots.len() == textures.len() {
+            for (unit_idx, (&source, (loc_id, last_unit))) in
+                textures.values().zip(prog.tex_slots.iter_mut()).enumerate()
             {
                 if *loc_id == 0 {
                     continue;
@@ -18118,12 +18134,12 @@ impl WebGl2Renderer {
                 self.state.cmd.use_program(prog.id);
                 self.state.program = Some(active);
             }
-            if prog.u_time_id != 0 {
+            if prog.u_time_id != 0 && prog.last_time.to_bits() != seconds.to_bits() {
                 self.state.cmd.uniform_1f(prog.u_time_id, seconds);
+                prog.last_time = seconds;
             }
-            for (name, val) in &raw.desc.uniforms {
-                let loc_id = prog.ensure_uniform_loc(&self.gl, name, &self.state);
-                upload_uniform_value(&mut self.state.cmd, loc_id, val);
+            if prog.dirty_uniforms != 0 {
+                prog.upload_uniforms(&self.gl, &raw.desc.uniforms, &mut self.state);
             }
             if prog.has_material_block {
                 let mat = &self.content.surfaces.materials[mat_idx];
