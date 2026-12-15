@@ -4292,6 +4292,7 @@ impl DestructionWorld {
         }
 
         // 3) Newly exposed INTERIOR cut-face quads ONLY (plus bedrock cap at bedrock_y),
+        //    greedily merged per cardinal orientation within this source only,
         //    strictly clipped to original [bmin..bmax], with cross-seam tile continuity!
         let mut cut_vertices = Vec::new();
         let mut cut_indices = Vec::new();
@@ -4309,30 +4310,57 @@ impl DestructionWorld {
             idxs.extend_from_slice(&[bi, bi + 1, bi + 2, bi, bi + 2, bi + 3]);
         };
 
+        let mut xs = Vec::with_capacity(dx);
+        for lx in 0..dx {
+            let gx = origin.x + lx as i32;
+            let a = (gx as f32 * cs).max(bmin.x);
+            let b = ((gx + 1) as f32 * cs).min(bmax.x);
+            xs.push((a, b, b > a + 1e-5));
+        }
+        let mut ys = Vec::with_capacity(dy);
         for ly in 0..dy {
-            for lz in 0..dz {
-                for lx in 0..dx {
+            let gy = origin.y + ly as i32;
+            let a = (gy as f32 * cs).max(bmin.y);
+            let b = ((gy + 1) as f32 * cs).min(bmax.y);
+            ys.push((a, b, b > a + 1e-5));
+        }
+        let mut zs = Vec::with_capacity(dz);
+        for lz in 0..dz {
+            let gz = origin.z + lz as i32;
+            let a = (gz as f32 * cs).max(bmin.z);
+            let b = ((gz + 1) as f32 * cs).min(bmax.z);
+            zs.push((a, b, b > a + 1e-5));
+        }
+
+        // Face flag bits: 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z, 6=bedrock_cap (+Y clamped to bedrock_y).
+        let mut face_flags = vec![0_u8; dx * dy * dz];
+        let mut slice_x = vec![0_u8; dx];
+        let mut slice_y = vec![0_u8; dy];
+        let mut slice_z = vec![0_u8; dz];
+
+        for (ly, &(y0, y1, y_ok)) in ys.iter().enumerate() {
+            if !y_ok {
+                continue;
+            }
+            let gy = origin.y + ly as i32;
+            let mid_y = (y0 + y1) * 0.5;
+            for (lz, &(z0, z1, z_ok)) in zs.iter().enumerate() {
+                if !z_ok {
+                    continue;
+                }
+                let gz = origin.z + lz as i32;
+                let mid_z = (z0 + z1) * 0.5;
+                for (lx, &(x0, x1, x_ok)) in xs.iter().enumerate() {
+                    if !x_ok {
+                        continue;
+                    }
                     let i = cidx(lx, ly, lz);
-                    if cells_snapshot[i] == 1 {
+                    let cell = cells_snapshot[i];
+                    if cell == 1 {
                         continue;
                     }
                     let gx = origin.x + lx as i32;
-                    let gy = origin.y + ly as i32;
-                    let gz = origin.z + lz as i32;
-                    let p0 = Vec3::new(
-                        (gx as f32 * cs).max(bmin.x),
-                        (gy as f32 * cs).max(bmin.y),
-                        (gz as f32 * cs).max(bmin.z),
-                    );
-                    let p1 = Vec3::new(
-                        ((gx + 1) as f32 * cs).min(bmax.x),
-                        ((gy + 1) as f32 * cs).min(bmax.y),
-                        ((gz + 1) as f32 * cs).min(bmax.z),
-                    );
-                    if p1.x <= p0.x + 1e-5 || p1.y <= p0.y + 1e-5 || p1.z <= p0.z + 1e-5 {
-                        continue;
-                    }
-                    let mid = (p0 + p1) * 0.5;
+                    let mid_x = (x0 + x1) * 0.5;
                     let should_emit = |dlx: i32, dly: i32, dlz: i32| -> bool {
                         let nx = lx as i32 + dlx;
                         let ny = ly as i32 + dly;
@@ -4357,25 +4385,25 @@ impl DestructionWorld {
                         }
                         let probe = Vec3::new(
                             if dlx > 0 {
-                                p1.x + 0.04
+                                x1 + 0.04
                             } else if dlx < 0 {
-                                p0.x - 0.04
+                                x0 - 0.04
                             } else {
-                                mid.x
+                                mid_x
                             },
                             if dly > 0 {
-                                p1.y + 0.04
+                                y1 + 0.04
                             } else if dly < 0 {
-                                p0.y - 0.04
+                                y0 - 0.04
                             } else {
-                                mid.y
+                                mid_y
                             },
                             if dlz > 0 {
-                                p1.z + 0.04
+                                z1 + 0.04
                             } else if dlz < 0 {
-                                p0.z - 0.04
+                                z0 - 0.04
                             } else {
-                                mid.z
+                                mid_z
                             },
                         );
                         // Only emit seam wall when another box originally bordered this face (cross-tile seam),
@@ -4392,96 +4420,233 @@ impl DestructionWorld {
                         had_neighbor_box && !self.is_solid_in_any_neighbor(id, probe)
                     };
 
+                    let mut f = 0_u8;
                     if should_emit(1, 0, 0) {
-                        emit_face(
-                            &mut cut_vertices,
-                            &mut cut_indices,
-                            [1.0, 0.0, 0.0],
-                            [
-                                [p1.x, p0.y, p1.z],
-                                [p1.x, p0.y, p0.z],
-                                [p1.x, p1.y, p0.z],
-                                [p1.x, p1.y, p1.z],
-                            ],
-                            [[p1.z, p0.y], [p0.z, p0.y], [p0.z, p1.y], [p1.z, p1.y]],
-                        );
+                        f |= 1 << 0;
                     }
                     if should_emit(-1, 0, 0) {
-                        emit_face(
-                            &mut cut_vertices,
-                            &mut cut_indices,
-                            [-1.0, 0.0, 0.0],
-                            [
-                                [p0.x, p0.y, p0.z],
-                                [p0.x, p0.y, p1.z],
-                                [p0.x, p1.y, p1.z],
-                                [p0.x, p1.y, p0.z],
-                            ],
-                            [[p0.z, p0.y], [p1.z, p0.y], [p1.z, p1.y], [p0.z, p1.y]],
-                        );
+                        f |= 1 << 1;
                     }
                     if should_emit(0, 1, 0) {
-                        let y_cap = if is_terrain && cells_snapshot[i] == 2 {
-                            p1.y.min(self.bedrock_y)
-                        } else {
-                            p1.y
-                        };
-                        emit_face(
-                            &mut cut_vertices,
-                            &mut cut_indices,
-                            [0.0, 1.0, 0.0],
-                            [
-                                [p0.x, y_cap, p1.z],
-                                [p1.x, y_cap, p1.z],
-                                [p1.x, y_cap, p0.z],
-                                [p0.x, y_cap, p0.z],
-                            ],
-                            [[p0.x, p1.z], [p1.x, p1.z], [p1.x, p0.z], [p0.x, p0.z]],
-                        );
+                        f |= 1 << 2;
+                        if is_terrain && cell == 2 {
+                            f |= 1 << 6;
+                        }
                     }
                     if should_emit(0, -1, 0) {
-                        emit_face(
-                            &mut cut_vertices,
-                            &mut cut_indices,
-                            [0.0, -1.0, 0.0],
-                            [
-                                [p0.x, p0.y, p0.z],
-                                [p1.x, p0.y, p0.z],
-                                [p1.x, p0.y, p1.z],
-                                [p0.x, p0.y, p1.z],
-                            ],
-                            [[p0.x, p0.z], [p1.x, p0.z], [p1.x, p1.z], [p0.x, p1.z]],
-                        );
+                        f |= 1 << 3;
                     }
                     if should_emit(0, 0, 1) {
-                        emit_face(
-                            &mut cut_vertices,
-                            &mut cut_indices,
-                            [0.0, 0.0, 1.0],
-                            [
-                                [p0.x, p0.y, p1.z],
-                                [p1.x, p0.y, p1.z],
-                                [p1.x, p1.y, p1.z],
-                                [p0.x, p1.y, p1.z],
-                            ],
-                            [[p0.x, p0.y], [p1.x, p0.y], [p1.x, p1.y], [p0.x, p1.y]],
-                        );
+                        f |= 1 << 4;
                     }
                     if should_emit(0, 0, -1) {
-                        emit_face(
-                            &mut cut_vertices,
-                            &mut cut_indices,
-                            [0.0, 0.0, -1.0],
-                            [
-                                [p1.x, p0.y, p0.z],
-                                [p0.x, p0.y, p0.z],
-                                [p0.x, p1.y, p0.z],
-                                [p1.x, p1.y, p0.z],
-                            ],
-                            [[p1.x, p0.y], [p0.x, p0.y], [p0.x, p1.y], [p1.x, p1.y]],
-                        );
+                        f |= 1 << 5;
+                    }
+                    if f != 0 {
+                        face_flags[i] = f;
+                        slice_x[lx] |= f & 0b00_0011;
+                        slice_y[ly] |= f & 0b00_1100;
+                        slice_z[lz] |= f & 0b11_0000;
                     }
                 }
+            }
+        }
+
+        fn greedy_2d(
+            mask: &mut [u8],
+            nu: usize,
+            nv: usize,
+            mut on_rect: impl FnMut(usize, usize, usize, usize, u8),
+        ) {
+            for v in 0..nv {
+                let row_off = v * nu;
+                let mut u = 0;
+                while u < nu {
+                    let tag = mask[row_off + u];
+                    if tag == 0 {
+                        u += 1;
+                        continue;
+                    }
+                    let mut w = 1;
+                    while u + w < nu && mask[row_off + u + w] == tag {
+                        w += 1;
+                    }
+                    let mut h = 1;
+                    'grow_v: while v + h < nv {
+                        let next_off = (v + h) * nu;
+                        for du in 0..w {
+                            if mask[next_off + u + du] != tag {
+                                break 'grow_v;
+                            }
+                        }
+                        h += 1;
+                    }
+                    for dv in 0..h {
+                        let clear_off = (v + dv) * nu + u;
+                        mask[clear_off..clear_off + w].fill(0);
+                    }
+                    on_rect(u, v, w, h, tag);
+                    u += w;
+                }
+            }
+        }
+
+        let max_slice = (dx * dz).max(dy * dz).max(dx * dy);
+        let mut mask = vec![0_u8; max_slice];
+
+        // +X and -X slices (u = lz, v = ly)
+        for (lx, &sf) in slice_x.iter().enumerate() {
+            if sf == 0 {
+                continue;
+            }
+            if (sf & (1 << 0)) != 0 {
+                let x = xs[lx].1;
+                let sl = &mut mask[..dz * dy];
+                for ly in 0..dy {
+                    for lz in 0..dz {
+                        sl[ly * dz + lz] = u8::from((face_flags[cidx(lx, ly, lz)] & (1 << 0)) != 0);
+                    }
+                }
+                greedy_2d(sl, dz, dy, |u, v, w, h, _| {
+                    let (z0, z1) = (zs[u].0, zs[u + w - 1].1);
+                    let (y0, y1) = (ys[v].0, ys[v + h - 1].1);
+                    emit_face(
+                        &mut cut_vertices,
+                        &mut cut_indices,
+                        [1.0, 0.0, 0.0],
+                        [[x, y0, z1], [x, y0, z0], [x, y1, z0], [x, y1, z1]],
+                        [[z1, y0], [z0, y0], [z0, y1], [z1, y1]],
+                    );
+                });
+            }
+            if (sf & (1 << 1)) != 0 {
+                let x = xs[lx].0;
+                let sl = &mut mask[..dz * dy];
+                for ly in 0..dy {
+                    for lz in 0..dz {
+                        sl[ly * dz + lz] = u8::from((face_flags[cidx(lx, ly, lz)] & (1 << 1)) != 0);
+                    }
+                }
+                greedy_2d(sl, dz, dy, |u, v, w, h, _| {
+                    let (z0, z1) = (zs[u].0, zs[u + w - 1].1);
+                    let (y0, y1) = (ys[v].0, ys[v + h - 1].1);
+                    emit_face(
+                        &mut cut_vertices,
+                        &mut cut_indices,
+                        [-1.0, 0.0, 0.0],
+                        [[x, y0, z0], [x, y0, z1], [x, y1, z1], [x, y1, z0]],
+                        [[z0, y0], [z1, y0], [z1, y1], [z0, y1]],
+                    );
+                });
+            }
+        }
+
+        // +Y and -Y slices (u = lx, v = lz)
+        for (ly, &sf) in slice_y.iter().enumerate() {
+            if sf == 0 {
+                continue;
+            }
+            if (sf & (1 << 2)) != 0 {
+                let y_hi = ys[ly].1;
+                let sl = &mut mask[..dx * dz];
+                for lz in 0..dz {
+                    for lx in 0..dx {
+                        let f = face_flags[cidx(lx, ly, lz)];
+                        sl[lz * dx + lx] = if (f & (1 << 2)) != 0 {
+                            if (f & (1 << 6)) != 0 { 2 } else { 1 }
+                        } else {
+                            0
+                        };
+                    }
+                }
+                greedy_2d(sl, dx, dz, |u, v, w, h, tag| {
+                    let (x0, x1) = (xs[u].0, xs[u + w - 1].1);
+                    let (z0, z1) = (zs[v].0, zs[v + h - 1].1);
+                    let y_cap = if tag == 2 {
+                        y_hi.min(self.bedrock_y)
+                    } else {
+                        y_hi
+                    };
+                    emit_face(
+                        &mut cut_vertices,
+                        &mut cut_indices,
+                        [0.0, 1.0, 0.0],
+                        [
+                            [x0, y_cap, z1],
+                            [x1, y_cap, z1],
+                            [x1, y_cap, z0],
+                            [x0, y_cap, z0],
+                        ],
+                        [[x0, z1], [x1, z1], [x1, z0], [x0, z0]],
+                    );
+                });
+            }
+            if (sf & (1 << 3)) != 0 {
+                let y = ys[ly].0;
+                let sl = &mut mask[..dx * dz];
+                for lz in 0..dz {
+                    for lx in 0..dx {
+                        sl[lz * dx + lx] = u8::from((face_flags[cidx(lx, ly, lz)] & (1 << 3)) != 0);
+                    }
+                }
+                greedy_2d(sl, dx, dz, |u, v, w, h, _| {
+                    let (x0, x1) = (xs[u].0, xs[u + w - 1].1);
+                    let (z0, z1) = (zs[v].0, zs[v + h - 1].1);
+                    emit_face(
+                        &mut cut_vertices,
+                        &mut cut_indices,
+                        [0.0, -1.0, 0.0],
+                        [[x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1]],
+                        [[x0, z0], [x1, z0], [x1, z1], [x0, z1]],
+                    );
+                });
+            }
+        }
+
+        // +Z and -Z slices (u = lx, v = ly)
+        for (lz, &sf) in slice_z.iter().enumerate() {
+            if sf == 0 {
+                continue;
+            }
+            if (sf & (1 << 4)) != 0 {
+                let z = zs[lz].1;
+                let sl = &mut mask[..dx * dy];
+                for ly in 0..dy {
+                    for lx in 0..dx {
+                        sl[ly * dx + lx] = u8::from((face_flags[cidx(lx, ly, lz)] & (1 << 4)) != 0);
+                    }
+                }
+                greedy_2d(sl, dx, dy, |u, v, w, h, _| {
+                    let (x0, x1) = (xs[u].0, xs[u + w - 1].1);
+                    let (y0, y1) = (ys[v].0, ys[v + h - 1].1);
+                    emit_face(
+                        &mut cut_vertices,
+                        &mut cut_indices,
+                        [0.0, 0.0, 1.0],
+                        [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]],
+                        [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+                    );
+                });
+            }
+            if (sf & (1 << 5)) != 0 {
+                let z = zs[lz].0;
+                let sl = &mut mask[..dx * dy];
+                for ly in 0..dy {
+                    for lx in 0..dx {
+                        sl[ly * dx + lx] = u8::from((face_flags[cidx(lx, ly, lz)] & (1 << 5)) != 0);
+                    }
+                }
+                greedy_2d(sl, dx, dy, |u, v, w, h, _| {
+                    let (x0, x1) = (xs[u].0, xs[u + w - 1].1);
+                    let (y0, y1) = (ys[v].0, ys[v + h - 1].1);
+                    emit_face(
+                        &mut cut_vertices,
+                        &mut cut_indices,
+                        [0.0, 0.0, -1.0],
+                        [[x1, y0, z], [x0, y0, z], [x0, y1, z], [x1, y1, z]],
+                        [[x1, y0], [x0, y0], [x0, y1], [x1, y1]],
+                    );
+                });
             }
         }
 
@@ -5254,5 +5419,66 @@ mod tests {
             dw.is_completely_removed(208),
             "roof cap 208 must detach completely when tower 10 collapses"
         );
+    }
+
+    #[test]
+    fn destruction_world_greedily_merges_bedrock_tiles_and_cut_walls_per_source() {
+        let mut dw = DestructionWorld::new(0.75, -4.5).unwrap();
+        // Two adjacent 12x12m (16x16 cell) terrain tiles down to -5.25 + one non-grid building block.
+        let bounds = [
+            0.0, -5.25, 0.0, 12.0, 0.0, 12.0, // tile 0
+            12.0, -5.25, 0.0, 24.0, 0.0, 12.0, // tile 1
+            0.1, 0.0, 20.1, 9.8, 6.0, 29.8, // non-grid building 2
+        ];
+        let flags = [DESTRUCT_ANCHORED, DESTRUCT_ANCHORED, 0];
+        assert_eq!(dw.register_boxes(&bounds, Some(&flags)).unwrap(), 3);
+
+        // Carve all overburden on both terrain tiles down to -4.5 bedrock.
+        let dirty = dw.carve_box(Vec3::new(-1.0, -4.49, -1.0), Vec3::new(25.0, 1.0, 13.0));
+        assert_eq!(dirty, vec![0, 1]);
+
+        for (tid, (x_lo, x_hi)) in [(0, (0.0_f32, 12.0_f32)), (1, (12.0_f32, 24.0_f32))] {
+            let cv = dw.cut_mesh_vertices(tid);
+            let ci = dw.cut_mesh_indices(tid);
+            assert_eq!(
+                cv.len(),
+                32,
+                "intact 16x16 flat bedrock tile {tid} must merge into exactly 1 quad (32 floats), got {}",
+                cv.len()
+            );
+            assert_eq!(ci, &[0, 1, 2, 0, 2, 3]);
+            // Verify exact bounds, +Y normal, world UVs, and CCW winding.
+            let p = |k: usize| Vec3::new(cv[k * 8], cv[k * 8 + 1], cv[k * 8 + 2]);
+            let cross = (p(1) - p(0)).cross(p(2) - p(0));
+            assert!(cross.y > 140.0, "expected +Y CCW area ~144, got {cross:?}");
+            for v in cv.chunks_exact(8) {
+                assert!(
+                    (v[1] - (-4.5)).abs() < 1e-4,
+                    "expected y=-4.5, got {}",
+                    v[1]
+                );
+                assert!(v[3].abs() < 1e-6 && (v[4] - 1.0).abs() < 1e-6 && v[5].abs() < 1e-6);
+                assert!((v[6] - v[0]).abs() < 1e-4 && (v[7] - v[2]).abs() < 1e-4);
+                assert!(v[0] >= x_lo - 1e-4 && v[0] <= x_hi + 1e-4);
+                assert!(v[2] >= -1e-4 && v[2] <= 12.0 + 1e-4);
+            }
+        }
+
+        // Carve a rectangular tunnel through building 2: flat cut walls & ceiling must greedily merge
+        // and stay strictly clipped to [0.1..9.8] x [0.0..6.0] x [20.1..29.8].
+        let dirty2 = dw.carve_box(Vec3::new(1.5, 0.0, 19.0), Vec3::new(7.5, 3.75, 31.0));
+        assert_eq!(dirty2, vec![2]);
+        let cv2 = dw.cut_mesh_vertices(2);
+        let quads2 = cv2.len() / 32;
+        // 3 flat cut faces (+X left wall, -X right wall, -Y ceiling) -> 3 merged quads instead of 200+!
+        assert_eq!(
+            quads2, 3,
+            "3 flat rectangular tunnel cut faces must greedily merge into 3 quads, got {quads2}"
+        );
+        for v in cv2.chunks_exact(8) {
+            assert!(v[0] >= 0.1 - 1e-4 && v[0] <= 9.8 + 1e-4);
+            assert!(v[1] >= -1e-4 && v[1] <= 6.0 + 1e-4);
+            assert!(v[2] >= 20.1 - 1e-4 && v[2] <= 29.8 + 1e-4);
+        }
     }
 }
