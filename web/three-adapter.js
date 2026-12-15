@@ -3436,7 +3436,9 @@ function materials(description, images, warn, canPhysical, rawShaders, recyclePo
     variants.set(key, id);
     if (recyclePool && typeof source.addEventListener === 'function' && !watchedDispose.has(source)) {
       watchedDispose.add(source);
-      source.addEventListener('dispose', () => material.evict(source));
+      const onEvict = () => material.evict(source);
+      if (typeof recyclePool.onDispose === 'function') recyclePool.onDispose(source, onEvict);
+      else source.addEventListener('dispose', onEvict);
     }
     return id;
   }
@@ -3967,7 +3969,30 @@ function buildUniformKeySnaps(uSrc) {
   return map;
 }
 
+const viewerBridgeEpoch = new WeakMap();
+
 export function importThree(viewer, scene, options) {
+  const bridgeEpoch = (viewerBridgeEpoch.get(viewer) || 0) + 1;
+  viewerBridgeEpoch.set(viewer, bridgeEpoch);
+  let bridgeDisposed = false;
+  const isBridgeActive = () => !bridgeDisposed && viewerBridgeEpoch.get(viewer) === bridgeEpoch;
+  const disposeCleanups = [];
+  const onDisposeOnce = (target, fn) => {
+    if (!target || typeof target.addEventListener !== 'function') return;
+    const handler = () => {
+      if (typeof target.removeEventListener === 'function') {
+        target.removeEventListener('dispose', handler);
+      }
+      if (!isBridgeActive()) return;
+      fn();
+    };
+    target.addEventListener('dispose', handler);
+    disposeCleanups.push(() => {
+      if (typeof target.removeEventListener === 'function') {
+        target.removeEventListener('dispose', handler);
+      }
+    });
+  };
   const warnings = new Set(), warn = message => warnings.add(message);
   const canEnv = typeof viewer.setEnvironment === 'function';
   const canPhysical = typeof viewer.setMaterialPhysical === 'function' || typeof viewer.setMaterialState === 'function';
@@ -4021,7 +4046,7 @@ export function importThree(viewer, scene, options) {
     if (!canReleaseResource || !tex || typeof tex.addEventListener !== 'function') return;
     if (watchedTexDispose.has(tex)) return;
     watchedTexDispose.add(tex);
-    tex.addEventListener('dispose', () => {
+    onDisposeOnce(tex, () => {
       const ids = images.release(tex);
       if (Number.isInteger(texId) && !ids.includes(texId)) ids.push(texId);
       const dynId = dynamicTex2dIds.get(tex);
@@ -4387,7 +4412,7 @@ export function importThree(viewer, scene, options) {
       rawShaderEntries.push(entry);
       if (typeof source.addEventListener === 'function' && !watchedMatDispose.has(source)) {
         watchedMatDispose.add(source);
-        source.addEventListener('dispose', () => {
+        onDisposeOnce(source, () => {
           const variants = rawShaderBySource.get(source);
           if (variants) {
             for (const re of variants.values()) {
@@ -4410,6 +4435,7 @@ export function importThree(viewer, scene, options) {
     onReuse(matId, rec) {
       viewer.setMaterial(matId, JSON.stringify(rec));
     },
+    onDispose: onDisposeOnce,
   } : null;
   const material = materials(description, images, warn, canPhysical, rawShaders, matRecyclePool);
   const geometry = new Map(), parts = [];
@@ -4924,7 +4950,18 @@ export function importThree(viewer, scene, options) {
       count = 1;
       instCap = 1;
     }
-    if (!attr.position || instCap === 0) return;
+    if (!attr.position || instCap === 0) {
+      if (canMutateScene && includeHidden) {
+        trackedMeshes.set(mesh, {
+          geometry: g || null,
+          posCount: attr?.position?.count ?? 0,
+          ranges: [],
+          skinEntries: [],
+          removed: false,
+        });
+      }
+      return;
+    }
     if (!Number.isInteger(count) || count < 0 || (mesh.isInstancedMesh && count > mesh.instanceMatrix.count)) {
       throw Error('Invalid instance count.');
     }
@@ -5008,7 +5045,7 @@ export function importThree(viewer, scene, options) {
         gpuSkinEntries.push(skinEntry);
         let rec = trackedMeshes.get(mesh);
         if (!rec) {
-          rec = { ranges: [], skinEntries: [], removed: false };
+          rec = { geometry: g || null, posCount: attr.position.count, ranges: [], skinEntries: [], removed: false };
           trackedMeshes.set(mesh, rec);
         }
         rec.skinEntries.push(skinEntry);
@@ -5170,7 +5207,7 @@ export function importThree(viewer, scene, options) {
       }
       let rec = trackedMeshes.get(mesh);
       if (!rec) {
-        rec = { ranges: [], skinEntries: [], removed: false };
+        rec = { geometry: g || null, posCount: attr.position.count, ranges: [], skinEntries: [], removed: false };
         trackedMeshes.set(mesh, rec);
       }
       rec.ranges.push({ instStart, count: instCap, visEntry, matEntry, instSlotIdx });
@@ -5861,13 +5898,23 @@ export function importThree(viewer, scene, options) {
       }
     }
   }
+  function syncSkinnedBindInverse(mesh) {
+    if (mesh.matrixWorldAutoUpdate !== false) {
+      mesh.updateWorldMatrix(true, false);
+    }
+    if (mesh.bindMode !== 'detached' && mesh.bindMatrixInverse && mesh.matrixWorld &&
+        typeof mesh.bindMatrixInverse.copy === 'function' &&
+        typeof mesh.bindMatrixInverse.invert === 'function') {
+      mesh.bindMatrixInverse.copy(mesh.matrixWorld).invert();
+    }
+  }
   function syncGpuSkins(forceWriteInst = false) {
     if (gpuSkinEntries.length === 0) return false;
     let anyInstChanged = false;
     for (let k = 0; k < gpuSkinEntries.length; k++) {
       const entry = gpuSkinEntries[k];
       if (entry.skinId < 0 || entry.removed) continue;
-      entry.mesh.updateWorldMatrix(true, false);
+      syncSkinnedBindInverse(entry.mesh);
       computeBonePalette(entry.mesh, entry.boneBuf);
       const bLen = entry.boneBuf.length;
       let bonesDirty = !entry.lastBoneBuf || entry.lastBoneBuf.length !== bLen;
@@ -7104,6 +7151,26 @@ export function importThree(viewer, scene, options) {
     return idx;
   }
 
+  function retireMeshRecord(rec, ops) {
+    rec.removed = true;
+    for (const r of rec.ranges) {
+      if (r.visEntry) r.visEntry.removed = true;
+      if (r.matEntry) r.matEntry.removed = true;
+      if (r.dynGeomEntry) r.dynGeomEntry.removed = true;
+      if (r.morphEntry) r.morphEntry.removed = true;
+      if (Number.isInteger(r.instSlotIdx)) instancedRemoved[r.instSlotIdx] = true;
+      if (ops) {
+        for (let i = 0; i < r.count; i++) ops.push({ op: 'remove_instance', index: r.instStart + i });
+      }
+    }
+    for (const se of rec.skinEntries) {
+      se.removed = true;
+      if (se.pendingMorph) se.pendingMorph.removed = true;
+      if (se.matEntry) se.matEntry.removed = true;
+      if (ops && se.instId >= 0) ops.push({ op: 'remove_instance', index: se.instId });
+    }
+  }
+
   const geomDisposeRegistry = new Map();
   const releasedGeomIds = new Set();
   function watchGeometryDispose(geom, geomId, mesh) {
@@ -7112,7 +7179,7 @@ export function importThree(viewer, scene, options) {
     if (!bucket) {
       bucket = { geomIds: new Set(), meshes: new Set() };
       geomDisposeRegistry.set(geom, bucket);
-      geom.addEventListener('dispose', () => {
+      onDisposeOnce(geom, () => {
         geomDisposeRegistry.delete(geom);
         geometry.delete(geom);
         for (const gid of bucket.geomIds) {
@@ -7143,19 +7210,17 @@ export function importThree(viewer, scene, options) {
             if (gpuSkinEntries[i].geomId === gid) gpuSkinEntries[i].removed = true;
           }
         }
+        const disposeOps = [];
         for (const m of bucket.meshes) {
           const rec = trackedMeshes.get(m);
-          if (rec) {
-            rec.removed = true;
-            for (const r of rec.ranges) {
-              if (r.visEntry) r.visEntry.removed = true;
-              if (r.matEntry) r.matEntry.removed = true;
-              if (Number.isInteger(r.instSlotIdx)) instancedRemoved[r.instSlotIdx] = true;
-            }
-            for (const se of rec.skinEntries) se.removed = true;
+          if (rec && rec.geometry === geom) {
+            if (!rec.removed) retireMeshRecord(rec, canMutateScene ? disposeOps : null);
             trackedMeshes.delete(m);
+            geometry.delete(m);
           }
-          geometry.delete(m);
+        }
+        if (disposeOps.length > 0) {
+          try { viewer.mutateScene(JSON.stringify(disposeOps)); } catch { /* viewer disposed */ }
         }
       });
     }
@@ -7209,41 +7274,42 @@ export function importThree(viewer, scene, options) {
     }
 
     const toAdd = [];
+    const toSwap = [];
     for (const mesh of currentMeshes) {
-      if (!trackedMeshes.has(mesh)) {
+      const rec = trackedMeshes.get(mesh);
+      const curGeom = mesh.geometry || null;
+      const curPosCount = curGeom?.attributes?.position?.count ?? 0;
+      const geomChanged = Boolean(rec && (
+        rec.geometry !== curGeom ||
+        rec.posCount !== curPosCount ||
+        rec.skinEntries.some(se => releasedGeomIds.has(se.geomId))
+      ));
+      if (!rec || geomChanged) {
         if (mesh.isBatchedMesh) return false;
-        const attr = mesh.geometry?.attributes;
+        const attr = curGeom?.attributes;
         if (mesh.isSkinnedMesh) {
           if (!canGpuSkin || !mesh.skeleton?.bones?.length || mesh.skeleton.bones.length > 256 || !attr?.skinIndex || !attr?.skinWeight) {
             return false;
           }
         }
-        const morphPos = (!mesh.isInstancedMesh && mesh.geometry?.morphAttributes?.position?.length > 0)
-          ? mesh.geometry.morphAttributes.position : null;
+        const morphPos = (!mesh.isInstancedMesh && curGeom?.morphAttributes?.position?.length > 0)
+          ? curGeom.morphAttributes.position : null;
         if (morphPos && (!canGpuMorph || morphPos.length > 256)) return false;
         toAdd.push(mesh);
+        if (geomChanged) toSwap.push([mesh, rec]);
       }
     }
 
     const ops = [];
+    for (let si = 0; si < toSwap.length; si++) {
+      const [mesh, rec] = toSwap[si];
+      if (!rec.removed) retireMeshRecord(rec, ops);
+      trackedMeshes.delete(mesh);
+    }
     for (const [mesh, rec] of trackedMeshes) {
       const present = currentMeshes.has(mesh);
       if (!present && !rec.removed) {
-        rec.removed = true;
-        for (const r of rec.ranges) {
-          if (r.visEntry) r.visEntry.removed = true;
-          if (r.matEntry) r.matEntry.removed = true;
-          if (r.dynGeomEntry) r.dynGeomEntry.removed = true;
-          if (r.morphEntry) r.morphEntry.removed = true;
-          if (Number.isInteger(r.instSlotIdx)) instancedRemoved[r.instSlotIdx] = true;
-          for (let i = 0; i < r.count; i++) ops.push({ op: 'remove_instance', index: r.instStart + i });
-        }
-        for (const se of rec.skinEntries) {
-          se.removed = true;
-          if (se.pendingMorph) se.pendingMorph.removed = true;
-          if (se.matEntry) se.matEntry.removed = true;
-          if (se.instId >= 0) ops.push({ op: 'remove_instance', index: se.instId });
-        }
+        retireMeshRecord(rec, ops);
       } else if (present && rec.removed) {
         rec.removed = false;
         for (const r of rec.ranges) {
@@ -7272,8 +7338,9 @@ export function importThree(viewer, scene, options) {
     for (let ai = 0; ai < toAdd.length; ai++) {
       const mesh = toAdd[ai];
       const g = mesh.geometry, attr = g?.attributes;
+      const gPosCount = attr?.position?.count ?? 0;
       if (!attr?.position || !mesh.material) {
-        trackedMeshes.set(mesh, { ranges: [], skinEntries: [], removed: false });
+        trackedMeshes.set(mesh, { geometry: g || null, posCount: gPosCount, ranges: [], skinEntries: [], removed: false });
         continue;
       }
       const total = g.index?.count ?? attr.position.count;
@@ -7294,7 +7361,7 @@ export function importThree(viewer, scene, options) {
         instCap = 1;
       }
       if (!groups.length || instCap <= 0) {
-        trackedMeshes.set(mesh, { ranges: [], skinEntries: [], removed: false });
+        trackedMeshes.set(mesh, { geometry: g || null, posCount: gPosCount, ranges: [], skinEntries: [], removed: false });
         continue;
       }
       const morphPosAttrs = (!isPoolMesh && g.morphAttributes?.position?.length > 0)
@@ -7306,8 +7373,9 @@ export function importThree(viewer, scene, options) {
       const meshRenderOrder = Number.isFinite(mesh.renderOrder) && Math.trunc(mesh.renderOrder) !== 0
         ? clampI32(mesh.renderOrder)
         : null;
-      mesh.updateWorldMatrix(true, false);
-      const rec = { ranges: [], skinEntries: [], removed: false };
+      if (useGpuSkin) syncSkinnedBindInverse(mesh);
+      else mesh.updateWorldMatrix(true, false);
+      const rec = { geometry: g || null, posCount: gPosCount, ranges: [], skinEntries: [], removed: false };
       trackedMeshes.set(mesh, rec);
 
       for (let gi = 0; gi < groups.length; gi++) {
@@ -7693,6 +7761,11 @@ export function importThree(viewer, scene, options) {
       ];
     },
     get hasGpuSkins() { return gpuSkinEntries.length > 0; },
+    dispose() {
+      bridgeDisposed = true;
+      for (let i = 0; i < disposeCleanups.length; i++) disposeCleanups[i]();
+      disposeCleanups.length = 0;
+    },
     addStandaloneMaterial(rec) {
       if (!canMutateScene || !rec) return null;
       const receipt = JSON.parse(viewer.mutateScene(JSON.stringify([{ op: 'add_material', material: rec }])));
@@ -8024,11 +8097,13 @@ function sceneStructureSignature(scene) {
       if (obj.isMesh || obj.isLine || obj.isSprite || obj.isPoints || obj.isLight) {
         const oid = sigNumericId(obj);
         const gid = sigNumericId(obj.geometry);
+        const pcnt = obj.geometry?.attributes?.position?.count | 0;
         const cap = obj.isInstancedMesh ? ((obj.instanceMatrix?.count ?? obj.count ?? 0) | 0) : 0;
         h1 = Math.imul(h1 ^ oid, 0x01000193);
         h1 = Math.imul(h1 ^ gid, 0x01000193);
+        h1 = Math.imul(h1 ^ pcnt, 0x01000193);
         h1 = Math.imul(h1 ^ cap, 0x01000193);
-        h2 = Math.imul((h2 + oid + (gid << 7) + (cap << 13)) | 0, 0x85ebca6b);
+        h2 = Math.imul((h2 + oid + (gid << 7) + (pcnt << 3) + (cap << 13)) | 0, 0x85ebca6b);
         h2 ^= h2 >>> 13;
         count++;
       }
@@ -8050,11 +8125,13 @@ function sceneStructureSignature(scene) {
     if (obj.isMesh || obj.isLine || obj.isSprite || obj.isPoints || obj.isLight) {
       const oid = sigNumericId(obj);
       const gid = sigNumericId(obj.geometry);
+      const pcnt = obj.geometry?.attributes?.position?.count | 0;
       const cap = obj.isInstancedMesh ? ((obj.instanceMatrix?.count ?? obj.count ?? 0) | 0) : 0;
       h1 = Math.imul(h1 ^ oid, 0x01000193);
       h1 = Math.imul(h1 ^ gid, 0x01000193);
+      h1 = Math.imul(h1 ^ pcnt, 0x01000193);
       h1 = Math.imul(h1 ^ cap, 0x01000193);
-      h2 = Math.imul((h2 + oid + (gid << 7) + (cap << 13)) | 0, 0x85ebca6b);
+      h2 = Math.imul((h2 + oid + (gid << 7) + (pcnt << 3) + (cap << 13)) | 0, 0x85ebca6b);
       h2 ^= h2 >>> 13;
       count++;
     }
@@ -8127,6 +8204,7 @@ export class KomyoWebGLRenderer {
     this._activeMipmapLevel = 0;
     this._bridges = new WeakMap();
     this._mountedScene = null;
+    this._mountedBridge = null;
     this._mountedSig = '';
     this._sameTickAutoScene = null;
     this._sameTickAutoScheduled = false;
@@ -8778,6 +8856,10 @@ export class KomyoWebGLRenderer {
     // so dynamic override passes can toggle cleanly on any frame without re-importing.
     const savedOverride = scene.overrideMaterial;
     if (savedOverride !== undefined && savedOverride !== null) scene.overrideMaterial = null;
+    const prevMountedBridge = this._mountedBridge;
+    if (prevMountedBridge && typeof prevMountedBridge.dispose === 'function') {
+      prevMountedBridge.dispose();
+    }
     try {
       bridge = importThree(this.viewer, scene, {
         camera,
@@ -8791,6 +8873,7 @@ export class KomyoWebGLRenderer {
     bridge._overrideMatCache = new WeakMap();
     this._bridges.set(scene, bridge);
     this._mountedScene = scene;
+    this._mountedBridge = bridge;
     this._mountedSig = sig;
     this._lastEnvJson = '';
     this._lastEnvTuple = null;
@@ -9583,6 +9666,10 @@ export class KomyoWebGLRenderer {
     this._ownedTargets.clear();
     this._rtIds = new WeakMap();
     this._renderTarget = null;
+    if (this._mountedBridge && typeof this._mountedBridge.dispose === 'function') {
+      this._mountedBridge.dispose();
+    }
+    this._mountedBridge = null;
     this._mountedScene = null;
     this._mountedSig = '';
     this._sameTickAutoScene = null;

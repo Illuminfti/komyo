@@ -2069,3 +2069,199 @@ test('native linear RGBA8 textures, >4 instanced attr packing + ShaderMaterial i
   renderer.render(scene, cam);
   assert.equal(setTransformCalls.length, callsAfterMain + 1, 'next-tick manual matrixWorld edit must still sync');
 });
+
+test('reconcileScene geometry swap from empty BufferGeometry + AttachedBindMode bindMatrixInverse tracking', () => {
+  let uploadCount = 0;
+  let nextGeomId = 10;
+  let nextInstId = 10;
+  let nextSkinId = 1;
+  let nextRtId = 1;
+  const mutOps = [];
+  const drawRanges = [];
+  const customAttrs = [];
+  const released = [];
+  const skinMatrices = new Map();
+  let lastTransforms = null;
+  const attachedSkins = new Map();
+  const viewer = {
+    upload(json) {
+      uploadCount++;
+      const d = JSON.parse(json);
+      nextGeomId = Math.max(nextGeomId, d.geometries.length + 1);
+      nextInstId = Math.max(nextInstId, d.instances.length + 1);
+    },
+    setTransforms(m) { lastTransforms = new Float32Array(m); },
+    setEnvironment() {},
+    setActiveLayerMask() {},
+    setCameraViewProj() {},
+    setInstanceState() {},
+    setRawShader() {},
+    setRawShaderUniforms() {},
+    setGeometryCustomAttr(gid, slot, name, data) { customAttrs.push({ gid, slot, name, len: data.length }); },
+    setGeometryDrawRange(gid, start, count) { drawRanges.push({ gid, start, count }); },
+    updateGeometryVertices() {},
+    releaseResource(kind, id) { released.push({ kind, id }); },
+    attachSkinnedMesh(specJson) {
+      const spec = JSON.parse(specJson);
+      const gid = nextGeomId++;
+      const iid = nextInstId++;
+      const sid = nextSkinId++;
+      attachedSkins.set(sid, { gid, iid, spec });
+      return JSON.stringify({ geometry_id: gid, instance_id: iid, skin_id: sid });
+    },
+    setSkinMatrices(sid, mats) { skinMatrices.set(sid, new Float32Array(mats)); },
+    mutateScene(json) {
+      const ops = JSON.parse(json);
+      const geomIds = [];
+      const instIds = [];
+      for (const op of ops) {
+        mutOps.push(op);
+        if (op.op === 'add_geometry') geomIds.push(nextGeomId++);
+        if (op.op === 'add_instance') instIds.push(nextInstId++);
+      }
+      return JSON.stringify({ geometry_ids: geomIds, instance_ids: instIds });
+    },
+    renderGraph(j) {
+      const cmd = JSON.parse(j);
+      if (cmd.op === 'create_target') return JSON.stringify({ created_targets: [nextRtId++] });
+      return JSON.stringify({ passes_executed: 1 });
+    },
+    stats() { return JSON.stringify({ draws: 2, triangles: 24 }); },
+  };
+
+  const renderer = new KomyoWebGLRenderer(viewer, { width: 320, height: 240 });
+  const scene = new T.Scene();
+  const cam = new T.PerspectiveCamera(50, 320 / 240, 0.1, 100);
+  cam.position.set(0, 2, 10);
+
+  // 1. CityCutaway pattern: starts with an empty BufferGeometry() + visible = false.
+  const cutMat = new T.ShaderMaterial({
+    vertexShader: 'attribute float aFinish; varying float vF; void main() { vF = aFinish; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'varying float vF; void main() { gl_FragColor = vec4(vF, 0.5, 0.5, 1.0); }',
+  });
+  const cutaway = new T.Mesh(new T.BufferGeometry(), cutMat);
+  cutaway.visible = false;
+  cutaway.frustumCulled = false;
+  scene.add(cutaway);
+
+  // 2. Hero rig with AttachedBindMode body + DetachedBindMode outfit sharing one skeleton.
+  const rootGroup = new T.Group();
+  const bone = new T.Bone();
+  rootGroup.add(bone);
+  scene.add(rootGroup);
+  rootGroup.updateMatrixWorld(true);
+  const skel = new T.Skeleton([bone], [new T.Matrix4()]);
+
+  const makeSkinned = (bindMode) => {
+    const g = new T.BoxGeometry(1, 1, 1);
+    const n = g.attributes.position.count;
+    const si = new Uint16Array(n * 4);
+    const sw = new Float32Array(n * 4);
+    for (let i = 0; i < n; i++) sw[i * 4] = 1;
+    g.setAttribute('skinIndex', new T.Uint16BufferAttribute(si, 4));
+    g.setAttribute('skinWeight', new T.Float32BufferAttribute(sw, 4));
+    const sm = new T.SkinnedMesh(g, new T.MeshStandardMaterial({ color: 0xff88aa }));
+    sm.bind(skel, new T.Matrix4());
+    if (bindMode === T.DetachedBindMode) {
+      sm.bindMode = T.DetachedBindMode;
+      sm.bindMatrixInverse.copy(sm.bindMatrix).invert();
+      sm.matrixWorldAutoUpdate = false;
+      sm.matrixWorld.copy(sm.bindMatrix);
+    }
+    return sm;
+  };
+  const bodyMesh = makeSkinned(T.AttachedBindMode);
+  const outfitMesh = makeSkinned(T.DetachedBindMode);
+  rootGroup.add(bodyMesh, outfitMesh);
+
+  // Initial render at z = 0.
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 1);
+
+  // Trigger first reconcileScene (another mesh added) while cutaway still has empty geometry.
+  const prop = new T.Mesh(new T.BoxGeometry(1, 1, 1), new T.MeshStandardMaterial({ color: 0x336699 }));
+  scene.add(prop);
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 1, 'adding prop must reconcile incrementally without full re-upload');
+
+  // Now simulate CityCutaway.reserve() replacing empty BufferGeometry with a real indexed quad buffer.
+  const makeCutGeo = (quadCount, drawQuads) => {
+    const g = new T.BufferGeometry();
+    const pos = new Float32Array(quadCount * 12);
+    const nrm = new Float32Array(quadCount * 12);
+    const fin = new Float32Array(quadCount * 4).fill(1);
+    const idx = new Uint32Array(quadCount * 6);
+    for (let q = 0; q < quadCount; q++) {
+      const v = q * 4;
+      pos[v * 3] = q; pos[v * 3 + 3] = q + 1; pos[v * 3 + 6] = q + 1; pos[v * 3 + 9] = q;
+      pos[v * 3 + 7] = 1; pos[v * 3 + 10] = 1;
+      for (let k = 0; k < 4; k++) nrm[(v + k) * 3 + 2] = 1;
+      idx[q * 6] = v; idx[q * 6 + 1] = v + 1; idx[q * 6 + 2] = v + 2;
+      idx[q * 6 + 3] = v; idx[q * 6 + 4] = v + 2; idx[q * 6 + 5] = v + 3;
+    }
+    g.setAttribute('position', new T.BufferAttribute(pos, 3));
+    g.setAttribute('normal', new T.BufferAttribute(nrm, 3));
+    g.setAttribute('aFinish', new T.BufferAttribute(fin, 1));
+    g.setIndex(new T.BufferAttribute(idx, 1));
+    g.setDrawRange(0, drawQuads * 6);
+    return g;
+  };
+  const oldEmpty = cutaway.geometry;
+  const cutGeo1 = makeCutGeo(4, 2);
+  cutaway.geometry = cutGeo1;
+  cutaway.visible = true;
+  oldEmpty.dispose();
+
+  const mutBefore = mutOps.length;
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 1, 'swapping empty BufferGeometry to real geometry must reconcile incrementally');
+  const added1 = mutOps.slice(mutBefore);
+  assert.ok(added1.some(o => o.op === 'add_geometry'), 'swapped cutaway geometry must emit add_geometry');
+  assert.ok(added1.some(o => o.op === 'add_instance' && o.state.visible === true), 'swapped cutaway must emit visible add_instance');
+  assert.ok(customAttrs.some(c => c.name === 'aFinish' && c.len === 16 * 4), 'swapped cutaway must upload aFinish custom attribute');
+  assert.ok(drawRanges.some(d => d.start === 0 && d.count === 12), 'swapped cutaway must forward drawRange (2 quads = 12 indices)');
+
+  // Now grow cutaway geometry (4 -> 8 quads) AND dispose old geometry (CityCutaway.reserve growth).
+  const cutGeo2 = makeCutGeo(8, 5);
+  cutaway.geometry = cutGeo2;
+  cutGeo1.dispose();
+  const mutBeforeGrow = mutOps.length;
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 1, 'growing cutaway geometry must still reconcile incrementally');
+  assert.ok(released.some(r => r.kind === 0), 'disposing old cutaway geometry must release old GPU geometry');
+  assert.ok(mutOps.some(o => o.op === 'remove_instance'), 'growing cutaway geometry must hide old instance');
+  assert.ok(mutOps.slice(mutBeforeGrow).some(o => o.op === 'add_geometry'), 'growing cutaway must upload new buffer');
+  assert.ok(drawRanges.some(d => d.start === 0 && d.count === 30), 'grown cutaway must apply new drawRange (5 quads = 30 indices)');
+
+  // Move hero rootGroup to (-45, 0, -13) WITHOUT calling rootGroup.updateMatrixWorld(true).
+  rootGroup.position.set(-45, 0, -13);
+  renderer.render(scene, cam);
+
+  // Verify modelMatrix * bonePalette[0] lands at (-45, 0, -13) for BOTH attached body AND detached outfit!
+  assert.equal(outfitMesh.matrixWorld.elements[12], 0, 'DetachedBindMode mesh with matrixWorldAutoUpdate=false must keep pinned matrixWorld');
+  assert.equal(outfitMesh.matrixWorld.elements[14], 0, 'DetachedBindMode mesh with matrixWorldAutoUpdate=false must keep pinned Z');
+  for (const [sid, info] of attachedSkins) {
+    const bMat = new T.Matrix4().fromArray(skinMatrices.get(sid), 0);
+    const mMat = new T.Matrix4().fromArray(lastTransforms, info.iid * 16);
+    const world = new T.Matrix4().multiplyMatrices(mMat, bMat);
+    const p = new T.Vector3(0, 0, 0).applyMatrix4(world);
+    assert.ok(Math.abs(p.x - (-45)) < 1e-4 && Math.abs(p.z - (-13)) < 1e-4,
+      `skin ${sid} must land at (-45, 0, -13) without double-translation, got (${p.x}, ${p.y}, ${p.z})`);
+  }
+
+  // Trigger a full bridge rebuild (e.g. adding a new Light) while cutGeo2 is still alive,
+  // then dispose cutGeo2 from Bridge #1 and verify Bridge #1's stale listener NEVER calls
+  // viewer.releaseResource with stale Bridge #1 geometry IDs on Bridge #2!
+  const staleGeo = cutGeo2;
+  const extraLight = new T.PointLight(0xffffff, 1);
+  scene.add(extraLight);
+  renderer.render(scene, cam);
+  assert.equal(uploadCount, 2, 'adding a new Light must rebuild bridge (Bridge #2)');
+  const relBeforeStaleDispose = released.length;
+  // Swap away and dispose staleGeo AFTER Bridge #2 took over: only Bridge #2's single release may run (not double/stale Bridge #1 ID!).
+  const cutGeo3 = makeCutGeo(8, 5);
+  cutaway.geometry = cutGeo3;
+  staleGeo.dispose();
+  const relDelta = released.slice(relBeforeStaleDispose);
+  assert.equal(relDelta.length, 1, 'disposing geometry after bridge rebuild must fire ONLY active Bridge #2 listener (no stale Bridge #1 release)');
+});
