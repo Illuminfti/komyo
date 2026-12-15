@@ -3659,6 +3659,9 @@ function updateFlatFrom(start, scene, meshes, trs, matrices, count) {
     if (px !== trs[c] || py !== trs[c + 1] || pz !== trs[c + 2] ||
         qx !== trs[c + 3] || qy !== trs[c + 4] || qz !== trs[c + 5] || qw !== trs[c + 6] ||
         sx !== trs[c + 7] || sy !== trs[c + 8] || sz !== trs[c + 9]) {
+      if (!Number.isFinite(sx) || !Number.isFinite(sy) || !Number.isFinite(sz) || Math.abs(sx * sy * sz) <= 1e-18) {
+        return false;
+      }
       trs[c] = px; trs[c + 1] = py; trs[c + 2] = pz;
       trs[c + 3] = qx; trs[c + 4] = qy; trs[c + 5] = qz; trs[c + 6] = qw;
       trs[c + 7] = sx; trs[c + 8] = sy; trs[c + 9] = sz;
@@ -4663,9 +4666,47 @@ export function importThree(viewer, scene, options) {
   }
   const skinTmpA = new Float32Array(16);
   const skinTmpB = new Float32Array(16);
-  function computeBonePalette(mesh, outBuf) {
-    const skel = mesh.skeleton;
+  const skelRootCache = new WeakMap();
+  function sameMat16OrIdent(a, b) {
+    if (!a && !b) return true;
+    if (!a) return isIdentityMatrix(b);
+    if (!b) return isIdentityMatrix(a);
+    for (let i = 0; i < 16; i++) {
+      if (Math.fround(a[i]) !== Math.fround(b[i])) return false;
+    }
+    return true;
+  }
+  function updateSkeletonOnce(skel, updatedSkels) {
+    if (!skel || updatedSkels.has(skel)) return;
+    updatedSkels.add(skel);
+    const bones = skel.bones;
+    const n = bones?.length || 0;
+    if (n > 0) {
+      let cached = skelRootCache.get(skel);
+      if (!cached || cached.len !== n || cached.first !== bones[0]) {
+        const boneSet = new Set(bones);
+        const roots = [];
+        for (let i = 0; i < n; i++) {
+          const b = bones[i];
+          if (b && (!b.parent || !boneSet.has(b.parent))) roots.push(b);
+        }
+        cached = { len: n, first: bones[0], roots };
+        skelRootCache.set(skel, cached);
+      }
+      const roots = cached.roots;
+      for (let i = 0; i < roots.length; i++) {
+        roots[i].updateWorldMatrix(true, true);
+      }
+    }
     if (typeof skel.update === 'function') skel.update();
+  }
+  function computeBonePalette(mesh, outBuf, updatedSkels) {
+    const skel = mesh.skeleton;
+    if (updatedSkels) {
+      updateSkeletonOnce(skel, updatedSkels);
+    } else if (typeof skel.update === 'function') {
+      skel.update();
+    }
     const bones = skel.bones;
     const invs = skel.boneInverses;
     const attached = mesh.bindMode !== 'detached';
@@ -4674,12 +4715,36 @@ export function importThree(viewer, scene, options) {
     const hasBind = Boolean(bm && !isIdentityMatrix(bm));
     const hasBindInv = Boolean(attached && bmi && !isIdentityMatrix(bmi));
     const n = bones.length;
+    const skelMats = skel.boneMatrices;
+    const hasSkelMats = Boolean(
+      typeof skel.update === 'function' &&
+      skelMats &&
+      skelMats.length >= n * 16 &&
+      invs &&
+      invs.length >= n,
+    );
+    if (hasSkelMats && !hasBind && !hasBindInv) {
+      outBuf.set(skelMats.subarray(0, n * 16), 0);
+      return;
+    }
     for (let i = 0; i < n; i++) {
+      const dst = i * 16;
+      if (hasSkelMats) {
+        if (hasBind) {
+          for (let mi = 0; mi < 16; mi++) skinTmpA[mi] = skelMats[dst + mi];
+          mulMat4(skinTmpA, bm, skinTmpB, 0);
+          if (hasBindInv) mulMat4(bmi, skinTmpB, outBuf, dst);
+          else outBuf.set(skinTmpB, dst);
+        } else {
+          for (let mi = 0; mi < 16; mi++) skinTmpA[mi] = skelMats[dst + mi];
+          mulMat4(bmi, skinTmpA, outBuf, dst);
+        }
+        continue;
+      }
       const bone = bones[i];
-      if (bone) bone.updateWorldMatrix(true, false);
+      if (!updatedSkels && bone) bone.updateWorldMatrix(true, false);
       const bw = bone?.matrixWorld?.elements;
       const bi = invs?.[i]?.elements;
-      const dst = i * 16;
       if (bw && bi) {
         if (!hasBind && !hasBindInv) {
           mulMat4(bw, bi, outBuf, dst);
@@ -5284,10 +5349,8 @@ export function importThree(viewer, scene, options) {
     j += part.indices.length;
   }
   let matrices = new Float32Array(description.instances.length * 16);
+  fillIdentityRange(matrices, 0);
   let syncMatrices = matrices;
-  if (simpleMeshes.length === 0 && instancedMeshes.length === 0 && batchedMeshes.length === 0 && description.instances.length === 1) {
-    matrices[0] = 1; matrices[5] = 1; matrices[10] = 1; matrices[15] = 1;
-  }
   let simpleCount = simpleMeshes.length;
   let instancedCount = instancedMeshes.length;
   const batchedCount = batchedMeshes.length;
@@ -5401,6 +5464,11 @@ export function importThree(viewer, scene, options) {
       arr[o + 13] = Number.isFinite(ty) ? ty : 0;
       arr[o + 14] = Number.isFinite(tz) ? tz : 0;
       arr[o + 15] = 1;
+    }
+  }
+  function fillIdentityRange(buf, from) {
+    for (let o = from; o < buf.length; o += 16) {
+      buf[o] = 1; buf[o + 5] = 1; buf[o + 10] = 1; buf[o + 15] = 1;
     }
   }
   function sanitizeAllMatrices(buf) {
@@ -5676,6 +5744,7 @@ export function importThree(viewer, scene, options) {
     }
   }
 
+  const manualNodeWorlds = new Map();
   const lastRootWorld = new Float64Array(16).fill(NaN);
   function update() {
     const rootForce = scene.parent === null && !hadParent ? false : checkSceneParent();
@@ -5785,9 +5854,29 @@ export function importThree(viewer, scene, options) {
           dirty[k] = 1;
           anyDirty = true;
         } else if (node.matrixWorldAutoUpdate !== true) {
-          identity[k] = 0;
-          dirty[k] = 1;
-          anyDirty = true;
+          const nw = node.matrixWorld.elements;
+          let prev = manualNodeWorlds.get(k);
+          let manualChanged = false;
+          if (!prev) {
+            prev = new Float32Array(16);
+            for (let mi = 0; mi < 16; mi++) prev[mi] = nw[mi];
+            manualNodeWorlds.set(k, prev);
+            manualChanged = true;
+          } else {
+            for (let mi = 0; mi < 16; mi++) {
+              if (prev[mi] !== Math.fround(nw[mi])) { manualChanged = true; break; }
+            }
+            if (manualChanged) {
+              for (let mi = 0; mi < 16; mi++) prev[mi] = nw[mi];
+            }
+          }
+          if (manualChanged) {
+            if (hasChild[k] === 1) identity[k] = isIdentityMatrix(nw) ? 1 : 0;
+            dirty[k] = 1;
+            anyDirty = true;
+          } else {
+            dirty[k] = 0;
+          }
         } else {
           dirty[k] = 0;
         }
@@ -5806,9 +5895,18 @@ export function importThree(viewer, scene, options) {
         for (let i = 0; i < simpleCount; i++) {
           if (copyAll || dirty[simpleNodeIdx[i]] === 1) {
             const off = simpleOffsetArr[i];
-            copyMatrix(simpleMeshes[i].matrixWorld.elements, matrices, off);
-            sanitizeAffineMat4(matrices, off);
-            simpleChanged = true;
+            const e = simpleMeshes[i].matrixWorld.elements;
+            let diff = copyAll;
+            if (!diff) {
+              for (let mi = 0; mi < 16; mi++) {
+                if (matrices[off + mi] !== Math.fround(e[mi])) { diff = true; break; }
+              }
+            }
+            if (diff) {
+              copyMatrix(e, matrices, off);
+              sanitizeAffineMat4(matrices, off);
+              simpleChanged = true;
+            }
           }
         }
       }
@@ -6006,9 +6104,54 @@ export function importThree(viewer, scene, options) {
       mesh.bindMatrixInverse.copy(mesh.matrixWorld).invert();
     }
   }
+  const standaloneSkinGroups = [];
+  const updatedSkelsScratch = new Set();
+  function findSharedStandaloneSkinGroup(mesh, jointCount) {
+    const skel = mesh.skeleton;
+    if (!skel) return null;
+    const detached = mesh.bindMode === 'detached';
+    const bm = mesh.bindMatrix?.elements || null;
+    const localIdent = detached || isIdentityMatrix(mesh.matrix?.elements);
+    for (let i = 0; i < standaloneSkinGroups.length; i++) {
+      const g = standaloneSkinGroups[i];
+      if (g.skeleton !== skel || g.jointCount !== jointCount || g.bindMode !== mesh.bindMode) continue;
+      if (!sameMat16OrIdent(g.bindMatrix, bm)) continue;
+      if (!detached) {
+        if (!localIdent || mesh.parent !== g.ownerMesh.parent || !isIdentityMatrix(g.ownerMesh.matrix?.elements)) continue;
+      }
+      if (!g.members.some(e => !e.removed)) continue;
+      return g;
+    }
+    return null;
+  }
+  function registerStandaloneSkinGroup(entry, sharedGroup) {
+    if (sharedGroup) {
+      entry.skinGroup = sharedGroup;
+      sharedGroup.members.push(entry);
+      return sharedGroup;
+    }
+    const mesh = entry.mesh;
+    const g = {
+      skinId: entry.skinId,
+      skeleton: mesh.skeleton,
+      bindMode: mesh.bindMode,
+      jointCount: entry.jointCount,
+      bindMatrix: mesh.bindMatrix?.elements ? Float32Array.from(mesh.bindMatrix.elements) : null,
+      ownerMesh: mesh,
+      boneBuf: entry.boneBuf,
+      lastBoneBuf: null,
+      members: [entry],
+      needsSync: false,
+      activeMesh: null,
+    };
+    entry.skinGroup = g;
+    standaloneSkinGroups.push(g);
+    return g;
+  }
   function syncGpuSkins(forceWriteInst = false) {
     if (gpuSkinEntries.length === 0) return false;
     let anyInstChanged = false;
+    updatedSkelsScratch.clear();
     for (let k = 0; k < gpuSkinEntries.length; k++) {
       const entry = gpuSkinEntries[k];
       if (entry.skinId < 0 || entry.removed) continue;
@@ -6034,22 +6177,28 @@ export function importThree(viewer, scene, options) {
         continue;
       }
       syncSkinnedBindInverse(entry.mesh);
-      computeBonePalette(entry.mesh, entry.boneBuf);
-      const bLen = entry.boneBuf.length;
-      let bonesDirty = !entry.lastBoneBuf || entry.lastBoneBuf.length !== bLen;
-      if (!bonesDirty) {
-        const prev = entry.lastBoneBuf;
-        const cur = entry.boneBuf;
-        for (let bi = 0; bi < bLen; bi++) {
-          if (prev[bi] !== cur[bi]) { bonesDirty = true; break; }
+      const grp = entry.skinGroup;
+      if (grp) {
+        grp.needsSync = true;
+        if (!grp.activeMesh) grp.activeMesh = entry.mesh;
+      } else {
+        computeBonePalette(entry.mesh, entry.boneBuf, updatedSkelsScratch);
+        const bLen = entry.boneBuf.length;
+        let bonesDirty = !entry.lastBoneBuf || entry.lastBoneBuf.length !== bLen;
+        if (!bonesDirty) {
+          const prev = entry.lastBoneBuf;
+          const cur = entry.boneBuf;
+          for (let bi = 0; bi < bLen; bi++) {
+            if (prev[bi] !== cur[bi]) { bonesDirty = true; break; }
+          }
         }
-      }
-      if (bonesDirty) {
-        if (!entry.lastBoneBuf || entry.lastBoneBuf.length !== bLen) {
-          entry.lastBoneBuf = new Float32Array(bLen);
+        if (bonesDirty) {
+          if (!entry.lastBoneBuf || entry.lastBoneBuf.length !== bLen) {
+            entry.lastBoneBuf = new Float32Array(bLen);
+          }
+          entry.lastBoneBuf.set(entry.boneBuf);
+          viewer.setSkinMatrices(entry.skinId, entry.boneBuf);
         }
-        entry.lastBoneBuf.set(entry.boneBuf);
-        viewer.setSkinMatrices(entry.skinId, entry.boneBuf);
       }
       if (entry.instId >= 0 && (entry.instId + 1) * 16 <= syncMatrices.length) {
         const dst = entry.instId * 16;
@@ -6078,6 +6227,31 @@ export function importThree(viewer, scene, options) {
         }
       }
     }
+    for (let gi = 0; gi < standaloneSkinGroups.length; gi++) {
+      const grp = standaloneSkinGroups[gi];
+      if (!grp.needsSync) continue;
+      grp.needsSync = false;
+      const mesh = grp.activeMesh || grp.ownerMesh;
+      grp.activeMesh = null;
+      computeBonePalette(mesh, grp.boneBuf, updatedSkelsScratch);
+      const bLen = grp.boneBuf.length;
+      let bonesDirty = !grp.lastBoneBuf || grp.lastBoneBuf.length !== bLen;
+      if (!bonesDirty) {
+        const prev = grp.lastBoneBuf;
+        const cur = grp.boneBuf;
+        for (let bi = 0; bi < bLen; bi++) {
+          if (prev[bi] !== cur[bi]) { bonesDirty = true; break; }
+        }
+      }
+      if (bonesDirty) {
+        if (!grp.lastBoneBuf || grp.lastBoneBuf.length !== bLen) {
+          grp.lastBoneBuf = new Float32Array(bLen);
+        }
+        grp.lastBoneBuf.set(grp.boneBuf);
+        viewer.setSkinMatrices(grp.skinId, grp.boneBuf);
+      }
+    }
+    updatedSkelsScratch.clear();
     return anyInstChanged;
   }
   function syncDynamicGeometries() {
@@ -6356,7 +6530,7 @@ export function importThree(viewer, scene, options) {
       e.layerMask = curLayer;
       if (!castChanged && !layerChanged && canInstanceRangeVisible && e.count > 1) {
         viewer.setInstanceRangeVisible(e.instStart, vis ? e.activeCount : 0, e.count);
-      } else if (!castChanged && !layerChanged && canInstanceVisible && e.count === 1 && e.layerMask === null && e.renderOrder === null && e.frustumCulled !== false && wantCast) {
+      } else if (!castChanged && !layerChanged && canInstanceVisible && e.count === 1) {
         viewer.setInstanceVisible(e.instStart, vis);
       } else {
         const limit = (vis || castChanged || layerChanged) ? e.activeCount : e.count;
@@ -6769,6 +6943,7 @@ export function importThree(viewer, scene, options) {
     scene.updateMatrixWorld(true);
     for (let k = 0; k < gpuSkinEntries.length; k++) {
       const e = gpuSkinEntries[k];
+      const sharedGroup = findSharedStandaloneSkinGroup(e.mesh, e.jointCount);
       const xform = e.mesh.bindMode === 'detached'
         ? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
         : Array.from(e.mesh.matrixWorld.elements);
@@ -6784,6 +6959,7 @@ export function importThree(viewer, scene, options) {
           cast_shadow: e.lastCastShadow !== false,
         },
       };
+      if (sharedGroup) spec.skin_id = sharedGroup.skinId;
       const receipt = JSON.parse(viewer.attachSkinnedMesh(
         JSON.stringify(spec),
         e.part.vertices,
@@ -6794,6 +6970,7 @@ export function importThree(viewer, scene, options) {
       e.geomId = receipt.geometry_id;
       e.instId = receipt.instance_id;
       e.skinId = receipt.skin_id;
+      registerStandaloneSkinGroup(e, sharedGroup && receipt.skin_id === sharedGroup.skinId ? sharedGroup : null);
       if (canCustomAttr && e.customAttrPayloads.length > 0) {
         for (let a = 0; a < e.customAttrPayloads.length; a++) {
           const ca = e.customAttrPayloads[a];
@@ -6810,6 +6987,7 @@ export function importThree(viewer, scene, options) {
     const maxInst = gpuSkinEntries.reduce((m, e) => Math.max(m, e.instId), description.instances.length - 1);
     syncMatrices = new Float32Array((maxInst + 1) * 16);
     syncMatrices.set(matrices, 0);
+    fillIdentityRange(syncMatrices, matrices.length);
     syncGpuSkins();
   }
   if (textures3dEntries.length > 0 && canTexture3D) {
@@ -7392,15 +7570,19 @@ export function importThree(viewer, scene, options) {
   function growTransformBuffers(minInstances) {
     const needed = minInstances * 16;
     if (needed > matrices.length) {
+      const prevLen = matrices.length;
       const nextM = new Float32Array(needed);
       nextM.set(matrices);
+      fillIdentityRange(nextM, prevLen);
       matrices = nextM;
       transformsSent = false;
     }
     if (gpuSkinEntries.length > 0) {
       if (syncMatrices === matrices || needed > syncMatrices.length) {
+        const prevLen = syncMatrices.length;
         const nextSM = new Float32Array(Math.max(needed, matrices.length));
         nextSM.set(syncMatrices);
+        fillIdentityRange(nextSM, prevLen);
         syncMatrices = nextSM;
         transformsSent = false;
       }
@@ -7628,6 +7810,7 @@ export function importThree(viewer, scene, options) {
             ? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
             : Array.from(mesh.matrixWorld.elements);
           const effSkinCast = meshCastShadow(mesh);
+          const sharedGroup = findSharedStandaloneSkinGroup(mesh, mesh.skeleton.bones.length);
           const spec = {
             material: matId,
             joint_count: mesh.skeleton.bones.length,
@@ -7640,6 +7823,7 @@ export function importThree(viewer, scene, options) {
               cast_shadow: effSkinCast,
             },
           };
+          if (sharedGroup) spec.skin_id = sharedGroup.skinId;
           const receipt = JSON.parse(viewer.attachSkinnedMesh(
             JSON.stringify(spec),
             part.vertices,
@@ -7695,6 +7879,7 @@ export function importThree(viewer, scene, options) {
             removed: false,
           };
           gpuSkinEntries.push(skinEntry);
+          registerStandaloneSkinGroup(skinEntry, sharedGroup && skinId === sharedGroup.skinId ? sharedGroup : null);
           rec.skinEntries.push(skinEntry);
           growTransformBuffers(instId + 1);
           watchGeometryDispose(g, geomId, mesh);
@@ -7891,6 +8076,7 @@ export function importThree(viewer, scene, options) {
           addedInst = true;
         } else {
           copyMatrix(mesh.matrixWorld.elements, matrices, instStart * 16);
+          sanitizeAffineMat4(matrices, instStart * 16);
           transformsSent = false;
           simpleMeshes.push(mesh);
           simpleCount = simpleMeshes.length;

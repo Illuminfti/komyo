@@ -946,7 +946,7 @@ struct GlState {
     tex_tags: [u64; TEX_UNITS],
     tex3d_tags: [u64; TEX_UNITS],
     mat_ubo: u64,
-    joint_ubo: u64,
+    joint_ubo: (u64, u32),
 }
 
 impl GlState {
@@ -973,7 +973,7 @@ impl GlState {
             tex_tags: [0; TEX_UNITS],
             tex3d_tags: [0; TEX_UNITS],
             mat_ubo: 0,
-            joint_ubo: 0,
+            joint_ubo: (0, 0),
         }
     }
 
@@ -1032,7 +1032,7 @@ impl GlState {
         self.tex_tags = [u64::MAX; TEX_UNITS];
         self.tex3d_tags = [u64::MAX; TEX_UNITS];
         self.mat_ubo = 0;
-        self.joint_ubo = 0;
+        self.joint_ubo = (0, 0);
     }
 
     fn unbind_texture_tag(&mut self, _gl: &GL, tag: u64) {
@@ -1340,12 +1340,20 @@ impl GlState {
         }
     }
 
-    fn bind_joint_ubo(&mut self, _gl: &GL, tag: u64, buffer: &WebGlBuffer) {
-        if self.joint_ubo != tag {
+    fn bind_joint_ubo_range(
+        &mut self,
+        _gl: &GL,
+        tag: u64,
+        buffer: &WebGlBuffer,
+        offset: u32,
+        size: u32,
+    ) {
+        let key = (tag, offset);
+        if self.joint_ubo != key {
             let id = self.ensure_id(tag, buffer.as_ref());
             self.cmd
-                .bind_buffer_base(GL::UNIFORM_BUFFER, UBO_JOINTS, id);
-            self.joint_ubo = tag;
+                .bind_buffer_range(GL::UNIFORM_BUFFER, UBO_JOINTS, id, offset, size);
+            self.joint_ubo = key;
         }
     }
 }
@@ -3547,6 +3555,8 @@ struct GlSkinPalette {
     bone_tex_tag: u64,
     bone_f32: Float32Array,
     skin_ubo: Option<(WebGlBuffer, u64)>,
+    skin_ubo_cursor: usize,
+    skin_ubo_offset: u32,
     skin_matrices: Vec<Mat4>,
     skin_rows: Vec<[f32; 12]>,
     has_non_uniform_scale: bool,
@@ -3572,6 +3582,8 @@ impl GlSkinPalette {
             bone_tex_tag: state.alloc_tag(),
             bone_f32,
             skin_ubo: None,
+            skin_ubo_cursor: 0,
+            skin_ubo_offset: 0,
             skin_matrices: vec![Mat4::IDENTITY; joint_count],
             skin_rows: vec![
                 [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
@@ -8885,7 +8897,7 @@ impl WebGl2Renderer {
         let splat_draw = usize::from(self.splats.as_ref().is_some_and(|s| s.visible_count > 0));
         #[cfg(not(feature = "extras"))]
         let splat_draw = 0;
-        self.content.plan.batches.len() + self.content.plan.mega_draws.len() + splat_draw
+        self.content.plan.batches.len() + self.content.plan.mega_draws_len() + splat_draw
     }
 
     #[must_use]
@@ -16723,7 +16735,7 @@ impl WebGl2Renderer {
                     gl_vp,
                     eye,
                 );
-                if self.content.plan.batches.is_empty() && self.content.plan.mega_draws.is_empty() {
+                if self.content.plan.batches.is_empty() && self.content.plan.mega_draws_len() == 0 {
                     continue;
                 }
                 upload_instance_stream(&self.gl, &mut self.content, false, &mut self.state)?;
@@ -16740,8 +16752,7 @@ impl WebGl2Renderer {
                     gl_vp,
                     eye,
                 );
-                if !self.content.plan.batches.is_empty() || !self.content.plan.mega_draws.is_empty()
-                {
+                if !self.content.plan.batches.is_empty() || self.content.plan.mega_draws_len() > 0 {
                     upload_instance_stream(&self.gl, &mut self.content, false, &mut self.state)?;
                     self.state.cmd.viewport(half, half, half, half);
                     self.state.cmd.scissor(half, half, half, half);
@@ -16759,7 +16770,7 @@ impl WebGl2Renderer {
                 gl_vp,
                 eye,
             );
-            if !self.content.plan.batches.is_empty() || !self.content.plan.mega_draws.is_empty() {
+            if !self.content.plan.batches.is_empty() || self.content.plan.mega_draws_len() > 0 {
                 upload_instance_stream(&self.gl, &mut self.content, false, &mut self.state)?;
                 self.write_frame_light_vp(&spot_light_proj);
                 self.draw_shadow_geometry(clip_active, seconds)?;
@@ -19312,30 +19323,49 @@ fn compact_sidecar_binds(
 }
 
 fn bind_skin_palette_ubo(gl: &GL, palette: &mut GlSkinPalette, state: &mut GlState) -> Result<()> {
-    let ubo_bytes = Rig::GPU_MAX_JOINTS * 48;
+    const SKIN_UBO_SLOTS: usize = 4;
+    // `GPU_MAX_JOINTS * 48 = 12288` is a multiple of 4096, satisfying WebGL2's
+    // `UNIFORM_BUFFER_OFFSET_ALIGNMENT` (max 256) on every GPU without extra padding.
+    const SKIN_UBO_BYTES: usize = Rig::GPU_MAX_JOINTS * 48;
     if palette.skin_ubo.is_none() {
         state.flush();
-        let ubo = create_buffer_sized(gl, GL::UNIFORM_BUFFER, ubo_bytes, GL::STREAM_DRAW)?;
+        let ubo = create_buffer_sized(
+            gl,
+            GL::UNIFORM_BUFFER,
+            SKIN_UBO_BYTES * SKIN_UBO_SLOTS,
+            GL::STREAM_DRAW,
+        )?;
         palette.skin_ubo = Some((ubo, state.alloc_tag()));
+        palette.skin_ubo_cursor = 0;
+        palette.skin_ubo_offset = 0;
         palette.skin_dirty = true;
     }
     if palette.skin_dirty {
         palette.pack_skin_rows();
         let (ubo, tag) = palette.skin_ubo.as_ref().expect("skin UBO initialized");
         let id = state.ensure_id(*tag, ubo.as_ref());
-        // Orphan the streaming UBO before writing so ANGLE Vulkan never stalls on an in-flight frame!
-        state.cmd.buffer_orphan_sub_data(
+        let slot = palette.skin_ubo_cursor;
+        palette.skin_ubo_cursor = (slot + 1) & (SKIN_UBO_SLOTS - 1);
+        let byte_off = usize_u32(slot * SKIN_UBO_BYTES);
+        // Write into a 4-slot ring UBO slice via `bufferSubData` so ANGLE Vulkan avoids
+        // both in-flight stalls and per-frame `gl.bufferData` reallocations.
+        state.cmd.buffer_sub_data(
             GL::UNIFORM_BUFFER,
             id,
-            usize_u32(ubo_bytes),
-            GL::STREAM_DRAW,
-            0,
+            byte_off,
             bytemuck::cast_slice(&palette.skin_rows),
         );
+        palette.skin_ubo_offset = byte_off;
         palette.skin_dirty = false;
     }
     let (ubo, tag) = palette.skin_ubo.as_ref().expect("skin UBO initialized");
-    state.bind_joint_ubo(gl, *tag, ubo);
+    state.bind_joint_ubo_range(
+        gl,
+        *tag,
+        ubo,
+        palette.skin_ubo_offset,
+        usize_u32(SKIN_UBO_BYTES),
+    );
     Ok(())
 }
 

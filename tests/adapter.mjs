@@ -2423,7 +2423,20 @@ test('binary addGeometry, aux Light/Line/Sprite/Points reconcile, zero-JSON stat
       return JSON.stringify({ geometry_id: nextGeomId++, instance_id: nextInstId++, skin_id: nextSkinId++ });
     },
     setSkinMatrices(sid, buf) { skinMatCalls.push({ sid, len: buf.length }); },
-    setTransforms() { setTransformsCalls++; },
+    setTransforms(buf) {
+      setTransformsCalls++;
+      // Verify every 4x4 matrix slot is affine & finite (matches Rust fast_affine_raw check!).
+      for (let o = 0; o < buf.length; o += 16) {
+        assert.equal(buf[o + 3], 0);
+        assert.equal(buf[o + 7], 0);
+        assert.equal(buf[o + 11], 0);
+        assert.equal(buf[o + 15], 1);
+        const det = buf[o] * (buf[o + 5] * buf[o + 10] - buf[o + 6] * buf[o + 9])
+          - buf[o + 4] * (buf[o + 1] * buf[o + 10] - buf[o + 2] * buf[o + 9])
+          + buf[o + 8] * (buf[o + 1] * buf[o + 6] - buf[o + 2] * buf[o + 5]);
+        assert.ok(Number.isFinite(det) && Math.abs(det) > 1e-12, `slot ${o / 16} must be non-singular affine, got det=${det}`);
+      }
+    },
     setEnvironment(j) { envCalls.push(JSON.parse(j)); },
     setActiveLayerMask() {},
     setCameraViewProj() {},
@@ -2531,4 +2544,113 @@ test('binary addGeometry, aux Light/Line/Sprite/Points reconcile, zero-JSON stat
   assert.equal(lineCalls.at(-1).len, 0, 'removing Line must clear slot 0');
   assert.equal(spriteCalls.at(-1).len, 0, 'removing Sprite must clear slot 0');
   assert.equal(pointCalls.at(-1).len, 0, 'removing Points must clear slot 0');
+});
+
+test('shared skeleton skinId deduplication, static matrixWorldAutoUpdate=false, and zero-JSON setInstanceVisible', () => {
+  let nextGeomId = 0;
+  let nextMatId = 0;
+  let nextInstId = 0;
+  let nextSkinId = 0;
+  let setTransformsCalls = 0;
+  const attachSpecs = [];
+  const skinMatCalls = [];
+  const visCalls = [];
+  const stateCalls = [];
+
+  const viewer = {
+    upload(json) {
+      const d = JSON.parse(json);
+      nextGeomId = d.geometries.length;
+      nextMatId = d.materials.length;
+      nextInstId = d.instances.length;
+    },
+    attachSkinnedMesh(specJson) {
+      const spec = JSON.parse(specJson);
+      attachSpecs.push(spec);
+      const skinId = Number.isInteger(spec.skin_id) ? spec.skin_id : nextSkinId++;
+      return JSON.stringify({ geometry_id: nextGeomId++, instance_id: nextInstId++, skin_id: skinId });
+    },
+    setSkinMatrices(sid, buf) { skinMatCalls.push({ sid, tx: buf[12] }); },
+    setTransforms() { setTransformsCalls++; },
+    setEnvironment() {},
+    setActiveLayerMask() {},
+    setCameraViewProj() {},
+    setInstanceVisible(idx, vis) { visCalls.push({ idx, vis }); },
+    setInstanceState(idx, json) { stateCalls.push({ idx, state: JSON.parse(json) }); },
+    setInstanceRangeVisible() {},
+    renderGraph() { return JSON.stringify({ passes_executed: 1 }); },
+    lastDrawCalls() { return 1; },
+    lastTriangles() { return 1; },
+  };
+
+  const scene = new T.Scene();
+  const cam = new T.PerspectiveCamera(60, 1, 0.1, 100);
+  cam.position.set(0, 0, 5);
+  cam.updateMatrixWorld(true);
+
+  const manualMesh = new T.Mesh(triangle(), new T.MeshBasicMaterial({ color: 0x00ffff }));
+  manualMesh.position.set(2, 0, 0);
+  manualMesh.updateMatrixWorld(true);
+  manualMesh.matrixAutoUpdate = false;
+  manualMesh.matrixWorldAutoUpdate = false;
+  scene.add(manualMesh);
+
+  const rig = new T.Group();
+  const rootBone = new T.Bone();
+  const childBone = new T.Bone();
+  rootBone.add(childBone);
+  rig.add(rootBone);
+  const skel = new T.Skeleton([rootBone, childBone]);
+  const makeSkinGeo = () => {
+    const g = triangle();
+    g.setAttribute('skinIndex', new T.Uint16BufferAttribute(new Uint16Array(12), 4));
+    g.setAttribute('skinWeight', new T.Float32BufferAttribute(new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]), 4));
+    return g;
+  };
+  const body = new T.SkinnedMesh(makeSkinGeo(), new T.MeshBasicMaterial({ color: 0xffffff }));
+  const hair = new T.SkinnedMesh(makeSkinGeo(), new T.MeshBasicMaterial({ color: 0xff88cc }));
+  body.bind(skel);
+  hair.bind(skel);
+  rig.add(body, hair);
+  scene.add(rig);
+
+  const renderer = new KomyoWebGLRenderer(viewer, { width: 128, height: 128 });
+  renderer.render(scene, cam);
+
+  assert.equal(attachSpecs.length, 2);
+  assert.equal(attachSpecs[0].skin_id, undefined, 'first mesh allocates standalone skin');
+  assert.equal(attachSpecs[1].skin_id, 0, 'sibling SkinnedMesh on same skeleton must share skin_id 0');
+  assert.equal(nextSkinId, 1, 'must allocate only 1 standalone skin palette for 2 sibling meshes');
+  assert.equal(skinMatCalls.length, 1, 'initial render must upload shared skeleton only once');
+
+  // Steady frame: manual matrixWorldAutoUpdate=false mesh must NOT cause setTransforms or setSkinMatrices!
+  setTransformsCalls = 0;
+  skinMatCalls.length = 0;
+  visCalls.length = 0;
+  stateCalls.length = 0;
+  renderer.render(scene, cam);
+  assert.equal(setTransformsCalls, 0, 'unchanged matrixWorldAutoUpdate=false mesh must NOT trigger setTransforms');
+  assert.equal(skinMatCalls.length, 0, 'unchanged shared skeleton must NOT re-upload bone palette');
+
+  // Moving shared bone must trigger only 1 setSkinMatrices upload for both sibling meshes.
+  rootBone.position.set(1.5, 0, 0);
+  renderer.render(scene, cam);
+  assert.equal(skinMatCalls.length, 1, 'moving shared bone must upload palette once, not once per mesh');
+  assert.equal(skinMatCalls[0].sid, 0);
+  assert.ok(Math.abs(skinMatCalls[0].tx - 1.5) < 1e-5, 'bone palette must reflect updated rootBone translation');
+
+  // Mutating matrixWorld on manual mesh must be detected!
+  setTransformsCalls = 0;
+  manualMesh.matrixWorld.makeTranslation(5, 0, 0);
+  renderer.render(scene, cam);
+  assert.equal(setTransformsCalls, 1, 'changed matrixWorldAutoUpdate=false matrix must trigger setTransforms');
+
+  // Toggling single-instance mesh visibility must use zero-JSON setInstanceVisible!
+  visCalls.length = 0;
+  stateCalls.length = 0;
+  manualMesh.visible = false;
+  renderer.render(scene, cam);
+  assert.equal(visCalls.length, 1, 'single-instance visibility toggle must call zero-JSON setInstanceVisible');
+  assert.equal(visCalls[0].vis, false);
+  assert.equal(stateCalls.length, 0, 'single-instance visibility toggle must NOT serialize JSON setInstanceState');
 });

@@ -138,8 +138,11 @@ pub(crate) struct MegaDraw {
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Plan {
     opaque: Vec<usize>,
+    opaque_dirty: bool,
     transmissive: Vec<usize>,
     blend: Vec<usize>,
+    blend_vis: Vec<usize>,
+    cached_poses: Vec<Pose>,
     bounds: Vec<Bounds>,
     single_opaque_pair: Option<(usize, usize)>,
     single_scene_bounds: Option<Bounds>,
@@ -150,11 +153,14 @@ pub(crate) struct Plan {
     pub single_models: Vec<Mat4>,
     pub single_models_dirty_scene: bool,
     pub batches: Vec<Batch>,
+    #[cfg(feature = "extras")]
     #[allow(dead_code)]
     pub mega_groups: Vec<MegaBatchGroup>,
+    #[cfg(feature = "extras")]
     #[allow(dead_code)]
     pub mega_draws: Vec<MegaDraw>,
     pub poses: Vec<Pose>,
+    #[cfg(feature = "extras")]
     pub unlit_models: Vec<Mat4>,
     pub triangles: usize,
     pub has_lit: bool,
@@ -209,8 +215,11 @@ impl Plan {
         };
         let mut plan = Self {
             opaque,
+            opaque_dirty: false,
             transmissive,
             blend,
+            blend_vis: Vec::new(),
+            cached_poses: Vec::new(),
             bounds,
             single_opaque_pair,
             single_scene_bounds: None,
@@ -221,9 +230,12 @@ impl Plan {
             single_models,
             single_models_dirty_scene: false,
             batches: Vec::with_capacity(scene.instances.len()),
+            #[cfg(feature = "extras")]
             mega_groups: Vec::new(),
+            #[cfg(feature = "extras")]
             mega_draws: Vec::new(),
             poses: Vec::with_capacity(scene.instances.len()),
+            #[cfg(feature = "extras")]
             unlit_models: Vec::new(),
             triangles: 0,
             has_lit: false,
@@ -257,15 +269,35 @@ impl Plan {
         self.single_opaque_pair
             .map(|(geom, mat)| (geom, mat, self.bounds[geom]))
     }
+    #[cfg(feature = "extras")]
     #[must_use]
     #[allow(dead_code)]
     pub fn use_compact_models(&self) -> bool {
         !self.unlit_models.is_empty()
     }
     #[must_use]
-    #[allow(dead_code)]
+    #[allow(dead_code, clippy::unused_self)]
     pub fn has_mega_groups(&self) -> bool {
-        !self.mega_groups.is_empty()
+        #[cfg(feature = "extras")]
+        {
+            !self.mega_groups.is_empty()
+        }
+        #[cfg(not(feature = "extras"))]
+        {
+            false
+        }
+    }
+    #[must_use]
+    #[allow(dead_code, clippy::unused_self)]
+    pub fn mega_draws_len(&self) -> usize {
+        #[cfg(feature = "extras")]
+        {
+            self.mega_draws.len()
+        }
+        #[cfg(not(feature = "extras"))]
+        {
+            0
+        }
     }
     /// Detect static non-skinned, non-morphed opaque material groups with at least
     /// [`MEGA_BATCH_MIN_GEOMS`] distinct single-instance geometries and partition them
@@ -440,6 +472,7 @@ impl Plan {
         }
     }
     /// Refresh world AABBs and handedness flags for every active [`MegaBatchGroup`].
+    #[cfg(feature = "extras")]
     #[allow(dead_code)]
     pub fn refresh_mega_bounds(&mut self, scene: &Scene) {
         for group in &mut self.mega_groups {
@@ -484,6 +517,9 @@ impl Plan {
     pub fn add_instance(&mut self, scene: &Scene, inst_idx: usize) {
         self.sync_single_models_to_scene_readonly(scene);
         self.disable_fast_paths();
+        if let Some(slot) = self.cached_poses.get_mut(inst_idx) {
+            *slot = Pose::zeroed();
+        }
         let mat = &scene.materials[scene.instances[inst_idx].material];
         if mat.transmission > 0.01 {
             self.transmissive.push(inst_idx);
@@ -491,7 +527,7 @@ impl Plan {
             self.blend.push(inst_idx);
         } else {
             self.opaque.push(inst_idx);
-            self.sort_opaque(scene);
+            self.opaque_dirty = true;
         }
     }
     /// Re-bucket `inst_idx` after a live material or render-order swap without full re-import.
@@ -507,7 +543,7 @@ impl Plan {
             self.blend.push(inst_idx);
         } else {
             self.opaque.push(inst_idx);
-            self.sort_opaque(scene);
+            self.opaque_dirty = true;
         }
     }
     fn sort_opaque(&mut self, scene: &Scene) {
@@ -515,6 +551,21 @@ impl Plan {
             opaque_sort_key(scene, *a).cmp(&opaque_sort_key(scene, *b))
         });
     }
+}
+
+#[inline(never)]
+fn cached_lit_pose(cache: &mut Vec<Pose>, idx: usize, m: Mat4) -> (Pose, bool) {
+    while cache.len() <= idx {
+        cache.push(Pose::zeroed());
+    }
+    let entry = &mut cache[idx];
+    if entry.normal[0][3] != 0.0 && bytemuck::bytes_of(&entry.model) == bytemuck::bytes_of(&m) {
+        return (*entry, entry.normal[0][3] > 0.0);
+    }
+    let (mut p, front) = Pose::from_lit_with_front(m);
+    p.normal[0][3] = if front { 1.0 } else { -1.0 };
+    *entry = p;
+    (p, front)
 }
 
 fn opaque_sort_key(
@@ -759,6 +810,7 @@ impl Plan {
         let Some((geom, mat_idx)) = self.single_opaque_pair else {
             self.single_scene_bounds = None;
             self.single_all_front = None;
+            #[cfg(feature = "extras")]
             if !self.mega_groups.is_empty() {
                 self.refresh_mega_bounds(scene);
             }
@@ -835,6 +887,7 @@ impl Plan {
     ///
     /// Returns `false` when `self.unlit_models` was populated with `gl_vp * model`
     /// from contiguous `self.single_models` (or cleared if completely offscreen).
+    #[cfg(feature = "extras")]
     #[allow(dead_code)]
     pub fn collect_single_unlit(
         &mut self,
@@ -1176,6 +1229,10 @@ impl Plan {
         force_normals: bool,
         compact_mode: Option<CompactMode>,
     ) {
+        if self.opaque_dirty {
+            self.sort_opaque(scene);
+            self.opaque_dirty = false;
+        }
         let planes = frustum_planes(vp);
         let active_layer_mask = scene.environment.active_layer_mask;
         let override_mat = scene.environment.override_material;
@@ -1205,33 +1262,46 @@ impl Plan {
                     .is_some()
                     && !scene.instance_state(idx).frustum_culled)
         };
-        if !self.shadow_only && self.blend.len() > 1 {
-            let distance = |idx: usize| {
-                let inst = &scene.instances[idx];
-                inst.transform
-                    .transform_point3(self.bounds[inst.geometry].center)
-                    .distance_squared(eye)
-            };
-            crate::compact_sort_by(&mut self.blend, |a, b| {
-                let ia = &scene.instances[*a];
-                let ib = &scene.instances[*b];
-                let oa = scene.effective_render_order(*a);
-                let ob = scene.effective_render_order(*b);
-                oa.cmp(&ob).then_with(|| {
-                    let a_inst = is_instanced_pool(*a, ia.geometry);
-                    let b_inst = is_instanced_pool(*b, ib.geometry);
-                    if a_inst && b_inst {
-                        ia.geometry
-                            .cmp(&ib.geometry)
-                            .then_with(|| ia.material.cmp(&ib.material))
-                            .then_with(|| a.cmp(b))
-                    } else if a_inst != b_inst {
-                        a_inst.cmp(&b_inst)
-                    } else {
-                        distance(*b).total_cmp(&distance(*a)).then(a.cmp(b))
+        self.blend_vis.clear();
+        if !self.shadow_only && !self.blend.is_empty() {
+            for &idx in &self.blend {
+                if has_inst_states || active_layer_mask != u32::MAX {
+                    let st = scene.instance_state(idx);
+                    if !st.visible || (st.layer_mask & active_layer_mask) == 0 {
+                        continue;
                     }
-                })
-            });
+                }
+                self.blend_vis.push(idx);
+            }
+            if self.blend_vis.len() > 1 {
+                let distance = |idx: usize| {
+                    let inst = &scene.instances[idx];
+                    inst.transform
+                        .transform_point3(self.bounds[inst.geometry].center)
+                        .distance_squared(eye)
+                };
+                crate::compact_sort_by(&mut self.blend_vis, |a, b| {
+                    let ia = &scene.instances[*a];
+                    let ib = &scene.instances[*b];
+                    scene
+                        .effective_render_order(*a)
+                        .cmp(&scene.effective_render_order(*b))
+                        .then_with(|| {
+                            let a_inst = is_instanced_pool(*a, ia.geometry);
+                            let b_inst = is_instanced_pool(*b, ib.geometry);
+                            if a_inst && b_inst {
+                                ia.geometry
+                                    .cmp(&ib.geometry)
+                                    .then_with(|| ia.material.cmp(&ib.material))
+                                    .then_with(|| a.cmp(b))
+                            } else if a_inst != b_inst {
+                                a_inst.cmp(&b_inst)
+                            } else {
+                                distance(*b).total_cmp(&distance(*a)).then(a.cmp(b))
+                            }
+                        })
+                });
+            }
         }
         self.batches.clear();
         #[cfg(feature = "extras")]
@@ -1300,7 +1370,7 @@ impl Plan {
             let len = match phase {
                 0 => self.opaque.len(),
                 1 => self.transmissive.len(),
-                _ => self.blend.len(),
+                _ => self.blend_vis.len(),
             };
             let mut last_skipped = false;
             let mut last_render_order = 0i32;
@@ -1308,7 +1378,7 @@ impl Plan {
                 let idx = match phase {
                     0 => self.opaque[pos],
                     1 => self.transmissive[pos],
-                    _ => self.blend[pos],
+                    _ => self.blend_vis[pos],
                 };
                 let mut frustum_culled = true;
                 if has_inst_states || active_layer_mask != u32::MAX || self.shadow_only {
@@ -1337,9 +1407,9 @@ impl Plan {
                 if !in_view {
                     continue;
                 }
+                let render_order = scene.effective_render_order(idx);
                 let mat_idx = override_mat.unwrap_or(inst.material);
                 let mat = &scene.materials[mat_idx];
-                let render_order = scene.effective_render_order(idx);
                 let lit = !mat.unlit;
                 self.has_lit |= lit;
                 #[cfg(feature = "extras")]
@@ -1377,7 +1447,8 @@ impl Plan {
                     (skip, front, base)
                 } else {
                     let (pose, front) = if !self.shadow_only && (lit || force_normals) {
-                        let (full_pose, is_front) = Pose::from_lit_with_front(inst.transform);
+                        let (full_pose, is_front) =
+                            cached_lit_pose(&mut self.cached_poses, idx, inst.transform);
                         (Some(full_pose), is_front)
                     } else {
                         let front = if mat.double_sided {
@@ -1418,7 +1489,7 @@ impl Plan {
                 #[cfg(not(feature = "extras"))]
                 let (skipped, front, base) = {
                     let (pose, front) = if !self.shadow_only && (lit || force_normals) {
-                        Pose::from_lit_with_front(inst.transform)
+                        cached_lit_pose(&mut self.cached_poses, idx, inst.transform)
                     } else {
                         let front = mat.double_sided
                             || inst.transform.x_axis.truncate().dot(
