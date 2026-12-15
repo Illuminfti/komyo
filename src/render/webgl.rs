@@ -12681,61 +12681,7 @@ impl WebGl2Renderer {
                     offset,
                     indices,
                 } => {
-                    self.content
-                        .scene
-                        .update_geometry_indices(geometry, offset, &indices)?;
-                    #[cfg(feature = "extras")]
-                    if self.content.mega_batches.iter().any(|mb| {
-                        mb.instances
-                            .iter()
-                            .any(|&i| self.content.scene.instances[i].geometry == geometry)
-                    }) {
-                        self.clear_mega_batches();
-                    }
-                    let c = &mut self.content;
-                    let geom = &c.scene.geometries[geometry];
-                    let mesh = &mut c.meshes[geometry];
-                    if mesh
-                        .solid_ibo
-                        .as_ref()
-                        .is_some_and(|b| std::rc::Rc::strong_count(b) > 1)
-                    {
-                        self.state.unbind_vao(&self.gl);
-                        mesh.drop_vaos(&self.gl);
-                        mesh.shared_from = None;
-                        let fresh = self
-                            .gl
-                            .create_buffer()
-                            .context("failed to allocate solid index buffer")?;
-                        mesh.index_type =
-                            upload_index_data(&self.gl, &fresh, &geom.indices, geom.vertices.len());
-                        mesh.solid_ibo = Some(std::rc::Rc::new(fresh));
-                    } else if let Some(ibo) = &mesh.solid_ibo {
-                        self.state.unbind_vao(&self.gl);
-                        self.gl.bind_buffer(GL::ELEMENT_ARRAY_BUFFER, Some(ibo));
-                        if mesh.index_type == GL::UNSIGNED_SHORT {
-                            let compact: Vec<u16> = indices
-                                .iter()
-                                .map(|&i| u16::try_from(i).expect("validated u16 index"))
-                                .collect();
-                            self.gl.buffer_sub_data_with_i32_and_u8_array(
-                                GL::ELEMENT_ARRAY_BUFFER,
-                                usize_i32(offset * 2),
-                                bytemuck::cast_slice(&compact),
-                            );
-                        } else {
-                            self.gl.buffer_sub_data_with_i32_and_u8_array(
-                                GL::ELEMENT_ARRAY_BUFFER,
-                                usize_i32(offset * 4),
-                                bytemuck::cast_slice(&indices),
-                            );
-                        }
-                        let _ = geom;
-                    }
-                    #[cfg(feature = "extras")]
-                    if let Some(wire) = mesh.wire_ibo.take() {
-                        self.gl.delete_buffer(Some(&wire));
-                    }
+                    self.update_geometry_indices(geometry, offset, &indices)?;
                 }
                 SceneMutation::UpdateGeometryPosNormal {
                     geometry,
@@ -13099,6 +13045,75 @@ impl WebGl2Renderer {
             instance_id: inst_id,
             skin_id: receipt_skin_id,
         })
+    }
+
+    /// Sub-upload a contiguous slice of triangle indices into `geometries[geometry]` at `offset`.
+    ///
+    /// # Errors
+    /// Rejects unknown geometry indices, out-of-range offsets, or vertex indices outside the mesh.
+    #[inline(never)]
+    pub fn update_geometry_indices(
+        &mut self,
+        geometry: usize,
+        offset: usize,
+        indices: &[u32],
+    ) -> Result<()> {
+        self.content
+            .scene
+            .update_geometry_indices(geometry, offset, indices)?;
+        #[cfg(feature = "extras")]
+        if self.content.mega_batches.iter().any(|mb| {
+            mb.instances
+                .iter()
+                .any(|&i| self.content.scene.instances[i].geometry == geometry)
+        }) {
+            self.clear_mega_batches();
+        }
+        let c = &mut self.content;
+        let geom = &c.scene.geometries[geometry];
+        let mesh = &mut c.meshes[geometry];
+        if mesh
+            .solid_ibo
+            .as_ref()
+            .is_some_and(|b| std::rc::Rc::strong_count(b) > 1)
+        {
+            self.state.unbind_vao(&self.gl);
+            mesh.drop_vaos(&self.gl);
+            mesh.shared_from = None;
+            let fresh = self
+                .gl
+                .create_buffer()
+                .context("failed to allocate solid index buffer")?;
+            mesh.index_type =
+                upload_index_data(&self.gl, &fresh, &geom.indices, geom.vertices.len());
+            mesh.solid_ibo = Some(std::rc::Rc::new(fresh));
+        } else if let Some(ibo) = &mesh.solid_ibo {
+            self.state.unbind_vao(&self.gl);
+            self.gl.bind_buffer(GL::ELEMENT_ARRAY_BUFFER, Some(ibo));
+            if mesh.index_type == GL::UNSIGNED_SHORT {
+                let compact: Vec<u16> = indices
+                    .iter()
+                    .map(|&i| u16::try_from(i).expect("validated u16 index"))
+                    .collect();
+                self.gl.buffer_sub_data_with_i32_and_u8_array(
+                    GL::ELEMENT_ARRAY_BUFFER,
+                    usize_i32(offset * 2),
+                    bytemuck::cast_slice(&compact),
+                );
+            } else {
+                self.gl.buffer_sub_data_with_i32_and_u8_array(
+                    GL::ELEMENT_ARRAY_BUFFER,
+                    usize_i32(offset * 4),
+                    bytemuck::cast_slice(indices),
+                );
+            }
+            let _ = geom;
+        }
+        #[cfg(feature = "extras")]
+        if let Some(wire) = mesh.wire_ibo.take() {
+            self.gl.delete_buffer(Some(&wire));
+        }
+        Ok(())
     }
 
     /// Update the live bone matrix palette for a standalone GPU skin created by

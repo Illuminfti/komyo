@@ -3408,6 +3408,26 @@ impl Renderer {
         c.previous = None;
         Ok(())
     }
+    /// Sub-upload a contiguous slice of triangle indices into `geometries[geometry]` at `offset`.
+    ///
+    /// # Errors
+    /// Rejects unknown geometry indices, out-of-range offsets, or vertex indices outside the mesh.
+    pub fn update_geometry_indices(
+        &mut self,
+        geometry: usize,
+        offset: usize,
+        indices: &[u32],
+    ) -> Result<()> {
+        let c = &mut self.content;
+        c.scene.update_geometry_indices(geometry, offset, indices)?;
+        let g = &c.scene.geometries[geometry];
+        c.meshes[geometry].update_indices(&self.device, &g.indices, g.vertices.len());
+        if c.mega.covers_geometry(&c.scene, geometry) {
+            c.mega.clear();
+        }
+        Ok(())
+    }
+
     /// Stream compact 6-float `[px, py, pz, nx, ny, nz]` vertex position+normal updates
     /// (preserving UVs and vertex colors) onto `scene.geometries[geom_idx]`.
     ///
@@ -3649,14 +3669,7 @@ impl Renderer {
                     offset,
                     indices,
                 } => {
-                    let c = &mut self.content;
-                    c.scene
-                        .update_geometry_indices(geometry, offset, &indices)?;
-                    let g = &c.scene.geometries[geometry];
-                    c.meshes[geometry].update_indices(&self.device, &g.indices, g.vertices.len());
-                    if c.mega.covers_geometry(&c.scene, geometry) {
-                        c.mega.clear();
-                    }
+                    self.update_geometry_indices(geometry, offset, &indices)?;
                 }
                 SceneMutation::UpdateGeometryPosNormal {
                     geometry,

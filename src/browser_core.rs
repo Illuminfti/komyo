@@ -671,6 +671,21 @@ impl Viewer {
         }
     }
 
+    #[wasm_bindgen(js_name = updateGeometryIndices)]
+    pub fn update_geometry_indices(
+        &mut self,
+        geom_id: u32,
+        indices: &js_sys::Uint32Array,
+        index_offset: u32,
+    ) -> Result<(), JsValue> {
+        let count = indices.length() as usize;
+        self.scratch_u32.resize(count, 0);
+        indices.copy_to(&mut self.scratch_u32);
+        self.gpu
+            .update_geometry_indices(geom_id as usize, index_offset as usize, &self.scratch_u32)
+            .map_err(error)
+    }
+
     #[wasm_bindgen(js_name = mutateScene)]
     pub fn mutate_scene(&mut self, ops_json: &str) -> Result<String, JsValue> {
         let ops = parse_scene_mutations(ops_json).map_err(error)?;

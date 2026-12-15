@@ -1049,6 +1049,30 @@ impl Viewer {
         self.bvh_tlas_dirty = false;
         Ok(())
     }
+    /// Sub-upload a contiguous slice of `u32` triangle indices into `geom_id` starting at `index_offset`
+    /// without JSON serialization (for dynamic frustum-culled arena index streaming like `CityIndex`).
+    #[wasm_bindgen(js_name=updateGeometryIndices)]
+    pub fn update_geometry_indices(
+        &mut self,
+        geom_id: u32,
+        indices: &js_sys::Uint32Array,
+        index_offset: u32,
+    ) -> Result<(), JsValue> {
+        let mut buf = vec![0_u32; indices.length() as usize];
+        indices.copy_to(&mut buf);
+        match &mut self.backend {
+            Backend::WebGpu { gpu, .. } => gpu
+                .update_geometry_indices(geom_id as usize, index_offset as usize, &buf)
+                .map_err(error)?,
+            #[cfg(feature = "webgl")]
+            Backend::WebGl2(gpu) => gpu
+                .update_geometry_indices(geom_id as usize, index_offset as usize, &buf)
+                .map_err(error)?,
+        }
+        self.bvh = None;
+        self.bvh_tlas_dirty = false;
+        Ok(())
+    }
     /// Apply a batch of O(1) live scene mutations (`add_geometry`, `add_material`, `add_instance`,
     /// `remove_instance`, `set_instance_material`, `set_instance_visible`, `set_instance_state`,
     /// `set_instance_range_visible`) and return JSON `MutationReceipt`.

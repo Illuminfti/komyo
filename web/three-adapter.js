@@ -3492,40 +3492,86 @@ function primitive(mesh, start, count, colors, animated, warn, dispMat = null, p
   const { position, uv, normal } = attributes;
   if (animated || !normal) warn('Missing or animated normals use flat surface normals.');
   const indices = new Uint32Array(count);
-  const local = new Map();
-  if (preserveAllVerts && index && start === 0 && count === index.count && position.count <= 200000) {
-    for (let vi = 0; vi < position.count; vi++) local.set(vi, vi);
-  }
-  for (let i = 0; i < count; i++) {
-    const id = index ? index.getX(start + i) : start + i;
-    if (!Number.isInteger(id) || id < 0 || id >= position.count) throw Error('Vertex index out of bounds.');
-    if (!local.has(id)) local.set(id, local.size);
-    indices[i] = local.get(id);
+  const vCount = position.count;
+  const useIdentity = Boolean(preserveAllVerts && index && start === 0 && count <= index.count);
+  let source;
+  if (useIdentity) {
+    const srcIdxArr = (!index.isInterleavedBufferAttribute && index.itemSize === 1) ? index.array : null;
+    if (srcIdxArr) {
+      for (let i = 0; i < count; i++) {
+        const id = srcIdxArr[i];
+        if (id < 0 || id >= vCount || (id | 0) !== id) throw Error('Vertex index out of bounds.');
+        indices[i] = id;
+      }
+    } else {
+      for (let i = 0; i < count; i++) {
+        const id = index.getX(i);
+        if (!Number.isInteger(id) || id < 0 || id >= vCount) throw Error('Vertex index out of bounds.');
+        indices[i] = id;
+      }
+    }
+    source = new Uint32Array(vCount);
+    for (let vi = 0; vi < vCount; vi++) source[vi] = vi;
+  } else {
+    const local = new Map();
+    for (let i = 0; i < count; i++) {
+      const id = index ? index.getX(start + i) : start + i;
+      if (!Number.isInteger(id) || id < 0 || id >= vCount) throw Error('Vertex index out of bounds.');
+      if (!local.has(id)) local.set(id, local.size);
+      indices[i] = local.get(id);
+    }
+    source = Uint32Array.from(local.keys());
   }
 
-  const source = Uint32Array.from(local.keys());
   const vertices = new Float32Array(source.length * STRIDE);
-  for (let i = 0; i < source.length; i++) {
-    const j = source[i], o = STRIDE * i;
-    vertices[o] = position.getX(j);
-    vertices[o + 1] = position.getY(j);
-    vertices[o + 2] = position.getZ(j);
-    if (normal && !animated) {
-      vertices[o + 3] = normal.getX(j);
-      vertices[o + 4] = normal.getY(j);
-      vertices[o + 5] = normal.getZ(j);
+  const posArr = (useIdentity && !position.isInterleavedBufferAttribute && position.array instanceof Float32Array && position.itemSize === 3) ? position.array : null;
+  const nrmArr = (posArr && normal && !animated && !normal.isInterleavedBufferAttribute && normal.array instanceof Float32Array && normal.itemSize === 3) ? normal.array : null;
+  const uvArr = (posArr && uv && !uv.isInterleavedBufferAttribute && uv.array instanceof Float32Array && uv.itemSize === 2) ? uv.array : null;
+  if (posArr && (!normal || animated || nrmArr) && (!uv || uvArr) && !colors) {
+    for (let i = 0; i < vCount; i++) {
+      const o = STRIDE * i;
+      const p3 = i * 3;
+      vertices[o] = posArr[p3];
+      vertices[o + 1] = posArr[p3 + 1];
+      vertices[o + 2] = posArr[p3 + 2];
+      if (nrmArr) {
+        vertices[o + 3] = nrmArr[p3];
+        vertices[o + 4] = nrmArr[p3 + 1];
+        vertices[o + 5] = nrmArr[p3 + 2];
+      }
+      if (uvArr) {
+        const u2 = i * 2;
+        vertices[o + 6] = uvArr[u2];
+        vertices[o + 7] = uvArr[u2 + 1];
+      }
+      vertices[o + 8] = 1;
+      vertices[o + 9] = 1;
+      vertices[o + 10] = 1;
+      vertices[o + 11] = 1;
     }
-    vertices[o + 6] = uv?.getX(j) ?? 0;
-    vertices[o + 7] = uv?.getY(j) ?? 0;
-    vertices[o + 8] = colors?.getX(j) ?? 1;
-    vertices[o + 9] = colors?.getY(j) ?? 1;
-    vertices[o + 10] = colors?.getZ(j) ?? 1;
-    vertices[o + 11] = colors?.itemSize === 4 ? colors.getW(j) : 1;
+  } else {
+    for (let i = 0; i < source.length; i++) {
+      const j = source[i], o = STRIDE * i;
+      vertices[o] = position.getX(j);
+      vertices[o + 1] = position.getY(j);
+      vertices[o + 2] = position.getZ(j);
+      if (normal && !animated) {
+        vertices[o + 3] = normal.getX(j);
+        vertices[o + 4] = normal.getY(j);
+        vertices[o + 5] = normal.getZ(j);
+      }
+      vertices[o + 6] = uv?.getX(j) ?? 0;
+      vertices[o + 7] = uv?.getY(j) ?? 0;
+      vertices[o + 8] = colors?.getX(j) ?? 1;
+      vertices[o + 9] = colors?.getY(j) ?? 1;
+      vertices[o + 10] = colors?.getZ(j) ?? 1;
+      vertices[o + 11] = colors?.itemSize === 4 ? colors.getW(j) : 1;
+    }
   }
   if (!animated && dispMat?.displacementMap) {
     applyDisplacementMap(vertices, source.length, dispMat, warn);
   }
-  return { vertices, indices, source };
+  return { vertices, indices, source, isIdentity: useIdentity };
 }
 
 function isIdentityMatrix(e) {
@@ -4022,6 +4068,7 @@ export function importThree(viewer, scene, options) {
   const canInstanceVisible = typeof viewer.setInstanceVisible === 'function';
   const canInstanceRangeVisible = typeof viewer.setInstanceRangeVisible === 'function';
   const canUpdateGeomVerts = typeof viewer.updateGeometryVertices === 'function';
+  const canUpdateGeomIndices = typeof viewer.updateGeometryIndices === 'function';
   const canDrawRange = typeof viewer.setGeometryDrawRange === 'function';
   const canUpdateTexSource = typeof viewer.updateTextureFromSource === 'function';
   const canUpdateTex = typeof viewer.updateTexture === 'function';
@@ -5052,7 +5099,7 @@ export function importThree(viewer, scene, options) {
         continue;
       }
       if (!variants.has(key)) {
-        const preserveAllVerts = Boolean(canMutateScene && includeHidden && !animated && !grouped && g.index && start === 0 && length === g.index.count);
+        const preserveAllVerts = Boolean((canMutateScene || canUpdateGeomIndices) && includeHidden && !animated && !grouped && g.index && start === 0 && length <= g.index.count);
         const part = primitive(mesh, start, length, colors, animated, warn, m, preserveAllVerts);
         if (animated) {
           poseMeshes.push(mesh);
@@ -5078,7 +5125,10 @@ export function importThree(viewer, scene, options) {
         }
         if (useGpuMorph) {
           gpuMorphEntries.push(packMorphData(mesh, part.source, attr, morphPosAttrs, gId));
-        } else if ((canUpdateGeomVerts || canDrawRange || canMutateScene) && !animated) {
+        } else if ((canUpdateGeomVerts || canUpdateGeomIndices || canDrawRange || canMutateScene) && !animated) {
+          if (g.index && Array.isArray(g.index.updateRanges) && g.index.updateRanges.length > 0 && typeof g.index.clearUpdateRanges === 'function') {
+            g.index.clearUpdateRanges();
+          }
           dynamicGeomEntries.push({
             geomId: gId,
             geom: g,
@@ -5086,7 +5136,9 @@ export function importThree(viewer, scene, options) {
             indexStart: start,
             indexAttr: g.index || null,
             lastIndexVer: g.index?.version ?? 0,
+            isIdentitySrc: Boolean(part.isIdentity),
             invSourceMap: null,
+            idxScratch: null,
             lastDrawStart: useFullDrawRange ? -1 : (range.start || 0),
             lastDrawCount: useFullDrawRange ? -1 : (Number.isFinite(range.count) ? range.count : length),
             source: part.source,
@@ -5973,7 +6025,7 @@ export function importThree(viewer, scene, options) {
     return anyInstChanged;
   }
   function syncDynamicGeometries() {
-    const canAnyGeom = canUpdateGeomVerts || canDrawRange || canMutateScene;
+    const canAnyGeom = canUpdateGeomVerts || canUpdateGeomIndices || canDrawRange || canMutateScene;
     if (canAnyGeom && dynamicGeomEntries.length > 0) {
       const indexOps = [];
       for (let k = 0; k < dynamicGeomEntries.length; k++) {
@@ -5989,33 +6041,95 @@ export function importThree(viewer, scene, options) {
             viewer.setGeometryDrawRange(e.geomId, ds, dc);
           }
         }
-        if (canMutateScene && e.indexAttr) {
+        if ((canUpdateGeomIndices || canMutateScene) && e.indexAttr) {
           const iv = e.indexAttr.version ?? 0;
           if (iv !== e.lastIndexVer) {
             e.lastIndexVer = iv;
-            const avail = Math.min(e.totalIndices, Math.max(0, e.indexAttr.count - (e.indexStart || 0)));
-            const aligned = avail - (avail % 3);
-            if (aligned > 0) {
+            const iStart = e.indexStart || 0;
+            const avail = Math.min(e.totalIndices, Math.max(0, e.indexAttr.count - iStart));
+            const maxEnd = iStart + avail;
+            const rawRanges = e.indexAttr.updateRanges;
+            let segs = null;
+            if (Array.isArray(rawRanges) && rawRanges.length > 0) {
+              segs = [];
+              for (let ri = 0; ri < rawRanges.length; ri++) {
+                const rr = rawRanges[ri];
+                if (!rr) continue;
+                const rs = Math.max(iStart, Math.trunc(rr.start || 0));
+                const re = rr.count < 0 ? maxEnd : Math.min(maxEnd, rs + Math.max(0, Math.trunc(rr.count || 0)));
+                if (re > rs) segs.push([rs, re]);
+              }
+              if (typeof e.indexAttr.clearUpdateRanges === 'function') e.indexAttr.clearUpdateRanges();
+              if (segs.length > 1) {
+                segs.sort((a, b) => a[0] - b[0]);
+                let w = 0;
+                for (let si = 1; si < segs.length; si++) {
+                  if (segs[si][0] <= segs[w][1]) {
+                    if (segs[si][1] > segs[w][1]) segs[w][1] = segs[si][1];
+                  } else {
+                    segs[++w] = segs[si];
+                  }
+                }
+                segs.length = w + 1;
+              }
+            } else {
+              const aligned = avail - (avail % 3);
+              if (aligned > 0) segs = [[iStart, iStart + aligned]];
+            }
+            if (segs && segs.length > 0) {
               const srcLen = e.source.length;
-              const isIdentitySrc = srcLen === e.posAttr.count && e.source[0] === 0 && e.source[srcLen - 1] === srcLen - 1;
+              const isIdentitySrc = Boolean(
+                e.isIdentitySrc ||
+                (srcLen === e.posAttr.count && e.source[0] === 0 && e.source[srcLen - 1] === srcLen - 1),
+              );
               if (!isIdentitySrc && !e.invSourceMap) {
                 e.invSourceMap = new Map();
                 for (let si = 0; si < srcLen; si++) e.invSourceMap.set(e.source[si], si);
               }
-              const nextIdx = new Array(aligned);
-              let ok = true;
-              const iStart = e.indexStart || 0;
-              for (let i = 0; i < aligned; i++) {
-                const raw = e.indexAttr.getX(iStart + i);
-                const mapped = isIdentitySrc ? raw : e.invSourceMap.get(raw);
-                if (!Number.isInteger(mapped) || mapped < 0 || mapped >= srcLen) {
-                  ok = false;
-                  break;
+              const rawU32 = (isIdentitySrc && !e.indexAttr.isInterleavedBufferAttribute &&
+                e.indexAttr.itemSize === 1 && e.indexAttr.array instanceof Uint32Array)
+                ? e.indexAttr.array : null;
+              for (let si = 0; si < segs.length; si++) {
+                const rStart = segs[si][0];
+                const rEnd = segs[si][1];
+                const rLen = rEnd - rStart;
+                const dstOff = rStart - iStart;
+                if (rLen <= 0) continue;
+                if (isIdentitySrc && canUpdateGeomIndices) {
+                  if (rawU32) {
+                    viewer.updateGeometryIndices(e.geomId, rawU32.subarray(rStart, rEnd), dstOff);
+                  } else {
+                    if (!e.idxScratch || e.idxScratch.length < rLen) e.idxScratch = new Uint32Array(rLen);
+                    const sc = e.idxScratch;
+                    for (let i = 0; i < rLen; i++) sc[i] = e.indexAttr.getX(rStart + i);
+                    viewer.updateGeometryIndices(e.geomId, sc.subarray(0, rLen), dstOff);
+                  }
+                } else if (canUpdateGeomIndices) {
+                  if (!e.idxScratch || e.idxScratch.length < rLen) e.idxScratch = new Uint32Array(rLen);
+                  const sc = e.idxScratch;
+                  let ok = true;
+                  for (let i = 0; i < rLen; i++) {
+                    const mapped = e.invSourceMap.get(e.indexAttr.getX(rStart + i));
+                    if (!Number.isInteger(mapped) || mapped < 0 || mapped >= srcLen) { ok = false; break; }
+                    sc[i] = mapped;
+                  }
+                  if (ok) viewer.updateGeometryIndices(e.geomId, sc.subarray(0, rLen), dstOff);
+                } else {
+                  const nextIdx = new Array(rLen);
+                  let ok = true;
+                  for (let i = 0; i < rLen; i++) {
+                    const raw = rawU32 ? rawU32[rStart + i] : e.indexAttr.getX(rStart + i);
+                    const mapped = isIdentitySrc ? raw : e.invSourceMap.get(raw);
+                    if (!Number.isInteger(mapped) || mapped < 0 || mapped >= srcLen) {
+                      ok = false;
+                      break;
+                    }
+                    nextIdx[i] = mapped;
+                  }
+                  if (ok) {
+                    indexOps.push({ op: 'update_geometry_indices', geometry: e.geomId, offset: dstOff, indices: nextIdx });
+                  }
                 }
-                nextIdx[i] = mapped;
-              }
-              if (ok) {
-                indexOps.push({ op: 'update_geometry_indices', geometry: e.geomId, offset: 0, indices: nextIdx });
               }
             }
           }
@@ -7499,7 +7613,7 @@ export function importThree(viewer, scene, options) {
           continue;
         }
 
-        const preserveAllVerts = Boolean(!grouped && g.index && start === 0 && length === g.index.count);
+        const preserveAllVerts = Boolean((canMutateScene || canUpdateGeomIndices) && !grouped && g.index && start === 0 && length <= g.index.count);
         const part = primitive(mesh, start, length, colors, false, warn, m, preserveAllVerts);
         const gReceipt = JSON.parse(viewer.mutateScene(JSON.stringify([{
           op: 'add_geometry',
@@ -7701,6 +7815,9 @@ export function importThree(viewer, scene, options) {
         }
         let dynGeomEntry = null;
         if (!useGpuMorph) {
+          if (g.index && Array.isArray(g.index.updateRanges) && g.index.updateRanges.length > 0 && typeof g.index.clearUpdateRanges === 'function') {
+            g.index.clearUpdateRanges();
+          }
           dynGeomEntry = {
             geomId,
             geom: g,
@@ -7708,7 +7825,9 @@ export function importThree(viewer, scene, options) {
             indexStart: start,
             indexAttr: g.index || null,
             lastIndexVer: g.index?.version ?? 0,
+            isIdentitySrc: Boolean(part.isIdentity),
             invSourceMap: null,
+            idxScratch: null,
             lastDrawStart: -1,
             lastDrawCount: -1,
             source: part.source,

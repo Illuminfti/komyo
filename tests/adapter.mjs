@@ -2265,3 +2265,106 @@ test('reconcileScene geometry swap from empty BufferGeometry + AttachedBindMode 
   const relDelta = released.slice(relBeforeStaleDispose);
   assert.equal(relDelta.length, 1, 'disposing geometry after bridge rebuild must fire ONLY active Bridge #2 listener (no stale Bridge #1 release)');
 });
+
+test('dynamic index updates on 200,001+ vertex BufferGeometry preserve identity and patch only live updateRanges', () => {
+  const VERT_COUNT = 205_001;
+  const IDX_COUNT = 3000;
+  let uploadedGeomVerts = 0;
+  const binaryIdxCalls = [];
+  const mutOps = [];
+  const drawRanges = [];
+  let nextRtId = 1;
+  const makeViewer = (withBinary) => ({
+    upload(json) {
+      const d = JSON.parse(json);
+      uploadedGeomVerts = d.geometries[0].vertex_count;
+    },
+    setTransforms() {},
+    setEnvironment() {},
+    setActiveLayerMask() {},
+    setCameraViewProj() {},
+    setInstanceState() {},
+    setGeometryDrawRange(gid, start, count) { drawRanges.push({ gid, start, count }); },
+    ...(withBinary ? {
+      updateGeometryIndices(gid, arr, offset) {
+        binaryIdxCalls.push({ gid, offset, len: arr.length, first: arr[0], last: arr[arr.length - 1] });
+      },
+    } : {}),
+    mutateScene(json) {
+      for (const op of JSON.parse(json)) mutOps.push(op);
+      return JSON.stringify({});
+    },
+    renderGraph(j) {
+      const cmd = JSON.parse(j);
+      if (cmd.op === 'create_target') return JSON.stringify({ created_targets: [nextRtId++] });
+      return JSON.stringify({ passes_executed: 1 });
+    },
+    stats() { return JSON.stringify({ draws: 1, triangles: 100 }); },
+  });
+
+  const makeBigScene = () => {
+    const g = new T.BufferGeometry();
+    const pos = new Float32Array(VERT_COUNT * 3);
+    const nrm = new Float32Array(VERT_COUNT * 3);
+    for (let i = 0; i < VERT_COUNT; i++) {
+      pos[i * 3] = (i & 255) * 0.1;
+      nrm[i * 3 + 2] = 1;
+    }
+    g.setAttribute('position', new T.BufferAttribute(pos, 3));
+    g.setAttribute('normal', new T.BufferAttribute(nrm, 3));
+    // Initial culled index references ONLY vertices 0..299 (leaves >204,700 verts unreferenced at mount!).
+    const idx = new Uint32Array(IDX_COUNT);
+    for (let i = 0; i < IDX_COUNT; i++) idx[i] = i % 300;
+    const idxAttr = new T.BufferAttribute(idx, 1);
+    idxAttr.setUsage(T.DynamicDrawUsage);
+    g.setIndex(idxAttr);
+    g.setDrawRange(0, 600);
+    const scene = new T.Scene();
+    scene.add(new T.Mesh(g, new T.MeshStandardMaterial({ color: 0xdddddd })));
+    const cam = new T.PerspectiveCamera(50, 1, 0.1, 100);
+    cam.position.set(0, 0, 10);
+    return { scene, cam, g, idx, idxAttr };
+  };
+
+  // 1. Binary updateGeometryIndices path with updateRanges (CityIndex pattern)
+  {
+    const { scene, cam, g, idx, idxAttr } = makeBigScene();
+    const renderer = new KomyoWebGLRenderer(makeViewer(true), { width: 128, height: 128 });
+    renderer.render(scene, cam);
+    assert.equal(uploadedGeomVerts, VERT_COUNT, 'must preserve all 205,001 vertices in identity order (no 200k cap)');
+
+    // Rewrite indices 120..420 to reference vertices 204,700..204,999 (ALL missing from initial index!)
+    for (let i = 0; i < 300; i++) idx[120 + i] = 204_700 + i;
+    idxAttr.addUpdateRange(120, 300);
+    idxAttr.needsUpdate = true;
+    g.setDrawRange(0, 420);
+    renderer.render(scene, cam);
+
+    assert.equal(binaryIdxCalls.length, 1, 'must upload dirty index slice via binary updateGeometryIndices');
+    assert.equal(binaryIdxCalls[0].offset, 120, 'must start upload at updateRange.start');
+    assert.equal(binaryIdxCalls[0].len, 300, 'must upload ONLY the 300-index dirty updateRange');
+    assert.equal(binaryIdxCalls[0].first, 204_700, 'must preserve unreferenced high vertex index 204,700');
+    assert.equal(binaryIdxCalls[0].last, 204_999, 'must preserve unreferenced high vertex index 204,999');
+    assert.equal(idxAttr.updateRanges.length, 0, 'must clear updateRanges after consuming');
+    assert.equal(mutOps.length, 0, 'binary path must skip JSON mutateScene index serialization');
+  }
+
+  // 2. Fallback mutateScene path (mock viewer without updateGeometryIndices) also respects updateRanges + 205,001 verts
+  {
+    const { scene, cam, g, idx, idxAttr } = makeBigScene();
+    const renderer = new KomyoWebGLRenderer(makeViewer(false), { width: 128, height: 128 });
+    renderer.render(scene, cam);
+    assert.equal(uploadedGeomVerts, VERT_COUNT);
+    for (let i = 0; i < 180; i++) idx[60 + i] = 200_100 + i;
+    idxAttr.addUpdateRange(60, 180);
+    idxAttr.needsUpdate = true;
+    g.setDrawRange(0, 240);
+    renderer.render(scene, cam);
+    const upd = mutOps.filter(o => o.op === 'update_geometry_indices');
+    assert.equal(upd.length, 1);
+    assert.equal(upd[0].offset, 60);
+    assert.equal(upd[0].indices.length, 180);
+    assert.equal(upd[0].indices[0], 200_100);
+    assert.equal(upd[0].indices[179], 200_279);
+  }
+});
